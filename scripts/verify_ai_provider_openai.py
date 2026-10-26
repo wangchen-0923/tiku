@@ -35,7 +35,9 @@ sys.path.insert(0, r"D:\tiku\.devdeps")
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "zhifou.settings.local")
 os.environ.setdefault("ZF_CACHE", "locmem")
 # ★ 缺省才设：让「有真库时用真库」与「离线时也能跑」都成立
-os.environ.setdefault("ZF_DB_ENGINE", "sqlite")
+# ★ U30：不设默认引擎 —— 原来默认 sqlite 会静默连 `db.sqlite3.dev-only`
+#   （冻结的空壳副本：题目全被压成 MEDIUM、paper/assignment 为 0），
+#   在它上面跑出来的绿不代表任何事。显式 `ZF_DB_ENGINE=sqlite` 才走 sqlite。
 os.environ.setdefault("ZF_DB_HOST", "127.0.0.1")
 os.environ.setdefault("ZF_DB_PORT", "15433")
 os.environ.setdefault("ZF_DB_NAME", "zhifou")

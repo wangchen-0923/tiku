@@ -25,8 +25,9 @@ except Exception:  # pragma: no cover
     pass
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "zhifou.settings.local")
-os.environ.setdefault("ZF_DB_ENGINE", "sqlite")
-
+# ★ U30：不设默认引擎 —— 原来默认 sqlite 会静默连 `db.sqlite3.dev-only`
+#   （冻结的空壳副本：题目全被压成 MEDIUM、paper/assignment 为 0），
+#   在它上面跑出来的绿不代表任何事。显式 `ZF_DB_ENGINE=sqlite` 才走 sqlite。
 import django  # noqa: E402
 
 django.setup()
@@ -60,12 +61,17 @@ def main() -> int:
     from django.db import connection
 
     # 建表
-    with connection.cursor() as cur:
-        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='org'")
-        if not cur.fetchone():
-            print("自检库未建表，请先执行：")
-            print("  cd server && python manage.py migrate")
-            return 1
+    #
+    # ★★ 原来查的是 `sqlite_master` —— 那是 **sqlite 专属**系统表。
+    #   脚本默认 sqlite 时一切正常，改成默认 PG 后直接
+    #   `ProgrammingError: relation "sqlite_master" does not exist`。
+    #   这是「sqlite 硬编码」的第二种形态：比 `setdefault(ZF_DB_ENGINE)`
+    #   更隐蔽，因为环境变量改对了它仍然炸。
+    #   改用 Django introspection，引擎无关。
+    if 'org' not in connection.introspection.table_names():
+        print("自检库未建表，请先执行：")
+        print("  cd server && python manage.py migrate")
+        return 1
 
     print("=" * 70)
     print("闸门验证（取题门禁 + 配图门禁）")

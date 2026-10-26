@@ -249,7 +249,8 @@ def main() -> int:
             "title": f"{TAG} 期中考试",
             "start_at": (now - timezone.timedelta(hours=1)).isoformat(),
             "end_at": (now + timezone.timedelta(hours=3)).isoformat(),
-            "channel": "ONLINE",
+            # ★ 2026-10-18 起 `channel` 不再存在：所有作业统一「线上 + 线下」，
+            #   发布闸门改判「绑了答题卡」或「开了逐生乱序」二者之一。
             "shuffle_questions": True,
             "shuffle_options": True,
             "allow_late": False,
@@ -260,7 +261,7 @@ def main() -> int:
         aid = j["data"]["id"]
         d = j["data"]
         # ★ 前端 `AssignmentDetail` 声明的字段
-        for f in ("id", "uuid", "title", "status", "channel",
+        for f in ("id", "uuid", "title", "status",
                   "classroom_id", "classroom_name", "paper_id", "paper_title",
                   "sheet_template_id", "start_at", "end_at", "published_at",
                   "shuffle_questions", "shuffle_options",
@@ -279,21 +280,30 @@ def main() -> int:
         check("★ start == end 被拒（左闭右开）", st2 >= 400,
               f"HTTP {st2}")
 
-        # ★ PAPER_OMR 不给模板必须被拒（前端要据此提示「选模板」）
+        # ★ 「纸质缺模板」这条的形态变了：`channel` 没了之后，**建作业**不再
+        #   校验通道（作业本来就能同时线上线下），闸门挪到了**发布**。
+        #   所以断言改成：不绑卡 + 没开乱序 → 发布被拒且码为 SHEET.BIND_MISMATCH。
+        #   （前端据此提示「先去绑定答题卡」。）
         st3, j3 = call(f"{API}/assignments/", method="POST", token=tok, body={
-            **body, "title": f"{TAG} 纸质缺模板", "channel": "PAPER_OMR",
+            **body, "title": f"{TAG} 未绑卡不放行",
+            "shuffle_questions": False, "shuffle_options": False,
         })
-        check("★ 纸质通道缺模板被拒", st3 >= 400, f"HTTP {st3}")
+        check("未绑卡建作业本身不报错（闸门在发布）", st3 == 201,
+              f"HTTP {st3} {str(j3)[:120]}")
+        aid3 = (j3.get("data") or {}).get("id")
+        st4, j4 = call(f"{API}/assignments/{aid3}/publish/",
+                       method="POST", token=tok)
+        check("★ 未绑卡且未开乱序 → 发布被拒", st4 >= 400, f"HTTP {st4}")
         check("★ 错误码是 SHEET.BIND_MISMATCH",
-              j3.get("code") == "SHEET.BIND_MISMATCH",
-              str(j3.get("code")))
+              j4.get("code") == "SHEET.BIND_MISMATCH",
+              str(j4.get("code")))
 
         # ★ 未定稿的试卷建任务必须被拒
-        st4, j4 = call(f"{API}/assignments/", method="POST", token=tok, body={
+        st5, j5 = call(f"{API}/assignments/", method="POST", token=tok, body={
             **body, "title": f"{TAG} 未定稿卷",
             "paper_id": ctx["draft_paper_id"],
         })
-        check("★ 未定稿试卷被拒", st4 >= 400, f"HTTP {st4}")
+        check("★ 未定稿试卷被拒", st5 >= 400, f"HTTP {st5}")
 
         # ══════════════════════════════════════════════
         print()
@@ -350,11 +360,16 @@ def main() -> int:
         check("★★★ 三名学生**都在**（没有静默少人）",
               len(rows) == 3 and set(by_no) == {"2026401", "2026402", "2026403"},
               f"{sorted(by_no)}")
-        check("★★★ 未绑账号的 2026403 记录 `student_id=None`（不拦、但如实为空）",
-              "2026403" in by_no and by_no["2026403"][1] is None,
+        # ★★ 规则变了（决策 8 = A / P1-71b）：发布时给**每个学号**建一个
+        #   「学生身份行」（`role=STUDENT`、无登录凭据），所以未绑系统账号
+        #   的学生**也有** `student_id`。旧断言「student_id=None」在
+        #   10-21 之后就是错的 —— 它与本目录 `verify_student_no_account.py`
+        #   的「★★ 自动建了 3 个身份行」直接矛盾，两个脚本必有一个过期。
+        check("★★★ 未绑账号的 2026403 也建了身份行（不拦发布）",
+              "2026403" in by_no and by_no["2026403"][1] is not None,
               f"student_id={by_no.get('2026403', ('?', '?'))[1]}")
         check("★★ 他的**学号与姓名都写成了快照**（卡上认人靠它）",
-              by_no.get("2026403") == ("李三", None),
+              by_no.get("2026403", ("", None))[0] == "李三",
               f"{by_no.get('2026403')}")
         check("★ 已绑账号的两名学生快照也完整",
               by_no.get("2026401", ("", None))[0] == "钱一"
@@ -405,7 +420,7 @@ def main() -> int:
         row = next((x for x in items if x["id"] == aid), None)
         check("列表含刚建的作业", row is not None, f"{len(items)} 条")
         if row:
-            for f in ("id", "title", "status", "channel", "classroom_id",
+            for f in ("id", "title", "status", "classroom_id",
                       "classroom_name", "paper_id", "paper_title",
                       "start_at", "end_at", "published_at",
                       "shuffle_questions", "shuffle_options",

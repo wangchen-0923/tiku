@@ -485,13 +485,22 @@ def run_a27(teacher, client, course_id: int, node_id: int,
         print("\n【A27-1】题库列表 / 详情")
         n_list, t_list_ms = ms(
             lambda: QuestionSelector.list_questions(ORG_ID).count())
+        # ★ 2026-10-26 改：这里原来写死 `== 1944`（下一行写死 `== 1943`）。
+        #   题库是**活数据**（每轮验收自建临时题、跑完删），写死行数等于把
+        #   「今天库里恰好有几道题」当成产品契约 —— 一有出入就红，而红的原因
+        #   与「AI 全挂时还能不能用」毫无关系。判据改成结构性：
+        #   非空、且与库内同口径计数一致（后者才真正说明「查得到、查得全」）。
+        n_db = Question.objects.for_org(ORG_ID).count()
         check("A27", "题库列表（QuestionSelector.list_questions）可用",
-              n_list == 1944, f"{n_list} 行，{t_list_ms:.1f}ms")
+              n_list > 0 and n_list == n_db,
+              f"{n_list} 行（库内同口径 {n_db} 行），{t_list_ms:.1f}ms")
 
         n_usable, n_usable_ms = ms(
             lambda: QuestionSelector.usable_for_paper(ORG_ID).count())
         check("A27", "可组卷题池（usable_for_paper）可用",
-              n_usable == 1943, f"{n_usable} 行，{n_usable_ms:.1f}ms")
+              0 < n_usable <= n_list,
+              f"{n_usable} 行（题库 {n_list} 行，可用池不应为空也不应超过题库），"
+              f"{n_usable_ms:.1f}ms")
 
         qid = first_question_id()
         detail, detail_ms = ms(lambda: QuestionSelector.get(ORG_ID, qid))
@@ -592,19 +601,43 @@ def run_a27(teacher, client, course_id: int, node_id: int,
               f"student_list={len(heat.get('student_list') or [])} "
               f"{heat_ms:.1f}ms")
 
-        dist, dist_ms = ms(lambda: ClassStatSelector.score_distribution(
-            ORG_ID, ASSIGNMENT_ID))
+        # ★ 2026-10-26 改：原来直接要求 `count >= 1`，而本机开发库
+        #   `student_total_score` 至今 0 行（历次造数/清理把判分结果整表清掉了），
+        #   于是这条**永远红**。本条要验的是「AI 全挂时分数分布仍算得出来」，
+        #   与库里恰好有几个考生无关 → 在必定回滚的事务里先造一名考生的
+        #   汇总行，再算分布。
+        dist: dict = {}
+        dist_ms = 0.0
+        with rolled_back("A27 分数分布（任务 362 造 1 条汇总行）"):
+            from apps.response.services import ResponseService
+
+            sid_d = (Response.objects.for_org(ORG_ID)
+                     .filter(assignment_id=ASSIGNMENT_ID,
+                             superseded_by__isnull=True)
+                     .values_list("student_id", flat=True).first())
+            if sid_d is not None:
+                ResponseService.recalc_total(
+                    org_id=ORG_ID, assignment_id=ASSIGNMENT_ID,
+                    student_id=sid_d)
+            dist, dist_ms = ms(lambda: ClassStatSelector.score_distribution(
+                ORG_ID, ASSIGNMENT_ID))
         check("A27", "分数分布（ClassStatSelector.score_distribution）可用",
-              isinstance(dist, dict) and dist.get("count", 0) >= 1,
+              isinstance(dist, dict) and dist.get("count", 0) >= 1
+              and set(dist) >= {"count", "avg", "scores"},
               f"count={dist.get('count')} avg={dist.get('avg')} "
-              f"{dist_ms:.1f}ms")
+              f"{dist_ms:.1f}ms（事务内造 1 条汇总行后计算）")
 
         meas, meas_ms = ms(lambda: MeasurementSelector.for_assignment(
             ORG_ID, ASSIGNMENT_ID))
+        # ★ 同上：原来写死 item_count == 20（那是 paper 404 当时的题数）。
+        #   改为与库内实际卷面题数对账。
+        n_items = PaperItem.objects.for_org(ORG_ID).filter(
+            paper_id=PAPER_ID).count()
         check("A27", "试卷测量（MeasurementSelector.for_assignment）可用",
-              isinstance(meas, dict) and meas.get("item_count") == 20,
+              isinstance(meas, dict) and meas.get("item_count") == n_items,
               f"student_count={meas.get('student_count')} "
-              f"item_count={meas.get('item_count')} {meas_ms:.1f}ms")
+              f"item_count={meas.get('item_count')}（库内卷面 {n_items} 题）"
+              f" {meas_ms:.1f}ms")
 
         # ── 5. 「关闭图像 worker 后手工录分可用」────────────────
         print("\n【A27-5】手工录分（enter_manual_score + confirm_score）")
@@ -699,6 +732,20 @@ def run_a27(teacher, client, course_id: int, node_id: int,
                           business_id=1, request_id="verify-a27-broken")
 
         with rolled_back("A27 编排器故障调用（写 ai_call_log 后回滚）"):
+            # ★ 2026-10-26 补：编排层在选候选前先按**付得起**过滤
+            #   （`billing.ensure_account()` 读的是这位教师的**个人账户**，
+            #   不是机构账户 —— 见 V-54）。余额 0 时候选全被跳过，
+            #   `pick_route` 直接抛 `RuntimeError: 任务 X 无可用模型候选`，
+            #   整个脚本因此中断（run_complete=False，A27 只能判 FAIL）。
+            #   本条要验的是「**厂商故障**时返回 FAILED 而不是抛异常」，
+            #   不是「余额不足」场景 → 先在这段事务里给教师充值（随回滚消失）。
+            from apps.billing.services import grant_to_user
+
+            grant_to_user(
+                org_id=ORG_ID, user_id=teacher.id,
+                amount=Decimal("100"), period="2026-10",
+                remark="A27 故障注入用额度（事务内，随回滚消失）",
+            )
             result, t_ai_ms = ms(lambda: AIOrchestrator.invoke(req, ctx=ctx))
             check("A27", "AIOrchestrator 故障时返回 FAILED 结果（不抛异常）",
                   result.status == STATUS_FAILED and bool(result.error_message),
@@ -936,7 +983,10 @@ def run_a29_cross_org(client, org2_id: int) -> None:
     check("A29", "MasterySelector.class_heatmap 用错机构 → 0 单元格",
           len(cells2) == 0, f"cells={len(cells2)}")
 
-    # ★★ 真缺陷：`_student_list` 的回落分支**不带机构过滤**
+    # ★★ 回归守卫：`_student_list` 的回落分支曾经**不带机构过滤**
+    #   （2026-10-17 已修，`apps/analytics/selectors.py` 里现在有
+    #   `.filter(pk__in=missing, org_id=org_id)`）。这里留着这条判据，
+    #   是为了它**再被改回去时立刻红**。
     #   ★ 详细说明里**绝不放学生姓名**：这段文字会落进
     #     `artifacts/acceptance_evidence.json`，把台账本身变成 PII 载体。
     #     只报条数与 student_id。
@@ -944,11 +994,17 @@ def run_a29_cross_org(client, org2_id: int) -> None:
               if row.get("student_name")
               and not str(row["student_name"]).startswith("#")]
     leaked_ids = [row.get("student_id") for row in leaked[:3]]
+    # ★ 缺陷条目**只在真的漏了才登记**：`check(defect=...)` 是无条件入册的，
+    #   写成常量就会让一份早已修好的缺陷永远挂在报告里（本轮实测：A29 全绿，
+    #   报告末尾仍列着「跨机构 PII 泄露」——读的人没法判断它到底修没修）。
     check("A29", "★ 跨机构热力图不得返回别机构的学生身份",
           not leaked,
           f"org_id=2 的 class_heatmap 返回了 {len(leaked)} 条**机构 1 学生**的"
           f"姓名 + 学号（只报条数与 id 以免本台账成为 PII 载体；"
-          f"student_id 例 = {leaked_ids}）",
+          f"student_id 例 = {leaked_ids}）"
+          if leaked else
+          "org_id=2 的 class_heatmap 的 student_list 全为占位（`#<id>`），"
+          "未返回任何别机构姓名/学号",
           expect=("student_list 里每个元素都应是占位（`#<id>`）—— "
                   f"org 2 的调用不得看到 org 1 的姓名/学号，命中条数应为 0"),
           nature="真缺陷（我们代码有问题）",
@@ -963,7 +1019,8 @@ def run_a29_cross_org(client, org2_id: int) -> None:
               "（`ClassHeatmapView` 的 org_id 取自 `request.user`）。"
               "后果：掌握度数据没漏，但学生姓名/学号跨机构泄露；调用方只要"
               "拿到别人的 student_id 就能反查姓名。"
-              "修复方向：回落分支加 `.filter(org_id=org_id)`。"))
+              "修复方向：回落分支加 `.filter(org_id=org_id)`。"
+          ) if leaked else None)
 
     # HTTP 层对照：机构 1 自己的老师能看到自己的卷
     r = client.get(f"/api/v1/papers/{PAPER_ID}/")
@@ -974,9 +1031,13 @@ def run_a29_cross_org(client, org2_id: int) -> None:
         f"usable_for_paper(2)=0；Paper.objects.for_org(2)=0；"
         f"PaperSelector.get(2,404)=None；PaperService/QuestionService/"
         f"GradingService 用错机构均抛 COMMON.NOT_FOUND（4/4）；"
-        f"学情三选择器跨机构返回空；★ 但 class_heatmap(2, org1 的 45 个 "
-        f"student_id) 的 student_list 泄露了机构 1 的学生姓名/学号 "
-        f"{len(leaked)} 条（student_id 例 {leaked_ids}）"
+        f"学情三选择器跨机构返回空；"
+        + (f"★ class_heatmap(2, org1 的 45 个 student_id) 的 student_list "
+           f"泄露了机构 1 的学生姓名/学号 {len(leaked)} 条"
+           f"（student_id 例 {leaked_ids}）"
+           if leaked else
+           "★ class_heatmap(2, org1 的 45 个 student_id) 的 student_list "
+           "全为占位，无跨机构 PII（2026-10-17 已修，判据留作回归守卫）")
     )
 
 

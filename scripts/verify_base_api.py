@@ -9,7 +9,9 @@ import sys
 sys.path.insert(0, r"D:\tiku\server")
 sys.path.insert(0, r"D:\tiku\.devdeps")
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "zhifou.settings.local")
-os.environ.setdefault("ZF_DB_ENGINE", "sqlite")
+# ★ U30：不设默认引擎 —— 原来默认 sqlite 会静默连 `db.sqlite3.dev-only`
+#   （冻结的空壳副本：题目全被压成 MEDIUM、paper/assignment 为 0），
+#   在它上面跑出来的绿不代表任何事。显式 `ZF_DB_ENGINE=sqlite` 才走 sqlite。
 os.environ.setdefault("ZF_CACHE", "locmem")
 
 try:
@@ -324,6 +326,16 @@ def _run(org) -> int:
         "username": "test_bd_t1", "password": "NewPass12345"}),
         content_type="application/json")
     check("★ 新密码可登录", r.status_code == 200, str(r.status_code))
+
+    # ★★ 改密即失效（设计如此）：上面改完密码，`tc` 手里那个旧 token
+    #   立刻作废。下面 B5 还要用教师身份验「不能建比自己高的」，
+    #   不重登就只能拿到 401 —— 而 401 也满足 `>= 400`，
+    #   于是**测的东西悄悄从「越权被拒」变成了「没登录」**。
+    #   这种假绿比红更危险：它看起来还在验权限。
+    tc.credentials(HTTP_AUTHORIZATION="Bearer " + anon.post(
+        f"{AU}/login/", data=json.dumps({
+            "username": "test_bd_t1", "password": "NewPass12345"}),
+        content_type="application/json").json()["data"]["access_token"])
 
     # ══════════════ B5 ★ 角色上限（提权防线）══════════════
     print("\n【B5】★★ 角色上限（不能建比自己高的）")

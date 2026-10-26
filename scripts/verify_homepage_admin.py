@@ -27,7 +27,9 @@ sys.path.insert(0, r"D:\tiku\.devdeps")
 sys.path.insert(0, r"D:\tiku\scripts")
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "zhifou.settings.local")
-os.environ.setdefault("ZF_DB_ENGINE", "sqlite")
+# ★ U30：不设默认引擎 —— 原来默认 sqlite 会静默连 `db.sqlite3.dev-only`
+#   （冻结的空壳副本：题目全被压成 MEDIUM、paper/assignment 为 0），
+#   在它上面跑出来的绿不代表任何事。显式 `ZF_DB_ENGINE=sqlite` 才走 sqlite。
 os.environ.setdefault("ZF_CACHE", "locmem")
 
 try:
@@ -105,10 +107,18 @@ def main() -> int:
     print()
     print("【三】★ 状态必须如实，不得美化")
     # ══════════════════════════════════════════════════
-    # Celery 尚未接线（04 文档遗留）。首页必须**如实标出**，
-    # 而不是显示一个好看的绿点。
-    check("明示队列未接线", "未接线" in html)
-    check("说明 Celery 是空壳", "tasks.py" in html)
+    # ★★ 这一段的原意是「首页必须如实标出队列状态」，而不是「必须显示未接线」。
+    #   U28a（2026-10-26）已经把 Celery 接好，于是原来那两条断言
+    #   （必须出现「未接线」、「tasks.py」）变成了**要求页面说假话**。
+    #   改成：**状态与实际一致** —— 这才是原本要守的东西。
+    from apps.common.health import celery_wired
+
+    wired = celery_wired()
+    want = "已接线" if wired else "未接线"
+    check(f"队列状态与实际一致（当前 {want}）", want in html, f"celery_wired={wired}")
+    check("已接线时不再出现「尚未接线」的说明",
+          (not wired) or ("尚未接线" not in html),
+          "接线了却还挂着一句『Celery 尚未接线』")
     # ★ 三个队列名必须出现（00 文档：禁止新增队列）
     for q in ("p0_critical", "p1_generate", "p2_recompute"):
         check(f"列出队列 {q}", q in html)
@@ -132,10 +142,22 @@ def main() -> int:
     print()
     print("【五】★ 存量数据计数为真实值")
     # ══════════════════════════════════════════════════
-    if q_count:
-        check(f"题目数 {q_count} 出现在页面", str(q_count) in html)
-    else:
-        print("  · 题库为空，跳过题目计数断言")
+    # ★★ 页面显示的是**按 type / status 分组**的数字，从来没有「总题数」这一格。
+    #   原来断言「总题数出现在页面」基于错误假设 —— 它通过与否取决于
+    #   某个分组数是否恰好等于总数（1946 与 1947 差 1 时就红）。
+    #   正确的验法：分组数字逐个都在页面上，且它们的和等于总数。
+    from django.db.models import Count
+
+    by_status = list(
+        Question.objects.values("status").annotate(n=Count("id"))
+        .order_by("-n")
+    )
+    total = sum(r["n"] for r in by_status)
+    check(f"分组计数之和 = 题数（{total}）", total == q_count,
+          f"{total} vs {q_count}")
+    missing = [r["status"] for r in by_status if str(r["n"]) not in html]
+    check("每个状态的分组数字都出现在页面", not missing,
+          f"页面上没有这些状态的数字：{missing}")
     # ★ 表名不能用 Django 的默认约定去猜：本项目多数表是短名
     #   （`course` / `chapter` / `task`），猜错会显示「缺表」，
     #   而那会被误读成「没跑迁移」。

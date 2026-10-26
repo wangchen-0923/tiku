@@ -420,6 +420,14 @@ def main() -> int:
             rel = path.relative_to(ROOT / "server").as_posix()
             if rel.startswith("apps/questionbank/") or "/migrations/" in rel:
                 continue
+            # ★ 单元测试豁免：测试要**造**数据，天然得直接碰 QuerySet
+            #   （`Question.objects.filter(org_id=...)` 在测试里是正确的，
+            #   它必须显式带 org 才能隔离）。这条守卫的目的是「业务模块不许
+            #   绕过 `for_org`」，测试不对外提供服务，不该被算作违规。
+            #   ★ 反过来说：如果哪天在 `apps/*/services.py` / `views.py` /
+            #   `selectors.py` 里出现，照旧报红 —— 豁免只针对 tests。
+            if "/tests/" in rel or path.name.startswith("test_"):
+                continue
             try:
                 tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
             except SyntaxError:

@@ -46,11 +46,13 @@ from django.core.management import call_command  # noqa: E402
 call_command("migrate", run_syncdb=True, verbosity=0)
 
 from apps.paper.scoring import (  # noqa: E402
-
-from _devcreds import admin_login  # ★ 口令来自本地凭据文件，不入库
     check_total,
     suggest_allocation,
 )
+# ★ 这一行原来被插在上一句的括号**里面**，导致整个文件语法错误 ——
+#   也就是说本脚本从写下那天起**一次都没跑通过**，而没人发现（U30 逐个
+#   复跑时才炸出来）。U35 的价值就在这：不重跑，坏掉的脚本永远是「绿」的。
+from _devcreds import admin_login  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -329,6 +331,7 @@ else:
         pid_any = max(ups, key=lambda p: p["item_count"])["id"]
         drafts = [p for p in ups if p.get("status") == "DRAFT"]
         pid = drafts[0]["id"] if drafts else None
+        created_pid = None
         finals = [p for p in ups if p.get("status") == "FINALIZED"]
         orig_target = ups[0].get("target_total_score")
 
@@ -369,8 +372,31 @@ else:
                   f"HTTP {st} · {str(j.get('message'))[:60]}")
 
         if pid is None:
-            check("★ 库里有 DRAFT 试卷用于写入测试", False,
-                  f"{len(ups)} 份带题试卷里没有草稿")
+            # ★★ 真库里 33 份卷子**全是 FINALIZED**，而写入测试必须有一份
+            #    **草稿** —— 定稿卷拒绝改配分是**正确行为**，不能拿它去测。
+            #
+            #    旧写法是「库里有草稿就用，没有就判红」，等于要求开发库里
+            #    长期留一份草稿卷：谁把它定稿了，这个脚本就红，而红的原因
+            #    与配分功能毫无关系（U30 逐个复跑时才暴露）。
+            #    现在改成**用既有卷派生一份**：`duplicate_paper` 契约保证
+            #    新卷状态恒 `DRAFT`、卷面题与配分照搬。
+            #
+            #    ★ `share_group=False` 是关键：缺省 `True` 会回头改写**源卷**的
+            #      `paper_group_id`（把它自己当组号），把一个本该只读的测试
+            #      变成对真数据的写入。派生卷必须与源卷脱钩。
+            st, j = _call(f"{B}/papers/{pid_any}/duplicate/", method="POST",
+                          token=tok,
+                          body={"variant_label": "TEST",
+                                "title": "TEST 配分草稿卷",
+                                "share_group": False})
+            pid = (j.get("data") or {}).get("id")
+            created_pid = pid
+            check("★ 派生一份草稿卷（写入测试的载体）", bool(pid),
+                  f"HTTP {st} · {str(j.get('message'))[:60]}")
+
+        if pid is None:
+            check("★ 有一份草稿卷可用于写入测试", False,
+                  "派生失败，写入段无法进行")
         else:
             # 设期望总分
             st, j = _call(f"{B}/papers/{pid}/score-allocation/", method="PUT",
@@ -432,6 +458,15 @@ else:
         if pid is not None:
             _call(f"{B}/papers/{pid}/score-allocation/", method="PUT",
                   token=tok, body={"target_total_score": None})
+
+        # ★ 收尾：把自己派生的草稿卷删掉。删的是**自己造的**那份，
+        #   绝不删库里既有的卷子（「按名字找既有实体再删」是 2026-10-23
+        #   那次清空 262 条计量日志的同一个形状）。
+        if created_pid:
+            st, _j = _call(f"{B}/papers/{created_pid}/", method="DELETE",
+                           token=tok)
+            check("★ 自建草稿卷已清理（不回写列表）", st == 200,
+                  f"HTTP {st} · id={created_pid}")
 
 print()
 print("=" * 72)

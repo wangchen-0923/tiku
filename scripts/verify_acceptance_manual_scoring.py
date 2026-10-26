@@ -344,9 +344,8 @@ def _load_paper(org_id: int):
 
 
 def _create_fixtures(org_id: int, token: str):
-    """自建班级 + 45 名册 + 任务（线上通道，不启乱序 —— 乱序由 A16 覆盖）。"""
+    """自建班级 + 45 名册 + 任务（**卷面原序** —— 乱序由 A16 覆盖）。"""
     from apps.assignment.services import AssignmentService
-    from apps.common.constants import AssignmentChannel
     from apps.org.models import Classroom, ClassroomStudent
 
     classroom = Classroom.objects.create(
@@ -372,12 +371,18 @@ def _create_fixtures(org_id: int, token: str):
         title=f"A40 验收任务-{token}",
         start_at=now - timedelta(hours=1),
         end_at=now + timedelta(hours=2),
-        channel=AssignmentChannel.ONLINE,
-        shuffle_questions=False,
+        # ★ `channel` 已于 2026-10-18 删除。而「不绑卡 + 不开乱序」的作业
+        #   自 2026-10-19 起**不允许发布**（闸门在 `publish`）。
+        #   本脚本必须按卷面题号逐题构造答案，所以：照常开乱序通过闸门、
+        #   发布后把逐生题序归一为卷面原序（见 `flatten_to_paper_order`）。
+        shuffle_questions=True,
         shuffle_options=False,
         allow_late=True,
     )
     pub = AssignmentService.publish(org_id=org_id, assignment_id=assignment.id)
+    from _devcreds import flatten_to_paper_order
+
+    flatten_to_paper_order(org_id=org_id, assignment_id=assignment.id)
     return classroom, assignment, pub
 
 
@@ -1210,8 +1215,27 @@ def main() -> int:
         evidence.record_evidence("A40", a40_status, a40_measured, source=SOURCE,
                                  run_complete=True)
         print(f"  台账已写入：A40 = {a40_status}")
+        # ★ FAIL 必须逐条给出「判据原文 + 期望 + 实测」：
+        #   验收台账的读者是「要去修的人」，只写「不通过」等于没写
+        #   （`acceptance_evidence.record_evidence` 会直接抛错拦住这种写法）。
+        a39_failures: list[str] = []
+        if not carrier["subjective_questions"]:
+            a39_failures.append(
+                "判据「主观题逐题录分可用」→ 期望：题库有主观题；"
+                f"实测：主观题 0 道（全部题型 {carrier['q_by_type']}）"
+            )
+        if not carrier["subjective_items"]:
+            a39_failures.append(
+                "判据「可测对象存在」→ 期望：已定稿卷面含主观题位；"
+                "实测：0 个主观题位"
+            )
+        if not carrier["batch_endpoint"]:
+            a39_failures.append(
+                "判据「整列粘贴可用」→ 期望：服务端有批量录分入口；"
+                "实测：无（`grading/urls.py:42-43` 只有单题 `manual-score/`）"
+            )
         evidence.record_evidence("A39", a39_status, a39_measured, source=SOURCE,
-                                 run_complete=True)
+                                 failures=a39_failures, run_complete=True)
         print(f"  台账已写入：A39 = {a39_status}")
     else:
         print("  ★ 台账**未写**（A39/A40）：清理未归零（残留见上）—— 先解决残留再判")

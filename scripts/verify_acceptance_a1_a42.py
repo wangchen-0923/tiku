@@ -216,10 +216,36 @@ def _chk_a14() -> tuple[str, str]:
 
 
 def _chk_a37() -> tuple[str, str]:
-    """A37 · 学号位数自由配置：1/8/12 位样式均可生成。"""
+    """A37 · 学号位数自由配置：1/8/12 位样式均可生成。
+
+    ★★ 2026-10-26 改：`SheetStyle` **没有** `student_no_digits` 这个字段。
+      原来这里直接 `s.student_no_digits` → `AttributeError`，报告里就只剩
+      一句「判定时异常」，读的人分不清是「没实现」还是「脚本写错」。
+      现在先查字段，再给结论。
+
+    ★ 事实：本项目的学号位数是**从名册推断**的，不是配置项 ——
+      `RosterService.infer_org_student_no_digits()` +
+      `Classroom.get_student_no_digits()`；`server/apps/org/serializers.py`
+      的注释明写「`student_no_digits` / `years` 这几个字段全都不存在」。
+      所以 A37 的「自由配置」在实现上是**换了做法**（推断），不是漏做 ——
+      但按 A37 原口径（1/8/12 位样式均可**生成**、超宽被拒且建议文案正确）
+      确实没有落地，判 FAIL 是如实的。
+    """
     from apps.sheet.models import SheetStyle
 
-    digits = sorted({s.student_no_digits for s in SheetStyle.objects.all()})
+    has_field = any(f.name == "student_no_digits"
+                    for f in SheetStyle._meta.get_fields())
+    if not has_field:
+        return ("FAIL",
+                "`SheetStyle` 没有 `student_no_digits` 字段 → 「1/8/12 位样式"
+                "均可生成」按原口径未实现；现实现是「从名册推断位数」"
+                "（`RosterService.infer_org_student_no_digits` / "
+                "`Classroom.get_student_no_digits`），不是样式级配置项。"
+                "解锁：① 把位数做成样式级配置项（含 1/8/12 位三个用例与"
+                "超宽拒绝文案）；或 ② 改 A37 判据为「推断口径下，1/8/12 位"
+                "名册都能正确生成答题卡」—— 后者不需要新字段，成本低")
+    digits = sorted({getattr(s, "student_no_digits", None)
+                     for s in SheetStyle.objects.all()} - {None})
     if not digits:
         return ("NODATA", "没有任何答题卡样式")
     # ★ 判据：样式里存在**不同**位数 → 「可自由配置」有据可依

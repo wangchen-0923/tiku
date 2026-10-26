@@ -23,7 +23,10 @@ sys.path.insert(0, r"D:\tiku\server")
 sys.path.insert(0, r"D:\tiku\.devdeps")
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "zhifou.settings.local")
-os.environ.setdefault("ZF_DB_ENGINE", "sqlite")
+# ★ 不设默认引擎：`setdefault(..., "sqlite")` 判的是「键存不存在」，不设环境
+#   变量时会**静默**连 `db.sqlite3.dev-only` 空壳副本（题目全压 MEDIUM、
+#   paper/assignment 为 0），绿色的结论不代表任何事。要跑 SQLite 必须显式
+#   `set ZF_DB_ENGINE=sqlite`。同 U30（V-64）。
 os.environ.setdefault("ZF_CACHE", "locmem")
 
 try:

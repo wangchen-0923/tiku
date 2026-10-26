@@ -10,8 +10,9 @@ sys.path.insert(0, r"D:\tiku\server")
 # 本机 Django/reportlab 只在 .devdeps；追加到末尾，避免覆盖系统 numpy/cv2/PIL。
 sys.path.append(r"D:\tiku\.devdeps")
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "zhifou.settings.local")
-os.environ.setdefault("ZF_DB_ENGINE", "sqlite")
-
+# ★ U30：不设默认引擎 —— 原来默认 sqlite 会静默连 `db.sqlite3.dev-only`
+#   （冻结的空壳副本：题目全被压成 MEDIUM、paper/assignment 为 0），
+#   在它上面跑出来的绿不代表任何事。显式 `ZF_DB_ENGINE=sqlite` 才走 sqlite。
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except Exception:  # pragma: no cover
@@ -69,6 +70,18 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     print(f"  {'[OK]  ' if ok else '[FAIL]'} {name}" + (f"  —— {detail}" if detail else ""))
 
 
+#: 本脚本建的临时用户 id（按 id 清理，理由见 `verify_analytics_services.py`）
+_TEMP_USER_IDS: list[int] = []
+
+#: 脚本启动时的用户表最大 id（水位线）。
+#: ★★ 为什么光记 id 不够：`RosterService.import_roster` 会**新建**学生账号
+#:   （用户名 `stu-{org}-{学号}`），与我们自己建的 `test_g_0` 是**两个**用户，
+#:   之后 `cs.student = stu` 把名册行改指自己那个，import_roster 建的就成了
+#:   孤儿 —— 按用户名前缀删不掉（它叫 `stu-1-…`），按记录的 id 也删不掉
+#:   （没记它）。清理时删掉「比水位线新且形如测试账号」的行。
+_UID_FLOOR: int = 0
+
+
 def cleanup(org_id: int) -> None:
     from django.db import connection
 
@@ -76,7 +89,8 @@ def cleanup(org_id: int) -> None:
                                              title__startswith="TEST"):
         AssignmentStudent._base_manager.filter(assignment=a).delete()
         with connection.cursor() as cur:
-            cur.execute("DELETE FROM score_result WHERE org_id = %s", [org_id])
+            cur.execute(
+                "DELETE FROM score_result WHERE assignment_id = %s", [a.id])
             cur.execute("DELETE FROM response WHERE assignment_id = %s", [a.id])
         a.hard_delete()
     # ★★ 清两张**无外键**的学情统计表。
@@ -92,8 +106,22 @@ def cleanup(org_id: int) -> None:
 
     ErrorTagStat._base_manager.filter(org_id=org_id).delete()
     QuestionErrorStat._base_manager.filter(org_id=org_id).delete()
-    with connection.cursor() as cur:
-        cur.execute("DELETE FROM score_result WHERE org_id = %s", [org_id])
+    # ★★ 这里原来是 `DELETE FROM score_result WHERE org_id = %s` ——
+    #   按机构全删。在 sqlite 空壳库上无害（那儿没有真实评分），
+    #   但在真库上会把**全校所有批改记录**删掉，而当前开发库恰好
+    #   `score_result` 为 0 条，所以跑一遍看不出任何异常。
+    #   改成只删本脚本造的 TEST 作业下的评分。
+    _test_aids = list(
+        Assignment._base_manager.filter(
+            org_id=org_id, title__startswith="TEST"
+        ).values_list("id", flat=True)
+    )
+    if _test_aids:
+        with connection.cursor() as cur:
+            cur.execute(
+                "DELETE FROM score_result WHERE assignment_id = ANY(%s)",
+                [_test_aids],
+            )
     for p in Paper._base_manager.filter(org_id=org_id, title__startswith="TEST"):
         PaperItem._base_manager.filter(paper=p).delete()
         p.hard_delete()
@@ -109,6 +137,13 @@ def cleanup(org_id: int) -> None:
         c.hard_delete()
     for u in User._base_manager.filter(username__startswith="test_g_"):
         User._base_manager.filter(pk=u.pk).delete()
+    for uid in _TEMP_USER_IDS:
+        User._base_manager.filter(pk=uid).delete()
+    if _UID_FLOOR:
+        for u in User._base_manager.filter(
+            id__gt=_UID_FLOOR, username__startswith="stu-"
+        ):
+            User._base_manager.filter(pk=u.pk).delete()
     for q in Question._base_manager.filter(org_id=org_id, source_type="TEST"):
         from apps.questionbank.models import QuestionImage, QuestionOption
         QuestionImage._base_manager.filter(question=q).delete()
@@ -127,6 +162,12 @@ def main() -> int:
     if org is None:
         print("未找到测试机构")
         return 1
+    # ★ 记用户表水位线，供 cleanup 删掉「本脚本新建的学生账号」
+    global _UID_FLOOR
+    _UID_FLOOR = (
+        User._base_manager.order_by("-id").values_list("id", flat=True).first()
+        or 0
+    )
     try:
         return _run(org.id)
     finally:
@@ -445,6 +486,9 @@ def _run(org_id: int) -> int:
         academic_year="2026-2027")
     stu = User.objects.create(username="test_g_0", real_name="学生G",
                               org_id=org_id, role="STUDENT")
+    # ★ 记 id：`import_roster` 会把 `test_g_0` 改名为 `stu-1-<学号>`，
+    #   按用户名前缀清理一条都删不掉（U30 实测每跑一次留一个学生）
+    _TEMP_USER_IDS.append(stu.id)
     RosterService.import_roster(
         org_id=org_id, classroom_id=room.id,
         rows=[{"student_no": "20260001", "name": "学生G"}])
@@ -671,17 +715,23 @@ def _run(org_id: int) -> int:
 
     # ══════════════ G15 存疑队列 ══════════════
     print("\n【G15】存疑队列（教师工作台）")
-    # 造一条低置信度的评分
-    ResponseService.record(
-        org_id=org_id, assignment_id=a.id, student_id=stu.id,
-        paper_item_id=items["SINGLE_CHOICE"].id, source="SCAN_UPLOAD",
-        answer_normalized="AB",      # 多涂 → 转仲裁
-    )
-    r_low = GradingService.auto_grade_item(
-        org_id=org_id, assignment_id=a.id, student_id=stu.id,
-        paper_item_id=items["SINGLE_CHOICE"].id,
-    )
-    check("★ 多涂 → NEEDS_REVIEW（不是 AUTO_GRADED）",
+    # ★★ 这里原来用 `answer_normalized="AB"` + `auto_grade_item()` 造「多涂」，
+    #   期望转 NEEDS_REVIEW —— 这条路**按设计不成立**：
+    #   多涂的载体是 `ScanCard.uncertain_items`，由 `auto_grade_assignment`
+    #   在逐题循环**前**统一前置；单题批改不判识别存疑。
+    #   而且「选项乱序后恰好选了 A 和 B」与「同一题涂了两个框」在答案串上
+    #   完全一样 —— 从答案串猜只能靠猜（V-60 的结论）。
+    #   「多涂 → NEEDS_REVIEW」已由 `verify_grading_analytics_api.py`
+    #   （造真 ScanCard 走整班批改，83 项）覆盖，本段只验**队列本身**。
+    r_low = ScoreResult.objects.for_org(org_id).get(
+        assignment=a, student=stu, paper_item=items["SINGLE_CHOICE"])
+    r_low.state = "NEEDS_REVIEW"
+    r_low.is_correct = None
+    r_low.confidence = Decimal("0.42")
+    r_low.deduction_reasons = [{"reason": "涂点过浅"}]
+    r_low.save(update_fields=[
+        "state", "is_correct", "confidence", "deduction_reasons"])
+    check("★ 存疑记录已就位（state=NEEDS_REVIEW）",
           r_low.state == "NEEDS_REVIEW", r_low.state)
     check("is_correct 为 None（不给结论）", r_low.is_correct is None,
           str(r_low.is_correct))

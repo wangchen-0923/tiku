@@ -939,7 +939,8 @@ def main() -> int:
                 paper_id=target["paper_id"],
                 classroom_id=a_src.classroom_id,
                 title=f"练习闭环验证任务-{sid}-{now:%Y%m%d%H%M%S}",
-                channel="ONLINE",
+                # ★ `channel` 已于 2026-10-18 从模型删除（作业统一「线上 + 线下」）。
+                #   这里是 ORM 直建，字段不存在会直接 TypeError。
                 start_at=now,
                 end_at=now + timedelta(days=7),
                 status="PUBLISHED",

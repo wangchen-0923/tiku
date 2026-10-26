@@ -237,7 +237,13 @@ def main() -> int:
             "title": f"{TAG} 任务",
             "start_at": (now - timezone.timedelta(hours=1)).isoformat(),
             "end_at": (now + timezone.timedelta(hours=2)).isoformat(),
-            "channel": "ONLINE",
+            # ★ `channel` 已于 2026-10-18 从模型删除（序列化器会**静默忽略**
+            #   未知键，所以留着不报错、但也不起任何作用）。
+            #   发布闸门自 2026-10-19 起要求「绑答题卡」或「开逐生乱序」，
+            #   本脚本按学生自己的 `sheet_seq` / `sheet_label` 作答，
+            #   顺序无关，所以直接开乱序过闸门。
+            "shuffle_questions": True,
+            "shuffle_options": True,
         })
         check("建任务 201", st == 201, f"HTTP {st} {str(j)[:150]}")
         aid = j["data"]["id"]

@@ -242,8 +242,21 @@ def pick_nodes() -> tuple[int, int]:
         .filter(question__deleted_at__isnull=True)
         .values_list("knowledge_node_id", flat=True)
     )
+    # ★ A5/A7 要验的是「有题知识点上的条目」，所以这个节点还必须**有条目**。
+    #   原来只按「有题」挑（`next(n for n in nodes if n in has_q)`），
+    #   挑中的那个节点下一条条目都没有 → 列表返回空 → A5 因 `{}` 红，
+    #   而 A6 的 `all(...)` 在空列表上**真空通过** —— 一个红一个假绿，
+    #   看起来像「blocking_nodes 没带题数」。
+    from apps.knowledge.models import KnowledgeEntryNode
+
+    has_entry = set(
+        # ★ 字段名是 `node_id`（不是 `knowledge_node_id`）：
+        #   本表的 FK 是 `node`，`_id` 后缀拼出来就是 `node_id`。
+        KnowledgeEntryNode.objects.for_org(ORG)
+        .values_list("node_id", flat=True)
+    )
     nodes = list(KnowledgeNode.objects.order_by("id").values_list("id", flat=True))
-    with_q = next((n for n in nodes if n in has_q), None)
+    with_q = next((n for n in nodes if n in has_q and n in has_entry), None)
     without_q = next((n for n in nodes if n not in has_q), None)
     return with_q, without_q
 

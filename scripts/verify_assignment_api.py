@@ -16,7 +16,9 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "zhifou.settings.local")
 #     · 未修：`create_assignment` 已移除 `channel` 参数
 #     · 未修：建卡后必须显式 `publish` 才能绑作业，否则「答题卡尚未发布」
 #   主回归请用 `verify_sheet_assignment_flow.py`（30 项，覆盖建卷→建卡→绑定）。
-os.environ.setdefault("ZF_DB_ENGINE", "sqlite")
+# ★ U30：不设默认引擎 —— 原来默认 sqlite 会静默连 `db.sqlite3.dev-only`
+#   （冻结的空壳副本：题目全被压成 MEDIUM、paper/assignment 为 0），
+#   在它上面跑出来的绿不代表任何事。显式 `ZF_DB_ENGINE=sqlite` 才走 sqlite。
 os.environ.setdefault("ZF_CACHE", "locmem")
 
 try:
@@ -183,9 +185,13 @@ def _run(org_id: int) -> int:
         section_title="一、选择题")
     PaperService.finalize_paper(org_id=org_id, paper_id=paper.id)
 
+    # ★★ 必须指定 `owner_id`：2026-10-21 定稿「班级归教师个人」，
+    #   `Classroom.owner` 是数据隔离判据。不传 owner 时建出来的班没有归属，
+    #   随后用教师身份建作业会被 403「你不是该班级的创建者」
+    #   —— 报错发生在**建作业**那一步，看起来像发布接口坏了。
     room = ClassroomService.create_classroom(
         org_id=org_id, name="TESTAPI班", grade="2026级",
-        academic_year="2026-2027")
+        academic_year="2026-2027", owner_id=teacher.id)
     # ★ 学生账号在 `accounts.Role` 里没有 STUDENT，用 TEACHER 建账号再绑定名册
     #   （`AssignmentStudent.student` 指向 `accounts.User`）
     stu = User.objects.create(username="test_asg_s1", real_name="张三",
@@ -217,7 +223,13 @@ def _run(org_id: int) -> int:
     tpl = TemplateService.create_draft(
         org_id=org_id, style_id=style.id, name="TESTAPI 卡",
         sections=[{"order": 1, "type": "SINGLE_CHOICE", "title": "选择题",
-                   "count": 3, "options": 4, "on_sheet": True}])
+                   # ★ 每小题分值 > 0 与每行题数是 `validate_sections` 的
+                   #   前置条件（`sheet/sections.py:483`），不给会在 publish
+                   #   时报「第 1 大题每小题分值必须 > 0」
+                   "count": 3, "options": 4, "on_sheet": True,
+                   "score": 5, "per_row": 4}])
+    # ★ 2026-10 起：未发布的答题卡不能绑到作业
+    TemplateService.publish(org_id=org_id, template_id=tpl.id)
 
     now = timezone.now()
     c = APIClient()
@@ -229,7 +241,9 @@ def _run(org_id: int) -> int:
         "paper_id": paper.id, "classroom_id": room.id,
         "title": "TESTAPI 任务", "start_at": (now - timedelta(hours=1)).isoformat(),
         "end_at": (now + timedelta(hours=2)).isoformat(),
-        "channel": "PAPER_OMR", "sheet_template_id": tpl.id,
+        # ★ `channel` 已删除，序列化器会**静默忽略**未知键 —— 留着它不会报错，
+        #   只会让下一个人以为「这行在选通道」。真正的通道由「绑不绑答题卡」决定。
+        "sheet_template_id": tpl.id,
         "shuffle_questions": True, "shuffle_options": True,
     }), content_type="application/json")
     check("建任务 201", r.status_code == 201,

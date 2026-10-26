@@ -33,6 +33,10 @@ htmlcov/
 .tox/
 .mypy_cache/
 .ruff_cache/
+# ★ 全量复跑的运行日志与证据（`scripts/run_verify_all.py` 产物）。
+#   每次跑都是几十 MB 的临时输出，入库只会把历史撑爆；
+#   正式结论进 `artifacts/acceptance_*.md`，这里只放「这次跑出来什么」。
+.cache/
 
 # ── 前端 ──
 node_modules/

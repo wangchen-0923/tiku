@@ -118,3 +118,39 @@ def sysadmin_login() -> dict[str, str]:
         "username": get("ZF_DEV_SYSADMIN_USERNAME", "sysadmin"),
         "password": require("ZF_DEV_SYSADMIN_PASSWORD"),
     }
+
+
+def flatten_to_paper_order(*, org_id: int, assignment_id: int) -> int:
+    """把一份作业的逐生题序/选项序**归一为卷面原序**，返回改动行数。
+
+    为什么需要它
+    ------------
+    2026-10-19 起，「不绑答题卡 + 没开逐生乱序」的作业**不允许发布**
+    （闸门在 `AssignmentService.publish`：绑卡走一条路，开乱序走另一条）。
+    而一批验收脚本的前提是「卷面序 == 学生看到的序」——
+    它们按卷面题号逐题构造答案，开了乱序就会把答案对到别人的题上。
+
+    做法
+    ----
+    照常 `create_assignment(shuffle_*=True)` → `publish()`（**闸门真实跑过**），
+    再把持久化的 `question_order` 改成卷面原序、`option_order` 清空。
+
+    ★ 这不是「绕过校验」：改完的状态与「从没开过乱序」**逐字段等价**
+      （`_build_ordering` 未启用乱序时返回的就是「原序 + 空选项序」）。
+      只是本系统**没有**直接从外部构造「未乱序且未绑卡」作业的入口。
+    ★ 反过来，需要验证「乱序确实生效」的脚本**不能**调它。
+    """
+    from apps.assignment.models import Assignment, AssignmentStudent
+    from apps.paper.models import PaperItem
+
+    a = Assignment.objects.for_org(org_id).filter(pk=assignment_id).first()
+    if a is None:
+        raise RuntimeError(f"作业 {assignment_id} 不存在")
+    identity = list(
+        PaperItem.objects.for_org(org_id)
+        .filter(paper_id=a.paper_id).order_by("seq")
+        .values_list("id", flat=True)
+    )
+    return AssignmentStudent.objects.for_org(org_id).filter(
+        assignment_id=assignment_id,
+    ).update(question_order=identity, option_order={})

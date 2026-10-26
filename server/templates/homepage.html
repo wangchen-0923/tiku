@@ -214,7 +214,15 @@ footer { margin-top: var(--zf-space-10); color: var(--zf-text-tertiary);
         数据库 {% if db.ok %}已连接{% else %}连接失败{% endif %}</span>
       <span class="chip"><i class="dot {% if cache.ok %}ok{% else %}bad{% endif %}"></i>
         缓存 {% if cache.ok %}可用{% else %}不可用{% endif %}</span>
-      <span class="chip"><i class="dot warn"></i>异步队列 未接线</span>
+      {% comment %}
+        ★★ 这一格原来是**硬编码**「未接线」—— U28a 已经把 Celery 接好，
+        下方说明块早就按 `celery_wired` 分叉了，只有这格没跟着改。
+        结果页面一边说「未接线」、一边不显示补充说明，看的人只记住那行红点。
+        ★ 这里必须用 `{% comment %}` 而不是 `{# #}`：后者**只支持单行**，
+        写成多行会原样渲染到页面上（本文件下面那条断言就是在守这个坑）。
+      {% endcomment %}
+      <span class="chip"><i class="dot {% if celery_wired %}ok{% else %}warn{% endif %}"></i>
+        异步队列 {% if celery_wired %}已接线{% else %}未接线{% endif %}</span>
       <span class="chip">v{{ version }}</span>
       <span class="chip">{% if debug %}开发模式{% else %}生产模式{% endif %}</span>
     </div>

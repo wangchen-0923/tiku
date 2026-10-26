@@ -409,31 +409,54 @@ def run_a31() -> None:
     check("A31", "① 批次完成门禁 can_finalize_ingest_batch() 存在",
           bool(hits_gate),
           f"全后端源码命中 {len(hits_gate)} 处（期望 ≥1）")
-    import apps.ingest.services as ingest_services
+    # ★★ 2026-10-26 改：原来这里查 `apps.ingest.services` 有没有函数/类 ——
+    #   **查错了模块**：那个文件里没有业务代码，「批次完成」的实现在
+    #   `apps/ingest/pipeline.py::apply_batch()`（末尾把 batch 置 COMPLETED，
+    #   入口 `POST /ingest/batches/<id>/apply/`）。照原判据会得出
+    #   「不是被拦住，而是没有这条路」的**假阴性**。
+    #   真实缺口在别处，见下一条。
+    import apps.ingest.pipeline as ingest_pipeline
     import apps.ingest.urls as ingest_urls
-    defs = [n for n, o in vars(ingest_services).items()
-            if not n.startswith("_")
-            and (inspect.isfunction(o) or inspect.isclass(o))]
-    check("A31", "① 批次完成有服务层实现（ingest.services 有函数/类）",
-          bool(defs), f"defs={defs or '[]'}")
+    pipe_defs = [n for n, o in vars(ingest_pipeline).items()
+                 if not n.startswith("_") and inspect.isfunction(o)]
+    check("A31", "① 批次完成有服务层实现（pipeline.apply_batch 存在）",
+          "apply_batch" in pipe_defs,
+          f"apply_batch={'apply_batch' in pipe_defs}，"
+          f"pipeline 公开函数 {len(pipe_defs)} 个")
     check("A31", "① 批次完成有 HTTP 入口（ingest urlpatterns 非空）",
           bool(ingest_urls.urlpatterns),
-          f"urlpatterns={ingest_urls.urlpatterns!r}")
+          f"urlpatterns={len(ingest_urls.urlpatterns)} 条")
     hits_completed = scan_source(r"IngestBatchStatus\.COMPLETED")
     check("A31", "① 有代码把批次置为 COMPLETED",
           bool(hits_completed), f"命中 {len(hits_completed)} 处")
+    # ★★ 真实缺口（判据按「期望成立」写，未实现时就是红）：
+    #   `apply_batch` 的放行判据只看 **item.status**（题目确认态），
+    #   **完全不看** `question_image.confirm_status`（配图确认态）。
+    #   于是「题目已确认、配图仍 PENDING」时批次照样置 COMPLETED，
+    #   而 `_attach_figures()` 挂图时用的正是默认 PENDING（它自己在注释里
+    #   写着「不能替老师跳过这一关」）。
+    hits_fig_gate = [
+        h for h in scan_source(r"review_status|confirm_status")
+        if h.startswith("apps/ingest/")
+    ]
+    check("A31", "① 批次完成判据覆盖**配图**确认态（现只看题目确认态）",
+          bool(hits_fig_gate),
+          f"apps/ingest/ 下 review_status|confirm_status 命中 "
+          f"{len(hits_fig_gate)} 处{('（' + '、'.join(hits_fig_gate[:3]) + '）') if hits_fig_gate else ''}"
+          f" → 题目已确认 + 配图 PENDING 时批次照样完成")
     if not hits_gate:
         defect(
             "高",
-            "server/apps/ingest/services.py:1-8 + server/apps/ingest/urls.py:7",
-            f"批次完成门禁**不存在**：全后端源码扫描 `can_finalize_ingest_batch` "
-            f"命中 {len(hits_gate)} 处；`apps.ingest.services` 的公开函数/类 "
-            f"{defs or '[]'}；`apps.ingest.urls.urlpatterns`="
-            f"{ingest_urls.urlpatterns!r}；`IngestBatchStatus.COMPLETED` 被赋值 "
-            f"{len(hits_completed)} 处。设计 7.4.8.6 与 12 文档 TC-ING-103 要求的"
-            f"「有 PENDING 配图时批次不能完成」既没有函数也没有端点 —— "
-            f"不是被拦住，而是没有这条路。后果：A31 第①条闸门无法成立，"
-            f"12 文档把它标成 P0 ☑ 与事实不符。",
+            "server/apps/ingest/pipeline.py:1339-1526（apply_batch 的放行判据）",
+            f"批次完成的**配图门禁**不存在：`can_finalize_ingest_batch` 全后端 "
+            f"命中 {len(hits_gate)} 处；`apply_batch` 只按 `item.status` 放行"
+            f"（PENDING 的题被跳过），不看 `question_image.confirm_status`；"
+            f"而 `_attach_figures()` 挂图时 confirm_status 用默认 PENDING。"
+            f"后果：题目已确认 + 配图未确认 → 批次置 COMPLETED、题进题库，"
+            f"该题因 `usable_for_paper()` 被排除而**永久不可组卷**，"
+            f"而教师侧又**没有配图确认入口**（见 A33）—— 题就这么卡住。"
+            f"★ 原判据写的「不是被拦住，而是没有这条路」是**错的**："
+            f"路存在（`POST /ingest/batches/<id>/apply/`），缺的是这一层判据。",
         )
 
     # ── 造一道「APPROVED + PENDING 配图」的题 ──
@@ -526,7 +549,8 @@ def run_a31() -> None:
             paper=paper_a,
             classroom=classroom,
             title=f"[验收构造 {RUN_ID}] A31 未定稿卷发布",
-            channel="ONLINE",
+            # ★ `channel` 已于 2026-10-18 删除；ORM 直建时该键会 TypeError。
+            #   本段要验的是「未定稿卷发布被拒」，闸门顺序不受影响。
             start_at=now,
             end_at=now + timedelta(hours=2),
         )
@@ -1037,8 +1061,26 @@ def run_a35() -> None:
     check("A35", "构造就绪：缺失题被判 referenced_figure_missing",
           q_missing.referenced_figure_missing is True,
           f"referenced_figure_missing={q_missing.referenced_figure_missing}")
+    # ★★ 2026-10-26 补：`usable_for_paper()` 于 10-21 收紧了第三个条件
+    #    （题干提到图但一张图都没有也不可用），所以「缺图题」现在**进不了卷**，
+    #    比定稿关口更早一步被拦。这不是缺陷，是更靠前的防线；本条先证它。
     p3 = mk_paper("A35 缺失配图")
-    add_items(p3, [(q_missing.id, 10.0)])
+    early_code, early_detail = "", ""
+    try:
+        add_items(p3, [(q_missing.id, 10.0)])
+    except ZfError as exc:
+        early_code = zf_code(exc)
+        early_detail = str(getattr(exc, "detail", "") or exc)
+    check("A35", "③-0 缺图题在**入卷**这一步就被拦（早于定稿关口）",
+          early_code == ErrorCode.QUESTION_NOT_APPROVED
+          and "不可用" in early_detail,
+          f"实测错误码={early_code or '未抛错'}，detail={early_detail or '—'}")
+    # 再用 allow_unapproved 强行入卷，验「已入卷的缺图题」仍会被关口二阻断
+    # （历史卷 / 绕过入口造出来的卷子就是这种形态）。
+    items3 = add_items(p3, [(q_missing.id, 10.0)], allow_unapproved=True)
+    check("A35", "③-0b 强行入卷后卷内确实有这道题",
+          len(items3) == 1 and items3[0].question_id == q_missing.id,
+          f"paper_item={[i.question_id for i in items3]}")
     chk3 = PaperService.check_finalize(ORG_ID, p3.id)
     b3 = [i.code for i in chk3.blocking]
     check("A35", "③ 缺失被检出为**阻断** B-04", "B-04" in b3,
@@ -1093,8 +1135,17 @@ def run_a35() -> None:
         config={"choice_layout": "4x1"},
     )
     codes = [(i["code"], i["blocking"]) for i in lay.issues]
-    check("A35", "⑥ 排版引擎能检出「超宽」（PAPER.LAYOUT_TOO_NARROW，非阻断）",
-          any(c == "PAPER.LAYOUT_TOO_NARROW" and b is False for c, b in codes),
+    # ★ 2026-10-26 改：这里原来断言 `PAPER.LAYOUT_TOO_NARROW` —— 该错误码
+    #   在**当前后端已不存在**（全库只剩本脚本与一个 pyc 还写着它）。
+    #   排版引擎现在报的是 `PAPER.OPTION_WRAPPED`（「选项在指定/最小列数下
+    #   仍超宽，已按列宽折行」，layout.py:1371，非阻断）与
+    #   `PAPER.ITEM_TOO_TALL`（选项块超单页高，整块下移）。
+    #   这是「业务规则变更后遗留的过期断言」的又一例：断言里的码名对不上
+    #   永远不会报错，只会一直红。
+    wrapped = [c for c, _b in codes if c == "PAPER.OPTION_WRAPPED"]
+    check("A35", "⑥ 排版引擎能检出「超宽」（PAPER.OPTION_WRAPPED，非阻断）",
+          bool(wrapped)
+          and all(b is False for c, b in codes if c == "PAPER.OPTION_WRAPPED"),
           f"layout.issues={codes}")
     check("A35", "⑥ 排版引擎不产出 SPLIT_BY_PAGE（★ 见 D-7：无人生产该标记）",
           not any(c == "SPLIT_BY_PAGE" for c, _b in codes),
@@ -1108,8 +1159,10 @@ def run_a35() -> None:
          f"② 超宽（layout_flags=['TOO_WIDE']）→ warnings={w2}、blocking={b2}，"
          f"定稿成功（{st2}）")
     note("A35",
-         f"③ 缺失（题干含「如图」且无配图）→ blocking={b3}（B-04 阻断），"
-         f"can_finalize=False，finalize_paper 抛 {ok3} → **缺失是唯一阻断项**")
+         f"③ 缺失（题干含「如图」且无配图）→ **入卷时**即被 "
+         f"usable_for_paper 拦住（{early_code}：{early_detail[:60]}），"
+         f"强行入卷后 blocking={b3}（B-04 阻断），can_finalize=False，"
+         f"finalize_paper 抛 {ok3} → 缺失是唯一阻断项")
     note("A35",
          f"④ 其余（配分 0）→ warnings={w4}、blocking 为空，定稿成功（{st4}）"
          f"→ 其余问题只告警")
@@ -1117,7 +1170,8 @@ def run_a35() -> None:
          f"⑤ 反向：有图但 has_figure=False（缓存漂移）不误报 B-04"
          f"（判据走实时查询）")
     note("A35",
-         f"⑥ 排版引擎能几何检出超宽（PAPER.LAYOUT_TOO_NARROW，blocking=False）"
+         f"⑥ 排版引擎能几何检出超宽（现码名 PAPER.OPTION_WRAPPED，"
+         f"blocking=False；旧断言写的 PAPER.LAYOUT_TOO_NARROW 已在后端不存在）"
          f"；★ 口径提示：SPLIT_BY_PAGE/TOO_WIDE 标记在 paper_item 上**没有"
          f"任何生产方**（D-7），本 PASS 只覆盖 check_finalize 的检出与分级"
          f"（阻断项/告警项分开返回）")

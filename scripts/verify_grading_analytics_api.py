@@ -43,7 +43,9 @@ from datetime import timedelta
 sys.path.insert(0, r"D:\tiku\server")
 sys.path.insert(0, r"D:\tiku\.devdeps")
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "zhifou.settings.local")
-os.environ.setdefault("ZF_DB_ENGINE", "sqlite")
+# ★ U30：不设默认引擎 —— 原来默认 sqlite 会静默连 `db.sqlite3.dev-only`
+#   （冻结的空壳副本：题目全被压成 MEDIUM、paper/assignment 为 0），
+#   在它上面跑出来的绿不代表任何事。显式 `ZF_DB_ENGINE=sqlite` 才走 sqlite。
 os.environ.setdefault("ZF_CACHE", "locmem")
 
 try:
@@ -160,7 +162,8 @@ def cleanup(org_id: int) -> None:
                                              title__startswith="TESTAPI"):
         AssignmentStudent._base_manager.filter(assignment=a).delete()
         with connection.cursor() as cur:
-            cur.execute("DELETE FROM score_result WHERE org_id = %s", [org_id])
+            cur.execute(
+                "DELETE FROM score_result WHERE assignment_id = %s", [a.id])
             cur.execute("DELETE FROM response WHERE assignment_id = %s", [a.id])
         a.hard_delete()
     DiagnosisSnapshot._base_manager.filter(org_id=org_id).delete()

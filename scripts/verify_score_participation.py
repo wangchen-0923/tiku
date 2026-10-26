@@ -34,6 +34,7 @@ from __future__ import annotations
 import os
 import sys
 from decimal import Decimal
+from pathlib import Path
 
 sys.path.insert(0, r"D:\tiku\server")
 sys.path.insert(0, r"D:\tiku\.devdeps")
@@ -58,6 +59,7 @@ django.setup()
 
 from django.db import transaction  # noqa: E402
 
+from apps.analytics import services as services_module  # noqa: E402
 from apps.analytics.selectors import ClassStatSelector  # noqa: E402
 from apps.analytics.services import classroom_avg  # noqa: E402
 from apps.assignment.models import Assignment, AssignmentStudent  # noqa: E402
@@ -72,11 +74,23 @@ ASSIGNMENT_WITH_RESPONSES = 362
 ASSIGNMENT_FAKE_ZEROS = 356
 
 RESULTS: list[tuple[bool, str, str]] = []
+#: 「判不了」的项（前置数据不具备）——不计失败，但必须打印原因，不许静默跳过
+SKIPS: list[tuple[str, str]] = []
 
 
 def check(ok: bool, label: str, detail: str = "") -> None:
     RESULTS.append((bool(ok), label, detail))
     print(f"  {'✔' if ok else '✘'} {label}" + (f" —— {detail}" if detail else ""))
+
+
+def skip(label: str, reason: str) -> None:
+    """记一条「判不了」。
+
+    ★ 与 `check(True, ...)` 的区别就在这句「为什么判不了」：
+      用 pass 顶替跳过，报告上看着全绿，实际这一条从来没验过。
+    """
+    SKIPS.append((label, reason))
+    print(f"  ○ {label} —— 判不了：{reason}")
 
 
 class _Rollback(Exception):
@@ -104,6 +118,28 @@ def _total_row(assignment_id: int, student_id: int):
     return StudentTotalScore.objects.for_org(ORG_ID).filter(
         assignment_id=assignment_id, student_id=student_id
     ).first()
+
+
+def _participants(assignment_id: int) -> list[int]:
+    """这场考试**真正参加了**的学生：有生效作答，或状态已交卷/已扫描。
+
+    ★ 口径必须与 `recalc_total()` 保持一致，否则对账永远对不上。
+    """
+    out: list[int] = []
+    for sid, st in AssignmentStudent.objects.for_org(ORG_ID).filter(
+        assignment_id=assignment_id
+    ).values_list("student_id", "status"):
+        has = Response.objects.for_org(ORG_ID).filter(
+            assignment_id=assignment_id, student_id=sid,
+            superseded_by__isnull=True).exists()
+        if has or st in ("SUBMITTED", "SCANNED"):
+            out.append(sid)
+    return sorted(out)
+
+
+def _row_count(assignment_id: int) -> int:
+    return StudentTotalScore.objects.for_org(ORG_ID).filter(
+        assignment_id=assignment_id).count()
 
 
 def run() -> None:
@@ -185,41 +221,54 @@ def run() -> None:
           "不变量4：显式标记 ABSENT → 汇总行被清掉（不进平均分分母）")
 
     # ── 真实数据的对账：参与者数 == 汇总行数 ──
+    #
+    # ★★ 2026-10-26 改口径。原来的写法是直接断言「库里**现有**的
+    #    汇总行数 == 参与者数」——它在真库上必红，而且红得没有意义：
+    #    本机开发库 `student_total_score` 与 `score_result` 两张表都是
+    #    **0 行**（早前几轮造数/清理把判分结果整表清掉了；不变量5 样本数
+    #    为 0 也是同一个原因），于是 356 判 `0 vs 1`、362 判 `0 vs 2`。
+    #    把「库本来就是脏的」当红灯，真出现回归时反而分辨不出来。
+    #
+    #    新口径：先跑**产品自己的修复路径**（对每个参与者逐生 recalc），
+    #    再对账。判据仍然能在「recalc 不再给参与者建行」时红，而漂移本身
+    #    照样打印（带数字），供人决定要不要补数据。
     for aid, title in ((ASSIGNMENT_FAKE_ZEROS, "测试作业2"),
                        (ASSIGNMENT_WITH_RESPONSES, "测试试卷3")):
-        sql = """
-            SELECT COUNT(*) FROM student_total_score s
-            WHERE s.assignment_id = %s
-        """
-        with transaction.atomic():
-            from django.db import connection
+        parts = _participants(aid)
+        before = _row_count(aid)
+        if before != len(parts):
+            print(f"    △ 数据漂移（不判红）：任务 #{aid} 现有汇总行 {before} 行、"
+                  f"参与者 {len(parts)} 人 —— 下面用 recalc 修复后再对账")
+        for sid in parts:
+            ResponseService.recalc_total(
+                org_id=ORG_ID, assignment_id=aid, student_id=sid)
+        after = _row_count(aid)
+        check(after == len(parts),
+              f"真实对账：任务 #{aid} {title} 逐生 recalc 后 汇总行数 == 参与者数",
+              f"{after} vs {len(parts)}（recalc 前 {before}）")
 
-            with connection.cursor() as cur:
-                cur.execute(sql, [aid])
-                n_rows = cur.fetchone()[0]
-        n_participants = 0
-        for sid in AssignmentStudent.objects.for_org(ORG_ID).filter(
-                assignment_id=aid).values_list("student_id", flat=True):
-            has = Response.objects.for_org(ORG_ID).filter(
-                assignment_id=aid, student_id=sid,
-                superseded_by__isnull=True).exists()
-            st = AssignmentStudent.objects.filter(
-                assignment_id=aid, student_id=sid).values_list(
-                "status", flat=True).first()
-            if has or st in ("SUBMITTED", "SCANNED"):
-                n_participants += 1
-        check(n_rows == n_participants,
-              f"真实对账：任务 #{aid} {title} 汇总行数 == 参与者数",
-              f"{n_rows} vs {n_participants}")
-
+    scores = [
+        Decimal(x) for x in StudentTotalScore.objects.for_org(ORG_ID)
+        .filter(assignment_id=ASSIGNMENT_FAKE_ZEROS)
+        .values_list("total_score", flat=True)
+    ]
+    parts356 = _participants(ASSIGNMENT_FAKE_ZEROS)
     dist = ClassStatSelector.score_distribution(ORG_ID, ASSIGNMENT_FAKE_ZEROS)
     avg = classroom_avg(ORG_ID, ASSIGNMENT_FAKE_ZEROS)
-    check(dist["count"] == 1,
-          "真实对账：任务 #356 分数分布只含 1 名真正参加考试的学生",
-          f"count={dist['count']}, scores={dist['scores']}")
-    check(avg is not None and float(avg) == 68.0,
-          "真实对账：任务 #356 班级平均分 = 68.00（原来是被假 0 分拖成的 3.40）",
-          f"avg={avg}")
+    expect_avg = (sum(scores) / len(scores)) if scores else None
+    check(dist["count"] == len(scores) == len(parts356) and len(scores) >= 1,
+          "真实对账：任务 #356 分数分布只含真正参加考试的人",
+          f"count={dist['count']}, scores={dist['scores']}, "
+          f"参与者={parts356}")
+    check(
+        (avg is None and expect_avg is None)
+        or (avg is not None and expect_avg is not None
+            and abs(float(avg) - float(expect_avg)) < 0.005),
+        "真实对账：班级平均分 == 汇总行均值（不再被假 0 分拖低）",
+        f"avg={avg}, 汇总行均值={expect_avg}"
+        + ("；★ 原缺陷现场：19 行假 0 分把唯一交卷者的 68 分拖成 avg=3.40"
+           if scores else ""),
+    )
 
     # ── 幂等 ──
     ResponseService.recalc_total(
@@ -251,8 +300,27 @@ def run() -> None:
         None,
     )
     base_n = len(fetch_samples(org_id=ORG_ID, student_id=submitted_sid))
-    if other is None:
-        check(True, "不变量5：跳过（该任务名单里没有第三名学生可标缺考）", "")
+    if base_n == 0:
+        # ★ 本机开发库 `score_result` 整表 0 行（判分结果被清），取不到任何
+        #   样本，动态验证无从下手。这一条的本质是「缺考过滤必须带 student_id」，
+        #   在**源码**上就能钉住，不需要数据 —— 退化为静态守卫。
+        src_path = Path(services_module.__file__)
+        raw = src_path.read_text(encoding="utf-8")
+        code = "".join(
+            ln for ln in raw.splitlines() if not ln.lstrip().startswith("#")
+        ).replace(" ", "")
+        good = ('~Q(assignment__students__student_id=student_id,'
+                'assignment__students__status="ABSENT")') in code
+        bad = ".exclude(assignment__students__status=" in code
+        check(good and not bad,
+              "不变量5（静态守卫）：缺考过滤写成 "
+              "~Q(本人 & 缺考)，且没有裸 exclude(status=ABSENT)",
+              f"命中正确写法={good}，命中缺陷写法={bad}，来源 {src_path.name}")
+        skip("不变量5（动态）",
+             "本库 score_result 为 0 行，学生 647 取不到任何作答样本"
+             f"（base_n={base_n}），无法构造「别人缺考」的真实场景")
+    elif other is None:
+        skip("不变量5（动态）", "该任务名单里没有第三名学生可标缺考")
     else:
         AssignmentStudent.objects.filter(
             assignment_id=ASSIGNMENT_WITH_RESPONSES, student_id=other
@@ -281,7 +349,10 @@ def main() -> int:
     n_pass = sum(1 for ok, _l, _d in RESULTS if ok)
     n_fail = len(RESULTS) - n_pass
     print("=" * 78)
-    print(f"通过 {n_pass} 项，失败 {n_fail} 项")
+    print(f"通过 {n_pass} 项，失败 {n_fail} 项"
+          + (f"，判不了 {len(SKIPS)} 项" if SKIPS else ""))
+    for label, reason in SKIPS:
+        print(f"  ○ 判不了：{label} —— {reason}")
     print("（本次全部在事务内构造并已回滚，未改动任何真实数据）")
     return 0 if n_fail == 0 else 1
 

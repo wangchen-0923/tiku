@@ -11,7 +11,11 @@ from datetime import timedelta
 sys.path.insert(0, r"D:\tiku\server")
 sys.path.insert(0, r"D:\tiku\.devdeps")
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "zhifou.settings.local")
-os.environ.setdefault("ZF_DB_ENGINE", "sqlite")
+# ★ U30 豁免：本脚本只能跑 sqlite。它下面几行会**直接问 Django 连的是哪个
+#   引擎**，不是 sqlite 就拒绝运行 —— 因为 `cleanup()` 删的是「该机构全部
+#   asset 行」，在真库上会把真实配图引用全删掉（V-20）。
+#   要让它跑 PG，得先把 cleanup 改成「只删自己造的 asset」，那是另一件事。
+os.environ["ZF_DB_ENGINE"] = "sqlite"
 os.environ.setdefault("ZF_CACHE", "locmem")
 
 try:

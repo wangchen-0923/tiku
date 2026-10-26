@@ -51,6 +51,51 @@ def check(label: str, cond: bool, detail: str = "") -> None:
         print(f"  [FAIL] {label}" + (f"  —— {detail}" if detail else ""))
 
 
+#: 本脚本自建的临时题 id（**只按精确 id 删**，不做任何前缀通配）
+_TEMP_QIDS: list[int] = []
+
+
+def _make_temp_questions(tk: str, n: int = 2) -> list[int]:
+    """造 `n` 道**已审核**的临时题，返回 id 列表。
+
+    ★ 造两道而不是一道：「打标接口顺带返回**下一题**」这条契约，
+      只有队列里还剩题时才可验。只造一道，标完队列就空了。
+    ★ 要 `approve` 过：本段第 ② 条契约是「**APPROVED 的题也能打标**」
+      （题库里绝大多数是 APPROVED；若要求先撤回草稿，这页就不可用）。
+
+    ★ 为什么需要它：库里 1946 道题**全部**已人工打标 → 待打标队列为空是
+      **产品的终态**，不是缺陷。但 M2 段要验的是「写入契约」，
+      没有对象就没法验。不能挑一道真题来重标 —— 那会改掉真实内容的难度。
+    """
+    st, j = call(f"{B}/knowledge/courses/", tk=tk)
+    items = (j.get("data") or {}).get("items") or []
+    if not items:
+        return []
+    out: list[int] = []
+    for k in range(n):
+        st, j = call(f"{B}/questions/", method="POST", tk=tk, body={
+            "course_id": items[0]["id"],
+            "question_type": "TRUE_FALSE",
+            "stem_text": f"[打标回归] 临时题 {k + 1}，跑完即删",
+            "answer": {"value": True},
+            "check_duplicate": False,
+        })
+        qid = (j.get("data") or {}).get("id")
+        if not qid:
+            continue
+        out.append(int(qid))
+        _TEMP_QIDS.append(int(qid))
+        # ★ 审核通过，让「APPROVED 也能打标」这条契约真的被测到。
+        #   ⚠️ 这里**必须带 `{"action": "APPROVE"}`**：`QuestionApproveSerializer`
+        #   的 `action` 是必填 ChoiceField，空体会 400（「该字段是必填项」）。
+        #   我第一版没带，结果题目一直是 DRAFT，于是「APPROVED 也能打标」
+        #   那条断言红 —— 而它红的真实原因是**我的造数没成功**，
+        #   不是接口不支持 APPROVED。
+        call(f"{B}/questions/{qid}/approve/", method="POST", tk=tk,
+             body={"action": "APPROVE"})
+    return out
+
+
 def section(t: str) -> None:
     print(f"\n【{t}】")
 
@@ -156,7 +201,18 @@ section("M2 · ★★★ 打标写入（设计文档 §四 的四条契约）")
 st, j = call(f"{B}/questions/mark-queue/?limit=1", tk=tok)
 first = ((j.get("data") or {}).get("items") or [None])[0]
 if not first:
-    check("★ 有可打标的题", False, "队列为空（全标完了？）")
+    _new = _make_temp_questions(tok, 2)
+    if _new:
+        print(f"     ★ 队列为空（全库已全部人工打标，这是**终态**）"
+              f"→ 自建 {len(_new)} 道已审核临时题 {_new} 作为载体")
+        st, j = call(f"{B}/questions/mark-queue/?limit=1", tk=tok)
+        first = ((j.get("data") or {}).get("items") or [None])[0]
+        # ★ 进度是**全库统计**，刚加了 2 道题 → 必须重新取基线，
+        #   否则 M3 段「两种筛选下进度相同」会因分母差 2 而红
+        #   （红的原因是**尺子没校准**，不是进度算错）。
+        prog = (j.get("data") or {}).get("progress") or prog
+if not first:
+    check("★ 有可打标的题", False, "队列为空且自建临时题失败")
 else:
     qid = first["id"]
     before_eff = first.get("difficulty_effective")
@@ -269,6 +325,12 @@ check("★★ `only_unmarked=1` 时进度里仍然报**全库**总数"
       "（否则「已标/总数」的分母会随筛选变化）",
       p1.get("total") == prog.get("total"),
       f"{p1.get('total')} vs {prog.get('total')}")
+
+# ★ 收尾：删掉自建的临时题（按精确 id）。★ 放在断言之后、退出之前，
+#   失败时也要删 —— 残留会让下一轮的「全库总数」慢慢变大。
+for _qid in _TEMP_QIDS:
+    _st, _ = call(f"{B}/questions/{_qid}/", method="DELETE", tk=tok)
+    print(f"     已清理临时题 #{_qid}（HTTP {_st}）")
 
 print()
 print("=" * 74)

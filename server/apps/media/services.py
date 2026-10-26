@@ -76,6 +76,19 @@ RETAIN_DAYS: dict[str, int | None] = {
     "EXPORT_ZIP": 1,           # 24 小时 → 1 天
     "UPLOAD_SOURCE": 730,      # 与 ingest_batch 同寿
     "SCAN_RECTIFIED": 180,
+    # ★★ 以下三类原来**不在表里** → `retain_until_for()` 返回 None
+    #   → 被当成「永久资产」，永远不进清理范围（V-67）。
+    #   而它们恰恰是最占地方的三类：扫码卡原图单张上限 200MB、
+    #   主观题切图 3MB/张，一个班一次扫描就是几百张。
+    #   存量库的 asset 表已经涨到 958 行，这些行原本永远不会被回收。
+    #
+    #   定 180 天与 `SCAN_RAW` / `SCAN_RECTIFIED` **同寿**：
+    #   三者是同一份扫描件的不同阶段，来源删了留着派生件没有意义；
+    #   而且要回看原卷时 `SCAN_RAW` 也不在了，留着切图反而会造成
+    #   「有图没上下文」。要调就四个一起调，别只改一个。
+    "SCAN_CARD": 180,          # 原始扫码卡图
+    "SUBJECTIVE_CROP": 180,    # 主观题答题区裁片
+    "SHEET_PREVIEW": 180,      # 答题卡预览图（可由模板重生成）
     "QUESTION_FIGURE": None,
     "PAPER_PDF": None,
     "SHEET_PDF": None,

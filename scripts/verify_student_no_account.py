@@ -213,15 +213,24 @@ def _run(org_id: int) -> int:
 
     room = ClassroomService.create_classroom(
         org_id=org_id, name=f"{TAG}班", grade="2026级",
-        academic_year="2026-2027")
+        academic_year="2026-2027",
+        # ★ 班级归教师个人（2026-10-21 定稿）：`owner` 是数据隔离判据。
+        #   不传 `owner_id` 时班级是无主的，教师端批改名单
+        #   （`/grading/assignments/{id}/roster/`）会 **403** ——
+        #   看起来像权限坏了，其实是「这个班不归他」。
+        owner_id=teacher.id)
     RosterService.import_roster(
         org_id=org_id, classroom_id=room.id, rows=ROSTER)
 
     now = timezone.now()
     a = AssignmentService.create_assignment(
         org_id=org_id, paper_id=paper.id, classroom_id=room.id,
-        title=f"{TAG} 未绑账号线上作答", channel="ONLINE",
+        title=f"{TAG} 未绑账号线上作答",
         start_at=now - timedelta(hours=1), end_at=now + timedelta(hours=2),
+        # ★ `channel` 已于 2026-10-18 删除；「不绑卡 + 不开乱序」的作业自
+        #   2026-10-19 起不能发布。本脚本按卷面题号构造答案，所以开乱序过
+        #   闸门、发布后归一为原序（`flatten_to_paper_order`）。
+        shuffle_questions=True,
         # ★ 交卷自动批改（2026-10-17 新增）：本脚本顺带验它
         auto_grade_on_submit=True)
 
@@ -233,6 +242,9 @@ def _run(org_id: int) -> int:
           before == [None, None, None], str(before))
 
     res = AssignmentService.publish(org_id=org_id, assignment_id=a.id)
+    from _devcreds import flatten_to_paper_order
+
+    flatten_to_paper_order(org_id=org_id, assignment_id=a.id)
     check("发布成功", res["status"] == "PUBLISHED", res["status"])
     check("★ 名单 3 人", res["student_count"] == 3, str(res["student_count"]))
     check("★★ 自动建了 3 个身份行", res["identity_created"] == 3,
@@ -561,7 +573,7 @@ def _run(org_id: int) -> int:
     print("\n【R12】★★★ 选项乱序只针对选择题（判断题不能被乱序）")
     a2 = AssignmentService.create_assignment(
         org_id=org_id, paper_id=paper.id, classroom_id=room.id,
-        title=f"{TAG} 乱序校验", channel="ONLINE",
+        title=f"{TAG} 乱序校验",
         start_at=now - timedelta(hours=1), end_at=now + timedelta(hours=2),
         # ★ 只开选项乱序：题目顺序不变，`sheet_seq` 仍等于卷面题序，
         #   这样判断题的判分期望是确定的。

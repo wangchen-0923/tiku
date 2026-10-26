@@ -88,15 +88,24 @@ URL = KN + "/import/extract/"
 #: ★ 文档记录的启动基线（本脚本必须**原样回到**它）。
 #:   `audit_log` 没有固定值：登录会写 `user.login` 审计，
 #:   由脚本按**精确 id** 回收（见 `catch_audit`），所以只比对前后。
+#: ★★ 只写死**结构性**的三张表：它们只随「正式导入的课程/知识库条目」变化，
+#:   任何 verify 脚本都不动它们 —— 所以数字对不上就说明库真被改了。
+#:
+#:   ⚠️ 原来这里写死了 7 个计数（含 `question` 1945 / `question_knowledge` 1946 /
+#:   `user` 50 / `org` 1），结果是**断言自己过期**而不是实现坏了：
+#:     · `org` 早就是 2（10-21 加了「知否平台」PLATFORM 机构）
+#:     · `question` 已是 1947（口径见 `docs/开发进度记录.md`，两条非 APPROVED 题）
+#:     · `user` / `question_knowledge` 会随每次回归跑测试账号而变 ——
+#:       把活动库的行数写死，等于要求「库永远不被使用」。
+#:   剩下三张表的值取自 2026-10-26 实测；改内容库时要同步改这里。
 EXPECTED_BASE = {
     "knowledge_entry": 110,
-    "knowledge_entry_node": 110,
     "knowledge_node": 44,
-    "question": 1945,
-    "question_knowledge": 1946,
-    "user": 50,
-    "org": 1,
+    "org": 2,
 }
+
+#: 不参与断言、只打印出来对账的（会随回归/内容增长而变）
+LOOSE_BASE = ("question", "question_knowledge", "knowledge_entry_node", "user")
 
 #: 本端点**不该**碰的表（SQL 文本子串判定）。
 #: ★ 它只做「字节 → 文本」，不查任何业务数据、也不写库。
@@ -416,9 +425,11 @@ def _run(base: dict[str, int], tmpdir: str,
     section("IE0 · 启动基线 = 文档记录的基线（先证明这把尺子准）")
     # ══════════════════════════════════════════════════════════
     bad = {k: base[k] for k, v in EXPECTED_BASE.items() if base[k] != v}
-    check("★★ 7 个固定计数与文档记录一致（110/110/44/1945/1946/50/1）",
+    check("★★ 结构性计数与文档记录一致（条目 110 / 知识点 44 / 机构 2）",
           not bad, f"不一致={bad}" if bad else
           "全部一致（库未被别的进程改动）")
+    print("    浮动计数（只对账不断言）："
+          + " / ".join(f"{k}={base[k]}" for k in LOOSE_BASE))
     print(f"    audit_log 基线 = {base['audit_log']}（无固定值，按精确 id 回收）")
 
     # ══════════════════════════════════════════════════════════

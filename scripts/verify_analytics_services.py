@@ -9,8 +9,9 @@ from datetime import timedelta
 sys.path.insert(0, r"D:\tiku\server")
 sys.path.insert(0, r"D:\tiku\.devdeps")
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "zhifou.settings.local")
-os.environ.setdefault("ZF_DB_ENGINE", "sqlite")
-
+# ★ U30：不设默认引擎 —— 原来默认 sqlite 会静默连 `db.sqlite3.dev-only`
+#   （冻结的空壳副本：题目全被压成 MEDIUM、paper/assignment 为 0），
+#   在它上面跑出来的绿不代表任何事。显式 `ZF_DB_ENGINE=sqlite` 才走 sqlite。
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except Exception:  # pragma: no cover
@@ -69,6 +70,22 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     print(f"  {'[OK]  ' if ok else '[FAIL]'} {name}" + (f"  —— {detail}" if detail else ""))
 
 
+#: 本脚本建的临时用户 id。
+#: ★★ 必须按 **id** 清理，不能按「建号时的用户名」：
+#:   `RosterService.import_roster` 会把 `test_an_0` **改名**成
+#:   `stu-1-<学号>`（按学号规范），于按前缀匹配一条都删不掉，
+#:   每跑一次在真库留一个学生 —— 而它在 sqlite 空壳库上跑时看不出来。
+_TEMP_USER_IDS: list[int] = []
+
+#: 脚本启动时的用户表最大 id（水位线）。
+#: ★★ 为什么光记 id 不够：`RosterService.import_roster` 会**新建**学生账号
+#:   （用户名 `stu-{org}-{学号}`），与我们自己建的 `test_an_0` 是**两个**用户，
+#:   之后 `cs.student = stu` 把名册行改指自己那个，import_roster 建的就成了
+#:   孤儿 —— 按用户名前缀删不掉（它叫 `stu-1-…`），按记录的 id 也删不掉
+#:   （没记它）。清理时删掉「比水位线新且形如测试账号」的行。
+_UID_FLOOR: int = 0
+
+
 def cleanup(org_id: int) -> None:
     from django.db import connection
 
@@ -79,7 +96,8 @@ def cleanup(org_id: int) -> None:
                                              title__startswith="TEST"):
         AssignmentStudent._base_manager.filter(assignment=a).delete()
         with connection.cursor() as cur:
-            cur.execute("DELETE FROM score_result WHERE org_id = %s", [org_id])
+            cur.execute(
+                "DELETE FROM score_result WHERE assignment_id = %s", [a.id])
             cur.execute("DELETE FROM response WHERE assignment_id = %s", [a.id])
         a.hard_delete()
     DiagnosisSnapshot._base_manager.filter(org_id=org_id).delete()
@@ -101,6 +119,13 @@ def cleanup(org_id: int) -> None:
         c.hard_delete()
     for u in User._base_manager.filter(username__startswith="test_an_"):
         User._base_manager.filter(pk=u.pk).delete()
+    for uid in _TEMP_USER_IDS:
+        User._base_manager.filter(pk=uid).delete()
+    if _UID_FLOOR:
+        for u in User._base_manager.filter(
+            id__gt=_UID_FLOOR, username__startswith="stu-"
+        ):
+            User._base_manager.filter(pk=u.pk).delete()
     for q in Question._base_manager.filter(org_id=org_id, source_type="TEST"):
         QuestionKnowledge._base_manager.filter(question=q).delete()
         QuestionOption._base_manager.filter(question=q).delete()
@@ -121,6 +146,12 @@ def main() -> int:
     if org is None:
         print("未找到测试机构")
         return 1
+    # ★ 记用户表水位线，供 cleanup 删掉「本脚本新建的学生账号」
+    global _UID_FLOOR
+    _UID_FLOOR = (
+        User._base_manager.order_by("-id").values_list("id", flat=True).first()
+        or 0
+    )
     try:
         return _run(org.id)
     finally:
@@ -185,6 +216,7 @@ def _run(org_id: int) -> int:
         academic_year="2026-2027")
     stu = User.objects.create(username="test_an_0", real_name="学生A",
                               org_id=org_id, role="STUDENT")
+    _TEMP_USER_IDS.append(stu.id)
     RosterService.import_roster(
         org_id=org_id, classroom_id=room.id,
         rows=[{"student_no": "20264001", "name": "学生A"}])

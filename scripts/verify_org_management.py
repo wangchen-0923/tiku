@@ -30,6 +30,10 @@ os.environ["DJANGO_SETTINGS_MODULE"] = "zhifou.settings.local"
 #   不能只写 `setdefault("ZF_DB_ENGINE", "sqlite")` ——
 #   若外部已设该变量（或有 DB host 变量），会连到真库上跑删改，
 #   那不是自检，那是事故。
+# ★ U30 豁免：本脚本**故意**用 sqlite —— 它自己跑完整迁移建一个内存库
+#   （见文件头「自建库」一段），这是**隔离手段**而不是偷懒：
+#   它的清理里有按 org 全删的语句，在真库上跑就是事故。
+#   与「默认 sqlite 连 dev-only 空壳副本」是两回事，别一起改。
 os.environ["ZF_DB_ENGINE"] = "sqlite"
 os.environ["ZF_CACHE"] = "locmem"
 for _k in ("ZF_DB_HOST", "ZF_DB_PORT", "ZF_DB_NAME", "ZF_DB_USER",

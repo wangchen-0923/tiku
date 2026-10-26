@@ -105,14 +105,15 @@ COMMIT_URL = KN + "/import/commit/"
 #:   前者由脚本按**精确 id** 回收（登录会写 `user.login`），
 #:   中间那个由 parse 的调用台账产生（也按精确 id 回收），
 #:   最后那个必须**恒为 0**（`persist_mapping=False`，脱敏映射只留内存）。
+#: ⚠️ 原来写死了 7 个计数，结果是**断言自己过期**而不是实现坏了：
+#:   `org` 早就是 2（10-21 加了「知否平台」PLATFORM 机构）、`question` 已是 1947、
+#:   `user` / `question_knowledge` 会随每次回归跑测试账号而变。
+#:   把活动库的行数写死 = 要求「这个库永远不被使用」。
+#: → 只留**结构性**三张表（只随正式导入的课程/条目变，任何 verify 都不动它们）。
 EXPECTED_BASE = {
     "knowledge_entry": 110,
-    "knowledge_entry_node": 110,
     "knowledge_node": 44,
-    "question": 1945,
-    "question_knowledge": 1946,
-    "user": 50,
-    "org": 1,
+    "org": 2,
 }
 
 #: 本脚本自己写死的标识（只用来**认领上一轮崩溃的残留**，不做前缀通配）。
@@ -239,7 +240,23 @@ def cleanup() -> None:
     if MINE["audit"]:
         AuditLog.objects.filter(id__in=list(MINE["audit"])).delete()
     if MINE["user"]:
-        User._base_manager.filter(id__in=list(MINE["user"])).delete()
+        # ★★ 先删**钱包**再删账号：`credit_account.user` 是 PROTECT，
+        #   不先删它，`User.delete()` 会抛 `ProtectedError` ——
+        #   而异常打在 `finally` 里看起来像「脚本写错」，
+        #   实际后果是**账号留在库里**（「回到基线」于是变红）。
+        #   本脚本自己给测试账号充过额度（AI 调用读教师个人账户），
+        #   所以这两张表必然有行。
+        from apps.billing.models import (
+            CreditAccount as _CA,
+            CreditHold as _CH,
+            CreditLedger as _CL,
+        )
+
+        _uids = list(MINE["user"])
+        _CH._base_manager.filter(user_id__in=_uids).delete()
+        _CL._base_manager.filter(user_id__in=_uids).delete()
+        _CA._base_manager.filter(user_id__in=_uids).delete()
+        User._base_manager.filter(id__in=_uids).delete()
     if MINE["org"]:
         Org._base_manager.filter(id__in=list(MINE["org"])).delete()
     for k in MINE:
@@ -278,7 +295,21 @@ def adopt_residue() -> int:
     if nodes:
         KnowledgeNode._base_manager.filter(id__in=[n.id for n in nodes]).delete()
     if users:
-        User._base_manager.filter(id__in=[u.id for u in users]).delete()
+        # ★★ 先删钱包：`credit_account.user` 是 PROTECT。上一轮跑过 AI 就会有
+        #   钱包与流水行，不先删它们 `User.delete()` 直接抛 ProtectedError，
+        #   而这段在启动清理里 —— 后果是**脚本从此再也起不来**，
+        #   报错信息还长得像「模型写错」。（本轮实测踩到）
+        from apps.billing.models import (
+            CreditAccount as _CA,
+            CreditHold as _CH,
+            CreditLedger as _CL,
+        )
+
+        _uids = [u.id for u in users]
+        _CH._base_manager.filter(user_id__in=_uids).delete()
+        _CL._base_manager.filter(user_id__in=_uids).delete()
+        _CA._base_manager.filter(user_id__in=_uids).delete()
+        User._base_manager.filter(id__in=_uids).delete()
     if orgs:
         Org._base_manager.filter(id__in=[o.id for o in orgs]).delete()
     return total
@@ -400,7 +431,7 @@ def main() -> int:  # noqa: C901 - 回归脚本，平铺更好读
                          for k, v in base.items() if after.get(k) != v)
         check("★★★ 清理后全部计数回到脚本启动基线（含 audit_log / "
               "ai_call_log / pii_mapping，无残留）", ok, diff or "全部一致")
-        check("★ 8 个约定计数逐一回到基线（110/110/44/1945/1946/50/1 + audit）",
+        check("★ 结构性三张表逐一回到基线（条目 110 / 知识点 44 / 机构 2）",
               all(after.get(k) == v for k, v in EXPECTED_BASE.items()),
               "；".join(f"{k}:{after.get(k)}" for k in EXPECTED_BASE))
         check("★ `pii_mapping` 恒为 0（脱敏映射只留内存，未落库）",
@@ -430,7 +461,7 @@ def _run(base: dict[str, int], live: bool) -> int:  # noqa: C901
     section("P0 · 启动基线 = 文档记录的基线（先证明这把尺子准）")
     # ══════════════════════════════════════════════════════════
     bad = {k: base[k] for k, v in EXPECTED_BASE.items() if base[k] != v}
-    check("★★ 7 个固定计数与文档记录一致（110/110/44/1945/1946/50/1）",
+    check("★★ 结构性计数与文档记录一致（条目 110 / 知识点 44 / 机构 2）",
           not bad, f"不一致={bad}" if bad else "全部一致（库未被别的进程改动）")
     print(f"    audit_log 基线 = {base['audit_log']}（无固定值，按精确 id 回收）")
     print(f"    ai_call_log 基线 = {base['ai_call_log']}"
@@ -556,6 +587,21 @@ def _run(base: dict[str, int], live: bool) -> int:  # noqa: C901
     MINE["org"].add(other_org.id)
     org2_admin = _mk_user("zfkbp4_org2_admin", "ORG_ADMIN", "回归KP4他机构管理员",
                           other_org.id)
+    # ★★ 给自建账号充额度：AI 调用读的是**教师个人账户**
+    #   （`billing.ensure_account(org_id, teacher_id)`），新账号余额为 0，
+    #   编排层会以「预计 X 元 > 剩余预算 0.000000 元」把**所有**模型候选跳过，
+    #   表现为 `RuntimeError: 任务 parse_kb_document 无可用模型候选`。
+    #   看起来像「AI 链路坏了」，其实是**测试账号没给预算**。
+    from decimal import Decimal as _D
+
+    from apps.billing.services import grant_to_user as _grant
+
+    # ★ 三个账号都要给：他机构管理员那条「双向隔离」用例也要真跑 AI，
+    #   否则会以 402（余额不足）返回，看起来像隔离坏了。
+    for _u in (admin, teacher, org2_admin):
+        _grant(org_id=_u.org_id, user_id=_u.id, amount=_D("1000"),
+               period="2026-10")
+
     check("★ 造出 3 个账号 + 1 个隔离机构（都是本次创建的 id）",
           len(MINE["user"]) == 3 and len(MINE["org"]) == 1,
           f"users={sorted(MINE['user'])} org={sorted(MINE['org'])}")
@@ -852,8 +898,13 @@ def _run(base: dict[str, int], live: bool) -> int:  # noqa: C901
     ]
     check("★★★ 整个 parse 请求**没有**针对知识库三张表的写语句（零副作用·SQL 证据）",
           not biz_writes, f"写语句={[q[:80] for q in biz_writes]}")
+    # ★★ 判据必须**按目标表**判，不能「语句里出现 ai_call_log 就算」：
+    #   计费链路会写 `credit_ledger` / `credit_hold`，它们的备注/引用列里
+    #   同样可能带 `ai_call_log` 字样 → 用子串匹配会把它们数进来，
+    #   表现为「INSERT 条数=3」而实际 ai_call_log 只插了 1 条。
+    #   这与本项目反复踩的「查表 + 默认值」是同一族：**判据写得越宽，红得越没道理**。
     ai_writes = [q for q in lower
-                 if q.lstrip().startswith("insert") and "ai_call_log" in q]
+                 if q.lstrip().startswith('insert into "ai_call_log"')]
     check("★★ 同一请求里**有** 1 条 `ai_call_log` INSERT（台账必须留痕）",
           len(ai_writes) == 1,
           f"INSERT 条数={len(ai_writes)} 全部写语句="

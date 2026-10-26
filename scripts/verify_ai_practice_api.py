@@ -10,7 +10,9 @@ from datetime import timedelta
 sys.path.insert(0, r"D:\tiku\server")
 sys.path.insert(0, r"D:\tiku\.devdeps")
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "zhifou.settings.local")
-os.environ.setdefault("ZF_DB_ENGINE", "sqlite")
+# ★ U30：不设默认引擎 —— 原来默认 sqlite 会静默连 `db.sqlite3.dev-only`
+#   （冻结的空壳副本：题目全被压成 MEDIUM、paper/assignment 为 0），
+#   在它上面跑出来的绿不代表任何事。显式 `ZF_DB_ENGINE=sqlite` 才走 sqlite。
 os.environ.setdefault("ZF_CACHE", "locmem")
 # ★★ 把「置信度达标所需样本数」调到 1：本测试只造 3 道作答，
 #   而默认 required_samples=5 会让 confidence ≈ 0.6 < 0.5 阈值
@@ -509,7 +511,12 @@ def _run(org_id: int) -> int:
     a = AssignmentService.create_assignment(
         org_id=org_id, paper_id=paper.id, classroom_id=room.id,
         title="TESTAPI 练习源任务", start_at=now - timedelta(hours=1),
-        end_at=now + timedelta(hours=2), channel="ONLINE")
+        end_at=now + timedelta(hours=2),
+        # ★ 纯线上作业（不绑答题卡）必须开逐生乱序才能发布，
+        #   `publish` 的三分支见 `assignment/services.py:575`。
+        #   不开乱序时会被拦成「请先在作业详情绑定答题卡」——
+        #   而这条作业本来就不该绑卡。
+        shuffle_questions=True, shuffle_options=True)
     AssignmentService.publish(org_id=org_id, assignment_id=a.id)
 
     items = list(PaperItem.objects.for_org(org_id).filter(

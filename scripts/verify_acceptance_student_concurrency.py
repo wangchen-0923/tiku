@@ -283,9 +283,8 @@ def _create_classroom(org_id: int, token: str):
 
 
 def _create_assignment(org_id: int, classroom_id: int, token: str):
-    """自建任务：**开了题序乱序 + 选项乱序**（判据④需要），线上通道。"""
+    """自建任务：**开了题序乱序 + 选项乱序**（判据④需要）。"""
     from apps.assignment.services import AssignmentService
-    from apps.common.constants import AssignmentChannel
 
     now = timezone.now()
     return AssignmentService.create_assignment(
@@ -295,7 +294,8 @@ def _create_assignment(org_id: int, classroom_id: int, token: str):
         title=f"A16 验收任务-{token}",
         start_at=now - timedelta(hours=1),
         end_at=now + timedelta(hours=2),
-        channel=AssignmentChannel.ONLINE,
+        # ★ `channel` 已于 2026-10-18 从模型删除（作业统一「线上 + 线下」）；
+        #   发布闸门改判「绑了答题卡」或「开了逐生乱序」——本脚本两者都开乱序。
         shuffle_questions=True,
         shuffle_options=True,
         answer_visibility="AFTER_GRADE",

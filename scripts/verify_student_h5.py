@@ -221,7 +221,7 @@ def main() -> int:
             "title": f"{TAG} 期中考试",
             "start_at": (now - timezone.timedelta(hours=1)).isoformat(),
             "end_at": (now + timezone.timedelta(hours=2)).isoformat(),
-            "channel": "ONLINE",
+            # ★ `channel` 已于 2026-10-18 从模型删除（统一线上线下）
             "shuffle_questions": True,
             "shuffle_options": True,
         })
@@ -241,7 +241,7 @@ def main() -> int:
         st, j = call(f"{API}/s/{ptoken}/")
         check("入口 200", st == 200, f"HTTP {st}")
         d = j.get("data") or {}
-        for f in ("assignment_id", "title", "channel", "start_at", "end_at",
+        for f in ("assignment_id", "title", "start_at", "end_at",
                   "is_open", "allow_late", "need_bind"):
             check(f"入口含 `{f}`", f in d, f"实际 {sorted(d.keys())}")
 
@@ -275,10 +275,14 @@ def main() -> int:
             opt_q = next((x for x in items if x.get("options")), None)
             if opt_q:
                 o = opt_q["options"][0]
-                for f in ("sheet_label", "content_html", "content_text",
+                for f in ("sheet_label", "position_label",
+                          "content_html", "content_text",
                           "image_asset_id"):
                     check(f"选项含 `{f}`", f in o, f"实际 {sorted(o.keys())}")
                 labels = [x["sheet_label"] for x in opt_q["options"]]
+                check("★★ 每个选项都带 `position_label`（提交用的位置字母）",
+                      all(x.get("position_label") for x in opt_q["options"]),
+                      str([x.get("position_label") for x in opt_q["options"]]))
                 check("选项字母从 A 连续",
                       labels == [chr(ord("A") + i) for i in range(len(labels))],
                       str(labels))
@@ -302,7 +306,13 @@ def main() -> int:
             if it.get("options"):
                 answers.append({
                     "sheet_seq": it["sheet_seq"],
-                    "labels": [it["options"][0]["sheet_label"]],
+                    # ★★ 提交的是 **`position_label`**（位置字母 A/B/…），
+                    #   不是 `sheet_label`。判断题的 `sheet_label` 印的是
+                    #   `T`/`F`（2026-10-16 裁决：屏幕上必须与卡上一致），
+                    #   而判分侧按「卷面第几个框」还原原题选项，
+                    #   `label_index("T")` = 19 → 越界 → 整题被拒。
+                    #   后端 `views.py` 里就写着这句警告，这条断言此前一直错。
+                    "labels": [it["options"][0]["position_label"]],
                 })
             else:
                 n = max(1, len(it["stem_text"].split("________")) - 1)

@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -218,9 +219,34 @@ def _verify_pdf_content(body: bytes) -> None:
           "5" in text and "6" in text, repr(text[:80]))
 
 
-def _free(port: int) -> bool:
-    with socket.socket() as s:
-        return s.connect_ex(("127.0.0.1", port)) != 0
+#: 候选端口。
+# ★★ 2026-10-26 实测定稿：**不能只判「连得上吗」**。
+#   Windows + Hyper-V/WSL 会把整段端口**预留**（`netsh int ipv4
+#   show excludedportrange protocol=tcp`）。落在预留段里的端口：
+#     · `connect_ex()` 返回非 0 → 判据认为「空闲」
+#     · 真去 `bind()` → `EACCES`（errno -4092）→ 服务启动即退出
+#   本机预留段含 **7088–7187**，原来的 7099 正好在里面，于是
+#   「端口被占用」的跳过分支不触发、`/health` 等 40 秒后判 FAIL，
+#   而真实原因是环境预留，不是服务有问题。
+#   现在改为**逐个真 bind 试**，并把候选挪到预留段之外。
+PORT_CANDIDATES = (17099, 17098, 17097, 8791, 8792, 7123)
+
+
+def _pick_port() -> int | None:
+    """真正**试着 bind** 一遍，返回第一个绑得上的端口（都绑不上返回 None）。
+
+    ★ 试的是 `0.0.0.0`——服务就是监听这个地址；只试 `127.0.0.1`
+      漏不掉预留段，但也可能放过「只在某接口上被占」的情况。
+    """
+    for port in PORT_CANDIDATES:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("0.0.0.0", port))
+            except OSError:
+                continue
+            return port
+    return None
 
 
 def _http(path: str, method="GET", body=None, token=None, timeout=60):
@@ -286,14 +312,20 @@ def _fixture_layout() -> dict:
 
 
 def r3_http() -> None:
+    global TEST_PORT
     print("\nR3 · HTTP 接口（真起服务）")
 
     if not (SVC / "node_modules").exists():
         skip("服务接口", "缺 node_modules")
         return
-    if not _free(TEST_PORT):
-        skip("服务接口", f"端口 {TEST_PORT} 被占用")
+    if not shutil.which("node"):
+        skip("服务接口", "PATH 里没有 node")
         return
+    port = _pick_port()
+    if port is None:
+        skip("服务接口", f"候选端口全部 bind 不上：{PORT_CANDIDATES}")
+        return
+    TEST_PORT = port
 
     env = dict(os.environ)
     env.update({

@@ -15,8 +15,9 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "zhifou.settings.local")
 #     · 未修：`create_assignment` 已移除 `channel` 参数
 #     · 未修：建卡后必须显式 `publish` 才能绑作业
 #   主回归请用 `verify_sheet_assignment_flow.py`。
-os.environ.setdefault("ZF_DB_ENGINE", "sqlite")
-
+# ★ U30：不设默认引擎 —— 原来默认 sqlite 会静默连 `db.sqlite3.dev-only`
+#   （冻结的空壳副本：题目全被压成 MEDIUM、paper/assignment 为 0），
+#   在它上面跑出来的绿不代表任何事。显式 `ZF_DB_ENGINE=sqlite` 才走 sqlite。
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except Exception:  # pragma: no cover
@@ -217,8 +218,18 @@ def _run(org_id: int) -> int:
     tpl = TemplateService.create_draft(
         org_id=org_id, style_id=style.id, name="TEST 发布卡",
         sections=[{"order": 1, "type": "SINGLE_CHOICE", "title": "一、选择题",
-                   "count": 6, "options": 4, "on_sheet": True}],
+                   "count": 6, "options": 4, "on_sheet": True,
+                   # ★ `validate_sections` 要求每小题分值 > 0、每行题数在范围内
+                   #   （`sheet/sections.py:483`）。原来这两项没给 → `publish()`
+                   #   直接报「第 1 大题每小题分值必须 > 0」，而错在**发布答题卡**，
+                   #   看起来与作业毫无关系。
+                   "score": 5, "per_row": 4}],
     )
+
+    # ★ 2026-10 起：**未发布的答题卡不能绑到作业**（`publish` 会展开坐标、
+    #   生成 PDF/预览图）。脚本原来建完卡直接绑，报错出现在绑定时
+    #   ——「答题卡尚未发布，不能绑定到作业」，看起来像绑定接口坏了。
+    TemplateService.publish(org_id=org_id, template_id=tpl.id)
 
     now = timezone.now()
     start, end = now - timedelta(hours=1), now + timedelta(hours=2)
@@ -244,17 +255,24 @@ def _run(org_id: int) -> int:
     # ══════════════ A4 建任务 ══════════════
     print("\n【A4】建任务")
     paper.refresh_from_db()
+    # ★★ 本套件的核心是「逐生乱序可复现 + 发布幂等」，所以这条作业
+    #   必须是**纯线上作业**：绑了答题卡 = 线下扫描作业，
+    #   按业务规则不允许逐生乱序（纸质无法按人印不同题序，
+    #   `assert_scan_shuffle_allowed` 会拦）—— 那是正确行为，不是缺陷。
     a = AssignmentService.create_assignment(
         org_id=org_id, paper_id=paper.id, classroom_id=room.id,
         title="TEST 期中任务", start_at=start, end_at=end,
-        channel="PAPER_OMR", sheet_template_id=tpl.id,
         shuffle_questions=True, shuffle_options=True,
         pass_ratio=0.6,
     )
     check("建任务成功", a.id is not None)
     check("初始状态 DRAFT", a.status == "DRAFT", a.status)
-    check("需要答题卡", a.needs_sheet)
-    check("不需要线上作答", not a.needs_online)
+    # ★★ 2026-10 起「线上 + 线下」统一：`needs_sheet` 与 `needs_online`
+    #   **都恒为 True** —— 同一份作业既能印卡扫描、也能在线作答。
+    #   原来两条断言（「需要答题卡」/「不需要线上作答」）是一对**互斥**假设，
+    #   现在两个都成立，所以合并成一条，而不是各改一半。
+    check("答题卡与线上作答统一支持（两者恒 True）",
+          a.needs_sheet is True and a.needs_online is True)
     check("时间窗内可作答", a.is_open_at(now))
 
     bad_window = False
@@ -268,16 +286,19 @@ def _run(org_id: int) -> int:
         bad_window = True
     check("结束早于开始被拒", bad_window)
 
+    # ★ 规则从「建作业时必须给模板」改到**发布时**：
+    #   无卡 + 未开乱序 = 还差绑定这一步 → 发布被拒
+    #   （`assignment/services.py:575` 的三分支）。建作业本身不再校验。
     no_tpl = False
     try:
-        AssignmentService.create_assignment(
+        a_bare = AssignmentService.create_assignment(
             org_id=org_id, paper_id=paper.id, classroom_id=room.id,
             title="TEST 无卡任务", start_at=start, end_at=end,
-            channel="PAPER_OMR",
         )
+        AssignmentService.publish(org_id=org_id, assignment_id=a_bare.id)
     except ZfError:
         no_tpl = True
-    check("纸质通道无模板被拒", no_tpl)
+    check("无答题卡且未开乱序 → 发布被拒", no_tpl)
 
     # ══════════════ A5 ★ 发布 ══════════════
     print("\n【A5】★ 发布（生成名单 + 逐生乱序）")
