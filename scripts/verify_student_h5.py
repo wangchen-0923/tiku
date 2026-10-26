@@ -279,13 +279,39 @@ def main() -> int:
                           "content_html", "content_text",
                           "image_asset_id"):
                     check(f"选项含 `{f}`", f in o, f"实际 {sorted(o.keys())}")
-                labels = [x["sheet_label"] for x in opt_q["options"]]
-                check("★★ 每个选项都带 `position_label`（提交用的位置字母）",
-                      all(x.get("position_label") for x in opt_q["options"]),
-                      str([x.get("position_label") for x in opt_q["options"]]))
-                check("选项字母从 A 连续",
-                      labels == [chr(ord("A") + i) for i in range(len(labels))],
-                      str(labels))
+                # ★★ 2026-10-26 改：这条原来只取「卷面里**第一道**带选项的题」，
+                #   并要求 `sheet_label == A,B,C…`。两个毛病叠在一起：
+                #   ① 判断题的 `sheet_label` 就是 `T`/`F`（提交必须用
+                #      `position_label`，见学生端约束）；
+                #   ② 组卷是随机的 → 「第一道带选项的题」是选择题还是判断题
+                #      每次都不一样。于是同一天两轮全量，run2 绿（57/0）、
+                #      run3 红（56/1），而红的原因跟产品毫无关系。
+                #   现在改成**逐题**按题型验，不再依赖卷面顺序。
+                bad_labels: list[str] = []
+                miss_pos = [
+                    y.get("sheet_seq") for y in items if y.get("options")
+                    and not all(o2.get("position_label") for o2 in y["options"])
+                ]
+                check("★★ 每道选项题的每个选项都带 `position_label`",
+                      not miss_pos, f"缺 position_label 的卷面题 {miss_pos[:5]}")
+                for x in (y for y in items if y.get("options")):
+                    lbs = [o2["sheet_label"] for o2 in x["options"]]
+                    pos = [o2.get("position_label") for o2 in x["options"]]
+                    if str(x.get("type")) == "TRUE_FALSE":
+                        if lbs != ["T", "F"] or pos != ["A", "B"]:
+                            bad_labels.append(
+                                f"seq={x.get('sheet_seq')} T/F 题 "
+                                f"sheet_label={lbs} position_label={pos}")
+                    elif lbs != [chr(ord("A") + i) for i in range(len(lbs))]:
+                        bad_labels.append(
+                            f"seq={x.get('sheet_seq')} {x.get('type')} {lbs}")
+                    elif pos != [chr(ord("A") + i) for i in range(len(pos))]:
+                        bad_labels.append(
+                            f"seq={x.get('sheet_seq')} position_label={pos}")
+                check("★ 选项字母按题型正确（选择题 A 连续；判断题 T/F + 位置 A,B）",
+                      not bad_labels,
+                      "；".join(bad_labels[:3]) if bad_labels else
+                      f"{len([y for y in items if y.get('options')])} 道选项题全部符合")
             else:
                 check("有选项题", False, "卷面里一道选项题都没有")
 
