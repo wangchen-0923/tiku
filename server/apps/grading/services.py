@@ -1126,6 +1126,26 @@ MAX_JUDGE_ITEMS = 60
 MAX_JUDGE_COST_YUAN = 0.05
 
 
+def _student_answer_text(resp: Any, qtype: str) -> str:
+    """从作答记录里取出「学生实际写了什么」。
+
+    ★ 必须抽成函数而不是在两处各写一遍：判定层（`_brief`）与核对清单
+      （`pending_list`）看到的答案**必须是同一份**。分叉的后果是
+      「AI 按填空题拼好的答案判了错因，老师在界面上看到的是另一串」——
+      老师会认为 AI 判错了，而其实只是显示路径不同。
+
+    ★ 填空题的答案在 `answer_json["blanks"]` 里，`answer_normalized`
+      对填空题往往是空的；非填空题反过来只认 `answer_normalized`。
+    """
+    answer_json = (getattr(resp, "answer_json", None) or {}) if resp else {}
+    if qtype == "FILL_BLANK":
+        joined = "；".join(str(x) for x in (answer_json.get("blanks") or []))
+        return joined or (getattr(resp, "answer_normalized", "") or "")
+    if not resp:
+        return ""
+    return str(resp.answer_normalized or resp.answer_raw or "")
+
+
 class ErrorTagService:
     """错因标签的写入。★ 本项目里只有它写 `tag_kind=LEARNING` 的项。"""
 
@@ -1158,16 +1178,9 @@ class ErrorTagService:
                     superseded_by__isnull=True)
             .first()
         )
-        answer_json = (resp.answer_json if resp else {}) or {}
         qtype = str(getattr(q, "type", "") or snap.get("type") or "")
-        if qtype == "FILL_BLANK":
-            student_answer = "；".join(
-                str(x) for x in (answer_json.get("blanks") or [])
-            ) or (resp.answer_normalized if resp else "")
-        else:
-            student_answer = (
-                (resp.answer_normalized or resp.answer_raw) if resp else ""
-            )
+        # ★ 与核对清单共用同一个取答案函数，见 `_student_answer_text`
+        student_answer = _student_answer_text(resp, qtype)
 
         return {
             "question_type": qtype,
@@ -1475,8 +1488,19 @@ class ErrorTagService:
           那边是正式统计（只含教师确认的 + 空白未答），
           这边是待办清单。混在一张表里呈现，就是让老师
           把未经核对的猜测当成结论。
+
+        ★★ 必须返回**题干 + 学生答案**（`stem` / `student_answer`）：
+          核对界面上如果只有「3 号题、张三、概念混淆」，老师无从判断
+          AI 对不对 —— 那这个「一键审」就退化成「一键抄」。这正是
+          方案 B 要避免的：审的人不掌握判断依据，确认只是个仪式。
         """
-        rows: list[dict[str, Any]] = []
+        from apps.paper.models import PaperItem
+        from apps.response.models import Response
+
+        # ── ① 先挑出「有 AI 线索」的评分记录 ──
+        # ★ 扫描上限 2000：一次任务 45 人 × 25 题 = 1125 条，
+        #   按 seq 排序是为了让老师按卷面顺序核对（跳着看会漏题）。
+        picked: list[tuple[Any, list[dict[str, Any]]]] = []
         for sr in (
             ScoreResult.objects.for_org(org_id)
             .filter(assignment_id=assignment_id)
@@ -1484,8 +1508,60 @@ class ErrorTagService:
             .order_by("paper_item__seq", "student_id")[:2000]
         ):
             pend = error_tags.pending_ai_tags(sr.deduction_reasons)
-            if not pend:
-                continue
+            if pend:
+                picked.append((sr, pend))
+
+        if not picked:
+            return {
+                "assignment_id": assignment_id,
+                "count": 0,
+                "truncated": False,
+                "items": [],
+                # ★ 空清单也要给选项：没有待核实线索时老师仍可能想
+                #   手工给某道题标错因，下拉空着就没法用。
+                "options": ErrorTagService.tag_options(),
+                "note": (
+                    "这些是系统判断的线索，**没有计入任何正式统计**。"
+                    "老师确认后才会进入错因分布"
+                ),
+            }
+
+        # ── ② 批量取题面与学生答案（避免逐条 2 次查询的 N+1） ──
+        item_ids = {sr.paper_item_id for sr, _ in picked}
+        student_ids = {sr.student_id for sr, _ in picked}
+        items = {
+            pi.id: pi
+            for pi in PaperItem.objects.for_org(org_id)
+            .filter(pk__in=item_ids)
+            .select_related("question")
+        }
+        resp_map: dict[tuple[int, int], Any] = {}
+        for r in (
+            Response.objects.for_org(org_id)
+            .filter(
+                assignment_id=assignment_id,
+                student_id__in=student_ids,
+                paper_item_id__in=item_ids,
+                superseded_by__isnull=True,
+            )
+        ):
+            resp_map[(r.student_id, r.paper_item_id)] = r
+
+        rows: list[dict[str, Any]] = []
+        for sr, pend in picked:
+            item = items.get(sr.paper_item_id)
+            q = getattr(item, "question", None)
+            snap = (getattr(item, "snapshot_json", None) or {}) if item else {}
+            # ★ 题面优先取快照（学生当时看到的题），理由同 `_brief`
+            stem = str(
+                snap.get("stem_text") or getattr(q, "stem_text", "") or ""
+            )
+            qtype = str(
+                getattr(q, "type", "") or snap.get("type") or ""
+            )
+            resp = resp_map.get((sr.student_id, sr.paper_item_id))
+            answer = _student_answer_text(resp, qtype)
+
             for p in pend:
                 rows.append({
                     "score_result_id": sr.id,
@@ -1494,6 +1570,11 @@ class ErrorTagService:
                         sr.student, "real_name", "") or "",
                     "paper_item_id": sr.paper_item_id,
                     "seq": getattr(sr.paper_item, "seq", None),
+                    "question_type": qtype,
+                    # ★ 截断只为省流量：核对要的是「看得出题意」，
+                    #   不是全文。题目全文在别处能看，这里够判断即可。
+                    "stem": stem[:200],
+                    "student_answer": answer[:120],
                     "tag": str(p.get("tag")),
                     "confidence": p.get("tag_confidence"),
                     "note": p.get("tag_note") or "",
@@ -1504,16 +1585,34 @@ class ErrorTagService:
                     break
             if len(rows) >= limit:
                 break
+
         return {
             "assignment_id": assignment_id,
             "count": len(rows),
             "truncated": len(rows) >= limit,
             "items": rows,
+            # ★★ 六类错因由**后端**给，前端不要自己抄一份。
+            #   抄一份的后果不是立刻报错，而是「后端加了新标签，
+            #   老师在下拉里看不到、永远选不到」，或者更糟：
+            #   改了某个中文名，前端提交旧名 → 400，而老师以为是自己点错。
+            "options": ErrorTagService.tag_options(),
             "note": (
                 "这些是系统判断的线索，**没有计入任何正式统计**。"
                 "老师确认后才会进入错因分布"
             ),
         }
+
+    @staticmethod
+    def tag_options() -> list[dict[str, str]]:
+        """六类错因的 `{value, label}` 选项。
+
+        ★ 值本身就是中文（`ErrorTag` 的枚举值即中文），所以
+          `value == label`。仍然两个键都给，是因为前端组件要的是
+          `value/label` 形状，少一个键就得在前端拼。
+        """
+        from apps.analytics.models import ErrorTag
+
+        return [{"value": str(v), "label": str(lbl)} for v, lbl in ErrorTag.choices]
 
     # ── 批量判定：选哪几条（业务口径，不是纯查询） ──
     @staticmethod

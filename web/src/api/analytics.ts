@@ -311,7 +311,18 @@ export async function getErrorTags(q: {
 } = {}): Promise<ErrorTagRow[]> {
   const d = await http.get<{ items: ErrorTagRow[] }>(
     '/api/v1/analytics/error-tags/',
-    { assignment_id: q.assignmentId },
+    // ★★ 参数名必须是 `scope_type` + `scope_id`，**不能**用 `assignment_id`。
+    //
+    //   后端只读这两个键，认不出 `assignment_id` 时**不报错**：
+    //   它把 `scope_type` 当成「不限定」→ 返回**跨任务汇总**。
+    //   于是「这次作业的错因分布」显示的是全校所有作业加起来的数字，
+    //   而页面上没有任何地方能看出来 —— 静默降级（V-46/V-49 同族）。
+    //
+    //   ★ 不传 scope 时后端**故意**允许跨任务汇总（那是「全校错因」用途），
+    //     所以这里不能依赖后端报错来发现参数写错。
+    q.assignmentId
+      ? { scope_type: 'ASSIGNMENT', scope_id: q.assignmentId }
+      : {},
   )
   return d.items ?? []
 }

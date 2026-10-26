@@ -26,6 +26,7 @@ import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import * as A from '@/api/analytics'
+import * as ET from '@/api/errorTags'
 import * as G from '@/api/grading'
 import { downloadBlob } from '@/api/sheet'
 import { useAssignmentStore } from '@/stores/assignment'
@@ -39,6 +40,30 @@ const id = computed(() => Number(route.params.id))
 const heat = ref<A.HeatmapResult | null>(null)
 const errors = ref<A.QuestionError[]>([])
 const tags = ref<A.ErrorTagRow[]>([])
+/**
+ * 待核实线索（AI 判了、没人确认）。
+ *
+ * ★★ 与上面的 `tags` 是**两张表、两个来源、两种语义**：
+ *
+ *     `tags`  正式统计：老师确认过的 + 空白未答  → 可以写进报告
+ *     `pend`  待办清单：AI 判的，**零人确认**    → 只作线索
+ *
+ *   所以页面上分成两张表，**绝不相加**。加起来的那一刻，
+ *   「AI 准确率」就变成了既成事实，而没有人核对过它。
+ */
+const pend = ref<ET.ErrorTagCandidates | null>(null)
+const pendLoading = ref(false)
+/** 批量判定的 loading（一次最多 60 条，可能几十秒）。 */
+const judging = ref(false)
+/** 正在提交确认的那条（禁用它的按钮，避免连点两次确认两个不同结论）。 */
+const busyId = ref<number | null>(null)
+/** 改判对话框。`null` = 关着。 */
+const fix = ref<{
+  row: ET.ErrorTagCandidate
+  tags: string[]
+  /** 老师的备注。★ 别与 `row.note`（AI 的依据）混用 —— 同名不同义。 */
+  remark: string
+} | null>(null)
 const dist = ref<A.Distribution | null>(null)
 /**
  * 评分明细（只用来算卷面满分，不在界面上展示）。
@@ -245,11 +270,116 @@ async function load(): Promise<void> {
   }
 }
 
+async function loadPending(): Promise<void> {
+  pendLoading.value = true
+  try {
+    pend.value = await ET.listCandidates(id.value)
+  } catch {
+    // ★ 清单失败**不污染整页**：正式统计是主体，线索是附加信息。
+    //   把 `error` 覆盖成「加载失败」会让老师以为连成绩都没了。
+    pend.value = null
+  } finally {
+    pendLoading.value = false
+  }
+}
+
+/** 只重取错因分布（确认后调用，不重跑整页）。 */
+async function refreshTags(): Promise<void> {
+  try {
+    tags.value = await A.getErrorTags({ assignmentId: id.value })
+  } catch {
+    // 静默：确认本身已成功，统计刷新失败下次进页面会自愈。
+  }
+}
+
+/**
+ * 让模型判一批。
+ *
+ * ★ `queued=true` 时**不能**显示「已判定 N 条」—— 后端那时根本没跑完，
+ *   它刻意不返回假汇总。假汇总的表现是「已判定 0 条」，老师会以为
+ *   全部失败而重跑一次（又花一遍钱）。
+ */
+async function runJudge(): Promise<void> {
+  judging.value = true
+  try {
+    const r = await ET.judgeBatch(id.value, { limit: 30 })
+    if (r.queued) {
+      ElMessage.success(
+        `已提交 ${r.candidates} 条错因判定，可以关闭页面；` +
+        '稍后在任务进度里查看结果',
+      )
+    } else if (r.summary) {
+      const s = r.summary
+      ElMessage.success(
+        `判出 ${s.judged} 条线索 · ${s.skipped} 条无需判定 · ` +
+        `${s.no_tag} 条信息不足。这些都还没进统计，请核对`,
+      )
+    } else {
+      ElMessage.info('没有需要判定的题（可能都已确认，或没有答错的题）')
+    }
+    await loadPending()
+  } catch (e) {
+    ElMessage.warning(e instanceof Error ? e.message : '判定失败')
+  } finally {
+    judging.value = false
+  }
+}
+
+/**
+ * 老师确认 —— 唯一的入统计入口。
+ *
+ * ★ `tagsArr=[]` 是合法输入（「我看过了，不属于这六类」），
+ *   与「还没人看」必须区分：前者清掉 AI 线索，后者留着。
+ */
+async function confirmOne(
+  row: ET.ErrorTagCandidate,
+  tagsArr: string[],
+  note = '',
+): Promise<boolean> {
+  busyId.value = row.score_result_id
+  try {
+    const r = await ET.confirmTags(row.score_result_id, tagsArr, note)
+    ElMessage.success(
+      r.confirmed_tags.length
+        ? `已确认 ${r.confirmed_tags.length} 个错因，已计入统计`
+        : '已确认不属于六类错因，未计入统计',
+    )
+    // ★ 确认后**两张表都要刷**：正式统计多一行、线索少一行。
+    //   只刷一张，老师会看到「线索消失了但统计没变」而以为丢数据。
+    await Promise.all([loadPending(), refreshTags()])
+    return true
+  } catch (e) {
+    ElMessage.warning(e instanceof Error ? e.message : '确认失败')
+    return false
+  } finally {
+    busyId.value = null
+  }
+}
+
+/** 打开改判对话框。默认勾上 AI 的原判，改哪个就取消哪个。 */
+function openFix(row: ET.ErrorTagCandidate): void {
+  fix.value = { row, tags: [row.tag], remark: '' }
+}
+
+function closeFix(): void {
+  fix.value = null
+}
+
+async function submitFix(): Promise<void> {
+  if (!fix.value) return
+  const f = fix.value
+  const ok = await confirmOne(f.row, f.tags, f.remark)
+  // 失败就留着对话框，别让老师重填一遍
+  if (ok) fix.value = null
+}
+
 onMounted(async () => {
   store.reset()
   await store.load(id.value)
   await store.loadStudents()
   await load()
+  // ★ 待核实清单**不阻塞**主报告：正式统计先出来，线索后到。
+  void loadPending()
   // ★ 题目分析默认**读快照**（不传 refresh）：每次打开学情页重算
   //   25 题 × 45 人要等十几秒。首次访问后端会自动算一次。
   void loadItems(false)
@@ -658,13 +788,22 @@ async function pick(sid: number): Promise<void> {
       </div>
     </section>
 
-    <!-- ══════════ 错因分布 ══════════ -->
-    <section class="zf-card">
+    <!-- ══════════ 错因分布（★ 正式统计，只含老师确认的 + 空白未答） ══════════ -->
+    <!-- ★ 类名 `et-official` / `et-candidates` 是给自动化定位用的：
+         两张卡的文案里都会出现「待核实线索」四个字（正文互相引用），
+         按文本找卡会命中错的那一张 —— 表现是「3 行只数出 2 行」，
+         而 2 行其实来自另一张表。V-52 同族。 -->
+    <section class="zf-card et-official">
       <div class="zf-card__head">
         <h2 class="zf-card__title">错因分布</h2>
-        <span class="zf-dim" style="font-size: var(--zf-text-xs)">
-          {{ tags.length }} 项
-        </span>
+        <div class="zf-row">
+          <span class="zf-dim" style="font-size: var(--zf-text-xs)">
+            正式统计 · {{ tags.length }} 项
+          </span>
+          <el-button size="small" :loading="judging" @click="runJudge">
+            让 AI 判一批
+          </el-button>
+        </div>
       </div>
       <div class="zf-card__body">
         <el-table v-if="tags.length" :data="tags" size="small" max-height="300">
@@ -682,15 +821,165 @@ async function pick(sid: number): Promise<void> {
             <template #default="{ row }">{{ G.pct(row.ratio, 1) }}</template>
           </el-table-column>
         </el-table>
-        <div v-else class="zf-empty">还没有错因统计</div>
-        <!-- ★ 如实说明当前口径，不让老师误以为「只有空白未答」是全部错因 -->
+        <div v-else class="zf-empty">还没有已确认的错因</div>
+        <!-- ★ 口径必须写在表上。这句话半年前是「只统计空白未答」，
+             现在后端已经能算六类 —— 留着旧说明，老师会以为
+             系统能力只有那么大。 -->
         <p class="zf-dim" style="margin: 10px 0 0; font-size: var(--zf-text-xs)">
-          ★ 当前只统计「空白未答」——这是唯一**客观可判定**的错因。
-          「概念混淆」「计算错误」等标签需由教师标注或 AI 判定，
-          判分侧不产生它们（不会用关键词猜）。
+          ★ 本表只含「空白未答」（客观可判定，由系统直接算）与
+          <b>老师确认过</b>的错因。AI 判的线索不计入 ——
+          请到下方「待核实线索」逐条核对，确认后才会出现在这里。
         </p>
       </div>
     </section>
+
+    <!-- ══════════ 待核实线索（★ AI 判的，未计入任何统计） ══════════ -->
+    <section class="zf-card et-candidates">
+      <div class="zf-card__head">
+        <h2 class="zf-card__title">待核实线索</h2>
+        <div class="zf-row">
+          <el-tag type="warning" size="small" effect="plain">
+            未计入统计
+          </el-tag>
+          <span class="zf-dim" style="font-size: var(--zf-text-xs)">
+            {{ pend?.count ?? 0 }} 条
+          </span>
+        </div>
+      </div>
+      <div v-loading="pendLoading" class="zf-card__body">
+        <el-table
+          v-if="pend?.items.length"
+          :data="pend.items"
+          size="small"
+          max-height="420"
+        >
+          <el-table-column label="题号" width="62">
+            <template #default="{ row }">{{ row.seq ?? '—' }}</template>
+          </el-table-column>
+          <el-table-column prop="student_name" label="学生" width="88" />
+          <el-table-column label="题干" min-width="210">
+            <template #default="{ row }">
+              <span :title="row.stem">{{ row.stem }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="学生答案" width="110">
+            <template #default="{ row }">
+              <b>{{ row.student_answer || '—' }}</b>
+            </template>
+          </el-table-column>
+          <el-table-column label="AI 判断" width="108">
+            <template #default="{ row }">
+              <el-tag size="small" effect="plain">{{ row.tag }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="置信度" width="76">
+            <template #default="{ row }">
+              <span class="zf-dim">
+                {{ row.confidence === null ? '—' : G.pct(row.confidence) }}
+              </span>
+            </template>
+          </el-table-column>
+          <el-table-column label="AI 依据" min-width="170">
+            <template #default="{ row }">
+              <span class="zf-dim">{{ row.note || '—' }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="186" fixed="right">
+            <template #default="{ row }">
+              <div class="zf-row">
+                <el-button
+                  size="small"
+                  type="primary"
+                  link
+                  :loading="busyId === row.score_result_id"
+                  @click="confirmOne(row, [row.tag])"
+                >
+                  确认
+                </el-button>
+                <el-button size="small" link @click="openFix(row)">
+                  改判
+                </el-button>
+                <el-button
+                  size="small"
+                  link
+                  type="info"
+                  @click="confirmOne(row, [])"
+                >
+                  不是错因
+                </el-button>
+              </div>
+            </template>
+          </el-table-column>
+        </el-table>
+        <div v-else class="zf-empty">
+          没有待核实的线索。
+          <span v-if="judging">AI 正在判定…</span>
+        </div>
+        <p class="zf-dim" style="margin: 10px 0 0; font-size: var(--zf-text-xs)">
+          ★ 这些是系统判断的<b>线索</b>，没有计入任何正式统计。
+          点「确认」才进上表；「改判」会记下 AI 原判（用来算 AI 准确率）；
+          「不是错因」等于「看过了，不属于这六类」，也不会进统计。
+        </p>
+      </div>
+    </section>
+
+    <!-- 改判对话框 -->
+    <el-dialog
+      :model-value="fix !== null"
+      title="核对错因"
+      width="580px"
+      @close="closeFix"
+    >
+      <div v-if="fix" class="zf-stack">
+        <div>
+          <span class="zf-dim">题干：</span>{{ fix.row.stem }}
+        </div>
+        <div>
+          <span class="zf-dim">学生答案：</span>
+          <b>{{ fix.row.student_answer || '（未作答）' }}</b>
+        </div>
+        <div>
+          <span class="zf-dim">AI 判断：</span>
+          {{ fix.row.tag }}（置信度
+          {{ fix.row.confidence === null ? '—' : G.pct(fix.row.confidence) }}）
+        </div>
+        <div v-if="fix.row.note">
+          <span class="zf-dim">AI 依据：</span>{{ fix.row.note }}
+        </div>
+        <div>
+          <div class="zf-dim" style="font-size: var(--zf-text-xs); margin-bottom: 4px">
+            真实错因（可多选；都留空 = 不属于这六类）
+          </div>
+          <el-select
+            v-model="fix.tags"
+            multiple
+            placeholder="选择真实错因"
+            style="width: 100%"
+          >
+            <el-option
+              v-for="o in pend?.options ?? []"
+              :key="o.value"
+              :label="o.label"
+              :value="o.value"
+            />
+          </el-select>
+        </div>
+        <el-input
+          v-model="fix.remark"
+          type="textarea"
+          :rows="2"
+          maxlength="200"
+          show-word-limit
+          placeholder="备注（可选，会记在审计里）"
+        />
+      </div>
+      <template #footer>
+        <el-button @click="closeFix">取消</el-button>
+        <el-button type="primary" :loading="busyId !== null" @click="submitFix">
+          确认并计入统计
+        </el-button>
+      </template>
+    </el-dialog>
     </div>
 
     <!-- ══════════ ★ 题目分析（逐题指标，21 文档任务四） ══════════ -->

@@ -457,6 +457,9 @@ arm([{"tag": "审题失误", "confidence": 0.4, "reason": "看错问法"}])
 ErrorTagService.judge_one(
     org_id=org.id, score_result_id=sr2.id, operator_id=teacher.id)
 
+# ★ 判定层看到的答案（E4d 与清单返回值对比，防止两条路径分叉）
+_brief_answer = ErrorTagService._brief(org.id, sr2)["student_answer"]
+
 c = APIClient()
 c.force_authenticate(user=teacher)
 
@@ -474,6 +477,22 @@ check("E3 清单只含未确认的（1 条）", d.get("count") == 1, str(d.get("
 check("E4 ★ 清单带「不计入统计」的口径说明",
       "没有计入任何正式统计" in (d.get("note") or ""),
       str(d.get("note")))
+
+# ★★ E4b/E4c：核对界面的**判断依据**必须在清单里。
+#   只有「3 号题、张三、概念混淆」时，老师无从判断 AI 判得对不对，
+#   「一键审」就退化成「一键抄」—— 那正是方案 B 要避免的。
+_one = (d.get("items") or [{}])[0]
+check("E4b ★★ 待核实清单带题干（老师要能看出题意）",
+      bool(_one.get("stem")),
+      f"stem={_one.get('stem')!r}")
+check("E4c ★★ 待核实清单带学生答案原文（AI 判的依据）",
+      bool(_one.get("student_answer")),
+      f"student_answer={_one.get('student_answer')!r}")
+# ★ 与判定层同源：AI 看到的答案和学生看到的必须是同一串，
+#   否则老师会认为「AI 判错了」，其实只是显示路径不同。
+check("E4d ★ 学生答案与判定层取到的一致",
+      _one.get("student_answer") == _brief_answer,
+      f"{_one.get('student_answer')!r} vs {_brief_answer!r}")
 
 resp = c.get(f"/api/v1/analytics/error-tags/",
              {"scope_type": "ASSIGNMENT", "scope_id": assignment.id})
