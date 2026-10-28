@@ -159,6 +159,17 @@ class ErrorCode:
     EXAM_PAPER_INCOMPLETE = "EXAM.PAPER_INCOMPLETE"
     #: 卷内题号占用了（409）。
     EXAM_ITEM_SEQ_CONFLICT = "EXAM.ITEM_SEQ_CONFLICT"
+    #: 校对建议已经**过期**：文本在出建议之后被改过，偏移不再指向原来的字（409）。
+    #:
+    #: ★★ 这个码挡的是最隐蔽的一类数据损坏：老师点了「AI 校对」，
+    #:   拿到 5 条建议，然后**手改了题干**，再回来点「采纳」——
+    #:   此时偏移整体错位，采纳会把字改在段落中间另一个地方，
+    #:   而界面上看不出任何异常（改的本来就是形近字）。
+    #:   宁可报 409 让他重新校对，也不许按旧偏移去写。
+    EXAM_ITEM_AI_STALE = "EXAM.ITEM_AI_STALE"
+    #: 建议动了数字/单位/运算符（400）。服务端**再拦一次**，
+    #: 不信「前端只会回传校对接口给的那几条」——前端有 bug 时数字会被静默改掉。
+    EXAM_ITEM_AI_PROTECTED = "EXAM.ITEM_AI_PROTECTED"
 
 
 #: 错误码 → 默认 HTTP 状态码。README 中同一码可映射多个状态码时，此处取主用值。
@@ -225,6 +236,8 @@ ERROR_CODE_HTTP: dict[str, int] = {
     ErrorCode.EXAM_PAPER_DUPLICATE: status.HTTP_409_CONFLICT,
     ErrorCode.EXAM_PAPER_INCOMPLETE: status.HTTP_409_CONFLICT,
     ErrorCode.EXAM_ITEM_SEQ_CONFLICT: status.HTTP_409_CONFLICT,
+    ErrorCode.EXAM_ITEM_AI_STALE: status.HTTP_409_CONFLICT,
+    ErrorCode.EXAM_ITEM_AI_PROTECTED: status.HTTP_400_BAD_REQUEST,
 }
 
 #: 默认中文提示文案（可在 raise 时覆盖）
@@ -293,6 +306,10 @@ ERROR_CODE_MESSAGE: dict[str, str] = {
     ErrorCode.EXAM_PAPER_INCOMPLETE:
         "这套卷还没录完，不能标记为已校对",
     ErrorCode.EXAM_ITEM_SEQ_CONFLICT: "该题号已被占用",
+    ErrorCode.EXAM_ITEM_AI_STALE:
+        "这段文字在校对之后被改过了，请重新校对",
+    ErrorCode.EXAM_ITEM_AI_PROTECTED:
+        "这条建议改动了数字/单位/运算符，已拦下",
 }
 
 

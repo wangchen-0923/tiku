@@ -62,6 +62,18 @@ class AITask(models.TextChoices):
     OCR_QUESTION = "ocr_question", "识别题目"
     TAG_QUESTION = "tag_question", "知识点打标"
     POLISH_STEM = "polish_stem", "题干润色"
+    # ── OCR 校对（P1-1）──
+    #
+    # ★★ **不复用 `polish_stem`**，尽管两者都是「对一段题干文本下手」：
+    #
+    #   · 润色**允许**改写风格（把「如图所示」改成「如下图所示」是可以的）
+    #   · 校对**只允许**改「不是原意」的字（末/未、断行粘连），
+    #     改一个措辞就把这道题从「命题规范的 ground truth」变成
+    #     「AI 写过的东西」，而真题的价值全部在原文上
+    #
+    #   共用一条模板，收紧校对那侧会让润色变得畏手畏脚；
+    #   放松润色那侧会让校对开始改写原文。**改一处坏两处**。
+    PROOFREAD_OCR = "proofread_ocr", "OCR 校对"
     GEN_EXPLANATION = "gen_explanation", "生成解析"
     DESIGN_DISTRACTORS = "design_distractors", "生成干扰项"
     CALIBRATE_DIFFICULTY = "calibrate_difficulty", "难度校准"

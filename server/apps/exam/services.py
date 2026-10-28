@@ -23,6 +23,8 @@ from typing import Any, Iterable
 
 from django.db import transaction
 
+from apps.audit.models import AuditAction
+from apps.audit.services import audit_log
 from apps.common.exceptions import ErrorCode, ZfError
 from apps.knowledge.models import Course, KnowledgeNode
 from apps.media.models import Asset
@@ -379,6 +381,86 @@ class ExamItemService:
     def remove(*, org_id: int, item_id: int) -> None:
         item = ExamItemService.must_get(org_id, item_id)
         item.delete()
+
+    @staticmethod
+    @transaction.atomic
+    def apply_ai_text(
+        *,
+        org_id: int,
+        item_id: int,
+        field: str,
+        spans: list[dict],
+        user=None,
+    ) -> ExamItem:
+        """采纳 AI 校对建议：改字段 + 留痕 + 记审计。
+
+        ★★ 三件事必须在**同一个事务**里：改文本、写 `ai_applied`、写审计。
+           少写一样都会留下「改了但查不出来是谁改的」或者
+           「审计说有改动但文本没变」——两种都是事后无法复原的状态。
+
+        ★ `ai_applied[field].before` 记的是**第一次**采纳前的原文，
+          不是最后一次。理由：真题库要能回答「这道题录入时的原文是什么」，
+          而不是「上一个人改之前是什么」——后者审计流水里有。
+        """
+        from .proofread import build_applied_text, now_iso, read_field, write_field
+
+        item = ExamItemService.must_get(org_id, item_id)
+        before = read_field(item, field)
+        if not before.strip():
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail="该字段为空，没有可采纳的内容",
+            )
+
+        after = build_applied_text(before, spans)
+        if after == before:
+            # ★ 无变化就不写审计：一条「改了什么也没改」的审计记录
+            #   会让「某课程 AI 采纳率」这个指标永久偏高。
+            return item
+
+        write_field(item, field, after)
+
+        applied = dict(item.ai_applied or {})
+        prev = applied.get(field) if isinstance(applied.get(field), dict) else {}
+        original = prev.get("before", before)
+
+        glyph = sum(1 for s in spans if str(s.get("kind", "")).upper() == "GLYPH")
+        content = len(spans) - glyph
+        detail = "；".join(
+            f"「{str(s.get('before'))[:30]}」→「{str(s.get('after'))[:30]}」"
+            for s in spans[:8]
+        )
+        if len(spans) > 8:
+            detail += f"…（共 {len(spans)} 条）"
+        # ★★ `audit_log.reason` 是 `varchar(200)`，超长在 PG 上抛 DataError
+        #   而不是静默截断 —— 但那时整个事务已经回滚，老师看到的是
+        #   「采纳失败」，而真正的原因只是摘要写太长。
+        #   主动截断，并把「还有多少条没写进摘要」留在尾巴上。
+        reason = (
+            f"采纳 {len(spans)} 条（字形 {glyph} / 内容 {content}）：{detail}"
+        )[:200]
+
+        audit = audit_log.record(
+            AuditAction.EXAM_ITEM_AI_APPLY,
+            item,
+            getattr(user, "id", None),
+            org_id=org_id,
+            before={field: before},
+            after={field: after},
+            reason=reason,
+            # ★ 不 strict：审计写不进去不该让老师的采纳操作失败
+            #   （成绩修改才需要 strict，见 `audit/services.py` 的口径）。
+        )
+
+        applied[field] = {
+            "before": original,
+            "audit_id": getattr(audit, "id", None),
+            "count": len(spans),
+            "at": now_iso(),
+        }
+        item.ai_applied = applied
+        item.save()
+        return item
 
     @staticmethod
     def _write_links(item: ExamItem, nodes, primary_node_id, assets) -> None:

@@ -276,6 +276,26 @@ class ExamItem(SoftDeleteModel):
         ),
     )
 
+    #: ★ 采纳 AI 校对建议的留痕（P1-1/P1-2）。
+    #:
+    #:   形状 `{field: {"before": 采纳前的原文, "audit_id": 审计 id,
+    #:                "count": 最终采纳了几条, "at": ISO 时间}}`。
+    #:
+    #: ★★ 为什么必须存 `before`（而不是只存审计 id）：
+    #:
+    #:   真题库的**全部价值**在于「这是命题规范的 ground truth」。
+    #:   一旦 AI 改过字，这段文本就不再是原文；而「改过」这件事
+    #:   在文本本身里**看不出来**（改的正是形近字，肉眼几乎无差）。
+    #:   没有 `before`，将来想复算「按原文统计的考点画像」时，
+    #:   原文已经不可恢复 —— 这与 V-56 是同一族缺陷（写进去了，看不出被改过）。
+    #:
+    #: ★ 它是 JSON 而不是一列一字段：字段集合会变（题干/选项/答案/解析），
+    #:   每加一个就加一列会让这张表随功能膨胀。
+    ai_applied = models.JSONField(
+        _("AI 采纳留痕"), default=dict, blank=True,
+        help_text=_("`{field: {before, audit_id, count, at}}`；画像与导出回看原文用"),
+    )
+
     knowledge_nodes = models.ManyToManyField(
         "knowledge.KnowledgeNode", through="ExamItemNode",
         related_name="exam_item_refs", verbose_name=_("知识点"),

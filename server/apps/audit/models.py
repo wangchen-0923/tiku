@@ -94,6 +94,12 @@ class AuditAction(models.TextChoices):
         "question_knowledge.review", "知识点关联审核",
     )
     PAPER_DELETE = "paper.delete", "删除试卷"
+    # ★ 真题采纳 AI 校对建议（P1-2）。**一次采纳记一条**，
+    #   不是一条建议记一条：老师点的是「全采纳」这个动作，
+    #   审计要能回答「哪一次操作把这段话改了」，
+    #   而不是「第 3 个逗号是谁改的」——后者谁也回答不了。
+    #   逐条明细进 `reason`（带 count + 前若干条 before/after 摘要）。
+    EXAM_ITEM_AI_APPLY = "exam_item.ai_apply", "采纳 AI 校对建议"
     USER_TRANSFER = "user.transfer", "移交教学资产"
 
 

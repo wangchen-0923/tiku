@@ -84,6 +84,16 @@ def check(label: str, cond: bool, detail: str = "") -> None:
         print(f"  FAIL  {label}  {detail}")
 
 
+#: 允许**不挂**术语表的场景。
+#:
+#: ★ 白名单而不是「随便空」，理由是口径不同而不是要求放松：
+#:
+#:   `proofread_ocr`（P1-1）按决策 3「不建术语表」——术语类纠错不进产品承诺。
+#:   挂着术语表的校对会开始「统一用词」，而老师录的是**别人出的卷子**，
+#:   用词不统一是那份卷子的原貌，不是错误。给它挂术语表，
+#:   等于把「校对」变成了「按我的习惯改写」。
+GLOSSARY_EXEMPT_TASKS: frozenset[str] = frozenset({"proofread_ocr"})
+
 #: 每个场景的**典型 payload 键**。
 #:
 #: ★ 这些键是业务代码调用时必须提供的契约。模板里引用了这里没有的键，
@@ -106,6 +116,22 @@ SAMPLE_PAYLOAD: dict[str, dict] = {
         "subject": "机械基础",
         "payload": {"stem": "咱把这个件..."},
         "kb_entries": [{"id": 3, "content": "屈服强度：..."}],
+    },
+    # ★ P1-1：校对场景的样例必须**带一个真的字形错**（末→未），
+    #   否则「渲染后缺变量为 0」这条判据虽然绿，但它证明的是一个
+    #   空壳场景能从表里取到模板 —— 那和「校对能力接上了」不是一回事。
+    "proofread_ocr": {
+        "subject": "机械基础",
+        "field_label": "题干",
+        # ★ `course_name` 必须在这个样例里：模板用 `{{course_name}}` 而不是
+        #   `{{subject}}` —— 后者由模板行的 `subject` 字段供给，平台模板恒为空串。
+        #   样例缺这个键，下面「渲染后缺变量为 0」那条就会红，而红的是样例不是模板。
+        "course_name": "机械基础",
+        "payload": {
+            "text": "1. 图示阶梯轴的材料为 45 钢，求其屈服强度的符号。",
+            "field": "stem",
+            "truncated": False,
+        },
     },
     "calibrate_difficulty": {
         "subject": "机械基础",
@@ -262,9 +288,18 @@ def _run_checks(
           str([r.task for r in actives
                if not (isinstance(r.output_schema, dict)
                        and r.output_schema.get("properties"))]))
-    check("每条 glossary 非空",
-          all(r.glossary for r in actives),
-          str([r.task for r in actives if not r.glossary]))
+    check("每条 glossary 非空（白名单除外）",
+          all(r.glossary for r in actives
+              if r.task not in GLOSSARY_EXEMPT_TASKS),
+          str([r.task for r in actives
+               if not r.glossary and r.task not in GLOSSARY_EXEMPT_TASKS]))
+    # ★ 反向也判：白名单里的场景**真的**是空的。
+    #   否则白名单会慢慢变成「这条判据管不到的地方」，而不是「口径不同的例外」。
+    check("白名单场景确实不挂术语表",
+          all(not r.glossary for r in actives
+              if r.task in GLOSSARY_EXEMPT_TASKS),
+          str([r.task for r in actives
+               if r.glossary and r.task in GLOSSARY_EXEMPT_TASKS]))
     check("glossary 的每条都是带说明的（>=10 字，不是单个同义词）",
           all(len(str(v)) >= 10 for r in actives for v in r.glossary.values()),
           str([(r.task, k) for r in actives

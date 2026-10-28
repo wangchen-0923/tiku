@@ -13,8 +13,11 @@
  *   ③ **手改过的字段不许被静默覆盖**：`EDITED` 状态重框必须先确认，
  *      否则老师改了三遍的字被一次误框抹掉，且没有回退点。
  *
- * ★ 为什么不做「AI 优化」按钮：那是 P1，且已定「默认关」。
- *   这一版先把「框 → 出题」跑通；AI 纠错接上时只加按钮，不动这条主链。
+ * ★ AI 校对（P1-1/P1-2）：**默认不调**，只有点字段旁的「AI」才发请求。
+ *   产出是「候选 + 字级差异」，老师逐条采纳；采纳才写库，并留原文与审计。
+ *   ★ 字形级（形近字/断行粘连）可一键全采纳，内容级永远逐条 ——
+ *     「AI 说这里错了」本身可能就是错的。
+ *   失败不阻塞录入：`UNAVAILABLE` 只弹一条提示，题照常存。
  */
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -23,14 +26,20 @@ import {
   COGNITIVE_LEVEL_LABELS,
   EXAM_QTYPE_LABELS,
   EXAM_TYPE_LABELS,
+  applyAiText,
   createItem,
   createPaper,
   listItems,
   listPapers,
   patchItem,
   patchPaper,
+  proofreadItem,
 } from '@/api/exam'
-import type { ExamItemRecord, ExamPaper } from '@/api/exam'
+import type {
+  ExamItemRecord,
+  ExamPaper,
+  ProofreadResult,
+} from '@/api/exam'
 import { getPage, listPages, recognize, uploadPaper } from '@/api/ingest'
 import type { PageDetail, RecognizeField, RecognizeResult } from '@/api/ingest'
 import { cropFigure, fetchAssetBlob, fetchPageImage } from '@/api/ingest'
@@ -113,6 +122,41 @@ const boxes = ref<CanvasBox[]>([])
 const lastSnap = ref<number[] | null>(null)
 
 const canvasRef = ref<InstanceType<typeof SelectionCanvas> | null>(null)
+
+// ── AI 校对（P1-1/P1-2）────────────────────────────────────
+
+/**
+ * 校对面板的状态。
+ *
+ * ★ `result.text` 是后端返回的**原文**（可能截断到 2000 字），
+ *   `spans` 的偏移指向它 —— 前端只负责切字符串画差异，不自己算坐标。
+ */
+const ai = reactive<{
+  open: boolean
+  loading: boolean
+  applying: boolean
+  field: string
+  label: string
+  result: ProofreadResult | null
+  /** 勾选中的建议下标（对应 `result.spans`） */
+  checked: number[]
+}>({
+  open: false,
+  loading: false,
+  applying: false,
+  field: '',
+  label: '',
+  result: null,
+  checked: [],
+})
+
+/**
+ * 「这个字段被 AI 改过」的标记：字段名 → 录入时的原文。
+ *
+ * ★ 必须显示出来。AI 改的正是形近字，肉眼几乎看不出；
+ *   不标的话老师看的是 AI 写的字，却以为那是卷面原文。
+ */
+const aiMark = ref<Record<string, string>>({})
 
 // ══════════════════════════════════════════════════════════════
 //  二、推导
@@ -683,6 +727,10 @@ function resetForm(): void {
   undoStack.value = []
   lastSnap.value = null
   editingId.value = null
+  ai.open = false
+  ai.result = null
+  ai.checked = []
+  aiMark.value = {}
   refreshBoxes()
 }
 
@@ -696,16 +744,13 @@ function clearAll(): void {
 //  七、保存
 // ══════════════════════════════════════════════════════════════
 
-async function saveItem(): Promise<void> {
-  if (!paper.value) {
-    ElMessage.warning('先选一套真题卷')
-    return
-  }
-  if (!form.stem.trim()) {
-    ElMessage.warning('题干不能为空（框选一次题干，或手填）')
-    return
-  }
-  const payload = {
+/** 把表单拼成写入体。
+ *
+ * ★ 抽成函数而不是在 `saveItem` 里就地拼：AI 校对需要「先落库再校对」，
+ *   两处各拼一份的话，第二次改动只改一处，症状是「保存的题和校对过的题不是同一道」。
+ */
+function buildPayload() {
+  return {
     seq: form.seq,
     question_type: form.qtype,
     stem_text: form.stem.trim(),
@@ -725,6 +770,18 @@ async function saveItem(): Promise<void> {
       ? { source_ref: { page: pageNo.value, bbox: lastSnap.value } }
       : {}),
   }
+}
+
+async function saveItem(): Promise<void> {
+  if (!paper.value) {
+    ElMessage.warning('先选一套真题卷')
+    return
+  }
+  if (!form.stem.trim()) {
+    ElMessage.warning('题干不能为空（框选一次题干，或手填）')
+    return
+  }
+  const payload = buildPayload()
   saving.value = true
   try {
     if (editingId.value) {
@@ -745,6 +802,169 @@ async function saveItem(): Promise<void> {
   }
 }
 
+// ══════════════════════════════════════════════════════════════
+//  七·B、AI 校对（P1-1 / P1-2）
+// ══════════════════════════════════════════════════════════════
+
+/** 字段名 → 四态里的哪一个 */
+function fieldKeyOf(field: string): FieldKey {
+  if (field.startsWith('option:')) return 'options'
+  if (field === 'stem' || field === 'answer' || field === 'analysis') return field
+  return 'stem'
+}
+
+/**
+ * 校对前必须先有库里的题（建议的偏移对着**库里的原文**算）。
+ *
+ * ★ 录入中的题还没 id，所以这里先存一次并切到「修改」模式，
+ *   **不清空表单** —— 不清空是刻意的：老师框完就想看校对的意见，
+ *   存完清空等于逼他再去列表里点一次「改」。
+ */
+async function ensureSavedForAI(): Promise<number | null> {
+  if (editingId.value) return editingId.value
+  if (!paper.value) {
+    ElMessage.warning('先选一套真题卷')
+    return null
+  }
+  if (!form.stem.trim()) {
+    ElMessage.warning('题干为空，先框选或手填题干')
+    return null
+  }
+  const rec = await createItem(paper.value.id, buildPayload())
+  editingId.value = rec.id
+  await loadItems()
+  ElMessage.info('已先保存这道题，校对结果可以直接采纳')
+  return rec.id
+}
+
+async function runProofread(field: string): Promise<void> {
+  ai.loading = true
+  ai.open = true
+  ai.result = null
+  ai.checked = []
+  ai.field = field
+  try {
+    const itemId = await ensureSavedForAI()
+    if (!itemId) {
+      ai.open = false
+      return
+    }
+    const r = await proofreadItem(itemId, field)
+    ai.result = r
+    ai.label = r.field_label
+
+    if (r.status !== 'OK') {
+      ElMessage.warning(r.warnings[0] || '本次校对不可用，题照常可存')
+      return
+    }
+    if (r.truncated) {
+      ElMessage.warning(`这段文字超过 ${2000} 字，只校对并返回了前 2000 字`)
+    }
+    if (!r.spans.length) {
+      // ★ 「没发现问题」和「发现了但都被安全阀拦了」是两件事，
+      //   后者后端会带 `ALL_DROPPED` 警告，这里要如实转达。
+      const dropped = Object.values(r.dropped).some((v) => v > 0)
+      ElMessage.info(
+        dropped
+          ? `没有可采纳的建议（${r.warnings.join('；') || '部分建议被安全阀拦下'}）`
+          : '没有发现需要改的字',
+      )
+      return
+    }
+    // 默认勾选：字形级全勾（可批量），内容级一个都不勾（永远逐条）
+    ai.checked = r.spans
+      .map((s, i) => (s.kind === 'GLYPH' ? i : -1))
+      .filter((i) => i >= 0)
+  } catch (e) {
+    ElMessage.error(msgOf(e, '校对失败'))
+    ai.open = false
+  } finally {
+    ai.loading = false
+  }
+}
+
+function toggleCheck(i: number): void {
+  const at = ai.checked.indexOf(i)
+  if (at >= 0) ai.checked.splice(at, 1)
+  else ai.checked.push(i)
+}
+
+function checkAllGlyph(): void {
+  if (!ai.result) return
+  const glyph = ai.result.spans
+    .map((s, i) => (s.kind === 'GLYPH' ? i : -1))
+    .filter((i) => i >= 0)
+  ai.checked = [...new Set([...ai.checked, ...glyph])]
+}
+
+function checkNone(): void {
+  ai.checked = []
+}
+
+function checkAll(): void {
+  if (!ai.result) return
+  ai.checked = ai.result.spans.map((_s, i) => i)
+}
+
+/** 采纳勾选的建议（一次调用 = 一条审计）。 */
+async function applyChecked(): Promise<void> {
+  if (!ai.result || !ai.checked.length) {
+    ElMessage.warning('先勾选要采纳的建议')
+    return
+  }
+  const itemId = editingId.value
+  if (!itemId) {
+    ElMessage.warning('这道题还没保存，无法采纳')
+    return
+  }
+  const spans = ai.checked
+    .slice()
+    .sort((a, b) => a - b)
+    .map((i) => ai.result!.spans[i])
+
+  ai.applying = true
+  try {
+    const rec = await applyAiText(itemId, ai.field, spans)
+    syncFromRecord(rec, ai.field)
+    ElMessage.success(`已采纳 ${spans.length} 条`)
+    ai.open = false
+    ai.result = null
+    ai.checked = []
+    await loadItems()
+  } catch (e) {
+    ElMessage.error(msgOf(e, '采纳失败'))
+  } finally {
+    ai.applying = false
+  }
+}
+
+/** 采纳后把库里的最新值写回表单，并标成 `EDITED`。 */
+function syncFromRecord(rec: ExamItemRecord, field: string): void {
+  if (field === 'stem') form.stem = rec.stem_text
+  else if (field === 'answer') form.answer = rec.answer_text
+  else if (field === 'analysis') form.analysis = rec.analysis_text
+  else if (field.startsWith('option:')) {
+    form.options = (rec.options || []).map((o) => ({ label: o.label, text: o.text }))
+  }
+  // ★ 标 `EDITED`：AI 改过的字段**同样**不许被重新框选静默覆盖。
+  //   否则「框一次 → 采纳 → 再框一次」会把采纳结果丢掉，而且没有任何提示。
+  state[fieldKeyOf(field)] = 'EDITED'
+  mergeAiMark(rec)
+}
+
+function mergeAiMark(rec: ExamItemRecord): void {
+  const next: Record<string, string> = {}
+  for (const [k, v] of Object.entries(rec.ai_applied || {})) {
+    if (v && typeof v.before === 'string') next[k] = v.before
+  }
+  aiMark.value = next
+}
+
+/** 字段旁的徽标文案：有留痕才显示。 */
+function aiMarkOf(field: string): string {
+  return aiMark.value[field] || ''
+}
+
 async function editItem(it: ExamItemRecord): Promise<void> {
   editingId.value = it.id
   form.seq = it.seq
@@ -758,6 +978,12 @@ async function editItem(it: ExamItemRecord): Promise<void> {
   form.cognitive = it.cognitive_level || ''
   for (const k of Object.keys(state) as FieldKey[]) state[k] = 'FILLED'
   undoStack.value = []
+  // ★ 换了一道题，上一次的校对结果必须清掉：偏移是相对**上一道题的原文**算的，
+  //   留着它就像拿别人的尺子量自己的布 —— 看起来有结果，位置全错。
+  ai.open = false
+  ai.result = null
+  ai.checked = []
+  mergeAiMark(it)
   ElMessage.info(`正在修改第 ${it.seq} 题`)
 }
 
@@ -918,6 +1144,79 @@ onBeforeUnmount(() => {
           <el-button size="small" text @click="clearAll">清空</el-button>
         </div>
 
+        <!-- ── AI 校对结果（P1-1/P1-2）：默认不出现，点了「AI」才有 ── -->
+        <div v-if="ai.open" class="zf-ai">
+          <div class="zf-ai__head">
+            <span class="zf-ai__title">AI 校对 · {{ ai.label }}</span>
+            <span
+              v-if="ai.result && ai.result.status === 'OK'"
+              class="zf-ai__count"
+            >
+              字形 {{ ai.result.counts.glyph }} · 内容 {{ ai.result.counts.content }}
+            </span>
+            <el-button size="small" text @click="ai.open = false">收起</el-button>
+          </div>
+
+          <div v-if="ai.loading" class="zf-ai__tip">正在校对…</div>
+
+          <div
+            v-else-if="!ai.result || ai.result.status !== 'OK'"
+            class="zf-ai__tip"
+          >
+            {{ ai.result?.error || '本次校对不可用' }}（不影响保存）
+          </div>
+
+          <div v-else-if="!ai.result.spans.length" class="zf-ai__tip">
+            没有发现需要改的字。
+          </div>
+
+          <template v-else>
+            <div class="zf-ai__bar">
+              <el-button size="small" @click="checkAllGlyph">勾字形级</el-button>
+              <el-button size="small" @click="checkAll">全勾</el-button>
+              <el-button size="small" text @click="checkNone">全不勾</el-button>
+            </div>
+            <ul class="zf-ai__list">
+              <li v-for="(s, i) in ai.result.spans" :key="i" class="zf-ai__row">
+                <el-checkbox
+                  :model-value="ai.checked.includes(i)"
+                  @change="toggleCheck(i)"
+                />
+                <div class="zf-ai__body">
+                  <div class="zf-ai__diff">
+                    <span class="zf-ai__hit">{{ s.before }}</span>
+                    <span class="zf-ai__arrow">→</span>
+                    <span class="zf-ai__new">{{ s.after }}</span>
+                    <span
+                      class="zf-ai__kind"
+                      :class="`is-${s.kind.toLowerCase()}`"
+                    >
+                      {{ s.kind === 'GLYPH' ? '字形' : '内容' }}
+                    </span>
+                  </div>
+                  <div v-if="s.reason" class="zf-ai__reason">{{ s.reason }}</div>
+                </div>
+              </li>
+            </ul>
+            <div class="zf-ai__foot">
+              <el-button size="small" text @click="ai.open = false">稍后</el-button>
+              <el-button
+                size="small"
+                type="primary"
+                :loading="ai.applying"
+                :disabled="!ai.checked.length"
+                @click="applyChecked"
+              >
+                采纳所选（{{ ai.checked.length }}）
+              </el-button>
+            </div>
+            <div class="zf-ai__tip">
+              采纳会记一条审计，并保留这段文字<strong>录入时的原文</strong>。
+              数字、单位、运算符被改动的建议不会出现在这里。
+            </div>
+          </template>
+        </div>
+
         <!-- 框选模式 -->
         <div class="zf-field">
           <label class="zf-field__label">框选模式</label>
@@ -969,6 +1268,20 @@ onBeforeUnmount(() => {
             >
               框选
             </button>
+            <button
+              class="zf-pick zf-pick--ai"
+              type="button"
+              :disabled="ai.loading"
+              title="AI 校对：只找形近字/断行粘连，不改写原文"
+              @click="runProofread('stem')"
+            >
+              AI
+            </button>
+            <span
+              v-if="aiMarkOf('stem')"
+              class="zf-ai-mark"
+              :title="`录入时的原文：${aiMarkOf('stem')}`"
+            >AI 改过</span>
           </div>
           <el-input
             v-model="form.stem"
@@ -1008,6 +1321,17 @@ onBeforeUnmount(() => {
             >
               框
             </button>
+            <!-- ★ 逐项校对：整块校对会把 A/B 的错算到 C/D 上，
+                 而选项正文短，逐项调用的成本并不高。 -->
+            <button
+              class="zf-pick zf-pick--ai"
+              type="button"
+              :disabled="ai.loading"
+              title="AI 校对这一项"
+              @click="runProofread(`option:${o.label}`)"
+            >
+              AI
+            </button>
             <el-input
               v-model="o.text"
               size="small"
@@ -1036,6 +1360,20 @@ onBeforeUnmount(() => {
               >
                 框选
               </button>
+              <button
+                class="zf-pick zf-pick--ai"
+                type="button"
+                :disabled="ai.loading"
+                title="AI 校对答案原文"
+                @click="runProofread('answer')"
+              >
+                AI
+              </button>
+              <span
+                v-if="aiMarkOf('answer')"
+                class="zf-ai-mark"
+                :title="`录入时的原文：${aiMarkOf('answer')}`"
+              >AI 改过</span>
             </div>
             <el-input
               v-model="form.answer"
@@ -1077,6 +1415,20 @@ onBeforeUnmount(() => {
             >
               框选
             </button>
+            <button
+              class="zf-pick zf-pick--ai"
+              type="button"
+              :disabled="ai.loading"
+              title="AI 校对解析原文"
+              @click="runProofread('analysis')"
+            >
+              AI
+            </button>
+            <span
+              v-if="aiMarkOf('analysis')"
+              class="zf-ai-mark"
+              :title="`录入时的原文：${aiMarkOf('analysis')}`"
+            >AI 改过</span>
           </div>
           <el-input
             v-model="form.analysis"
@@ -1423,6 +1775,151 @@ onBeforeUnmount(() => {
 .zf-option-row .zf-pick {
   margin-left: 0;
   margin-bottom: 0;
+}
+
+/* ── AI 校对（P1-1/P1-2）────────────────────────────────── */
+
+/* ★ 用紫色而不是主题蓝：「AI」和「框选」挨在一起，同色会让老师点错，
+   而两者的后果完全不同（一个发请求花钱，一个只是换个框选目标）。 */
+.zf-pick--ai {
+  margin-left: 0;
+  border-color: rgba(124, 58, 237, 0.35);
+  color: #7c3aed;
+}
+
+.zf-pick--ai:hover:not(:disabled) {
+  background: rgba(124, 58, 237, 0.08);
+}
+
+.zf-pick--ai:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.zf-ai-mark {
+  font-size: 11px;
+  line-height: 16px;
+  padding: 0 6px;
+  margin-bottom: var(--zf-space-1);
+  border-radius: 8px;
+  color: #7c3aed;
+  background: rgba(124, 58, 237, 0.1);
+  cursor: help;
+  white-space: nowrap;
+}
+
+.zf-ai {
+  margin-bottom: var(--zf-space-3);
+  padding: var(--zf-space-3);
+  border: 1px solid rgba(124, 58, 237, 0.28);
+  border-radius: var(--zf-radius-md, 10px);
+  background: rgba(124, 58, 237, 0.04);
+}
+
+.zf-ai__head {
+  display: flex;
+  align-items: center;
+  gap: var(--zf-space-2);
+  margin-bottom: var(--zf-space-2);
+}
+
+.zf-ai__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--zf-text-primary);
+}
+
+.zf-ai__count {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--zf-text-secondary);
+}
+
+.zf-ai__bar {
+  display: flex;
+  gap: var(--zf-space-2);
+  margin-bottom: var(--zf-space-2);
+}
+
+.zf-ai__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.zf-ai__row {
+  display: flex;
+  gap: var(--zf-space-2);
+  padding: 6px 0;
+  border-top: 1px solid var(--zf-border-subtle);
+}
+
+.zf-ai__body {
+  min-width: 0;
+}
+
+.zf-ai__diff {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+
+/* ★ 改前划掉、改后加重：只靠颜色区分在投影/打印场景下会看不见。 */
+.zf-ai__hit {
+  text-decoration: line-through;
+  color: var(--zf-danger);
+  font-family: var(--zf-font-mono);
+}
+
+.zf-ai__arrow {
+  color: var(--zf-text-secondary);
+}
+
+.zf-ai__new {
+  color: var(--zf-brand);
+  font-weight: 600;
+  font-family: var(--zf-font-mono);
+}
+
+.zf-ai__kind {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 6px;
+  line-height: 15px;
+}
+
+.zf-ai__kind.is-glyph {
+  color: var(--zf-brand);
+  background: var(--zf-brand-subtle);
+}
+
+.zf-ai__kind.is-content {
+  color: var(--zf-danger);
+  background: var(--zf-danger-bg);
+}
+
+.zf-ai__reason {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--zf-text-secondary);
+}
+
+.zf-ai__foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--zf-space-2);
+  margin-top: var(--zf-space-2);
+}
+
+.zf-ai__tip {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--zf-text-secondary);
+  line-height: 1.5;
 }
 
 .zf-option-row {

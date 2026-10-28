@@ -156,6 +156,10 @@ class ExamItemSerializer(serializers.ModelSerializer):
             "cognitive_level", "cognitive_level_display",
             "difficulty_p", "score",
             "source_ref",
+            # ★ AI 采纳留痕（P1-2）：前端要据此在字段旁标「AI 改过」，
+            #   并且能一键回滚到 `before`。不暴露它，老师就永远不知道
+            #   自己看的是原文还是 AI 改过的文本。
+            "ai_applied",
             "nodes", "figures", "created_at", "updated_at",
         ]
 
@@ -251,6 +255,64 @@ class ExamItemUpdateSerializer(ExamItemWriteSerializer):
     figure_asset_ids = serializers.ListField(
         child=serializers.IntegerField(min_value=1), required=False
     )
+
+
+class ExamProofreadSerializer(serializers.Serializer):
+    """校对请求：就一个字段名。
+
+    ★ 不收 `text` —— 校对**必须**对着库里存的原文做。
+      收前端传的文本，会出现「校对的是一段，存下来的是另一段」，
+      而两端都不报错，只有老师发现「我明明看到它改了这里」才暴露。
+    """
+
+    field = serializers.CharField(max_length=20)
+
+
+class ExamAiApplySerializer(serializers.Serializer):
+    """采纳请求：字段名 + 被采纳的建议（前端勾选后的子集）。
+
+    ★ `spans` **必填且非空**：空数组等于「什么都不改」，
+      而它会带出一条「采纳 0 条」的审计，把采纳率算高。
+      真想不改就别调这个接口。
+    """
+
+    field = serializers.CharField(max_length=20)
+    spans = serializers.ListField(
+        child=serializers.DictField(), allow_empty=False, max_length=40,
+    )
+
+    def validate_spans(self, value):
+        """形状校验：四条必需键 + 偏移是非负整数 + `after` 是字符串。
+
+        ★ 这里**不校验偏移是否落在文本范围内** —— 那需要读库里的原文，
+          属于业务判断，放在 `proofread.build_applied_text()` 里统一拦。
+        """
+        out = []
+        for i, row in enumerate(value):
+            try:
+                start = int(row.get("start"))
+                end = int(row.get("end"))
+            except (TypeError, ValueError):
+                raise serializers.ValidationError(
+                    f"第 {i + 1} 条的 start/end 必须是整数"
+                )
+            if not (0 <= start <= end):
+                raise serializers.ValidationError(
+                    f"第 {i + 1} 条的偏移不合法（start={start}, end={end}）"
+                )
+            after = row.get("after")
+            if not isinstance(after, str):
+                raise serializers.ValidationError(
+                    f"第 {i + 1} 条缺 after（改后的文字）"
+                )
+            out.append({
+                "start": start,
+                "end": end,
+                "before": str(row.get("before") or ""),
+                "after": after,
+                "kind": str(row.get("kind") or "CONTENT").upper(),
+            })
+        return out
 
 
 class ExamSpecWriteSerializer(serializers.Serializer):

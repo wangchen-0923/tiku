@@ -12,6 +12,8 @@ from django.urls import path
 
 from .views import (
     ExamCourseHeatView,
+    ExamItemAIApplyView,
+    ExamItemAIProofreadView,
     ExamItemDetailView,
     ExamNodeProfileView,
     ExamPaperDetailView,
@@ -38,6 +40,19 @@ urlpatterns = [
     ),
     # 题目
     path("items/<int:pk>/", ExamItemDetailView.as_view(), name="exam-item-detail"),
+    # ★ AI 校对（P1-1/P1-2）：`proofread` 只出建议、`ai-apply` 才写库。
+    #   拆两个端点而不是一个 `?apply=1`：两者的副作用完全不同，
+    #   一个是幂等读取、一个会改数据并写审计，合成一个会让权限与审计都难做对。
+    path(
+        "items/<int:pk>/proofread/",
+        ExamItemAIProofreadView.as_view(),
+        name="exam-item-proofread",
+    ),
+    path(
+        "items/<int:pk>/ai-apply/",
+        ExamItemAIApplyView.as_view(),
+        name="exam-item-ai-apply",
+    ),
     # 考点画像
     path(
         "profile/nodes/",

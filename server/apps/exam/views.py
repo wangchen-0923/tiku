@@ -12,6 +12,8 @@
 | POST | `/exams/papers/{id}/verify/` | 标记 / 取消「已校对」（过完整性闸门） |
 | GET/POST | `/exams/papers/{id}/items/` | 卷内题列表 / 录一道题 |
 | GET/PATCH/DELETE | `/exams/items/{id}/` | 单题读写删 |
+| POST | `/exams/items/{id}/proofread/` | **OCR 校对**（只出建议，不改字段） |
+| POST | `/exams/items/{id}/ai-apply/` | 采纳校对建议（改字段 + 审计 + 留痕） |
 | GET | `/exams/profile/nodes/{node_id}/` | **考点画像**（考几次 / 考到哪层 / 爱配图） |
 | GET | `/exams/profile/nodes/?course_id=` | 课程内各知识点热度排行 |
 | GET/PUT | `/exams/specs/{course_id}/` | 课程级命题规范 |
@@ -38,12 +40,14 @@ from apps.common.responses import created, ok
 from .models import ExamItem, ExamPaper
 from .selectors import ExamProfile
 from .serializers import (
+    ExamAiApplySerializer,
     ExamItemSerializer,
     ExamItemUpdateSerializer,
     ExamItemWriteSerializer,
     ExamPaperSerializer,
     ExamPaperUpdateSerializer,
     ExamPaperWriteSerializer,
+    ExamProofreadSerializer,
     ExamSpecWriteSerializer,
 )
 from .services import ExamItemService, ExamPaperService, ExamSpecService
@@ -260,6 +264,67 @@ class ExamItemDetailView(APIView):
     def delete(self, request: Request, pk: int) -> Response:
         ExamItemService.remove(org_id=_org_id(request), item_id=pk)
         return ok({"deleted": True})
+
+
+class ExamItemAIProofreadView(APIView):
+    """OCR 校对：只产出建议，**不动字段**（P1-1）。
+
+    ★ 为什么是独立端点而不是塞进单题更新端点：
+      更新是「我把最终值给你」，而校对的语义是「你先看看能改啥」。
+      混进去会让「采纳」和「手改」在审计里无法区分 ——
+      而两者的合规含义不同（前者是 AI 参与，后者是人改的）。
+
+    ★★ 本类**只实现 POST**。文档里不要写别的方法名：
+      `verify_api_contracts.py` 会把文档中出现的方法名当成「承诺实现」，
+      多写一个动词就判红 —— 而那不是误报，是本类真的没有那个方法。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        from .proofread import proofread
+
+        org_id = _org_id(request)
+        s = ExamProofreadSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        item = _item_qs(org_id).filter(pk=pk).first()
+        if item is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="真题题目不存在")
+
+        data = proofread(
+            org_id=org_id,
+            item=item,
+            field=s.validated_data["field"],
+            operator_id=request.user.id,
+        )
+        # ★ 不可用也返回 200：它不是错误，是「这次没帮上忙」。
+        #   返回 5xx 会让前端把整个录入页标红，而老师此刻还能正常存题。
+        msg = "校对完成" if data["status"] == "OK" else "本次校对不可用"
+        return ok(data, message=msg)
+
+
+class ExamItemAIApplyView(APIView):
+    """采纳 AI 建议：改字段 + 留痕 + 记审计（P1-2）。
+
+    ★ 一次调用 = 一条审计（带 count 与逐条摘要）。
+      「一键全采纳」与「勾了 3 条采纳」走同一个接口，区别只在 `spans` 的长度。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        s = ExamAiApplySerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        ExamItemService.apply_ai_text(
+            org_id=org_id,
+            item_id=pk,
+            field=s.validated_data["field"],
+            spans=s.validated_data["spans"],
+            user=request.user,
+        )
+        item = _item_qs(org_id).get(pk=pk)
+        return ok(ExamItemSerializer(item).data, message="已采纳")
 
 
 # ══════════════════════════════════════════════════════════════

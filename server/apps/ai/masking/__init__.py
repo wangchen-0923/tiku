@@ -49,6 +49,11 @@ TEXT_KEYS: tuple[str, ...] = (
     "stem", "stem_text", "stem_html", "explanation", "explanation_text",
     "answer_text", "text_inside", "description", "content_text",
     "caption", "title", "subtitle", "notice_text",
+    # ★ `text`（P1-1 校对）：OCR 校对把「待校对的那段原文」放在 `text` 里。
+    #   加进来之前它是一个**没被扫过的自由文本键** ——
+    #   真题卷面常有校名、命题人姓名，那就是一条静默的出站泄漏：
+    #   `sanitize()` 承诺「返回的 data 里不含身份字段明文」，而对 `text` 键它做不到。
+    "text",
 )
 
 #: 选项列表所在的键

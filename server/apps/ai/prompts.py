@@ -54,6 +54,9 @@ PROMPT_SCENES: tuple[str, ...] = (
     "verify_figure_binding",  # 配图归属校验（这张图属于哪道题）
     "tag_question",           # 知识点打标
     "polish_stem",            # 题干润色
+    # ★ 紧跟润色：两者都是「对一段题干文本下手」，但边界相反 ——
+    #   润色允许改写风格，校对只允许改「不是原意」的字（P1-1）。
+    "proofread_ocr",          # OCR 校对（写出「哪几个字错了、该改成什么」）
     "calibrate_difficulty",   # 难度校准
     "design_distractors",     # 生成干扰项
     "gen_explanation",        # 生成解析

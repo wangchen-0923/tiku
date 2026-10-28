@@ -134,7 +134,16 @@ export interface ExamPaper {
   updated_at: string
 }
 
-/** 真题题目 */
+/** 一条字段级的「AI 改过」留痕。 */
+export interface AiAppliedRecord {
+  /** ★ 录入时的原文（第一次采纳前）。回滚与「按原文统计」都靠它 */
+  before: string
+  audit_id: number | null
+  count: number
+  at: string
+}
+
+/** 真题题目（卷内一道题，**不是**题库成员） */
 export interface ExamItemRecord {
   id: number
   paper_id: number
@@ -155,6 +164,13 @@ export interface ExamItemRecord {
   score: string | null
   /** 框选录入的来源位置 `{page, bbox}`；不是框选的题这里是空对象 */
   source_ref: { page?: number; bbox?: number[] }
+  /**
+   * AI 采纳留痕 `{field: {before, audit_id, count, at}}`。
+   * ★ 有值说明这个字段被 AI 改过，`before` 是**录入时的原文**。
+   *   前端据此在字段旁标「AI 改过」——不标的话老师看的是 AI 写的字，
+   *   却以为那是卷面原文。
+   */
+  ai_applied: Record<string, AiAppliedRecord>
   nodes: Array<{ id: number; name: string; code: string; is_primary: boolean }>
   figures: Array<{ asset_id: number; caption: string; content_url: string }>
   created_at: string
@@ -240,6 +256,82 @@ export async function patchItem(
   body: Partial<ExamItemWriteBody>,
 ): Promise<ExamItemRecord> {
   return http.patch<ExamItemRecord>(`/api/v1/exams/items/${itemId}/`, body)
+}
+
+// ── AI 校对（P1-1 / P1-2）────────────────────────────────────
+
+/** 一条校对建议。`start/end` 是**后端返回的 `text`** 的字符偏移。 */
+export interface ProofreadSpan {
+  start: number
+  end: number
+  before: string
+  after: string
+  /**
+   * `GLYPH` = 字形混淆 / 断行粘连 → 可一键全采纳；
+   * `CONTENT` = 内容存疑 → **永远逐条**（「AI 说这里错了」本身可能就是错的）
+   */
+  kind: 'GLYPH' | 'CONTENT'
+  reason: string
+  confidence: number
+}
+
+export interface ProofreadResult {
+  item_id: number
+  field: string
+  field_label: string
+  /** 校对所用的原文（可能是截断后的前 2000 字）；span 偏移指向它 */
+  text: string
+  truncated: boolean
+  spans: ProofreadSpan[]
+  counts: { glyph: number; content: number }
+  /** 被安全阀丢弃的条数。★ 全丢弃时 `warnings` 会说明原因 */
+  dropped: {
+    invalid: number
+    protected: number
+    unlocated: number
+    overflow: number
+  }
+  /** `OK` = 有结论（可能是「没发现问题」）；`UNAVAILABLE` = 这次没帮上忙 */
+  status: 'OK' | 'UNAVAILABLE'
+  error?: string
+  call_log_id: number | null
+  provider: string
+  model: string
+  prompt_version: number | null
+  cost_yuan: number
+  warnings: string[]
+}
+
+/**
+ * 对一道题的某个字段做 OCR 校对。
+ *
+ * ★ **不动字段**：只返回建议。要让改动生效必须再调 `applyAiText`。
+ * ★ `field` 取值：`stem` / `answer` / `analysis` / `option:<字母>`。
+ */
+export async function proofreadItem(
+  itemId: number,
+  field: string,
+): Promise<ProofreadResult> {
+  return http.post<ProofreadResult>(
+    `/api/v1/exams/items/${itemId}/proofread/`, { field },
+  )
+}
+
+/**
+ * 采纳若干条建议（改字段 + 留痕 + 审计）。
+ *
+ * ★ 一次调用记**一条**审计，明细在它的 `reason` 里 ——
+ *   所以「一键全采纳」与「勾三条采纳」走的是同一个接口，
+ *   区别只在 `spans` 的长度。
+ */
+export async function applyAiText(
+  itemId: number,
+  field: string,
+  spans: ProofreadSpan[],
+): Promise<ExamItemRecord> {
+  return http.post<ExamItemRecord>(
+    `/api/v1/exams/items/${itemId}/ai-apply/`, { field, spans },
+  )
 }
 
 /** 考试类型（与后端 `ExamType` 一致，不新增枚举） */
