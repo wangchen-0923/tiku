@@ -64,7 +64,20 @@
   ⑤ **`mark_absent` 语义**：返回**受影响行数**、不自动判分、不删作答，
      且**已提交的学生不被改判**（`assignment/services.py:671-675` 的 exclude）。
 
-  ⑥ **零残留**：回滚后全库行数回到启动基线，当场断言并打印。
+  ⑥ **零残留**：回滚后**本脚本自建的每一行都不存在**，当场断言并打印。
+
+     ★ 判据按「自建 id」核对，**不按全库行数**。理由（实测踩过）：
+       全库行数是**活基线** —— 同期有别的写库活动（另一个验收脚本、后台任务、
+       手工调试）就会让某个计数漂一格，于是「零残留」判红，而实际一行都没残留。
+       上一轮就出现过 `manual_scoring` 从 10/2 漂到 11/1、复跑又好了的情况。
+       按自建 id 核对不受并发写库影响：那些行**不是本脚本造的**，本来就不该消失，
+       也不该出现在判据里。
+     ★ 但「零残留」真正要防的不是这个 —— 它要防的是
+       **某次写入绕过了本事务**（另开连接 / 自带 commit / 独立事务），
+       那样回滚只会撕掉一部分、并且**不报错**。所以核查清单里必须包含
+       审计行（`audit.record()` 有「不在事务里就自己提交」的分支，
+       见 `apps/audit/services.py:86-95`）—— 它是最可能漏网的一个。
+     ★ 全库行数的漂移仍然打印出来，但**只作提示、不参与判定**。
 
 ★ 另有一组**补充测量**（`S1–S5`，**不构成 A39 的判定**）：
   用客观题卷面题当载体，实测 `enter_manual_score` / `confirm_score` 的
@@ -243,6 +256,167 @@ def _snapshot() -> dict[str, int]:
             out[label] = -1
             print(f"  ⚠ 计数失败 {label}: {type(exc).__name__}: {exc}")
     return out
+
+
+def _audit_floor() -> int:
+    """当前最大审计主键。**必须在 `_exercise()` 之前、事务内调用。**
+
+    ★ 有了它，「本次事务窗口内新增的审计行」= `pk > floor`。
+      只按 `target_id` 找是不够的：`target_id` 是**多态列**（哪个模型都可能写），
+      自检时踩到过 —— 本次任务 id 1513，而库里早有一条
+      `questionbank.Question:1513` 和三行 `paper.Paper:1513`，
+      全被当成本次残留，判了一个假红。
+    """
+    from django.db.models import Max
+
+    from apps.audit.models import AuditLog
+
+    return int(AuditLog.objects.aggregate(m=Max("pk"))["m"] or 0)
+
+
+def _capture_audit_rows(since_pk: int) -> list[tuple[int, str, int]]:
+    """抓事务窗口内新增的审计行 `(pk, target_type, target_id)`。
+
+    ★ 为什么必须**在事务里**抓：事务一撤，行就没了，事后无从核对是什么。
+    ★ 为什么不硬编码 `target_type="assignment.Assignment"`：
+      `AuditService._resolve_target()`（`apps/audit/services.py:160-178`）
+      对**模型实例**给 `app_label.ModelName`，对**元组 target** 给调用方
+      自己写的字符串（`grading/services.py:644` 就是元组形式）。硬编码一种，
+      另一种上就**静默查空** —— 而「查空」在这条判据里的语义是「干净」。
+    """
+    from apps.audit.models import AuditLog
+
+    return list(
+        AuditLog.objects.filter(pk__gt=since_pk).values_list(
+            "pk", "target_type", "target_id"
+        )
+    )
+
+
+def _own_child_ids(assignment_id: int) -> dict[str, list[int]]:
+    """本次自建任务的从属行 id（审计的 `target` 常常指向这些）。"""
+    from apps.assignment.models import AssignmentStudent
+    from apps.grading.models import ScoreResult
+    from apps.response.models import Response
+
+    return {
+        "AssignmentStudent": list(
+            AssignmentStudent.objects.filter(assignment_id=assignment_id)
+            .values_list("id", flat=True)
+        ),
+        "Response": list(
+            Response.objects.filter(assignment_id=assignment_id)
+            .values_list("id", flat=True)
+        ),
+        "ScoreResult": list(
+            ScoreResult.objects.filter(assignment_id=assignment_id)
+            .values_list("id", flat=True)
+        ),
+    }
+
+
+def _residue_by_own_ids(
+    classroom_id: int,
+    assignment_id: int,
+    audit_rows: list[tuple[int, str, int]],
+    child_ids: dict[str, list[int]],
+) -> tuple[list[str], list[str]]:
+    """回滚后：本脚本自建的那些行**还在不在**。
+
+    ★ 与 `_snapshot()` 的区别（这是本次改造的全部意义）：
+      `_snapshot()` 比的是**全库行数**，是活基线 —— 同期任何别的写库活动都会
+      让它漂一格，于是「零残留」判红，而实际一行都没残留（已发生两轮，见模块
+      docstring ⑥）。
+      本函数只问「**我造的那几行**还在吗」，并发写库造的行不在清单里，
+      既不会误判、也不该被误判。
+
+    ★ 清单为什么是这几张表：它们是本脚本**唯一的造数入口**（自建班级
+      → 自建任务 → 从属行）。凡是挂在这两个 id 下面的行，一定是本脚本产生的，
+      没有第二种可能 —— 所以「按 id 过滤」是严格可归属的。
+      `QuestionErrorStat` / `KnowledgeMastery` 这类按 (org, 题/知识点, 学生)
+      聚合的表**故意不进清单**：它们的主键组合里没有本脚本自建的 id，
+      同期别的活动写进去的行无法与我们的区分开；进清单只会把判据变成掷骰子。
+      （这两张表由 A40-④ 的结果断言负责。）
+
+    ★ 用 `_base_manager` 而不是 `objects`：漏网的软删行（`deleted_at` 非空）
+      在默认 Manager 下看不见。残留就是残留，软删一份也算没清干净。
+
+    ★ 审计行必须查：`audit.record()` 有一段「不在事务里就自己提交」的分支
+      （`apps/audit/services.py:86-95`）。这是全项目**唯一**会主动脱离调用方事务
+      的写入路径，也就是「回滚会不会漏」这件事的高危点。
+
+    ★ 返回值是 `(残留, 提示)`：**能归属到本次自建对象的才记残留**。
+      事务窗口内出现的、但 `(模型名, id)` 对不上本次任何自建对象的审计行，
+      归入「提示」——它是同期别的写库活动干的，不该判我们的红；
+      但也不能假装没看见，所以要打印出来。
+    """
+    from apps.assignment.models import Assignment, AssignmentStudent
+    from apps.audit.models import AuditLog
+    from apps.grading.models import ScoreResult
+    from apps.org.models import Classroom, ClassroomStudent
+    from apps.response.models import Response, StudentTotalScore
+
+    probes: list[tuple[str, Any, dict[str, Any]]] = [
+        ("organization.Classroom", Classroom, {"pk": classroom_id}),
+        ("organization.ClassroomStudent", ClassroomStudent,
+         {"classroom_id": classroom_id}),
+        ("assignment.Assignment", Assignment, {"pk": assignment_id}),
+        ("assignment.AssignmentStudent", AssignmentStudent,
+         {"assignment_id": assignment_id}),
+        ("response.Response", Response, {"assignment_id": assignment_id}),
+        ("response.StudentTotalScore", StudentTotalScore,
+         {"assignment_id": assignment_id}),
+        ("grading.ScoreResult", ScoreResult, {"assignment_id": assignment_id}),
+    ]
+
+    left: list[str] = []
+    for label, model, where in probes:
+        try:
+            n = model._base_manager.filter(**where).count()
+        except Exception as exc:  # noqa: BLE001
+            # ★ 核查本身失败**不能**记成「干净」——那正是静默降级。
+            left.append(f"{label}: 核查失败 {type(exc).__name__}: {exc}")
+            continue
+        if n:
+            left.append(f"{label}: 残留 {n} 行（{where}）")
+
+    # ── 审计行：按事务窗口 + (模型名, id) 归属核对 ──
+    notes: list[str] = []
+    if not audit_rows:
+        # ★ 抓不到 ≠ 干净。发布、标 3 人缺考、改分都会写审计，
+        #   这里一条都没有，说明「审计核查」这一项根本没成立 ——
+        #   不能让它默默算作通过（那会让 A40-⑥ 的覆盖面悄悄少一块）。
+        left.append(
+            "audit.AuditLog: **核查未成立** —— 事务窗口内没有抓到任何审计行；"
+            "本流程（发布 + 标 3 人缺考 + 改分）按理必写审计，请先查 "
+            "`audit_log.record()` 是否被跳过/降级（`strict=False` 时失败只记日志）"
+        )
+    else:
+        # ★ 归属用「模型名 + id」而不是完整 `target_type`：
+        #   两种合法写法（`assignment.Assignment` 与元组形式）都要认。
+        own = {("Classroom", classroom_id), ("Assignment", assignment_id)}
+        for model_name, ids in child_ids.items():
+            own |= {(model_name, i) for i in ids}
+        try:
+            alive = set(
+                AuditLog._base_manager.filter(pk__in=[r[0] for r in audit_rows])
+                .values_list("pk", flat=True)
+            )
+        except Exception as exc:  # noqa: BLE001
+            left.append(f"audit.AuditLog: 核查失败 {type(exc).__name__}: {exc}")
+            alive = set()
+        for pk, tt, tid in audit_rows:
+            if pk not in alive:
+                continue
+            if (tt.rsplit(".", 1)[-1], tid) in own:
+                left.append(
+                    f"audit.AuditLog: 残留 #{pk}（{tt}:{tid}）"
+                    " ← 这条属于本次自建对象却活过了回滚，"
+                    "最可能是走了「不在事务里就自己提交」那条分支"
+                )
+            else:
+                notes.append(f"#{pk}（{tt}:{tid}）")
+    return left, notes
 
 
 def _q2(v: Any) -> Decimal:
@@ -907,6 +1081,7 @@ def main() -> int:
 
     baseline = _snapshot()
     print("── 脚本启动基线（全库行数）──")
+    print("   ★ 仅供事后对照，**不参与判定**：这是活基线，同期任何别的写库活动都会让它漂。")
     for k, v in baseline.items():
         print(f"    {k:<34} {v}")
     print()
@@ -914,12 +1089,18 @@ def main() -> int:
     result: dict[str, Any] | None = None
     fatal = ""
     after: dict[str, int] = {}
-    residue: list[str] = []
+    drift: list[str] = []      # 全库行数漂移 —— **只提示、不判定**（活基线，会被并发写库带偏）
+    residue: list[str] = []    # 自建 id 残留 —— **这一份才是判据**
 
     try:
         try:
             with transaction.atomic():
+                # ★ 审计基线要在 `_exercise()` **之前**取：之后取就不是基线了。
+                audit_floor = _audit_floor()
                 result = _exercise()
+                # ★ 审计行必须在**事务里**抓：事务一撤，行就没了，事后无从核对。
+                result["audit_rows"] = _capture_audit_rows(audit_floor)
+                result["child_ids"] = _own_child_ids(result["assignment_id"])
                 raise _Rollback          # ★ 强制回滚，见模块 docstring
         except _Rollback:
             pass
@@ -932,14 +1113,45 @@ def main() -> int:
             print(f"  ⚠ 残留计数失败：{type(exc).__name__}: {exc}")
         for k in baseline:
             if baseline.get(k) != after.get(k, -2):
-                residue.append(f"{k}: {baseline.get(k)} → {after.get(k)}")
+                drift.append(f"{k}: {baseline.get(k)} → {after.get(k)}")
 
-    print("── 回滚后残留核对 ──")
-    for k in baseline:
-        flag = "" if baseline.get(k) == after.get(k) else "  ★不一致"
-        print(f"    {k:<34} 基线 {baseline.get(k)} / 事后 {after.get(k)}{flag}")
-    print(f"  残留差异条数：{len(residue)}"
+    # ★ 判据在这里：按自建 id 问「我造的行还在吗」。
+    audit_notes: list[str] = []
+    if result is not None:
+        residue, audit_notes = _residue_by_own_ids(
+            classroom_id=result["classroom_id"],
+            assignment_id=result["assignment_id"],
+            audit_rows=result.get("audit_rows") or [],
+            child_ids=result.get("child_ids") or {},
+        )
+    elif not fatal:
+        # 没跑出 result、也没抛异常 —— 只可能是 `_Rollback` 之外的提前 return。
+        # 这种情况**不能**当成「零残留」（没造过数据，自然查不出残留）。
+        residue = ["核查未执行：`_exercise()` 没有返回结果（不是干净，是没测）"]
+
+    print("── 回滚后残留核对（判据：按自建 id）──")
+    if result is not None:
+        print(f"  自建 班级 #{result['classroom_id']} / 任务 #{result['assignment_id']}"
+              f" 及其从属行；审计行按事务窗口抓到的 "
+              f"{len(result.get('audit_rows') or [])} 条核对")
+    print(f"  残留条数：{len(residue)}"
           f"{'（干净）' if not residue else ' → ' + '；'.join(residue)}")
+    if audit_notes:
+        print(f"  提示：事务窗口内另有 {len(audit_notes)} 条审计行**不归属本脚本**"
+              f"（{('、'.join(audit_notes[:3]))}{'…' if len(audit_notes) > 3 else ''}）"
+              f" —— 那是同期别的写库活动，不计入残留。")
+    print()
+    print("── 全库行数漂移（**只作提示、不参与判定**：活基线）──")
+    for k in baseline:
+        flag = "" if baseline.get(k) == after.get(k) else "  ← 漂移"
+        print(f"    {k:<34} 基线 {baseline.get(k)} / 事后 {after.get(k)}{flag}")
+    if drift:
+        print(f"  ★ 漂移 {len(drift)} 处：{'；'.join(drift)}")
+        print("    → 同期可能有**别的**写库活动（另一个验收脚本 / 后台任务 / 手工调试）。")
+        print("    这些行不是本脚本造的，本脚本无力也无需清掉它们；")
+        print("    A40-⑥ 判的是「本脚本自建的行有没有残留」，见上一条。")
+    else:
+        print("  无漂移。")
     print()
 
     # ── A39：载体/入口不存在 → 判 FAIL（与 A34 同口径）──
@@ -1070,10 +1282,15 @@ def main() -> int:
         f"（缺考是状态标记，不写分、不写作答，也不自动判 0 分）",
     ))
     checks.append((
-        "A40-⑥ 零残留（回滚后全库行数回到脚本启动基线）",
+        "A40-⑥ 零残留（回滚后**本脚本自建的每一行**都不存在；按自建 id 核对）",
         not residue,
-        f"核对 {len(baseline)} 张表，差异 {len(residue)} 处"
-        + ("：" + "；".join(residue) if residue else ""),
+        f"核对 7 类归属对象（自建班级 / 名册 / 任务 / 任务学生 / 作答 / 成绩汇总 / 评分）"
+        f"+ 事务窗口内的审计行，残留 {len(residue)} 处"
+        + ("：" + "；".join(residue) if residue else "")
+        + (f"；提示：另有 {len(audit_notes)} 条审计行不归属本次（同期别的写库活动，"
+           f"不计入）" if audit_notes else "")
+        + (f"；全库行数漂移 {len(drift)} 处（**不计入判定**，活基线）"
+           if drift else ""),
     ))
     n_a40 = len(checks)
     # ★ A40 的状态**只看 A40 的 6 条**（切片 `[n_a39:n_a40]`）：
@@ -1193,7 +1410,8 @@ def main() -> int:
         f"不触发学情重算：标记缺考后 QES 仍是旧口径（blank_count="
         f"{r['qes_before_blank_count']}），显式重算后才按规格口径（blank_count="
         f"{r['qes_blank_count']}）；"
-        f"服务层直调、事务内强回滚，残留差异 {len(residue)} 处"
+        f"服务层直调、事务内强回滚；零残留按**自建 id** 核对（8 类归属对象）："
+        f"残留 {len(residue)} 处；全库行数漂移 {len(drift)} 处（不计入判定）"
     )
     a39_status = "PASS" if a39_ok else "FAIL"
     a39_measured = (
@@ -1238,7 +1456,8 @@ def main() -> int:
                                  failures=a39_failures, run_complete=True)
         print(f"  台账已写入：A39 = {a39_status}")
     else:
-        print("  ★ 台账**未写**（A39/A40）：清理未归零（残留见上）—— 先解决残留再判")
+        print("  ★ 台账**未写**（A39/A40）：零残留判红 —— 本脚本自建的行有残留"
+              "（见上，按自建 id 核对）→ 说明有写入绕过了本事务。先解决残留再判。")
 
     print()
     print(f"通过 {n_pass} 项，失败 {n_fail} 项")

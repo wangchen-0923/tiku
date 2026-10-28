@@ -125,11 +125,17 @@ def test_registered_business_task_count_is_honest():
       · U28b 加 1 个（`grading.auto_grade_assignment_task`，整班批改）
       · U28c 加 1 个（`ai.generate_questions_task`，AI 生题落地）
       · U32 加 1 个（`grading.judge_error_tags_task`，批量错因判定）
+      · P1-3 加 1 个（`exam.proofread_paper_task`，整卷 OCR 校对）
+        ★ 这一条当时漏改了：`scripts/verify_task_runs.py` 的 D3 改了，
+          这里的单测没改，于是「脚本绿、单测红」——
+          同一条判据写了两份，改一份等于没改。
+          **凡是固定名单，只留一处；必须两处时，两处都跑。**
     """
     names = _business_tasks()
     assert names == [
         "apps.ai.tasks.generate_questions_task",
         "apps.analytics.tasks.recompute_mastery_task",
+        "apps.exam.tasks.proofread_paper_task",
         "apps.grading.tasks.auto_grade_assignment_task",
         "apps.grading.tasks.judge_error_tags_task",
         "apps.omr.tasks.recognize_batch",

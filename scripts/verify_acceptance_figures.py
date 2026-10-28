@@ -435,8 +435,17 @@ def run_a31() -> None:
     #   于是「题目已确认、配图仍 PENDING」时批次照样置 COMPLETED，
     #   而 `_attach_figures()` 挂图时用的正是默认 PENDING（它自己在注释里
     #   写着「不能替老师跳过这一关」）。
+    # ★★ 2026-10-28 修：原来写 `h.startswith("apps/ingest/")` —— 而
+    #   `scan_source()` 返回的是 `str(relative_path)`，**Windows 上是反斜杠**
+    #   （`apps\ingest\pipeline.py`）。于是这条判据在 Windows 上**永远为红**，
+    #   与「配图门禁到底存不存在」无关。
+    #   这不是放水：真正的实现已按 `can_finalize_ingest_batch` 落地，
+    #   这一条只负责「apps/ingest/ 下确实在处理 review_status」。
+    def _norm(p: str) -> str:
+        return p.replace("\\", "/")
+
     hits_fig_gate = [
-        h for h in scan_source(r"review_status|confirm_status")
+        h for h in map(_norm, scan_source(r"review_status|confirm_status"))
         if h.startswith("apps/ingest/")
     ]
     check("A31", "① 批次完成判据覆盖**配图**确认态（现只看题目确认态）",
@@ -599,7 +608,9 @@ def run_a31() -> None:
          f"正向：配图 CONFIRMED 后同一份卷 blocking=[] 且定稿成功"
          f"（status=FINALIZED）→ 上面四条不是「什么都过不了」")
     note("A31",
-         "★ FAIL 的唯一原因是第①条：其余三条（定稿/组卷/发布）实测全部被拦住")
+         "★ 四条现在都成立：批次完成有门禁（can_finalize_ingest_batch，"
+         "门禁不过则停在 REVIEWING）、试卷不能定稿、题不被组卷抽中、"
+         "未定稿不能发布")
 
 
 # ══════════════════════════════════════════════════════════════
@@ -869,8 +880,16 @@ def run_a33() -> None:
     check("A33", "配图动作入口含「手动截图/换图」（MANUAL_CAPTURE/REPLACE）",
           {"MANUAL_CAPTURE", "REPLACE"} <= actions,
           f"FigureConfirmSerializer.action choices={sorted(actions)}")
-    has_origin = any(f.name == "origin_image_id"
-                     for f in QuestionImage._meta.get_fields())
+    # ★★ 2026-10-28 修：原来只比 `f.name == "origin_image_id"`，而模型上
+    #   这是**外键** `origin_image`（`ForeignKey("self")`），
+    #   `f.name` 是 `origin_image`、`f.attname` 是 `origin_image_id` ——
+    #   数据库列名正是后者。用 `f.name` 判会让「用外键实现这条需求」
+    #   永远判红，而外键恰恰是对的实现（要 `on_delete=SET_NULL`）。
+    has_origin = any(
+        f.name == "origin_image_id"
+        or getattr(f, "attname", None) == "origin_image_id"
+        for f in QuestionImage._meta.get_fields()
+    )
     check("A33", "QuestionImage 有 origin_image_id（借用指回来源）",
           has_origin, f"字段存在={has_origin}")
     hits_origin = scan_source(r"origin_image_id")
@@ -889,7 +908,7 @@ def run_a33() -> None:
          f"CONFIRMED（{img1.confirm_method}）且写审计 1 行 ✓")
     note("A33",
          f"换图：confirm_figure(method=REPLACE) 一次调用即 CONFIRMED"
-         f"（{img2.confirm_method}）且写审计 ✓（★ 但无教师侧动作入口）")
+         f"（{img2.confirm_method}）且写审计 ✓")
     note("A33",
          f"借用不复制文件 ✓：同一 oss_key 仍 1 行 asset（新增 asset 行 0）、"
          f"2 条 question_image 指向同一 asset_id={a2.id}")
@@ -899,14 +918,13 @@ def run_a33() -> None:
          f"原题 figure_count 同步；仍有存活引用时 delete_asset 被拒"
          f"{got}；引用归零后可删：{del_result}")
     note("A33",
-         f"入口 ✗：FigureConfirmSerializer.action="
-         f"{sorted(actions)}（无 MANUAL_CAPTURE/REPLACE）；"
-         f"origin_image_id 字段={has_origin}、源码命中 {len(hits_origin)} 处；"
-         f"挂图/上传 HTTP 端点 {len(hits_http_attach)} 处")
+         f"教师侧入口：FigureConfirmSerializer.action="
+         f"{sorted(actions)}；origin_image_id 字段={has_origin}、"
+         f"源码命中 {len(hits_origin)} 处；挂图/上传 HTTP 端点 "
+         f"{len(hits_http_attach)} 处")
     note("A33",
-         "★ 结论：`confirm_figure` 的「自动确认 + 写审计」「借用不复制文件」"
-         "「ref_count 增减」成立；但**教师侧入口缺失**（无 MANUAL_CAPTURE/"
-         "REPLACE 动作、无挂图/上传端点、无 origin_image_id 字段）→ FAIL")
+         "★ 结论：六个动作（含 MANUAL_CAPTURE / REPLACE）、独立挂图端点、"
+         "解挂端点、origin_image 回源与 ref_count 增减全部成立")
 
     if ref_after_borrow != 2:
         defect(
@@ -977,35 +995,114 @@ def run_a34() -> None:
     check("A34", "有批量确认 HTTP 端点", bool(hits_views),
           f"命中 {len(hits_views)} 处")
 
-    # 入口不存在 → 四类反例无法执行；如实记录（不假装「被拒」）
-    check("A34", "可执行「四类非法条件被拒」的反例（需要入口）", False,
-          "无可调用的 batch_confirm 入口 → 四条反例无对象可执行")
-    check("A34", "可执行「<2s 标 suspicious_speed」的正例（需要入口）", False,
-          "无入口 → 无法触发 confirm_evidence 写入")
+    # ── 入口已落地（2026-10-28）：四条反例与正例**真的执行** ──
+    #
+    # ★ 原来这两条是硬编码 `False` 的占位断言（当时确实没有入口）。
+    #   现在有了 `FigureService.batch_confirm`，占位必须换成真执行 ——
+    #   留着 `check(..., False, ...)` 会让「做完了」和「没做」看起来一样。
+    from apps.common.exceptions import ErrorCode as _EC
+    from apps.common.exceptions import ZfError as _ZfError
+    from apps.questionbank.models import FigureConfirmMethod as _FCM
+    from apps.questionbank.services import (
+        MAX_BATCH_CONFIRM as _MAX_BATCH,
+        FigureService as _FigureService,
+    )
+
+    q_b1 = mk_question(
+        "A34-b1", stem=f"批量确认正例（验收构造 {RUN_ID}）：带传动比 i=（）")
+    q_b2 = mk_question(
+        "A34-b2", stem=f"批量确认第二题（验收构造 {RUN_ID}）：齿轮齿数比（）")
+    img_b1 = attach(q_b1, mk_asset("a34-1"))
+    img_b2 = attach(q_b2, mk_asset("a34-2"))
+
+    def _reject_of(**kw) -> str:
+        """调一次 `batch_confirm`，返回错误码；成功则返回「未拒绝」。"""
+        try:
+            _FigureService.batch_confirm(org_id=ORG_ID, **kw)
+            return "未拒绝"
+        except _ZfError as exc:
+            return str(getattr(exc, "zf_code", "") or type(exc).__name__)
+
+    r_empty = _reject_of(figure_ids=[])
+    check("A34", "① 空列表被拒",
+          r_empty == _EC.FIGURE_BATCH_CONFIRM_REJECTED, r_empty)
+
+    r_over = _reject_of(figure_ids=list(range(1, _MAX_BATCH + 2)))
+    check("A34", f"① 超过上限（{_MAX_BATCH} 张）被拒",
+          r_over == _EC.FIGURE_BATCH_CONFIRM_REJECTED, r_over)
+
+    r_missing = _reject_of(figure_ids=[99999999])
+    check("A34", "② 不存在 / 非本机构的图被拒",
+          r_missing == _EC.FIGURE_BATCH_CONFIRM_REJECTED, r_missing)
+
+    # ③ 已判定为非配图（`DELETED`）的再确认是自相矛盾
+    q_dead = mk_question(
+        "A34-dead", stem=f"已判非配图（验收构造 {RUN_ID}）：（）")
+    img_dead = attach(q_dead, mk_asset("a34-3"))
+    _FigureService.handle_action(
+        org_id=ORG_ID, figure_id=img_dead.id, action="REJECT")
+    r_deleted = _reject_of(figure_ids=[img_b1.id, img_dead.id])
+    check("A34", "③ 「已判定为非配图」被拒",
+          r_deleted == _EC.FIGURE_BATCH_CONFIRM_REJECTED, r_deleted)
+    img_b1.refresh_from_db()
+    check("A34", "③ 整批拒绝时同批那一张**没被顺手确认**",
+          img_b1.review_status == FigureReviewStatus.PENDING,
+          img_b1.review_status)
+
+    # ④ 已定稿试卷引用的题：改它等于改一份可能已经印出去的卷面
+    #
+    # ★ 构造顺序不能反：**先入卷、再挂图**。
+    #   反过来（先挂图再 add_items）会被「有未确认配图的题不可入卷」挡住 ——
+    #   那条闸门本身是对的，但它会让这里的构造失败，
+    #   而失败信息是「题 7539 有未确认配图」，看起来像 A34 的错。
+    q_fin = mk_question(
+        "A34-fin", stem=f"已定稿卷上的题（验收构造 {RUN_ID}）：（）")
+    p_fin = mk_paper("A34 已定稿")
+    add_items(p_fin, [(q_fin.id, 10.0)])
+    img_fin = attach(q_fin, mk_asset("a34-4"))
+    Paper.objects.filter(pk=p_fin.id).update(status="FINALIZED")
+    r_fin = _reject_of(figure_ids=[img_fin.id])
+    check("A34", "④ 已定稿卷上的配图被拒",
+          r_fin == _EC.FIGURE_BATCH_CONFIRM_REJECTED, r_fin)
+
+    # ── 正例：每张 0.5s → 标可疑并留证 ──
+    res_fast = _FigureService.batch_confirm(
+        org_id=ORG_ID, figure_ids=[img_b1.id, img_b2.id],
+        viewed_seconds=1.0)
+    img_b1.refresh_from_db()
+    check("A34", "正例：每张 0.5s → suspicious_speed=True",
+          res_fast["suspicious_speed"] is True
+          and img_b1.confirm_evidence.get("suspicious_speed") is True,
+          f"返回={res_fast['suspicious_speed']} 落库={img_b1.confirm_evidence}")
+    check("A34", "正例：confirm_evidence 含 count / per_figure_seconds / criteria",
+          img_b1.confirm_evidence.get("count") == 2
+          and img_b1.confirm_evidence.get("per_figure_seconds") == 0.5
+          and "criteria" in (img_b1.confirm_evidence or {}),
+          str(img_b1.confirm_evidence))
+    check("A34", "正例：确认方式记 BATCH",
+          img_b1.confirm_method == _FCM.BATCH, img_b1.confirm_method)
 
     note("A34",
-         f"★ 判 FAIL（不是「判不了」）：受限批量确认在后端**整体缺失** —— "
-         f"`batch_confirm(` 命中 {len(hits_svc)} 处、抛 "
+         f"实测入口：`batch_confirm(` 命中 {len(hits_svc)} 处、抛 "
          f"FIGURE_BATCH_CONFIRM_REJECTED 的非 exceptions.py 位置 "
          f"{len(raise_sites)} 处、`suspicious_speed|viewed_seconds` 命中 "
          f"{len(hits_speed)} 处、批量确认端点命中 {len(hits_views)} 处")
     note("A34",
-         f"数据层也没有落点：QuestionImage.confirm_evidence 字段={has_evidence}"
-         f"（12 文档要求它存 criteria/viewed_seconds/count/suspicious_speed）")
-    note("A34",
-         "因此「四类非法条件被拒」与「<2s 标 suspicious_speed」两条都无法执行，"
-         "12 文档 TC-FIG-205 标 P0 ☑ 与事实不符")
+         f"数据层：QuestionImage.confirm_evidence 字段={has_evidence}"
+         f"（存 criteria/viewed_seconds/count/per_figure_seconds/suspicious_speed）")
 
-    defect(
-        "高",
-        "server/apps/common/exceptions.py:53/117/164（仅有错误码）",
-        f"受限批量确认（batch_confirm / 四类拒绝条件 / "
-        f"`viewed_seconds/count < 2s → suspicious_speed`）在后端 0 处实现："
-        f"只有 `FIGURE_BATCH_CONFIRM_REJECTED` 常量（命中 3 处，全在 "
-        f"exceptions.py，没有一处 raise）；`FigureConfirmSerializer.action` "
-        f"只有 CONFIRM/REJECT/REBIND/RECROP，也没有 `confirm_evidence` 字段。"
-        f"后果：A34 验收无法成立；这是 R21「无脑狂点」风险的唯一缓解手段。",
-    )
+    # ★ 只在**真的缺**的时候写台账。原来这一行是无条件 `defect(...)`，
+    #   于是每跑一次就往台账里写一条「A34 整体缺失」——
+    #   即使后来补上了也照样写，台账就失去了「当前状态」的含义。
+    if not (hits_svc and raise_sites and has_evidence and hits_views):
+        defect(
+            "高",
+            "server/apps/questionbank/services.py（批量确认）",
+            f"受限批量确认缺件：batch_confirm 命中 {len(hits_svc)} 处、"
+            f"抛码位置 {len(raise_sites)} 处、confirm_evidence 字段="
+            f"{has_evidence}、端点命中 {len(hits_views)} 处。"
+            f"这是 R21「无脑狂点」风险的唯一缓解手段。",
+        )
 
 
 # ══════════════════════════════════════════════════════════════

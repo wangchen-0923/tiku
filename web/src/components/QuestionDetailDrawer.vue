@@ -25,6 +25,7 @@ import { computed, reactive, ref, watch } from 'vue'
 
 import * as Q from '@/api/questionbank'
 import type { OptionInput, QuestionDetail } from '@/api/questionbank'
+import { uploadFigure } from '@/api/media'
 import { figureAttachLabel } from '@/utils/figureLabel'
 import { loadFigureImage } from '@/utils/figureImage'
 import FigureImage from './FigureImage.vue'
@@ -104,6 +105,186 @@ async function openPreview(index: number): Promise<void> {
     previewOpen.value = true
   } catch {
     ElMessage.warning('配图加载失败，请稍后重试')
+  }
+}
+
+// ── 配图确认（A31–A34）──
+//
+// ★ 这一块以前是**只读**的：抽屉里能看见「2 张待确认」，但没有任何按钮。
+//   而 `review_status !== 'CONFIRMED'` 的图会让整道题被 `usable_for_paper()`
+//   排除 —— 永久不可组卷。老师看到的现象是「这道题怎么也抽不出来」，
+//   原因藏在配图状态里，界面上一个字都没提。
+
+/** 正在处理的那张图（按钮置忙，防重复点击） */
+const figureBusy = ref(0)
+/** 抽屉打开时间：批量确认要拿它算「每张图停留了几秒」 */
+const figuresSeenAt = ref(0)
+
+function isPending(f: { review_status: string }): boolean {
+  return f.review_status !== 'CONFIRMED'
+}
+
+function msgOf(e: unknown, fallback: string): string {
+  return e instanceof Error && e.message ? e.message : fallback
+}
+
+/** 动作完成后重新拉详情：`review_status` 与 `content_url` 都在后端算 */
+async function reloadDetail(): Promise<void> {
+  if (props.questionId) await load(props.questionId)
+}
+
+async function confirmOne(f: { id: number }): Promise<void> {
+  if (figureBusy.value) return
+  figureBusy.value = f.id
+  try {
+    await Q.confirmFigure(f.id, 'CONFIRM')
+    await reloadDetail()
+    emit('saved', props.questionId as number)
+    ElMessage.success('已确认')
+  } catch (e) {
+    ElMessage.error(msgOf(e, '确认失败'))
+  } finally {
+    figureBusy.value = 0
+  }
+}
+
+async function rejectOne(f: { id: number }): Promise<void> {
+  if (figureBusy.value) return
+  try {
+    await ElMessageBox.confirm(
+      '判定它不是配图？它会算作「已处理」并解开通往组卷的门禁，但图片本身不删。',
+      '判定为非配图', { type: 'warning', confirmButtonText: '判定为非配图' },
+    )
+  } catch {
+    return
+  }
+  figureBusy.value = f.id
+  try {
+    await Q.confirmFigure(f.id, 'REJECT')
+    await reloadDetail()
+    emit('saved', props.questionId as number)
+    ElMessage.info('已判定为非配图')
+  } catch (e) {
+    ElMessage.error(msgOf(e, '操作失败'))
+  } finally {
+    figureBusy.value = 0
+  }
+}
+
+async function detachOne(f: { id: number }): Promise<void> {
+  if (figureBusy.value) return
+  try {
+    await ElMessageBox.confirm(
+      '解挂后这张图不再属于这道题（图本身保留，历史卷面仍能找回）。'
+      + '如果只是裁得不对，请用「换图」而不是解挂。',
+      '解挂配图', { type: 'warning', confirmButtonText: '解挂' },
+    )
+  } catch {
+    return
+  }
+  figureBusy.value = f.id
+  try {
+    await Q.detachFigure(f.id, '题目详情页解挂')
+    await reloadDetail()
+    emit('saved', props.questionId as number)
+    ElMessage.success('已解挂')
+  } catch (e) {
+    ElMessage.error(msgOf(e, '解挂失败'))
+  } finally {
+    figureBusy.value = 0
+  }
+}
+
+/**
+ * 换图：上传一张新图替换当前这张，**同时完成确认**。
+ *
+ * ★ 为什么用 `REPLACE` 而不是 `MANUAL_CAPTURE`：
+ *   `MANUAL_CAPTURE` 要求给出「从原卷页的哪一块截的」（相对比例 0–1）。
+ *   这里是「老师自己截好一张图上传」，那个框无从给出 ——
+ *   编一个 `[0,0,1,1]` 等于伪造证据，而这条证据是用来回溯
+ *   「这张图是从哪来的」。等框选录入（P0-3）把 crop 传上来再用它。
+ */
+async function onReplaceFile(
+  ev: Event, f: { id: number },
+): Promise<void> {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''            // 允许再次选同一个文件
+  if (!file || figureBusy.value) return
+
+  figureBusy.value = f.id
+  try {
+    const asset = await uploadFigure(file)
+    await Q.confirmFigure(f.id, 'REPLACE', { assetId: asset.id })
+    await reloadDetail()
+    emit('saved', props.questionId as number)
+    // ★ 必须清缓存：`figureImage.ts` 按 `content_url` 缓存 blob，
+    //   而换图之后 URL 变了（asset_id 变了）—— 不清也能对，
+    //   但清了能保证「旧图那张的缓存」不再占内存。
+    ElMessage.success('已换图并确认')
+  } catch (e) {
+    ElMessage.error(msgOf(e, '换图失败'))
+  } finally {
+    figureBusy.value = 0
+  }
+}
+
+/** 补挂一张图（题目从 Word 导入常常丢图，只能挂，不能「删了重建」） */
+async function onAttachFile(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file || !props.questionId) return
+  try {
+    const asset = await uploadFigure(file)
+    await Q.attachFigure(props.questionId, { assetId: asset.id })
+    await reloadDetail()
+    emit('saved', props.questionId)
+    ElMessage.success('已挂图，请点「确认」')
+  } catch (e) {
+    ElMessage.error(msgOf(e, '挂图失败'))
+  }
+}
+
+/**
+ * 一次确认所有待确认的配图。
+ *
+ * ★ `viewed_seconds` 用「抽屉打开到点这一下」的间隔，**不是编的**：
+ *   后端拿它算 `per_figure_seconds`，< 2s 会标 `suspicious_speed` 并留证。
+ *   编一个好看的数会让这个判据彻底失效 —— 而它是判断
+ *   「这批图到底有没有人看过」的唯一依据（这些图会印在作业上发给学生）。
+ */
+async function batchConfirmAll(): Promise<void> {
+  const pending = (detail.value?.figures ?? []).filter(isPending)
+  if (!pending.length) return
+  const seconds = figuresSeenAt.value
+    ? Math.max(0, (Date.now() - figuresSeenAt.value) / 1000)
+    : undefined
+  try {
+    await ElMessageBox.confirm(
+      `确认这 ${pending.length} 张配图都看过了？`,
+      '批量确认', { type: 'info', confirmButtonText: '确认' },
+    )
+  } catch {
+    return
+  }
+  figureBusy.value = -1        // -1 = 批量进行中
+  try {
+    const res = await Q.batchConfirmFigures(
+      pending.map((f) => f.id), seconds,
+    )
+    await reloadDetail()
+    emit('saved', props.questionId as number)
+    let msg = `已确认 ${res.confirmed} 张`
+    if (res.suspicious_speed) {
+      // ★ 必须说出来，不能只写进库：老师要知道系统为什么标它
+      msg += `（每张约 ${res.per_figure_seconds}s，已标为疑似快速确认）`
+    }
+    ElMessage.success(msg)
+  } catch (e) {
+    ElMessage.error(msgOf(e, '批量确认失败'))
+  } finally {
+    figureBusy.value = 0
   }
 }
 
@@ -270,6 +451,10 @@ async function load(id: number): Promise<void> {
     detail.value = d
     loadIntoForm(d)
     mode.value = 'view'
+    // ★ 从这里开始算「老师盯着配图看了多久」：批量确认要用它算
+    //   `per_figure_seconds`。放在加载完成之后、渲染之前，
+    //   比「抽屉打开」更准一点（打开时还在转圈）。
+    figuresSeenAt.value = Date.now()
   } catch (e) {
     error.value = e instanceof Error ? e.message : '加载失败'
     detail.value = null
@@ -715,46 +900,120 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
         </section>
 
         <!-- ── 配图 ── -->
-        <section v-if="detail.figures.length" class="qd__sec">
+        <!-- ★ 没有图也显示这一段（只读时不显示）：从 Word 导入常丢图，
+             唯一的补法是「删了重建」，而重建会换掉题目 id，
+             已经引用它的卷面 / 作答 / 错题本全部断链。 -->
+        <section v-if="detail.figures.length || !readonly" class="qd__sec">
           <h4 class="qd__h">
             配图
             <span class="zf-dim">{{ detail.figures.length }} 张</span>
           </h4>
-          <div class="qd__figs">
-            <button
+          <div v-if="detail.figures.length" class="qd__figs">
+            <div
               v-for="(f, i) in detail.figures"
               :key="f.id"
-              type="button"
-              class="qd__fig"
-              :title="`${figureAttachLabel(f.attach_point)} · 点击看大图`"
-              @click="openPreview(i)"
+              class="qd__figwrap"
             >
-              <!-- ★ 槽位高度固定、图在其中 `contain`：技术图不能被裁
-                   （裁掉一条线就画错了），但格子高度也不能跟着原图比例走
-                   —— 一张 3:1 的图和一张 1:1 的图并排，标签行会参差。 -->
-              <span class="qd__figbox">
-                <FigureImage
-                  :content-url="f.content_url"
-                  :alt="figureAttachLabel(f.attach_point)"
-                />
-              </span>
-              <span class="qd__figmeta">
-                <span class="qd__figtag">
-                  {{ figureAttachLabel(f.attach_point) }}
+              <button
+                type="button"
+                class="qd__fig"
+                :title="`${figureAttachLabel(f.attach_point)} · 点击看大图`"
+                @click="openPreview(i)"
+              >
+                <!-- ★ 槽位高度固定、图在其中 `contain`：技术图不能被裁
+                     （裁掉一条线就画错了），但格子高度也不能跟着原图比例走
+                     —— 一张 3:1 的图和一张 1:1 的图并排，标签行会参差。 -->
+                <span class="qd__figbox">
+                  <FigureImage
+                    :content-url="f.content_url"
+                    :alt="figureAttachLabel(f.attach_point)"
+                  />
                 </span>
-                <!-- ★ 徽标放标签行而不是浮在图上：浮层会盖住图的一角，
-                     而技术图的一角常常正是要看的剖视图/标注。 -->
-                <span
-                  v-if="f.review_status !== 'CONFIRMED'"
-                  class="qd__figwarn"
-                >待确认</span>
-              </span>
-              <span v-if="f.caption" class="qd__figcap">{{ f.caption }}</span>
-            </button>
+                <span class="qd__figmeta">
+                  <span class="qd__figtag">
+                    {{ figureAttachLabel(f.attach_point) }}
+                  </span>
+                  <!-- ★ 徽标放标签行而不是浮在图上：浮层会盖住图的一角，
+                       而技术图的一角常常正是要看的剖视图/标注。 -->
+                  <span
+                    v-if="f.review_status !== 'CONFIRMED'"
+                    class="qd__figwarn"
+                  >待确认</span>
+                </span>
+                <span v-if="f.caption" class="qd__figcap">{{ f.caption }}</span>
+              </button>
+              <!-- ★ 动作**不能**嵌进上面那个 button：HTML 不允许 button 套 button，
+                   嵌进去点击会同时触发「看大图」与「确认」。
+                   这组按钮是 A33 的教师侧入口 —— 在此之前配图只能看不能处理。 -->
+              <div v-if="!readonly" class="qd__figacts">
+                <button
+                  v-if="isPending(f)"
+                  type="button"
+                  class="qd__figact is-ok"
+                  :disabled="figureBusy !== 0"
+                  @click="confirmOne(f)"
+                >确认</button>
+                <button
+                  v-if="isPending(f)"
+                  type="button"
+                  class="qd__figact"
+                  :disabled="figureBusy !== 0"
+                  @click="rejectOne(f)"
+                >不是图</button>
+                <label
+                  class="qd__figact"
+                  :class="{ 'is-disabled': figureBusy !== 0 }"
+                >
+                  换图
+                  <input
+                    type="file"
+                    accept="image/*"
+                    hidden
+                    :disabled="figureBusy !== 0"
+                    @change="onReplaceFile($event, f)"
+                  />
+                </label>
+                <button
+                  type="button"
+                  class="qd__figact is-danger"
+                  :disabled="figureBusy !== 0"
+                  @click="detachOne(f)"
+                >解挂</button>
+              </div>
+            </div>
           </div>
+
+          <!-- 批量确认（A34）：一次把待确认的都处理掉。
+               ★ 「每张停留秒数」由后端算并留证，这里**不编默认值**。 -->
+          <div v-if="!readonly && pendingFigureCount" class="qd__figbatch">
+            <el-button
+              size="small"
+              type="primary"
+              plain
+              :disabled="figureBusy !== 0"
+              @click="batchConfirmAll"
+            >
+              确认全部待确认（{{ pendingFigureCount }}）
+            </el-button>
+          </div>
+
           <p v-if="pendingFigureCount" class="zf-dim qd__hint">
-            {{ pendingFigureCount }} 张配图待确认，组卷前需逐张确认。
+            {{ pendingFigureCount }} 张配图待确认 —— 未确认的配图会让这道题
+            不能组卷（组卷池会排除它）。
           </p>
+
+          <div v-if="!readonly" class="qd__figbatch">
+            <label class="qd__figact" :class="{ 'is-disabled': figureBusy !== 0 }">
+              补挂一张图
+              <input
+                type="file"
+                accept="image/*"
+                hidden
+                :disabled="figureBusy !== 0"
+                @change="onAttachFile"
+              />
+            </label>
+          </div>
         </section>
 
         <!-- ── 操作 ── -->
@@ -1082,6 +1341,53 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
   gap: 8px;
+}
+/* ── 配图动作（A33 / A34）──
+   ★ 动作按钮必须**独立于** `.qd__fig` 那个 button：
+     HTML 不允许 button 套 button，嵌进去点「确认」会同时触发「看大图」。 */
+.qd__figwrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.qd__figwrap .qd__fig {
+  width: 100%;
+}
+.qd__figacts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.qd__figact {
+  padding: 1px 6px;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-secondary);
+  cursor: pointer;
+  background: var(--zf-bg-surface);
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-sm);
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+.qd__figact:hover {
+  color: var(--zf-text-primary);
+  border-color: var(--zf-brand);
+}
+/* 确认是这一组里的主操作：它是解开组卷门禁的那一下 */
+.qd__figact.is-ok {
+  color: var(--zf-brand);
+  border-color: var(--zf-brand);
+}
+.qd__figact.is-danger:hover {
+  color: var(--zf-danger);
+  border-color: var(--zf-danger);
+}
+.qd__figact.is-disabled {
+  pointer-events: none;
+  opacity: 0.5;
+}
+.qd__figbatch {
+  margin-top: var(--zf-space-2);
 }
 .qd__fig {
   display: flex;

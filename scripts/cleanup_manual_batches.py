@@ -20,6 +20,7 @@ django.setup()
 
 from apps.ingest.models import IngestBatch, IngestPage  # noqa: E402
 from apps.media.models import Asset  # noqa: E402
+from apps.media.storage import StorageError, get_backend  # noqa: E402
 
 
 def main(ids: list[int]) -> int:
@@ -52,12 +53,39 @@ def main(ids: list[int]) -> int:
         batch.delete()
         removed = 0
         for aid in asset_ids:
-            # Asset 可能被别处引用（理论上不会，但 DELETE 前确认一次更稳）
-            asset = Asset.objects.filter(pk=aid).first()
-            if asset is not None:
-                asset.delete()
-                removed += 1
+            # ★★ 这里原来写的是 `Asset.objects.filter(...)` + `asset.delete()`，
+            #    两处都不对，而且都不报错：
+            #    ① `objects` 是默认 Manager，**看不见已软删的行** —— 上一次清理
+            #       把行软删了，这次就「查不到」，于是每次都报「资源已清」，
+            #       而行一直在库里（`Asset._base_manager` 数得出来）。
+            #    ② `asset.delete()` 是**软删**（`Asset` 继承 `SoftDeleteModel`），
+            #       而且**完全不碰存储里的对象** —— 记录看不见了，文件还在，
+            #       于是每跑一次真机验收就往存储里留一份页图 + 一份 PDF。
+            #    ★ 清理任务的语义是「没有这东西」，所以要硬删行 + 删对象。
+            asset = Asset._base_manager.filter(pk=aid).first()
+            if asset is None:
+                continue
+            key = asset.oss_key
+            if key:
+                try:
+                    # 对象删失败**不阻断**记录删除（与 `MediaService.delete_asset`
+                    # 同口径：留着记录只会让清理任务反复扫到它），但要说出来。
+                    get_backend().delete(key)
+                except StorageError as exc:
+                    print(f"    ⚠ 删对象失败 key={key}: {exc}"
+                          f"（记录照删；孤儿对象需人工清）")
+            asset.hard_delete()
+            removed += 1
         print(f"批次 {bid}：已删（页 {n_pages} 张，资源 {removed} 个）")
+
+        # ★ 事后核对：不靠在上面那个循环里「做过就算」，按 id 再问一次
+        left_assets = Asset._base_manager.filter(pk__in=asset_ids).count() if asset_ids else 0
+        if left_assets:
+            print(f"    ★ 残留：批次 {bid} 名下仍有 {left_assets} 个 asset 行")
+            return 1
+        if IngestBatch._base_manager.filter(pk=bid).exists():
+            print(f"    ★ 残留：批次 {bid} 本身还在")
+            return 1
 
     left = IngestBatch.objects.filter(purpose="MANUAL").count()
     print(f"剩余 MANUAL 批次：{left}")

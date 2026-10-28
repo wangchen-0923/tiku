@@ -975,3 +975,137 @@ export function countBlanks(stem: string): number {
     (s.match(/_{3,}/g) ?? []).length + (s.match(/＿{3,}/g) ?? []).length,
   )
 }
+
+// ══════════════════════════════════════════════════════════════
+//  配图确认（A31–A34）
+// ══════════════════════════════════════════════════════════════
+//
+// ★ 这一组以前**只读**：抽屉里能看见「2 张待确认」，但没有任何按钮能处理。
+//   而配图未确认的题会被 `usable_for_paper()` 排除 —— 永久不可组卷，
+//   界面上看是一道正常的题，就是怎么也抽不出来。
+
+export type FigureConfirmAction =
+  | 'CONFIRM'
+  | 'REJECT'
+  | 'REBIND'
+  | 'RECROP'
+  | 'MANUAL_CAPTURE'
+  | 'REPLACE'
+
+export interface FigureConfirmResult {
+  id: number
+  question_id: number
+  review_status: string
+  /** ★ 换过图之后必须换缩略图：不换会让老师以为「换了没生效」再换一次 */
+  asset_id: number
+  confirm_method: string
+  action: FigureConfirmAction
+}
+
+export interface FigureConfirmOptions {
+  /** `REPLACE` / `MANUAL_CAPTURE`：换上的资源 */
+  assetId?: number
+  /** `RECROP` / `MANUAL_CAPTURE`：相对比例 0–1 的裁切框 */
+  crop?: number[]
+  /** `REBIND`：改归属到哪道题 */
+  questionId?: number
+  reason?: string
+}
+
+/**
+ * 一次配图动作（确认 / 驳回 / 重绑 / 重裁 / 换图）。
+ *
+ * ★ `MANUAL_CAPTURE` 与 `REPLACE` 都**同时完成确认**，不需要再调一次
+ *   `CONFIRM` —— 多一步的结果是老师换完就关抽屉，图停在 PENDING。
+ */
+export async function confirmFigure(
+  figureId: number,
+  action: FigureConfirmAction,
+  opts: FigureConfirmOptions = {},
+): Promise<FigureConfirmResult> {
+  return http.post<FigureConfirmResult>(
+    `/api/v1/questions/figures/${figureId}/confirm/`,
+    {
+      action,
+      asset_id: opts.assetId,
+      crop: opts.crop,
+      question_id: opts.questionId,
+      reason: opts.reason ?? '',
+    },
+  )
+}
+
+export interface FigureAttachResult {
+  id: number
+  question_id: number
+  asset_id: number
+  attach_point: string
+  review_status: string
+}
+
+/** 给**已有**的题补挂一张配图（新挂的是 PENDING，还要再确认）。 */
+export async function attachFigure(
+  questionId: number,
+  payload: {
+    assetId: number
+    attachPoint?: string
+    caption?: string
+    figureCategory?: string
+    originImageId?: number
+  },
+): Promise<FigureAttachResult> {
+  return http.post<FigureAttachResult>(
+    `/api/v1/questions/${questionId}/figures/`,
+    {
+      asset_id: payload.assetId,
+      attach_point: payload.attachPoint ?? 'STEM',
+      caption: payload.caption ?? '',
+      figure_category: payload.figureCategory ?? '',
+      origin_image_id: payload.originImageId,
+    },
+  )
+}
+
+/** 解挂一张配图（软删 + 释放引用计数）。 */
+export async function detachFigure(
+  figureId: number,
+  reason = '',
+): Promise<void> {
+  await http.post<{ id: number; detached: boolean }>(
+    `/api/v1/questions/figures/${figureId}/detach/`,
+    { reason },
+  )
+}
+
+export interface BatchConfirmResult {
+  confirmed: number
+  skipped: number
+  skipped_ids: number[]
+  /** ★ 每张平均停留 < 2s 时为 true —— 只在传了 `viewedSeconds` 时才判 */
+  suspicious_speed: boolean
+  viewed_seconds: number | null
+  per_figure_seconds: number | null
+  ids: number[]
+}
+
+/**
+ * 批量确认（四类非法条件会被整批拒绝）。
+ *
+ * ★ `viewedSeconds` 传了才算「可疑速度」。**不要**在这里编一个默认值：
+ *   编了就等于伪造证据 —— 后端会把它当真的停留时长写进
+ *   `confirm_evidence`，而那正是事后判断「有没有人真看」的唯一依据。
+ */
+export async function batchConfirmFigures(
+  figureIds: number[],
+  viewedSeconds?: number,
+  reason = '',
+): Promise<BatchConfirmResult> {
+  return http.post<BatchConfirmResult>(
+    '/api/v1/questions/figures/batch-confirm/',
+    {
+      figure_ids: figureIds,
+      viewed_seconds: viewedSeconds,
+      reason,
+    },
+  )
+}

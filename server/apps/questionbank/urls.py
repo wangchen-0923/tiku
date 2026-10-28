@@ -12,7 +12,10 @@ from __future__ import annotations
 from django.urls import path
 
 from apps.questionbank.views import (
+    FigureAttachView,
+    FigureBatchConfirmView,
     FigureConfirmView,
+    FigureDetachView,
     PublicArchiveView,
     PublicBatchReviewView,
     PublicDownloadView,
@@ -44,8 +47,17 @@ urlpatterns: list = [
     path("stats/", QuestionStatsView.as_view(), name="stats"),
     path("pending-figures/", QuestionPendingFiguresView.as_view(),
          name="pending-figures"),
+    # ★★ 静态段 `figures/batch-confirm/` 必须排在 `figures/<int:pk>/...` 之前：
+    #   `batch-confirm` 不是整数，`<int:pk>` 匹配不到它，所以其实也安全 ——
+    #   但保持「静态在前」这条规则始终成立，不靠推理。
+    path("figures/batch-confirm/", FigureBatchConfirmView.as_view(),
+         name="figure-batch-confirm"),
     path("figures/<int:pk>/confirm/", FigureConfirmView.as_view(),
          name="figure-confirm"),
+    # ★ 解挂走 POST 而不是「物理删除」那个动词：解挂是**软删**，
+    #   历史卷面快照还要按 asset 找回原图。
+    path("figures/<int:pk>/detach/", FigureDetachView.as_view(),
+         name="figure-detach"),
     # ── 列表 / 新建 ──
     # ★★ 静态段必须排在 `<int:pk>/` **之前**：
     #   否则 `/questions/mark-queue/` 里的 `mark-queue`
@@ -104,4 +116,6 @@ urlpatterns: list = [
     path("<int:pk>/generate-explanation/",
          QuestionGenerateExplanationView.as_view(),
          name="generate-explanation"),
+    # ★ 给**已有**的题补挂一张配图（A33 之前唯一入口是建题时带图）
+    path("<int:pk>/figures/", FigureAttachView.as_view(), name="figure-attach"),
 ]

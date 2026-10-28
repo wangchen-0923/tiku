@@ -10,7 +10,9 @@ from django.urls import path
 
 from apps.ingest.views import (
     IngestBatchApplyView,
+    IngestBatchCanFinalizeView,
     IngestBatchDetailView,
+    IngestBatchFinalizeView,
     IngestBatchListCreateView,
     IngestBatchFigureCropView,
     IngestBatchPageImageView,
@@ -30,6 +32,13 @@ urlpatterns: list = [
          name="batch-detail"),
     path("batches/<int:pk>/apply/", IngestBatchApplyView.as_view(),
          name="batch-apply"),
+    # ★ 批次完成门禁（A31）：先查能不能完成，再显式完成。
+    #   `apply/` 结束时也会过一次门禁，但不过只是停在 REVIEWING ——
+    #   老师确认完配图后需要这个端点来收尾。
+    path("batches/<int:pk>/can-finalize/",
+         IngestBatchCanFinalizeView.as_view(), name="batch-can-finalize"),
+    path("batches/<int:pk>/finalize/", IngestBatchFinalizeView.as_view(),
+         name="batch-finalize"),
     # ── 框选切题的取景底座（P0-2）──
     path("batches/<int:pk>/pages/", IngestBatchPagesView.as_view(),
          name="batch-pages"),

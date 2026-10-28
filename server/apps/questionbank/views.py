@@ -29,6 +29,8 @@ from apps.common.permissions import IsSystemAdmin, IsTeacherAccount
 from apps.common.responses import created, ok
 from apps.questionbank.selectors import QuestionSelector
 from apps.questionbank.serializers import (
+    FigureAttachSerializer,
+    FigureBatchConfirmSerializer,
     FigureConfirmSerializer,
     MarkDifficultySerializer,
     PublicBatchReviewSerializer,
@@ -674,7 +676,10 @@ class QuestionPendingFiguresView(APIView):
 
 
 class FigureConfirmView(APIView):
-    """`POST /api/v1/questions/figures/{id}/confirm/` 确认 / 驳回 / 重绑 / 重裁。"""
+    """`POST /api/v1/questions/figures/{id}/confirm/` 确认 / 驳回 / 重绑 / 重裁 / 截图 / 换图。
+
+    六个动作见 `FigureConfirmSerializer` 的类文档。
+    """
 
     permission_classes = [IsAuthenticated, IsTeacherAccount]
 
@@ -689,11 +694,121 @@ class FigureConfirmView(APIView):
             figure_id=pk,
             action=v["action"],
             operator_id=request.user.id,
+            # ★★ 必须传 User 实例：`img.confirm(user=...)` 靠它写
+            #   `confirmed_by`，`operator_id` 只进审计。
+            #   早先这里只传了 id，于是经 HTTP 确认的配图确认人恒为空。
+            operator=request.user,
             question_id=v.get("question_id"),
             crop=v.get("crop"),
+            asset_id=v.get("asset_id"),
             reason=v.get("reason", ""),
         )
         return ok(result, message="已处理")
+
+
+class FigureAttachView(APIView):
+    """`POST /api/v1/questions/{id}/figures/` 给已有的题挂一张配图。
+
+    ★ 新挂的图是 `PENDING`（v2.1：不存在自动通过），所以挂完还要确认 ——
+      但「挂图」与「确认」是两件事，不能合成一个端点：
+      挂完直接确认等于替老师把这一关跳过。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        s = FigureAttachSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        v = s.validated_data
+
+        img = QuestionService.attach_figure(
+            org_id=org_id,
+            question_id=pk,
+            asset_id=v["asset_id"],
+            attach_point=v["attach_point"],
+            seq_in_question=v["seq_in_question"],
+            caption=v.get("caption", ""),
+            figure_category=v.get("figure_category", ""),
+            src_path="MANUAL",
+            source_ref=(
+                {"origin_image_id": v["origin_image_id"]}
+                if v.get("origin_image_id") else {}
+            ),
+        )
+        if v.get("origin_image_id"):
+            # ★ 借用要留下「从哪张图借的」。`attach_figure` 只管挂，
+            #   `origin_image` 这一列由调用方带过来 —— 而它是
+            #   `asset_id` 之外唯一能回答「这张图原本属于谁」的东西。
+            from apps.questionbank.models import QuestionImage as _QI
+
+            src = _QI.objects.for_org(org_id).filter(
+                pk=v["origin_image_id"]).first()
+            if src is not None:
+                img.origin_image = src
+                img.save(update_fields=["origin_image", "updated_at"])
+
+        return created({
+            "id": img.id,
+            "question_id": img.question_id,
+            "asset_id": img.asset_id,
+            "attach_point": img.attach_point,
+            "review_status": img.review_status,
+        }, message="已挂图，等待确认")
+
+
+class FigureDetachView(APIView):
+    """`POST /api/v1/questions/figures/{id}/detach/` 解挂一张配图。
+
+    ★ 解挂是**软删**：历史卷面快照还要按 asset 找回原图，
+      物理删掉会让历史记录指空。所以这里只提供这一个动词，
+      不另外开一个「删掉它」的语义 —— 那会让调用方以为可以撤回。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        reason = str(request.data.get("reason") or "")[:200]
+        QuestionService.detach_figure(
+            org_id=org_id, image_id=pk,
+            operator_id=request.user.id, operator=request.user,
+            reason=reason,
+        )
+        return ok({"id": pk, "detached": True}, message="已解挂")
+
+
+class FigureBatchConfirmView(APIView):
+    """`POST /api/v1/questions/figures/batch-confirm/` 受限批量确认。
+
+    四类非法条件整批拒绝，见 `FigureService.batch_confirm` 的文档。
+    `viewed_seconds / 图数 < 2s` 不拒绝，但标 `suspicious_speed` 并留证。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request) -> Response:
+        org_id = _org_id(request)
+        s = FigureBatchConfirmSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        v = s.validated_data
+
+        res = FigureService.batch_confirm(
+            org_id=org_id,
+            figure_ids=v["figure_ids"],
+            operator_id=request.user.id,
+            operator=request.user,
+            viewed_seconds=v.get("viewed_seconds"),
+            reason=v.get("reason", ""),
+        )
+        msg = f"确认 {res['confirmed']} 张"
+        if res["skipped"]:
+            msg += f"（{res['skipped']} 张本来已确认）"
+        if res["suspicious_speed"]:
+            # ★ 必须说出来：这是后台标红的依据，不能只写进库里。
+            #   老师看到这句才知道「下次慢点看」，而不是莫名觉得自己被为难。
+            msg += f"；每张约 {res['per_figure_seconds']}s，已标为疑似快速确认"
+        return ok(res, message=msg)
 
 
 # ══════════════════════════════════════════════════════════════

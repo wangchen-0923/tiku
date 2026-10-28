@@ -1446,6 +1446,135 @@ def _answer_for_create(raw: dict[str, Any]) -> dict[str, Any] | None:
                          str(raw.get("answer_raw") or ""))[0]
 
 
+def can_finalize_ingest_batch(*, org_id: int, batch_id: int) -> dict[str, Any]:
+    """这套批次现在能不能标「已完成」。
+
+    两条判据，缺一不可
+    ------------------
+    1. **题目逐题确认**：还有 `PENDING` 的题就不能完成。
+       `apply_batch` 会跳过它们，但批次一旦标完成，老师会以为整批都入库了。
+    2. **配图逐图确认**：已入库的题若有配图没过门禁，也不能完成。
+
+    ★★ 第 2 条为什么是这里、而且必须独立于 `apply_batch`：
+      `_attach_figures()` 挂图时 `review_status` 恒为 `PENDING`
+      （它自己注释里写着「不能替老师跳过这一关」），
+      而 `apply_batch` 的放行判据**只看 `item.status`**，完全不看配图。
+      于是「题目已确认 + 配图未确认」的题照常入库、批次照常置 `COMPLETED`。
+      那些题会被 `usable_for_paper()` 排除 —— **永久不可组卷**，
+      而 A33 之前老师侧还没有任何确认配图的入口，
+      题就这么卡在库里：界面上看是一道正常的题，就是怎么也抽不出来。
+
+    ★ 判据用「未过门禁」而不是「等于 PENDING」：
+      `DELETED`（判定为非配图）与 `RECROPPED` 等状态都算过门禁。
+      写死 `PENDING` 会把「老师已经判过它不是图」的那些也算成阻塞 ——
+      而那种阻塞老师永远解不掉，只能改判据。
+    """
+    from apps.common.constants import FIGURE_GATE_PASSED_STATUSES
+    from apps.questionbank.models import QuestionImage
+
+    batch = IngestBatch.objects.for_org(org_id).filter(pk=batch_id).first()
+    if batch is None:
+        raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="批次不存在")
+
+    items = list(batch.items.order_by("seq"))
+    # ★ 题组头（`kind=group`）不是题目，不参与判定 ——
+    #   把它算成「还有 1 道题没确认」，那种批次永远完成不了。
+    real = [i for i in items if (i.raw_segment or {}).get("kind") != "group"]
+
+    pending = [i.seq for i in real if i.status == IngestItemStatus.PENDING]
+    discarded = [i.seq for i in real if i.status == IngestItemStatus.DISCARDED]
+
+    blocking: list[dict[str, Any]] = []
+    if pending:
+        blocking.append({
+            "type": "ITEM_PENDING",
+            "count": len(pending),
+            "seqs": pending[:50],
+            "message": (
+                f"还有 {len(pending)} 道题没确认"
+                f"（第 {'、'.join(str(s) for s in pending[:10])} 题）"
+            ),
+        })
+
+    qids = [i.question_id for i in real if i.question_id]
+    passed = {s.value for s in FIGURE_GATE_PASSED_STATUSES}
+    bad_figures: dict[int, list[int]] = {}
+    if qids:
+        rows = (
+            QuestionImage.objects
+            .filter(question_id__in=qids, deleted_at__isnull=True)
+            .exclude(review_status__in=passed)
+            .values_list("question_id", "id")
+        )
+        for qid, fid in rows:
+            bad_figures.setdefault(qid, []).append(fid)
+    if bad_figures:
+        flat = [f for ids in bad_figures.values() for f in ids]
+        blocking.append({
+            "type": "FIGURE_PENDING",
+            "count": len(bad_figures),
+            "question_ids": sorted(bad_figures)[:50],
+            "figure_ids": flat[:50],
+            "message": (
+                f"还有 {len(bad_figures)} 道题的 {len(flat)} 张配图没确认 —— "
+                "这些题现在进不了组卷池（确认之后才可组卷）"
+            ),
+        })
+
+    return {
+        "batch_id": batch.id,
+        "status": batch.status,
+        "can_finalize": not blocking,
+        "blocking": blocking,
+        "counts": {
+            "items": len(real),
+            "pending": len(pending),
+            "discarded": len(discarded),
+            "applied": len(qids),
+            "figures_pending": sum(len(v) for v in bad_figures.values()),
+        },
+    }
+
+
+@transaction.atomic
+def finalize_ingest_batch(
+    *, org_id: int, batch_id: int, user=None,
+) -> dict[str, Any]:
+    """把批次标成「已完成」——**只在门禁通过时**。
+
+    ★ 为什么不直接 `batch.status = COMPLETED`：
+      那样「批次完成」就只是一个人为标记，与内容是否真干完无关。
+      而 A31 整条验收要求的是这两件事**绑定**：
+      「批次不能完成」必须是因为「真有活没干」，不是因为没人点那个按钮。
+    """
+    gate = can_finalize_ingest_batch(org_id=org_id, batch_id=batch_id)
+    if not gate["can_finalize"]:
+        kinds = {b["type"] for b in gate["blocking"]}
+        # ★ 错误码按阻塞类型选：调用方看码就知道卡在哪一类，
+        #   不用去解析中文消息。
+        code = (
+            ErrorCode.FIGURE_PENDING_CONFIRM
+            if "FIGURE_PENDING" in kinds
+            else ErrorCode.COMMON_INVALID_STATE_TRANSITION
+        )
+        raise ZfError(
+            code,
+            detail="；".join(b["message"] for b in gate["blocking"]),
+        )
+
+    batch = IngestBatch.objects.for_org(org_id).filter(pk=batch_id).first()
+    if batch is None:  # pragma: no cover - 门禁里刚查过
+        raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="批次不存在")
+    batch.status = IngestBatchStatus.COMPLETED
+    batch.completed_at = timezone.now()
+    batch.save(update_fields=["status", "completed_at", "updated_at"])
+    return {
+        "batch_id": batch.id,
+        "status": batch.status,
+        "completed_at": batch.completed_at,
+    }
+
+
 def apply_batch(
     *,
     org_id: int,
@@ -1657,10 +1786,22 @@ def apply_batch(
             except Exception as exc:  # noqa: BLE001
                 logger.warning("导入补解析失败 qid=%s: %s", q.id, exc)
 
-    batch.status = IngestBatchStatus.COMPLETED
+    # ★★ 置完成之前先过门禁（题目逐题确认 + 配图逐图确认）。
+    #   不过就停在 `REVIEWING` —— 不做静默完成。
+    #   理由见 `can_finalize_ingest_batch` 的文档：配图未确认的题入库后
+    #   会被 `usable_for_paper()` 排除，**永久不可组卷**，
+    #   而批次标了完成，老师不会再回来处理它们。
     batch.confirmed_count = len(created)
-
-    batch.completed_at = timezone.now()
+    gate = can_finalize_ingest_batch(org_id=org_id, batch_id=batch.id)
+    if gate["can_finalize"]:
+        batch.status = IngestBatchStatus.COMPLETED
+        batch.completed_at = timezone.now()
+    else:
+        # ★ 停在「校对中」而不是「失败」：活没干完但也没出错，
+        #   老师需要接着确认那些配图。判成失败会让它进错误队列，
+        #   而错误队列里的东西没人当待办看。
+        batch.status = IngestBatchStatus.REVIEWING
+        batch.completed_at = None
     batch.parse_log = {
         **(batch.parse_log or {}),
         "apply": {
@@ -1672,6 +1813,9 @@ def apply_batch(
             "ai_scope": sorted(ai_scope),
             "explain_called": bool(explained),
         },
+        # ★ 把门禁结果整块写进 `parse_log`：老师下次打开这个批次时，
+        #   「为什么没完成」要能直接看到，不能只留一句「还差 3 条」。
+        "gate": gate,
     }
     batch.save(update_fields=["status", "confirmed_count",
                               "completed_at", "parse_log"])
@@ -1686,4 +1830,9 @@ def apply_batch(
         "created_items": created,
         "skipped_items": skipped,
         "failed_items": failed,
+        # ★ 前端据此决定是「入库完成」还是「入库了但还有配图要确认」
+        "status": batch.status,
+        "can_finalize": gate["can_finalize"],
+        "blocking": gate["blocking"],
+        "counts": gate["counts"],
     }

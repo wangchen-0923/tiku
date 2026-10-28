@@ -996,6 +996,37 @@ class QuestionImage(SoftDeleteModel):
     #: 重裁历史，便于回溯与「撤销」
     crop_history = models.JSONField(_("裁切历史"), default=list, blank=True)
 
+    # ── ★ v2.1 设计要求的另外三列（缺陷登记册 D-4）──
+    origin_image = models.ForeignKey(
+        "self", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="derived_images", verbose_name=_("来源配图"),
+        help_text=_(
+            "**跨题借用**时指回原题的那张图。"
+            "★ 只记 `asset_id` 不够：同一张 asset 可以挂在多道题上，"
+            "`asset_id` 相同但「从哪道题的哪张图借来的」不同 —— "
+            "图显示不对（旧版本、水印、裁切错）时能追的只有这一列。"
+            "★ 换图不用这列（旧状态不是独立行），记在 `source_ref` 里"
+        ),
+    )
+    confirm_evidence = models.JSONField(
+        _("确认留证"), default=dict, blank=True,
+        help_text=_(
+            "批量确认的证据：`{criteria, viewed_seconds, count, "
+            "per_figure_seconds, suspicious_speed}`。"
+            "★ 为什么必须落库：`viewed_seconds / 图数 < 2s` 是判断"
+            "「老师到底有没有看」的唯一信号，不留证就等于没有任何依据"
+            "说这批图被看过 —— 而作业/试卷会印着这些图发给学生"
+        ),
+    )
+    ingest_batch_id = models.IntegerField(
+        _("来源导入批次"), default=0, db_index=True,
+        help_text=_(
+            "★ 弱引用，**不设外键**：批次是流水凭据（会被清理），"
+            "配图是业务数据（要留着）。设成外键会让每次批次清理都扫这张表，"
+            "还要回答「批次没了这些图算什么」——0 就表示不是导入来的"
+        ),
+    )
+
     # ★ `created_at` / `updated_at` / `deleted_at` 由 `SoftDeleteModel` 提供，
     #   不要在这里重复声明——重复声明会遮蔽基类字段，
     #   并让 `hard_delete()` / `is_deleted` 的行为与字段定义脱节。

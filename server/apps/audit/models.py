@@ -44,6 +44,8 @@ class AuditAction(models.TextChoices):
     QUESTION_FIGURE_RECROP = "question_figure.recrop", "配图重裁"
     QUESTION_FIGURE_CONFIRM = "question_figure.confirm", "配图确认"
     QUESTION_FIGURE_DETACH = "question_figure.detach", "配图解挂"
+    QUESTION_FIGURE_BATCH_CONFIRM = (
+        "question_figure.batch_confirm", "批量确认配图")
     ASSIGNMENT_PUBLISH = "assignment.publish", "发布任务"
     ASSIGNMENT_CLOSE = "assignment.close", "关闭任务"
     ASSIGNMENT_SETTINGS = "assignment.settings", "修改作业设置"

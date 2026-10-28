@@ -199,6 +199,39 @@ class IngestItemFigureMoveView(APIView):
         return ok(res, message="配图归属已调整")
 
 
+class IngestBatchCanFinalizeView(APIView):
+    """`GET /api/v1/ingest/batches/{id}/can-finalize/` 这套批次能不能标完成。
+
+    ★ 单独一个查询端点而不塞进批次详情：详情是**列表/跳转**用的，
+      会被频繁调用；门禁要扫该批次所有题与所有配图，塞进去等于
+      每次打开批次都扫一遍。而「能不能完成」只在老师要收尾时看一次。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        return ok(pipeline.can_finalize_ingest_batch(
+            org_id=org_id, batch_id=pk))
+
+
+class IngestBatchFinalizeView(APIView):
+    """`POST /api/v1/ingest/batches/{id}/finalize/` 把批次标成已完成。
+
+    ★ 门禁不过一律 409 并带 `blocking` 清单，**不做静默完成**。
+      配图未确认的题入库后会被 `usable_for_paper()` 排除，
+      批次标完成后老师不会回来处理，那些题就永久不可组卷了。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        res = pipeline.finalize_ingest_batch(
+            org_id=org_id, batch_id=pk, user=request.user)
+        return ok(res, message="批次已完成")
+
+
 class IngestBatchApplyView(APIView):
     """`POST /api/v1/ingest/batches/{id}/apply/` 把已确认的题写进题库。
 

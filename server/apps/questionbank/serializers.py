@@ -395,16 +395,36 @@ class PublicDownloadSerializer(serializers.Serializer):
 
 
 class FigureConfirmSerializer(serializers.Serializer):
-    """配图确认输入。"""
+    """配图确认输入。
+
+    ★ 六个动作的区别（写在这里，因为它们是**同一批字段的六种解释**）：
+
+      | `CONFIRM`        | 就这张图，确认 |
+      | `REJECT`         | 判定它不是配图（也过门禁） |
+      | `REBIND`         | 改**归属**（属于另一道题） |
+      | `RECROP`         | 改**裁切框**（内容不变、框变了） |
+      | `MANUAL_CAPTURE` | 手动截图：换上一张新截的图 + 记框（要 `asset_id` + `crop`） |
+      | `REPLACE`        | 换图：换成另一张已有图（要 `asset_id`） |
+
+    ★ 后两个**同时完成确认**（`confirm_method` 记 `MANUAL_CAPTURE` / `REPLACE`）。
+      不设「换完再点一次确认」：多一步的结果是老师换完就关页面，
+      图停在 PENDING，题从此不可组卷，而界面上看不出异常。
+    """
 
     action = serializers.ChoiceField(
-        choices=["CONFIRM", "REJECT", "REBIND", "RECROP"])
+        choices=[
+            "CONFIRM", "REJECT", "REBIND", "RECROP",
+            "MANUAL_CAPTURE", "REPLACE",
+        ])
     #: `REBIND` 时指定归属到哪道题（缺省为当前题）
     question_id = serializers.IntegerField(required=False, allow_null=True)
-    #: `RECROP` 时的新裁切框（相对比例 0–1）
+    #: `RECROP` / `MANUAL_CAPTURE` 时的新裁切框（相对比例 0–1）
     crop = serializers.ListField(
         child=serializers.FloatField(), required=False,
         min_length=4, max_length=4)
+    #: `MANUAL_CAPTURE` / `REPLACE` 时要换上的资源
+    asset_id = serializers.IntegerField(
+        required=False, allow_null=True, min_value=1)
     reason = serializers.CharField(
         allow_blank=True, required=False, default="", max_length=500)
 
@@ -414,6 +434,79 @@ class FigureConfirmSerializer(serializers.Serializer):
                 "裁切框坐标必须是 0–1 的相对比例（禁用像素）"
             )
         return v
+
+    def validate(self, attrs):
+        """把「动作要求哪个参数」这件事在入口处就判掉。
+
+        ★ 不在 `handle_action` 里判：那里抛出的是
+          `FIGURE.BATCH_CONFIRM_REJECTED`（400），而这是**参数缺失**
+          （DRF 的 400，带字段名），前端能直接标在输入框上。
+          两者混用会让前端只能弹一句「批量确认条件不满足」——
+          而用户根本没在做批量确认。
+        """
+        action = attrs.get("action")
+        if action == "MANUAL_CAPTURE":
+            if not attrs.get("asset_id"):
+                raise serializers.ValidationError(
+                    {"asset_id": "手动截图必须指定截出来的资源"})
+            if not attrs.get("crop"):
+                raise serializers.ValidationError(
+                    {"crop": "手动截图必须给出从原卷哪一块截的（相对比例 0–1）"})
+        if action == "REPLACE" and not attrs.get("asset_id"):
+            raise serializers.ValidationError(
+                {"asset_id": "换图必须指定换成哪一张"})
+        return attrs
+
+
+class FigureAttachSerializer(serializers.Serializer):
+    """给**已有**的题挂一张配图。
+
+    ★ 为什么另开一个端点而不是复用建题：建题时挂图是
+      `create_question(figures=[...])`，而老师在实际流程里更常遇到的是
+      「这道题已经建好了，补一张图」—— 尤其是从 Word 导入丢掉图之后。
+      没有这个端点，唯一的办法是删了重建，而重建会换掉题目 id，
+      已经引用它的卷面、作答、错题本全部断链。
+    """
+
+    asset_id = serializers.IntegerField(min_value=1)
+    attach_point = serializers.ChoiceField(
+        # ★ 与 `pipeline.move_figure` 的白名单保持一致（那里也是这 10 个）。
+        #   两处不一致的表现是「导入能挂 OPTION_E、手动挂不了」。
+        choices=[
+            "STEM", "MATERIAL",
+            "OPTION_A", "OPTION_B", "OPTION_C", "OPTION_D",
+            "OPTION_E", "OPTION_F", "OPTION_G", "OPTION_H",
+        ],
+        required=False, default="STEM",
+    )
+    seq_in_question = serializers.IntegerField(
+        required=False, default=1, min_value=1)
+    caption = serializers.CharField(
+        required=False, allow_blank=True, default="", max_length=200)
+    figure_category = serializers.CharField(
+        required=False, allow_blank=True, default="", max_length=20)
+    #: 跨题借用：指回原题的那张 `QuestionImage`
+    origin_image_id = serializers.IntegerField(
+        required=False, allow_null=True, min_value=1)
+
+
+class FigureBatchConfirmSerializer(serializers.Serializer):
+    """批量确认输入。
+
+    ★ `viewed_seconds` 允许缺省，且缺省时**不判**可疑速度。
+      「没计时」与「看得很快」是两件事：写成 `False` 是静默降级，
+      写成 `True` 是诬告。`confirm_evidence.viewed_seconds` 会留 `None`，
+      让事后能看出「这一批没有计时依据」。
+    """
+
+    figure_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1),
+        min_length=1, max_length=50,
+    )
+    viewed_seconds = serializers.FloatField(
+        required=False, allow_null=True, min_value=0.0, max_value=3600.0)
+    reason = serializers.CharField(
+        required=False, allow_blank=True, default="", max_length=200)
 
 
 # ══════════════════════════════════════════════════

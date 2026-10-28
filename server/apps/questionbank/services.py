@@ -103,6 +103,10 @@ A_QUESTION_KNOWLEDGE = "question.knowledge_mark"
 A_FIGURE_CONFIRM = "question_figure.confirm"
 A_FIGURE_RECROP = "question_figure.recrop"
 A_FIGURE_DETACH = "question_figure.detach"
+#: ★ 批量确认单独一个动作：一次操作改了 N 张图的状态，
+#:   混进 `question_figure.confirm` 会让「这张图是谁确认的」查出一批
+#:   与它无关的记录（批量那次的 target 是批量本身，不是这张图）。
+A_FIGURE_BATCH_CONFIRM = "question_figure.batch_confirm"
 
 
 #: 题库双轨的审计动作码（v2.0）。
@@ -2672,8 +2676,23 @@ class QuestionEditService:
         return q
 
 
+#: 一次批量确认最多几张图。
+#:
+#: ★★ 为什么要有上限，而且必须是「超了整批拒绝」而不是「悄悄分批跑完」：
+#:   `suspicious_speed` 的判据是 `viewed_seconds / 图数`。一次确认 200 张，
+#:   分母大到怎么算都远小于 2 秒，于是**每一批都会被标可疑** ——
+#:   而这个信号的全部价值就在于「少数批次可疑」。
+#:   全都可疑等于全都不可疑，等于这个判据没做。
+#:   （界面上一次框选能选中的数量本来也在 20 上下。）
+MAX_BATCH_CONFIRM = 50
+
+#: 每张图平均停留少于这么多秒 → 标 `suspicious_speed`。
+#: ★ 取值来自 A34 的阈值口径（`viewed_seconds / 图数 < 2s`），不要在别处再写一遍。
+SUSPICIOUS_SECONDS_PER_FIGURE = 2.0
+
+
 class FigureService:
-    """配图确认 / 驳回 / 重绑 / 重裁（视图层入口）。"""
+    """配图确认 / 驳回 / 重绑 / 重裁 / 换图 / 批量确认（视图层入口）。"""
 
     #: 动作 → `QuestionImage.confirm_method` 取值
     METHOD_OF: dict[str, str] = {
@@ -2681,7 +2700,89 @@ class FigureService:
         "REJECT": "CLICK",
         "REBIND": "CLICK",
         "RECROP": "RECROP",
+        # ★ 手动截图与换图的差别不是「方法名不同」，是**能不能核对这块是从哪来的**：
+        #   · `MANUAL_CAPTURE` 必须带 `crop`（从原卷页的哪一块截的）——
+        #     不带就是一上来历不明的图，而它会印进作业发给学生
+        #   · `REPLACE` 必须有 `asset_id`（换成哪一张）
+        #   两者都**同时完成确认**（`img.confirm()`），不设「换完还要再点确认」
+        #   两步 —— 多一步的后果是老师换完图就关页面，图停在 PENDING，
+        #   题从此不可组卷，而界面上看不出任何异常。
+        "MANUAL_CAPTURE": "MANUAL_CAPTURE",
+        "REPLACE": "REPLACE",
     }
+
+    @staticmethod
+    @transaction.atomic
+    def _swap_asset(
+        *,
+        org_id: int,
+        img: "QuestionImage",
+        new_asset_id: int,
+        method: str,
+        operator_id: int | None = None,
+        operator=None,
+        crop_box: dict | None = None,
+    ) -> None:
+        """把一张配图的 asset 换成新的，同时完成确认。
+
+        为什么单独一个方法（而不是在 `handle_action` 里写两遍）
+        ------------------------------------------------------
+        `MANUAL_CAPTURE` 与 `REPLACE` 只差「要不要 crop 证据」，
+        换 asset 的四件事完全一样。写两遍必然在某一版里分叉，
+        而分叉的表现是「手动截图会把 `ref_count` 减对、换图不会」——
+        次数错了不报错，只在某天 `delete_asset()` 该拒的时候没拒，
+        已发布的试卷配图变成死链。
+
+        四个必须一起做的动作
+        --------------------
+        1. **新 asset 加一次引用**（`attach`）：挂在题上了就得计数
+        2. **旧 asset 释放一次引用**（`detach`）：★ 顺序必须是**先加后减** ——
+           先减的话中间态 `ref_count` 可能掉到 0，此时若有并发的
+           `delete_asset()` 就会把旧图删掉，而新图还没挂上
+        3. **清掉描述旧图内容的字段**（`figure_category` / `description` /
+           `text_inside`）：它们描述的是**旧那张图**，换了图还留着，
+           后续按分类筛图、按 `text_inside` 做图文检索都会命中错的东西
+        4. **留一条回源线索**（`source_ref.replaced_from_asset_id`）：
+           图显示不对时（水印、旧版本、裁切区域错）这是唯一追溯入口
+
+        ★ 不写 `origin_image`：它表示**跨题借用**（指回另一道题的那张图）。
+          换图的前一状态不是独立的行，没法指 —— 硬指会指向不存在的实体。
+        """
+        from apps.media.models import Asset
+        from apps.media.services import MediaService
+
+        if not Asset.objects.for_org(org_id).filter(pk=new_asset_id).exists():
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="要换上的资源不存在")
+
+        old_asset_id = img.asset_id
+        if int(new_asset_id) == int(old_asset_id):
+            # ★ 同号换图必须拒，不能「照做」：`attach` 与 `detach` 各一次
+            #   会把 `ref_count` 抵消成原值（看起来没毛病），
+            #   但 `crop_history` 与审计里会多出一条「换过图」的记录 ——
+            #   事后复盘时会去找一张根本不存在的新图。
+            raise ZfError(
+                ErrorCode.FIGURE_BATCH_CONFIRM_REJECTED,
+                detail="新旧配图是同一张，不需要换",
+            )
+
+        img.asset_id = int(new_asset_id)
+        img.source_ref = {
+            **(img.source_ref or {}),
+            "replaced_from_asset_id": old_asset_id,
+        }
+        # 旧图的文字描述必须清掉（新图还没看过，不能继承旧图的描述）
+        img.figure_category = ""
+        img.description = ""
+        img.text_inside = []
+        img.save(update_fields=[
+            "asset", "source_ref", "figure_category", "description",
+            "text_inside", "updated_at",
+        ])
+
+        MediaService.attach(org_id=org_id, asset_id=int(new_asset_id), count=1)
+        MediaService.detach(org_id=org_id, asset_id=old_asset_id, count=1)
+
+        img.confirm(method=method, user=operator, crop_box=crop_box)
 
     @staticmethod
     @transaction.atomic
@@ -2691,8 +2792,10 @@ class FigureService:
         figure_id: int,
         action: str,
         operator_id: int | None = None,
+        operator=None,
         question_id: int | None = None,
         crop: list[float] | None = None,
+        asset_id: int | None = None,
         reason: str = "",
     ) -> dict[str, Any]:
         """处理一次配图操作。
@@ -2705,6 +2808,13 @@ class FigureService:
 
           两者都要记审计：配图归属错误是「题目看起来正常但图不对」，
           老师批改时才可能发现。
+
+        ★★ `operator` 必须传（User 实例），只传 `operator_id` 不够：
+          `img.confirm(user=operator)` 才是写 `confirmed_by` 的地方，
+          而 `operator_id` 只进审计。早先视图层只传了 id，
+          于是**通过 HTTP 确认的配图，确认人一列永远是空** ——
+          而「这张图谁看过」正是事后追责与批量确认抽检的唯一依据。
+          这种错不抛异常，只在需要它的时候才被发现：查不到人。
         """
         img = QuestionImage.objects.for_org(org_id).filter(
             pk=figure_id
@@ -2715,6 +2825,10 @@ class FigureService:
         before = {
             "review_status": img.review_status,
             "question_id": img.question_id,
+            # ★ 必须记 asset：不记的话「换了图」在审计里与「普通确认」
+            #   长得一模一样（都是 PENDING → CONFIRMED），
+            #   而换图改的是**印给学生看的那张图**
+            "asset_id": img.asset_id,
         }
 
         if action == "CONFIRM":
@@ -2722,7 +2836,31 @@ class FigureService:
                 org_id=org_id, image_id=figure_id,
                 method=FigureService.METHOD_OF["CONFIRM"],
                 operator_id=operator_id,
+                operator=operator,
             )
+        elif action == "MANUAL_CAPTURE":
+            # 手动截图：必须带 crop，否则「这块是从哪儿截的」无从核对
+            if not crop:
+                raise ValidationFailed(
+                    detail="手动截图需要传 crop=[x, y, w, h]（相对比例 0–1）")
+            if not asset_id:
+                raise ValidationFailed(detail="手动截图需要传 asset_id（截出来的图）")
+            box = {"x": crop[0], "y": crop[1], "w": crop[2], "h": crop[3]}
+            FigureService._swap_asset(
+                org_id=org_id, img=img, new_asset_id=int(asset_id),
+                method=FigureService.METHOD_OF["MANUAL_CAPTURE"],
+                operator_id=operator_id, operator=operator, crop_box=box,
+            )
+            img.question.sync_figure_counters()
+        elif action == "REPLACE":
+            if not asset_id:
+                raise ValidationFailed(detail="换图需要传 asset_id")
+            FigureService._swap_asset(
+                org_id=org_id, img=img, new_asset_id=int(asset_id),
+                method=FigureService.METHOD_OF["REPLACE"],
+                operator_id=operator_id, operator=operator,
+            )
+            img.question.sync_figure_counters()
         elif action == "REJECT":
             img.review_status = FigureReviewStatus.DELETED
             img.confirmed_by_id = operator_id
@@ -2760,6 +2898,7 @@ class FigureService:
                 org_id=org_id, image_id=figure_id,
                 method=FigureService.METHOD_OF["RECROP"],
                 operator_id=operator_id,
+                operator=operator,
                 crop_box=box,
             )
         else:
@@ -2770,15 +2909,187 @@ class FigureService:
             A_FIGURE_CONFIRM, img, operator_id,
             before=before,
             after={"review_status": img.review_status,
-                   "question_id": img.question_id, "action": action},
+                   "question_id": img.question_id,
+                   "asset_id": img.asset_id,
+                   "confirm_method": img.confirm_method,
+                   "action": action},
             reason=reason or f"配图操作 {action}",
         )
         return {
             "id": img.id,
             "question_id": img.question_id,
             "review_status": img.review_status,
+            # ★ 返回新 asset：换过图之后前端必须换缩略图，
+            #   不换的话老师会以为「换了没生效」，然后再换一次
+            "asset_id": img.asset_id,
+            "confirm_method": img.confirm_method,
             "action": action,
         }
+
+    @staticmethod
+    @transaction.atomic
+    def batch_confirm(
+        *,
+        org_id: int,
+        figure_ids: list[int],
+        operator_id: int | None = None,
+        operator=None,
+        viewed_seconds: float | None = None,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """一次确认一批配图，并把「停留了多久」留成证据（A34）。
+
+        四类非法条件**整批拒绝**（不是「跳过那一张、其余照做」）
+        --------------------------------------------------------
+        1. 空列表 / 超过 `MAX_BATCH_CONFIRM`
+        2. 有 id 不存在或不属于本机构
+        3. 有图已经是「判定为非配图」（`DELETED`）——
+           再确认它等于说「它不是图，是图」，自相矛盾
+        4. 有图所在题已被**已定稿**试卷引用 ——
+           改它等于改一份已经定稿、可能已经印出去的卷面
+
+        ★ 为什么整批拒绝而不是跳过一次：老师点的是「确认这 12 张」。
+          跳掉 1 张却返回成功，他会以为 12 张都确认了，
+          而那 1 张所在的题**仍然不可组卷** —— 而界面上看不出任何异常，
+          下次发现是「这道题怎么也抽不出来」的时候，早就忘了点过这一下。
+
+        幂等：已经 `CONFIRMED` 的**跳过**并计入 `skipped`，不刷新 `confirmed_at`。
+        ★ 刷新确认时间是错的：「谁在什么时候确认的」会变成
+          「最后一次有人批量点确认的时间」，那个时间点他可能根本没打开这张图。
+
+        `viewed_seconds` 不传时**不判**可疑（记为 `None`），不假装有证据
+        ---------------------------------------------------------------
+        「没计时」与「看得很快」是两件事。把没计时写成 `suspicious_speed=False`
+        是静默降级；写成 `True` 是诬告。如实记 `None`，
+        让 `confirm_evidence` 自己说明「这一批没有计时依据」。
+        """
+        from apps.paper.models import PaperItem, PaperStatus
+
+        ids = list(dict.fromkeys(int(x) for x in (figure_ids or [])))
+        if not ids:
+            raise ZfError(
+                ErrorCode.FIGURE_BATCH_CONFIRM_REJECTED,
+                detail="没有选中任何配图",
+            )
+        if len(ids) > MAX_BATCH_CONFIRM:
+            raise ZfError(
+                ErrorCode.FIGURE_BATCH_CONFIRM_REJECTED,
+                detail=(
+                    f"一次最多确认 {MAX_BATCH_CONFIRM} 张，本次选了 "
+                    f"{len(ids)} 张。分几次确认"
+                ),
+            )
+
+        imgs = list(
+            QuestionImage.objects.for_org(org_id)
+            .filter(pk__in=ids)
+            .select_related("question")
+        )
+        if len(imgs) != len(ids):
+            missing = sorted(set(ids) - {i.id for i in imgs})
+            # ★ 400 而不是 404：这是一批里的局部问题，
+            #   报 404 会让前端以为「这个端点不存在」。真正的原因写在 detail 里。
+            raise ZfError(
+                ErrorCode.FIGURE_BATCH_CONFIRM_REJECTED,
+                detail=f"有 {len(missing)} 张配图不存在或不属于本校：{missing[:10]}",
+            )
+
+        already_deleted = [i.id for i in imgs
+                           if i.review_status == FigureReviewStatus.DELETED]
+        if already_deleted:
+            raise ZfError(
+                ErrorCode.FIGURE_BATCH_CONFIRM_REJECTED,
+                detail=(
+                    f"有 {len(already_deleted)} 张已被判定为非配图，"
+                    f"不能再确认：{already_deleted[:10]}"
+                ),
+            )
+
+        qids = {i.question_id for i in imgs if i.question_id}
+        finalized = sorted(
+            set(
+                PaperItem.objects
+                .filter(question_id__in=qids,
+                        paper__status=PaperStatus.FINALIZED)
+                .values_list("question_id", flat=True)
+            )
+        )
+        if finalized:
+            raise ZfError(
+                ErrorCode.FIGURE_BATCH_CONFIRM_REJECTED,
+                detail=(
+                    f"有 {len(finalized)} 道题的试卷已定稿，配图不能再批量确认："
+                    f"题 id {finalized[:10]}"
+                ),
+            )
+
+        todo = [i for i in imgs
+                if i.review_status != FigureReviewStatus.CONFIRMED]
+        skipped = [i.id for i in imgs
+                   if i.review_status == FigureReviewStatus.CONFIRMED]
+
+        per_figure = None
+        suspicious = False
+        if viewed_seconds is not None and todo:
+            per_figure = round(float(viewed_seconds) / len(todo), 3)
+            suspicious = per_figure < SUSPICIOUS_SECONDS_PER_FIGURE
+
+        evidence = {
+            "criteria": {
+                "max_batch": MAX_BATCH_CONFIRM,
+                "suspicious_seconds_per_figure": SUSPICIOUS_SECONDS_PER_FIGURE,
+            },
+            "viewed_seconds": (None if viewed_seconds is None
+                               else round(float(viewed_seconds), 3)),
+            "count": len(todo),
+            "per_figure_seconds": per_figure,
+            "suspicious_speed": suspicious,
+        }
+
+        now = timezone.now()
+        for img in todo:
+            img.review_status = FigureReviewStatus.CONFIRMED
+            img.confirm_method = FigureConfirmMethod.BATCH
+            img.confirmed_by = operator
+            img.confirmed_at = now
+            img.confirm_evidence = evidence
+            img.save(update_fields=[
+                "review_status", "confirm_method", "confirmed_by",
+                "confirmed_at", "confirm_evidence", "updated_at",
+            ])
+        # ★ 确认不改变「有没有图」，所以**不调** `sync_figure_counters()`：
+        #   在这里调一次会让每条批量确认都写 N 次空 UPDATE，
+        #   而同步的唯一触发点是挂图/解挂/驳回（那才是计数真的变了）。
+
+        if todo:
+            audit_log.record_strict(
+                A_FIGURE_BATCH_CONFIRM,
+                # ★ target 用 `(type, 0)`：批量操作没有单一对象，
+                #   硬指向第一张图的题会让事后查「这次批量确认动了谁」查不全。
+                #   完整 id 清单在 `after.figure_ids` 里。
+                ("question_image_batch", 0),
+                operator_id,
+                org_id=org_id,
+                before={"confirmed": 0},
+                after={
+                    "figure_ids": [i.id for i in todo],
+                    "count": len(todo),
+                    "suspicious_speed": suspicious,
+                    "per_figure_seconds": per_figure,
+                },
+                reason=(reason or f"批量确认 {len(todo)} 张配图")[:200],
+            )
+
+        return {
+            "confirmed": len(todo),
+            "skipped": len(skipped),
+            "skipped_ids": skipped,
+            "suspicious_speed": suspicious,
+            "viewed_seconds": evidence["viewed_seconds"],
+            "per_figure_seconds": per_figure,
+            "ids": [i.id for i in todo],
+        }
+
 
 # ══════════════════════════════════════════════════════════════
 #  题组（材料题 / 分析题）
