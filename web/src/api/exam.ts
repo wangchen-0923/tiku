@@ -334,6 +334,170 @@ export async function applyAiText(
   )
 }
 
+// ══════════════════════════════════════════════════════════════
+//  整卷批量校对（P1-3）
+// ══════════════════════════════════════════════════════════════
+
+/** 一条落库的建议。★ 与单字段校对的 `ProofreadSpan` **不是同一个东西** */
+export interface SuggestionRecord {
+  id: number
+  item_id: number
+  seq: number
+  field: string
+  field_label: string
+  start: number
+  end: number
+  before: string
+  after: string
+  kind: 'GLYPH' | 'CONTENT'
+  reason: string
+  confidence: number
+  status: 'PENDING' | 'ADOPTED' | 'IGNORED'
+  /**
+   * 原文在这一段上已经被改过（建议过期）。
+   *
+   * ★ 后端**现算**，不是存的状态：拿 `before` 与原文 `[start,end)` 逐字比。
+   *   所以它随时可以变 —— 老师手改完再看列表，这条就变 true 了。
+   *   过期条目不该给「采纳」按钮（点了必然 409）。
+   */
+  is_stale: boolean
+}
+
+/** 按题分组的一桶建议 */
+export interface SuggestionBucket {
+  item_id: number
+  seq: number
+  /** 题干前 60 字，用于在列表里认出是哪道题 */
+  stem: string
+  suggestions: SuggestionRecord[]
+}
+
+export interface PaperSuggestions {
+  paper_id: number
+  title: string
+  /** 0 = 该卷还没有任何批次 */
+  run_id: number
+  total: number
+  pending: number
+  glyph: number
+  content: number
+  stale: number
+  items: SuggestionBucket[]
+}
+
+/** 整卷校对的任务摘要（inline 模式下直接拿到，queued 模式下从任务中心看） */
+export interface PaperProofreadSummary {
+  paper_id: number
+  title: string
+  item_total: number
+  fields_total: number
+  /** ★ `done + failed + unavailable + skipped == total`（互斥） */
+  fields_done: number
+  fields_failed: number
+  fields_unavailable: number
+  /** 中止后**根本没机会跑**的字段数（目前只由「余额不足」造成） */
+  fields_skipped: number
+  /**
+   * 中止原因标记。`''` = 跑完了；`CREDIT` = 积分余额不足提前停了。
+   *
+   * ★ 必须与「N 个字段失败」分开呈现：前者要充值，后者要报障。
+   */
+  aborted: '' | 'CREDIT'
+  aborted_reason: string
+  fields_truncated: number
+  suggestion_count: number
+  glyph: number
+  content: number
+  items_hit: number
+  cost_yuan: number
+  failed: Array<{ item_id: number; seq: number; field: string; error: string }>
+  dropped: Record<string, number>
+  top: Array<{
+    item_id: number
+    seq: number
+    field: string
+    field_label: string
+    before: string
+    after: string
+    kind: string
+  }>
+}
+
+export interface PaperProofreadDispatch {
+  run_id: number
+  /** ★ 必须按它分叉：`true` 时 `summary` 是 `null`（还没开始跑） */
+  queued: boolean
+  task_id: string
+  summary: PaperProofreadSummary | null
+  /** 投递失败后回退同步执行时才有 */
+  dispatch_fallback?: string
+}
+
+/**
+ * 投递整卷校对。
+ *
+ * ★★ `queued=true` 时**没有** `summary`。此时界面不能显示「发现 0 处」——
+ *   任务还没开始跑，那句话是彻底的谎话。
+ */
+export async function proofreadPaper(
+  paperId: number,
+): Promise<PaperProofreadDispatch> {
+  return http.post<PaperProofreadDispatch>(
+    `/api/v1/exams/papers/${paperId}/proofread/`, {},
+  )
+}
+
+/**
+ * 取整卷校对建议（按题分组）。
+ *
+ * ★ 默认只返回**最新一批**。`runId` 传 `0` 表示「不看批次，全部历史」。
+ */
+export async function listPaperSuggestions(
+  paperId: number,
+  params: { status?: string; runId?: number } = {},
+): Promise<PaperSuggestions> {
+  const query: Record<string, string | number> = {}
+  if (params.status) query.status = params.status
+  if (params.runId !== undefined) query.run_id = params.runId
+  return http.get<PaperSuggestions>(
+    `/api/v1/exams/papers/${paperId}/proofread/suggestions/`, query,
+  )
+}
+
+export interface AdoptSuggestionResult {
+  suggestion_id: number
+  item_id: number
+  field?: string
+  /** 改后的字段全文（只含被采纳的那一次） */
+  text?: string
+  status: SuggestionRecord['status']
+  /** `true` = 这条之前已经采纳过，本次什么都没改 */
+  already: boolean
+}
+
+/**
+ * 采纳一条整卷建议。
+ *
+ * ★ 走的是**单字段采纳的同一条后端链路**，所以过期（409）与
+ *   动数字/单位（400）两道闸门在这里同样生效 —— 不用前端再判一次。
+ */
+export async function adoptSuggestion(
+  suggestionId: number,
+): Promise<AdoptSuggestionResult> {
+  return http.post<AdoptSuggestionResult>(
+    `/api/v1/exams/suggestions/${suggestionId}/adopt/`, {},
+  )
+}
+
+/** 忽略一条建议：只改状态，**不动原文、不记审计** */
+export async function ignoreSuggestion(
+  suggestionId: number,
+): Promise<{ suggestion_id: number; status: SuggestionRecord['status'] }> {
+  return http.post<{ suggestion_id: number; status: SuggestionRecord['status'] }>(
+    `/api/v1/exams/suggestions/${suggestionId}/ignore/`, {},
+  )
+}
+
 /** 考试类型（与后端 `ExamType` 一致，不新增枚举） */
 export const EXAM_TYPE_LABELS: Record<string, string> = {
   GAOKAO: '高考',

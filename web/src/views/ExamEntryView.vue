@@ -26,19 +26,25 @@ import {
   COGNITIVE_LEVEL_LABELS,
   EXAM_QTYPE_LABELS,
   EXAM_TYPE_LABELS,
+  adoptSuggestion,
   applyAiText,
   createItem,
   createPaper,
+  ignoreSuggestion,
   listItems,
+  listPaperSuggestions,
   listPapers,
   patchItem,
   patchPaper,
   proofreadItem,
+  proofreadPaper,
 } from '@/api/exam'
 import type {
   ExamItemRecord,
   ExamPaper,
   ProofreadResult,
+  SuggestionBucket,
+  SuggestionRecord,
 } from '@/api/exam'
 import { getPage, listPages, recognize, uploadPaper } from '@/api/ingest'
 import type { PageDetail, RecognizeField, RecognizeResult } from '@/api/ingest'
@@ -158,6 +164,56 @@ const ai = reactive<{
  */
 const aiMark = ref<Record<string, string>>({})
 
+/**
+ * 整卷批量校对（P1-3）。
+ *
+ * ★★ 与单字段校对（上面那个 `ai`）**不是同一套状态**，理由不是「代码分开好维护」：
+ *
+ *   - 单字段的偏移是相对**当前这道题的当前字段**算的，换题就失效；
+ *     整卷的建议是**落库**的（`exam_proofread_suggestion`），跨页面、跨会话都在。
+ *   - 单字段采纳是「勾了几条一起写」；整卷采纳是**一条一条**点
+ *     （后端也是一条一条记审计），因为批量采纳没有复查机会。
+ *
+ * ★ `hint` 是唯一给老师看的结果说明。三种情况必须说清不同的话：
+ *   投递成功（还没跑完）/ 同步跑完 / 有字段没校成。
+ *   含糊成一句「校对完成」是这一族里最贵的错 —— 他会据此标「已校」。
+ */
+const bulk = reactive<{
+  loading: boolean
+  running: boolean
+  /** 正在采纳/忽略的建议 id（逐条转圈，不锁整个面板） */
+  busyId: number
+  hint: string
+  runId: number
+  total: number
+  pending: number
+  glyph: number
+  content: number
+  stale: number
+  /**
+   * 上一次运行里「没校成」的字段数（失败 + 不可用 + 中止后没跑）。
+   *
+   * ★ 只在**本次运行后**有值（来自任务摘要）。刷新页面后它归 0 ——
+   *   那时界面就退回中性表述「这批没有待处理建议」，
+   *   而不是硬说「没有发现问题」。**不知道的事不要替它下结论。**
+   */
+  missed: number
+  buckets: SuggestionBucket[]
+}>({
+  loading: false,
+  running: false,
+  busyId: 0,
+  hint: '',
+  runId: 0,
+  total: 0,
+  pending: 0,
+  glyph: 0,
+  content: 0,
+  stale: 0,
+  missed: 0,
+  buckets: [],
+})
+
 // ══════════════════════════════════════════════════════════════
 //  二、推导
 // ══════════════════════════════════════════════════════════════
@@ -260,6 +316,7 @@ async function loadPapers(): Promise<void> {
       batchId.value = null
       pages.value = []
       detail.value = null
+      resetBulk()
       revokePageImage()
     }
   } catch (e) {
@@ -272,6 +329,9 @@ async function selectPaper(p: ExamPaper): Promise<void> {
   items.value = []
   editingId.value = null
   resetForm()
+  // ★ 换卷必须清掉上一套卷的校对建议：建议是**按卷**落库的，
+  //   留着上一卷的面板，老师会以为这一卷已经校过了。
+  resetBulk()
   // ★ 恢复录到一半的批次：录一套 25 题的卷常常跨天，
   //   没有这个锚点就得把整卷重新 OCR 一遍。
   batchId.value = p.source_batch_id ?? null
@@ -283,6 +343,9 @@ async function selectPaper(p: ExamPaper): Promise<void> {
     revokePageImage()
   }
   await loadItems()
+  // ★ 建议要在题目之后加载：面板里每条建议都带题号，
+  //   而题号来自 `items`（建议本身只存 item_id）。
+  await loadSuggestions()
 }
 
 async function loadItems(): Promise<void> {
@@ -988,6 +1051,178 @@ async function editItem(it: ExamItemRecord): Promise<void> {
 }
 
 // ══════════════════════════════════════════════════════════════
+//  七之二、整卷批量校对（P1-3）
+// ══════════════════════════════════════════════════════════════
+
+/** 清空整卷校对状态（换卷/换课程时调） */
+function resetBulk(): void {
+  bulk.loading = false
+  bulk.running = false
+  bulk.busyId = 0
+  bulk.hint = ''
+  bulk.runId = 0
+  bulk.total = 0
+  bulk.pending = 0
+  bulk.glyph = 0
+  bulk.content = 0
+  bulk.stale = 0
+  bulk.missed = 0
+  bulk.buckets = []
+}
+
+async function loadSuggestions(): Promise<void> {
+  if (!paper.value) return
+  bulk.loading = true
+  try {
+    const res = await listPaperSuggestions(paper.value.id)
+    bulk.runId = res.run_id
+    bulk.total = res.total
+    bulk.pending = res.pending
+    bulk.glyph = res.glyph
+    bulk.content = res.content
+    bulk.stale = res.stale
+    bulk.buckets = res.items
+  } catch (e) {
+    ElMessage.error(msgOf(e, '校对建议加载失败'))
+  } finally {
+    bulk.loading = false
+  }
+}
+
+/**
+ * 投递整卷校对。
+ *
+ * ★ 先确认再发：一次整卷校对 = 「题 × 字段」次模型调用（一套 25 题的卷子
+ *   在一百次上下），而它**不扣积分** —— 没有任何页面会告诉他这次花了多少。
+ *   确认框里给出题数，是老师在点下去之前唯一能看到的量级。
+ */
+async function runPaperProofread(): Promise<void> {
+  if (!paper.value) return
+  if (!items.value.length) {
+    ElMessage.warning('这套卷还没有录入的题，先录题再校对')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `将按「题 × 字段」逐个调用模型校对这套卷的 ${items.value.length} 道题。`
+      + '校对**不改原文**，只产出建议，采纳与否由你逐条决定。',
+      '整卷校对',
+      { confirmButtonText: '开始校对', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+
+  bulk.running = true
+  bulk.hint = ''
+  try {
+    const res = await proofreadPaper(paper.value.id)
+    if (res.queued) {
+      // ★ 任务还没跑，这里**不能**报「发现 0 处」
+      bulk.hint = `已投递（任务 #${res.run_id}）。跑完后点「刷新」看建议`
+        + '；进度可在任务中心查看。'
+      return
+    }
+    const s = res.summary
+    if (!s) {
+      bulk.hint = '校对返回了空结果，请点「刷新」重看'
+      return
+    }
+    const miss = s.fields_failed + s.fields_unavailable + s.fields_skipped
+    bulk.missed = miss
+    bulk.hint = `扫了 ${s.fields_done} / ${s.fields_total} 个字段，`
+      + `发现 ${s.suggestion_count} 处`
+      + (s.glyph ? `（字形 ${s.glyph}` : '')
+      + (s.glyph && s.content ? ` / 内容 ${s.content}）` : (s.glyph ? '）' : ''))
+      + (s.aborted
+        // ★ 中止（余额不足）必须单独说：说成「N 个字段没校成」会让人以为是模型坏了
+        ? `；已中止：${s.aborted_reason || '积分余额不足'}`
+        : (miss ? `；有 ${miss} 个字段没校成，见任务详情` : ''))
+      + (s.fields_truncated ? `；${s.fields_truncated} 个字段超长只校了前 2000 字` : '')
+    await loadSuggestions()
+  } catch (e) {
+    // ★ 上限拒绝（400）会把真实字段数写在 message 里，必须原样透出来：
+    //   换成「校对失败」四个字，老师只能猜为什么。
+    ElMessage.error(msgOf(e, '整卷校对失败'))
+  } finally {
+    bulk.running = false
+  }
+}
+
+/**
+ * 采纳一条。
+ *
+ * ★ 采纳成功后**只更新这一条 + 该字段的「改过」标记**，不整页刷新。
+ *   整页刷会让老师正在编辑的表单被覆盖（`syncFromRecord` 会重写 form），
+ *   而他可能刚在这道题上手打了个字。
+ */
+async function adoptOne(row: SuggestionRecord): Promise<void> {
+  if (bulk.busyId) return
+  bulk.busyId = row.id
+  try {
+    const res = await adoptSuggestion(row.id)
+    if (res.already) {
+      ElMessage.info('这条之前已经采纳过了')
+    } else {
+      ElMessage.success(`已采纳：${row.before} → ${row.after}`)
+    }
+    row.status = res.status
+
+    await loadItems()
+    const rec = items.value.find((i) => i.id === row.item_id)
+    if (rec) {
+      // 「AI 改过」徽标：不标的话老师看的是 AI 写的字，却以为那是卷面原文
+      mergeAiMark(rec)
+      if (editingId.value === row.item_id) {
+        // ★ 表单里那个字段必须跟着变。不跟着变，老师会以为采纳没生效，
+        //   然后再点一次「保存」把 AI 的改动覆盖回旧文本 —— 而这一来
+        //   审计里就有了一条「改了但文本没变」的记录。
+        syncFromRecord(rec, row.field)
+        state[fieldKeyOf(row.field)] = 'EDITED'
+      }
+    }
+
+    // ★★ 重新拉一次列表，**不自己算哪些建议过期了**。
+    //   理由：这一条改动会让同字段后面那些建议的偏移整体平移
+    //   （`after` 与 `before` 长度不等时），而「平移多少」取决于改动长度 ——
+    //   前端猜错的表现是「点了采纳却改在另一个位置」，而那正是形近字，
+    //   肉眼完全看不出。`is_stale` 由后端拿原文逐字算，前端只负责显示。
+    await loadSuggestions()
+  } catch (e) {
+    ElMessage.error(msgOf(e, '采纳失败'))
+    // 过期（409）后必须重取一次：`is_stale` 是后端现算的，
+    // 不重取得等老师自己点「刷新」才发现这条已经不能用了。
+    await loadSuggestions()
+  } finally {
+    bulk.busyId = 0
+  }
+}
+
+async function ignoreOne(row: SuggestionRecord): Promise<void> {
+  if (bulk.busyId) return
+  bulk.busyId = row.id
+  try {
+    const res = await ignoreSuggestion(row.id)
+    row.status = res.status
+    bulk.pending = bulk.buckets
+      .flatMap((b) => b.suggestions)
+      .filter((s) => s.status === 'PENDING').length
+    ElMessage.info('已忽略（原文未改）')
+  } catch (e) {
+    ElMessage.error(msgOf(e, '忽略失败'))
+  } finally {
+    bulk.busyId = 0
+  }
+}
+
+/** 点建议里的题号 → 切到那道题（面板不关，方便接着看下一条） */
+async function jumpToItem(itemId: number): Promise<void> {
+  const rec = items.value.find((i) => i.id === itemId)
+  if (!rec) return
+  await editItem(rec)
+}
+
+// ══════════════════════════════════════════════════════════════
 //  八、杂项
 // ══════════════════════════════════════════════════════════════
 
@@ -1504,6 +1739,93 @@ onBeforeUnmount(() => {
           <el-button :disabled="!undoStack.length" @click="undo">撤销 (Ctrl+Z)</el-button>
         </div>
 
+        <!-- 整卷批量校对（P1-3） -->
+        <section v-if="paper" class="zf-bulk">
+          <header class="zf-bulk__head">
+            <span class="zf-bulk__title">整卷校对</span>
+            <span v-if="bulk.total" class="zf-bulk__stat">
+              待处理 <b>{{ bulk.pending }}</b>
+              <template v-if="bulk.glyph"> · 字形 {{ bulk.glyph }}</template>
+              <template v-if="bulk.content"> · 内容 {{ bulk.content }}</template>
+              <template v-if="bulk.stale"> · <em>{{ bulk.stale }} 条已过期</em></template>
+            </span>
+            <span v-else class="zf-dim zf-bulk__stat">这套卷还没批量校过</span>
+            <div class="zf-bulk__acts">
+              <el-button
+                size="small"
+                :loading="bulk.running"
+                :disabled="!recordedCount"
+                @click="runPaperProofread"
+              >
+                整卷校对
+              </el-button>
+              <el-button size="small" :loading="bulk.loading" @click="loadSuggestions">
+                刷新
+              </el-button>
+            </div>
+          </header>
+
+          <p v-if="bulk.hint" class="zf-bulk__hint">{{ bulk.hint }}</p>
+
+          <div v-if="bulk.buckets.length" v-loading="bulk.loading" class="zf-bulk__list">
+            <div v-for="b in bulk.buckets" :key="b.item_id" class="zf-bulk__group">
+              <button class="zf-bulk__seq" type="button" @click="jumpToItem(b.item_id)">
+                第 {{ b.seq }} 题
+                <span class="zf-dim">{{ b.stem }}</span>
+              </button>
+              <div
+                v-for="s in b.suggestions"
+                :key="s.id"
+                class="zf-bulk__row"
+                :class="{
+                  'is-stale': s.is_stale,
+                  'is-done': s.status !== 'PENDING',
+                }"
+              >
+                <span class="zf-bulk__tag" :class="`is-${s.kind.toLowerCase()}`">
+                  {{ s.kind === 'GLYPH' ? '字形' : '内容' }}
+                </span>
+                <span class="zf-bulk__field">{{ s.field_label }}</span>
+                <span class="zf-bulk__diff">
+                  <del>{{ s.before }}</del>
+                  <span class="zf-bulk__arrow">→</span>
+                  <ins>{{ s.after }}</ins>
+                </span>
+                <span class="zf-dim zf-bulk__reason">{{ s.reason }}</span>
+                <span v-if="s.is_stale" class="zf-bulk__state">原文已改，需重新校对</span>
+                <span v-else-if="s.status === 'ADOPTED'" class="zf-bulk__state">已采纳</span>
+                <span v-else-if="s.status === 'IGNORED'" class="zf-bulk__state">已忽略</span>
+                <template v-else>
+                  <button
+                    class="zf-bulk__btn is-primary"
+                    type="button"
+                    :disabled="bulk.busyId === s.id"
+                    @click="adoptOne(s)"
+                  >
+                    采纳
+                  </button>
+                  <button
+                    class="zf-bulk__btn"
+                    type="button"
+                    :disabled="bulk.busyId === s.id"
+                    @click="ignoreOne(s)"
+                  >
+                    忽略
+                  </button>
+                </template>
+              </div>
+            </div>
+          </div>
+          <p v-else-if="!bulk.loading && bulk.runId" class="zf-bulk__empty">
+            <!-- ★ 只说「没有待处理建议」（列表里就是 0 条，是事实），
+                 不说「没有发现问题」（那是结论 —— 有字段没校成时它就是假话） -->
+            <template v-if="bulk.missed">
+              这批没有待处理建议，但有 {{ bulk.missed }} 个字段没校成，见上方说明
+            </template>
+            <template v-else>这批没有待处理建议</template>
+          </p>
+        </section>
+
         <!-- 已录题目 -->
         <el-collapse class="zf-entry__list">
           <el-collapse-item :title="`已录 ${recordedCount} 题`" name="items">
@@ -1920,6 +2242,205 @@ onBeforeUnmount(() => {
   font-size: 11px;
   color: var(--zf-text-secondary);
   line-height: 1.5;
+}
+
+/* ══════════════════════════════════════════════════════════
+   整卷批量校对（P1-3）
+   ★ 与单字段面板同紫色系（两者都是「AI 的建议」），
+     但布局不同：单字段是「一条建议 + 大段差异」，
+     整卷是「很多条 + 一行一条」，所以用行式列表而不是卡片。
+   ══════════════════════════════════════════════════════════ */
+.zf-bulk {
+  margin-bottom: var(--zf-space-3);
+  padding: var(--zf-space-3);
+  border: 1px solid rgba(124, 58, 237, 0.28);
+  border-radius: var(--zf-radius-md, 10px);
+  background: rgba(124, 58, 237, 0.04);
+}
+
+.zf-bulk__head {
+  display: flex;
+  align-items: center;
+  gap: var(--zf-space-2);
+  flex-wrap: wrap;
+}
+
+.zf-bulk__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--zf-text-primary);
+}
+
+.zf-bulk__stat {
+  font-size: 11px;
+  color: var(--zf-text-secondary);
+}
+
+/* ★ 过期条数用醒目的颜色：它是「这批建议有一部分已经不能用了」的信号，
+   混在普通灰字里等于没提示。 */
+.zf-bulk__stat em {
+  font-style: normal;
+  color: var(--zf-danger);
+}
+
+.zf-bulk__acts {
+  margin-left: auto;
+  display: flex;
+  gap: var(--zf-space-2);
+}
+
+.zf-bulk__hint {
+  margin: 6px 0 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--zf-text-secondary);
+}
+
+.zf-bulk__list {
+  margin-top: var(--zf-space-2);
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+.zf-bulk__group + .zf-bulk__group {
+  margin-top: var(--zf-space-2);
+}
+
+/* ★ 题号做成按钮：列表里看到「第 3 题有个错字」的第一反应是
+   「让我看看那道题」，不该逼老师滚到上面的折叠区再找一遍。 */
+.zf-bulk__seq {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  width: 100%;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  text-align: left;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--zf-text-primary);
+}
+
+.zf-bulk__seq:hover {
+  color: var(--zf-brand);
+}
+
+.zf-bulk__seq .zf-dim {
+  font-weight: 400;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-bulk__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 0 5px var(--zf-space-3);
+  border-top: 1px solid var(--zf-border-subtle);
+  font-size: 12px;
+}
+
+/* ★ 过期与已处理都要「看起来不一样」，但方式不同：
+   过期是「这条不用看了」（整体变淡），
+   已处理是「这条办完了」（保留可读性、只把按钮换文字）。 */
+.zf-bulk__row.is-stale {
+  opacity: 0.55;
+}
+
+.zf-bulk__row.is-done {
+  color: var(--zf-text-secondary);
+}
+
+.zf-bulk__tag {
+  flex: none;
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 6px;
+  line-height: 15px;
+}
+
+.zf-bulk__tag.is-glyph {
+  color: var(--zf-brand);
+  background: var(--zf-brand-subtle);
+}
+
+.zf-bulk__tag.is-content {
+  color: var(--zf-danger);
+  background: var(--zf-danger-bg);
+}
+
+.zf-bulk__field {
+  flex: none;
+  color: var(--zf-text-secondary);
+}
+
+.zf-bulk__diff {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--zf-font-mono);
+}
+
+.zf-bulk__diff del {
+  color: var(--zf-danger);
+}
+
+.zf-bulk__diff ins {
+  color: var(--zf-brand);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.zf-bulk__arrow {
+  color: var(--zf-text-secondary);
+  margin: 0 4px;
+}
+
+.zf-bulk__reason {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+}
+
+.zf-bulk__state {
+  flex: none;
+  font-size: 11px;
+  color: var(--zf-text-secondary);
+}
+
+.zf-bulk__btn {
+  flex: none;
+  padding: 0 8px;
+  font-size: 11px;
+  line-height: 20px;
+  border: 1px solid var(--zf-border);
+  border-radius: 6px;
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-primary);
+  cursor: pointer;
+}
+
+.zf-bulk__btn.is-primary {
+  border-color: var(--zf-brand);
+  color: var(--zf-brand);
+}
+
+.zf-bulk__btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.zf-bulk__empty {
+  margin: 6px 0 0;
+  font-size: 11px;
+  color: var(--zf-text-secondary);
 }
 
 .zf-option-row {

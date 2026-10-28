@@ -47,6 +47,10 @@ class TaskKind(models.TextChoices):
     #   同步跑必然超过网关 60s —— 那会重演「整班批改」踩过的坑：
     #   老师看到超时、服务端还在跑、他再点一次，同一批判两遍（还花两遍钱）。
     JUDGE_ERROR_TAG = "JUDGE_ERROR_TAG", "错因判定"
+    # ★ P1-3 整卷校对：一套卷 40 题 × 5 字段 = 上百次模型调用。
+    #   同步跑必然超时，而超时的后果不是「慢」——是老师以为没跑又点一次，
+    #   等于同一批调用付两遍钱（与 `JUDGE_ERROR_TAG` 完全同构的理由）。
+    EXAM_PROOFREAD = "EXAM_PROOFREAD", "真题整卷校对"
 
 
 class TaskRunStatus(models.TextChoices):

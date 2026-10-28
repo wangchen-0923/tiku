@@ -444,10 +444,14 @@ try:
     celery_app.loader.import_default_modules()
     biz = sorted(n for n in celery_app.tasks
                  if not n.startswith(("celery.", "zhifou.celery.debug_task")))
-    check("D3 业务任务恰为 5 个（U32 后错因判定已落地）",
+    check("D3 业务任务恰为 6 个（P1-3 整卷校对已落地）",
           biz == [
               "apps.ai.tasks.generate_questions_task",
               "apps.analytics.tasks.recompute_mastery_task",
+              # ★ P1-3：整卷校对。**加任务必须显式登记在这里** ——
+              #   这个判据是「固定名单」而不是「数量上限」正是为此：
+              #   漏登记不会报错，只会在下次有人加任务时悄悄放过。
+              "apps.exam.tasks.proofread_paper_task",
               "apps.grading.tasks.auto_grade_assignment_task",
               "apps.grading.tasks.judge_error_tags_task",
               "apps.omr.tasks.recognize_batch",

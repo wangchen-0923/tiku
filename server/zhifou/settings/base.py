@@ -283,6 +283,11 @@ CELERY_TASK_ROUTES = {
     "apps.ingest.tasks.*": {"queue": "p0_critical"},
     # AI 生成
     "apps.ai.tasks.*": {"queue": "p1_generate"},
+    # ★ P1-3 真题整卷校对：一次任务跑上百次模型调用，与生题同族
+    #   （「点了会盯着结果看」）。★ 不落到 `p2_recompute`：
+    #   重算类丢一次可以再算，而校对每次都花钱，排到重算后面
+    #   会让老师等上几分钟还不知道在等什么。
+    "apps.exam.tasks.*": {"queue": "p1_generate"},
     # 重算类（掌握度、统计、导出）
     "apps.analytics.tasks.*": {"queue": "p2_recompute"},
     "apps.grading.tasks.*": {"queue": "p2_recompute"},

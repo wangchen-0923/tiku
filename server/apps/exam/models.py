@@ -436,3 +436,124 @@ class ExamSpec(SoftDeleteModel):
 
     def __str__(self) -> str:
         return f"spec:{self.org_id}/{self.course_id}"
+
+
+# ══════════════════════════════════════════════════════════════
+#  7. 整卷校对建议（P1-3）
+# ══════════════════════════════════════════════════════════════
+
+
+class ExamSuggestionStatus(models.TextChoices):
+    """建议的生命周期。
+
+    ★ 只有三个值，且**没有**「待定」之外的中间态：一条建议要么还没人看，
+      要么被采纳进原文，要么被老师判为「这条不该改」。
+      加第四态（比如 `EXPIRED`）没有必要 —— 过期与否取决于原文有没有被改，
+      那件事在采纳时用 `before` 逐字比对就能判出来（见 `build_applied_text`），
+      存一条状态反而会出现「状态说待处理、实际早已失效」的错位。
+    """
+
+    PENDING = "PENDING", "待处理"
+    ADOPTED = "ADOPTED", "已采纳"
+    IGNORED = "IGNORED", "已忽略"
+
+
+class ExamProofreadSuggestion(models.Model):
+    """整卷批量校对产出的一条建议（P1-3）。
+
+    为什么落表，而不是塞进 `TaskRun.result`
+    ----------------------------------------
+    `TaskRun.result` 是**受理凭据的摘要**，`task_runs.bump()` 更新它时是
+    「整体读-改-写、后写覆盖先写」（见该模块注释），本来就不是给聚合数据用的。
+    一套卷 40 题 × 5 个字段扫下来可能上百条建议，塞进去有三个后果：
+    单行 JSON 过大拖慢每一次任务列表查询、无法按状态筛选、无法统计采纳率。
+
+    ★★ 与 `TaskRun` 的关系是**弱引用**（`run_id` 是普通整数，不设外键）：
+      `TaskRun` 会被 `prune_task_runs` 定期清理（它是凭据，不是业务数据），
+      而建议是业务数据 —— 清理凭据不该连带删掉「这道题有个错字没处理」。
+      设成外键（哪怕 `SET_NULL`）也会在清理时扫这张表。
+
+    为什么 `before`/`after` 都要存
+    ------------------------------
+    只存偏移的话，老师看到的是「第 12~14 字」，得自己回原文里数。
+    而这两段文字还兼着**过期判据**的作用：采纳时拿 `before` 与原文
+    `[start,end)` 逐字比，不等就说明老师中途改过这段（`EXAM.ITEM_AI_STALE`）。
+    """
+
+    org = models.ForeignKey(
+        "org.Org", on_delete=models.PROTECT, related_name="exam_suggestions",
+        verbose_name=_("机构"),
+    )
+    paper = models.ForeignKey(
+        ExamPaper, on_delete=models.CASCADE, related_name="ai_suggestions",
+        verbose_name=_("所属试卷"),
+    )
+    item = models.ForeignKey(
+        ExamItem, on_delete=models.CASCADE, related_name="ai_suggestions",
+        verbose_name=_("所属题目"),
+    )
+
+    #: 产出这批建议的任务 id。★ 弱引用，见类文档。
+    run_id = models.IntegerField(
+        _("任务 id"), default=0, db_index=True,
+        help_text=_("`TaskRun.id` 的弱引用；0 表示不是批量校对产出的"),
+    )
+
+    #: `stem` / `answer` / `analysis` / `option:A`
+    field = models.CharField(_("字段"), max_length=20)
+
+    #: 偏移指向 `field` 的**原文**（不是脱敏文本）。★ 为什么不用 `start` 作列名：
+    #:   `start` 在 SQL 里是保留字意味的关键词，PG 上不加引号会报错。
+    char_start = models.PositiveIntegerField(_("起始偏移"))
+    char_end = models.PositiveIntegerField(_("结束偏移"))
+
+    before_text = models.TextField(_("原文片段"))
+    after_text = models.TextField(_("建议文本"))
+
+    kind = models.CharField(
+        _("类别"), max_length=10,
+        choices=[("GLYPH", "字形"), ("CONTENT", "内容")], default="CONTENT",
+        help_text=_("字形级可一键全勾（认错字），内容级必须逐条看（可能改原意）"),
+    )
+    reason = models.CharField(
+        _("理由"), max_length=200, blank=True, default="",
+        help_text=_("★ 200 是刻意的上限：界面上只显示一行，更长的理由没人读"),
+    )
+    confidence = models.DecimalField(
+        _("置信度"), max_digits=4, decimal_places=3, default=0,
+        help_text=_("0~1；与 `difficulty_p` 同一精度口径"),
+    )
+
+    status = models.CharField(
+        _("状态"), max_length=10,
+        choices=ExamSuggestionStatus.choices,
+        default=ExamSuggestionStatus.PENDING,
+    )
+
+    created_at = models.DateTimeField(_("产出时间"), auto_now_add=True)
+    updated_at = models.DateTimeField(_("更新时间"), auto_now=True)
+
+    objects = OrgScopedManager()
+
+    class Meta:
+        verbose_name = verbose_name_plural = _("整卷校对建议")
+        db_table = "exam_proofread_suggestion"
+        ordering = ["paper_id", "item_id", "char_start"]
+        indexes = [
+            models.Index(
+                fields=["paper", "status"], name="idx_exam_sug_paper_status"),
+            models.Index(fields=["item", "field"], name="idx_exam_sug_item_field"),
+        ]
+        constraints = [
+            # ★ 同一批次内同一条建议只落一次。
+            #   任务被重投时（`acks_late` 已关，但人工重新点一次也会重跑），
+            #   没有这条约束就会出现「同一条错字出现两遍」——
+            #   老师会以为有两处错，采纳第一条后第二条立刻变成过期建议。
+            models.UniqueConstraint(
+                fields=["run_id", "item", "field", "char_start"],
+                name="uq_exam_sug_run_item_field_start",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"sug:{self.item_id}/{self.field}@{self.char_start}"

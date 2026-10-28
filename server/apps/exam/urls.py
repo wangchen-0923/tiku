@@ -16,12 +16,16 @@ from .views import (
     ExamItemAIProofreadView,
     ExamItemDetailView,
     ExamNodeProfileView,
+    ExamPaperAIProofreadView,
     ExamPaperDetailView,
     ExamPaperItemListCreateView,
     ExamPaperListCreateView,
+    ExamPaperSuggestionListView,
     ExamPaperVerifyView,
     ExamSpecResetView,
     ExamSpecView,
+    ExamSuggestionAdoptView,
+    ExamSuggestionIgnoreView,
 )
 
 urlpatterns = [
@@ -52,6 +56,32 @@ urlpatterns = [
         "items/<int:pk>/ai-apply/",
         ExamItemAIApplyView.as_view(),
         name="exam-item-ai-apply",
+    ),
+    # ★ 整卷校对（P1-3）：投递 → 建议列表 → 逐条采纳 / 忽略。
+    #   ★ 两条 proofread 路径互不遮蔽：Django 的 path 是**整段匹配**，
+    #     `papers/<int:pk>/proofread/` 不会吃掉后面多一层的 `suggestions/`。
+    #     所以这里不需要靠「谁写在前面」来保证正确性。
+    path(
+        "papers/<int:pk>/proofread/",
+        ExamPaperAIProofreadView.as_view(),
+        name="exam-paper-proofread",
+    ),
+    path(
+        "papers/<int:pk>/proofread/suggestions/",
+        ExamPaperSuggestionListView.as_view(),
+        name="exam-paper-suggestions",
+    ),
+    # ★ 建议不挂在卷子下面：前端拿到一条建议时手里只有它的 id
+    #   （列表里点「采纳」），再拼 paper_id 是多余的往返。
+    path(
+        "suggestions/<int:pk>/adopt/",
+        ExamSuggestionAdoptView.as_view(),
+        name="exam-suggestion-adopt",
+    ),
+    path(
+        "suggestions/<int:pk>/ignore/",
+        ExamSuggestionIgnoreView.as_view(),
+        name="exam-suggestion-ignore",
     ),
     # 考点画像
     path(

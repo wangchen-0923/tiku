@@ -11,7 +11,7 @@ from rest_framework import serializers
 
 from apps.common.constants import CognitiveLevel, QuestionType
 
-from .models import ExamItem, ExamPaper, ExamType
+from .models import ExamItem, ExamPaper, ExamSuggestionStatus, ExamType
 
 
 class ExamPaperSerializer(serializers.ModelSerializer):
@@ -325,3 +325,25 @@ class ExamSpecWriteSerializer(serializers.Serializer):
         if not isinstance(value, dict) or not value:
             raise serializers.ValidationError("规则不能为空")
         return value
+
+
+class ExamSuggestionQuerySerializer(serializers.Serializer):
+    """整卷校对建议列表的筛选参数（P1-3）。
+
+    ★ `status` 用 `ChoiceField` 而不是 `CharField`：写错一个值
+      （`PENDDING`）时 DRF 直接 400。用 `CharField` 的话会静默返回空列表，
+      而老师看到「没有待处理建议」会以为这批校对一条问题都没发现 ——
+      实际上是参数拼错了。
+
+    ★ `run_id` 的三态语义（不是「可选/必填」那种二态）：
+
+      | 不传 | 该卷**最新一批**建议（默认） |
+      | `0`  | 不看批次，全部历史建议 |
+      | `>0` | 指定批次（用于「上一轮还剩几条没处理」的复查） |
+    """
+
+    status = serializers.ChoiceField(
+        choices=ExamSuggestionStatus.choices,
+        required=False, allow_blank=True,
+    )
+    run_id = serializers.IntegerField(required=False, min_value=0)

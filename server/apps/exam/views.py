@@ -14,6 +14,10 @@
 | GET/PATCH/DELETE | `/exams/items/{id}/` | 单题读写删 |
 | POST | `/exams/items/{id}/proofread/` | **OCR 校对**（只出建议，不改字段） |
 | POST | `/exams/items/{id}/ai-apply/` | 采纳校对建议（改字段 + 审计 + 留痕） |
+| POST | `/exams/papers/{id}/proofread/` | **整卷批量校对**（投递异步任务，不动字段） |
+| GET | `/exams/papers/{id}/proofread/suggestions/` | 整卷校对建议列表（按题分组，带 `is_stale`） |
+| POST | `/exams/suggestions/{id}/adopt/` | 采纳一条整卷建议（走单字段采纳同一链路） |
+| POST | `/exams/suggestions/{id}/ignore/` | 忽略一条建议（不改原文、不记审计） |
 | GET | `/exams/profile/nodes/{node_id}/` | **考点画像**（考几次 / 考到哪层 / 爱配图） |
 | GET | `/exams/profile/nodes/?course_id=` | 课程内各知识点热度排行 |
 | GET/PUT | `/exams/specs/{course_id}/` | 课程级命题规范 |
@@ -49,8 +53,14 @@ from .serializers import (
     ExamPaperWriteSerializer,
     ExamProofreadSerializer,
     ExamSpecWriteSerializer,
+    ExamSuggestionQuerySerializer,
 )
-from .services import ExamItemService, ExamPaperService, ExamSpecService
+from .services import (
+    ExamItemService,
+    ExamPaperService,
+    ExamProofreadService,
+    ExamSpecService,
+)
 
 
 def _org_id(request: Request) -> int:
@@ -325,6 +335,95 @@ class ExamItemAIApplyView(APIView):
         )
         item = _item_qs(org_id).get(pk=pk)
         return ok(ExamItemSerializer(item).data, message="已采纳")
+
+
+# ══════════════════════════════════════════════════════════════
+#  整卷批量校对（P1-3）
+# ══════════════════════════════════════════════════════════════
+
+
+class ExamPaperAIProofreadView(APIView):
+    """整卷批量校对：投递异步任务，**不动任何原文**。
+
+    ★ 与单字段校对（`items/{id}/proofread/`）的分工：
+      单字段是「我正看着这道题，帮我看一眼」；整卷是「整套卷录完了，
+      帮我扫一遍哪几处有问题」。前者同步返回建议，后者只返回一个任务号 ——
+      100 多次模型调用不可能在前端等完。
+
+    ★★ 两种模式返回体的形状不同（`queued` 分叉），前端必须按它分支：
+      `queued=True` 时 `summary` 是 `None`，此时显示「校对完成，发现 0 处」
+      是彻底的谎话 —— 任务还没开始跑。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        from .tasks import dispatch_proofread_paper
+
+        org_id = _org_id(request)
+        data = dispatch_proofread_paper(
+            org_id=org_id, paper_id=pk, operator_id=request.user.id,
+        )
+        msg = "已开始校对" if data["queued"] else "校对完成"
+        return ok(data, message=msg)
+
+
+class ExamPaperSuggestionListView(APIView):
+    """整卷校对建议列表（按题分组，每条带 `is_stale`）。
+
+    ★ 默认只返回**最新一批**，见 `ExamSuggestionQuerySerializer` 的三态说明。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        s = ExamSuggestionQuerySerializer(data=request.query_params)
+        s.is_valid(raise_exception=True)
+        data = ExamProofreadService.list_for_paper(
+            org_id=org_id,
+            paper_id=pk,
+            status=s.validated_data.get("status") or "",
+            # ★ 用 `.get()` 而不是 `.get("run_id", None)` 的默认值：
+            #   不传 → None（取最新批次）；传 0 → 0（不看批次）。
+            #   两者语义不同，写成同一个默认值就分不开了。
+            run_id=s.validated_data.get("run_id"),
+        )
+        return ok(data)
+
+
+class ExamSuggestionAdoptView(APIView):
+    """采纳一条整卷校对建议：改原文 + 留痕 + 审计。
+
+    ★ 内部走的是**单字段采纳的同一条链路**（`ExamItemService.apply_ai_text`），
+      所以过期 409、受保护 token 400 这两道闸门在这里同样生效。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        data = ExamProofreadService.adopt(
+            org_id=org_id, suggestion_id=pk, user=request.user,
+        )
+        msg = "这条已经采纳过了" if data.get("already") else "已采纳"
+        return ok(data, message=msg)
+
+
+class ExamSuggestionIgnoreView(APIView):
+    """忽略一条建议：只改状态，**不动原文、不记审计**。
+
+    ★ 不做成「删除」：忽略是老师做出的判断（「这个字没错」），
+      是采纳率的分母之一。删掉之后「AI 提了 10 条、老师采纳 3 条」
+      就变成了「AI 提了 3 条」，采纳率永远是 100%。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        data = ExamProofreadService.ignore(org_id=org_id, suggestion_id=pk)
+        return ok(data, message="已忽略")
 
 
 # ══════════════════════════════════════════════════════════════
