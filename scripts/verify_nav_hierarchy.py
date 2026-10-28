@@ -96,8 +96,18 @@ def check_nav_shape() -> None:
     check("顶栏 nav 区块存在", bool(NAV.strip()))
 
     names = nav_links(NAV)
-    core = ["Home", "QuestionList", "Knowledge", "Classroom", "PaperList",
-            "AssignmentList", "SheetList", "Settings"]
+    # ★ 2026-10-28：核心入口 8 → 9，多了「真题」（ExamProfile）。
+    #   这不是「顺手加了个入口」——「真题」和「题库」答的是两个问题：
+    #   题库答「我手里有什么题」，真题答「这个考点往年考多深、几分」。
+    #   真题库的数据源是独立的 `exam_*` 表，不进 question 表，
+    #   收进题库页也没有可挂的宿主（题库页的工具栏是「对题的批量操作」）。
+    #   ★★ 口径没松：仍是**固定清单 + 固定顺序**，再多一项照样红；
+    #      真要再加，得先在 1280px 宽度上量 `nav.scrollWidth <= clientWidth`。
+    #      2026-10-28 实测（`.cache/pw/probe_nav_width.mjs`，真机 msedge）：
+    #      1280px 下 9 项占 807px、平台管理员 10 项占 896px，`scroll == client`，
+    #      没有内容被藏进横向滚动。
+    core = ["Home", "QuestionList", "Knowledge", "Classroom", "ExamProfile",
+            "PaperList", "AssignmentList", "SheetList", "Settings"]
 
     # ★ 一级项是**固定清单**：顺序也要对（概览→题库→知识体系→…→设置）。
     #   顺序错不算 bug，但改动时看到这条红，会提醒「你是不是多加了什么」。

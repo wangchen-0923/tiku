@@ -201,7 +201,7 @@ class KnowledgeEntrySerializer(serializers.ModelSerializer):
         fields = [
             "id", "title", "content", "entry_type", "source_type",
             "source_ref", "course_id", "chapter_id",
-            "node_ids", "status", "adopted_count",
+            "node_ids", "status", "cited_count", "adopted_count",
             "created_at", "updated_at",
             "owner", "editable", "blocking_nodes",
         ]

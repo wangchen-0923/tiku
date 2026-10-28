@@ -56,6 +56,8 @@ const filters = reactive({
   type: '',
   status: '',
   difficultyBand: '',
+  /** ★ `''` 不限；`__UNSET__` 只看没标注的（见 api/questionbank.ts） */
+  cognitiveLevel: '',
   hasFigure: '' as '' | 'true' | 'false',
   /** ★ 只看「配图待确认」的题（首页待办卡带 `?figurePending=1` 跳进来） */
   figurePending: route.query.figurePending === '1',
@@ -157,6 +159,7 @@ async function load(): Promise<void> {
       type: filters.type || undefined,
       status: filters.status || undefined,
       difficultyBand: filters.difficultyBand || undefined,
+      cognitiveLevel: filters.cognitiveLevel || undefined,
       hasFigure: filters.hasFigure === '' ? undefined : filters.hasFigure === 'true',
       // ★ 公共 Tab 下这两个筛选没有意义（公共题不看配图待确认、也不能组卷），
       //   一并置空，避免把私有 Tab 的状态带到公共查询里
@@ -340,29 +343,41 @@ watch(bank, (v) => {
 /**
  * 提交一道私有题到公共库。
  *
- * ★★ 带配图的题会先被后端拒绝（图片按机构授权，不能跨机构共享）。
- *   这里捕获那条 409，**把原话给老师看**，并让他显式确认「不带配图提交」。
- *   绝不默认传 `dropFigures: true` —— 那等于静默丢图。
+ * ★ 配图默认**一起带过去**（B4·方案三）：后端把每张图的字节复制成
+ *   平台机构自己的一份 asset。所以这里不再有「提交就掉图」这条路径。
+ *
+ * ★★ 后端可能回两条不同的 409，处理方式必须分开：
+ *   · 「有 N 张图还没确认」→ 先劝老师去确认配图，**丢图是下策**
+ *     （`unconfirmed_count` 只在真有未确认图时才非 0）
+ *   · 其它 → 原样显示后端的话
+ *
+ *   ★ 绝不默认传 `dropFigures: true` —— 那等于替老师决定丢图。
  */
 async function submitRow(row: QuestionBrief): Promise<void> {
   const doSubmit = async (dropFigures: boolean): Promise<void> => {
     try {
       const r = await Q.submitToPublic(row.id, { dropFigures })
-      ElMessage.success(
-        `已提交到公共库（公共题 #${r.public_question_id}），等待平台审核`,
-      )
+      let msg = `已提交到公共库（公共题 #${r.public_question_id}），等待平台审核`
+      if (r.shared_figures) msg += `；${r.shared_figures} 张配图已一同提交`
+      if (r.dropped_figures) msg += `，${r.dropped_figures} 张配图按你的选择未带`
+      ElMessage.success({ message: msg, duration: 6000 })
     } catch (e) {
-      if (
-        e instanceof ApiError
-        && e.code === 'QUESTION_BANK.INVALID_STATE'
-        && e.message.includes('配图')
-      ) {
+      const unconfirmed = e instanceof ApiError
+        ? e.extra<number>('unconfirmed_count')
+        : undefined
+      if (unconfirmed) {
         try {
-          await ElMessageBox.confirm(e.message, '这道题带配图', {
-            confirmButtonText: '确认不带配图提交',
-            cancelButtonText: '取消',
-            type: 'warning',
-          })
+          await ElMessageBox.confirm(
+            `这道题有 ${unconfirmed} 张配图还没确认。`
+            + '公共库只收已确认的配图——建议先回题目里把图确认掉；'
+            + '确实不方便共享，也可以现在就不带图提交。',
+            '配图还没确认',
+            {
+              confirmButtonText: '不带配图提交',
+              cancelButtonText: '我去确认配图',
+              type: 'warning',
+            },
+          )
         } catch {
           return
         }
@@ -416,13 +431,22 @@ async function confirmDownload(): Promise<void> {
     })
     downloadOpen.value = false
     let msg = `已下载为草稿（题目 #${r.question_id}），审核通过后即可组卷`
+    if (r.copied_figures) msg += `；${r.copied_figures} 张配图已一并复制`
     if (r.unmapped_node_codes.length) {
       msg += `；${r.unmapped_node_codes.length} 个知识点未能在本校匹配`
     }
     if (r.lost_figures) {
-      msg += `；原题 ${r.lost_figures} 张配图未随复制`
+      msg += `；原题 ${r.lost_figures} 张配图提交时就没带`
     }
-    ElMessage.success({ message: msg, duration: 6000 })
+    // ★ 拷失败的图单独说、用 warning 而不是 success：
+    //   题能用了，但有几张图得他自己补 —— 混在成功提示里等于没说。
+    const missing = r.missing_figures?.length ?? 0
+    if (missing) {
+      msg += `；${missing} 张配图复制失败，请手动补上`
+      ElMessage.warning({ message: msg, duration: 8000 })
+    } else {
+      ElMessage.success({ message: msg, duration: 6000 })
+    }
     void load()
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '下载失败')
@@ -475,6 +499,13 @@ async function confirmDownload(): Promise<void> {
         </el-button>
         <el-button @click="router.push({ name: 'QuestionMarkDifficulty' })">
           难度打标
+        </el-button>
+        <!-- ★ 图库入口放在这里，而不是顶栏一级：
+             找图发生在「要出题」的这一刻，老师本来就在题库页上。
+             顶栏再多一项「图库」，等于把一个按需进入的素材库
+             摆成每天必看的主界面。 -->
+        <el-button @click="router.push({ name: 'FigureLibrary' })">
+          图库
         </el-button>
         <!-- ★★ AI 生题入口。
              能力位 `ai.generate`（L1 起，与后端 `IsTeacherAccount` 一致）。
@@ -623,6 +654,18 @@ async function confirmDownload(): Promise<void> {
             :value="b.value"
           />
         </el-select>
+        <el-select
+          v-model="filters.cognitiveLevel"
+          placeholder="全部认知"
+          style="width: 128px"
+        >
+          <el-option
+            v-for="c in Q.COGNITIVE_LEVEL_FILTER_OPTIONS"
+            :key="c.value"
+            :label="c.label"
+            :value="c.value"
+          />
+        </el-select>
         <el-select v-model="filters.hasFigure" placeholder="不限配图" style="width: 120px">
           <el-option label="不限配图" value="" />
           <el-option label="含配图" value="true" />
@@ -732,6 +775,16 @@ async function confirmDownload(): Promise<void> {
             <span v-else class="zf-dim">—</span>
           </template>
         </el-table-column>
+        <el-table-column label="认知" width="76">
+          <template #default="{ row }">
+            <!-- ★ 与「难度」是两回事，所以单独一列而不是并进难度列：
+                 并进去会让人误以为「应用」是难度的程度。 -->
+            <el-tag v-if="row.cognitive_level" size="small" type="info">
+              {{ Q.COGNITIVE_LEVEL_LABEL[row.cognitive_level] ?? row.cognitive_level }}
+            </el-tag>
+            <span v-else class="zf-dim">—</span>
+          </template>
+        </el-table-column>
         <el-table-column label="难度" width="132">
           <template #default="{ row }">
             <!-- ★ 后端给的是字符串（Decimal 序列化成 "3.00"），
@@ -801,6 +854,7 @@ async function confirmDownload(): Promise<void> {
     <QuestionDetailDrawer
       v-model="detailOpen"
       :question-id="detailId"
+      :readonly="isPublic"
       @saved="onSaved"
       @deleted="onDeleted"
     />

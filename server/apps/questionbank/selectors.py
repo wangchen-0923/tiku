@@ -47,6 +47,27 @@ class DifficultyGap:
         return max(0, self.need - self.have)
 
 
+def _apply_cognitive_filter(qs: QuerySet[Question], values: list[str]) -> QuerySet[Question]:
+    """认知层级筛选（支持「只看未标注」）。
+
+    ★ 「未标注」不是枚举里的一个值，而是**没有值**。所以用
+      `COGNITIVE_LEVEL_UNSET` 哨兵把它和「不筛选」区分开：
+      两者都用空串的话，老师选了「未标注」会看到全部题 ——
+      他会以为所有题都没标，然后去补一遍。
+    """
+    from apps.common.constants import COGNITIVE_LEVEL_UNSET
+
+    picked = [v for v in values if v != COGNITIVE_LEVEL_UNSET]
+    want_unset = len(picked) != len(values)
+
+    cond = Q()
+    if picked:
+        cond |= Q(cognitive_level__in=picked)
+    if want_unset:
+        cond |= Q(cognitive_level__isnull=True)
+    return qs.filter(cond)
+
+
 class QuestionSelector:
     """题目只读查询。"""
 
@@ -58,6 +79,7 @@ class QuestionSelector:
         question_types: list[str] | None = None,
         statuses: list[str] | None = None,
         difficulty_bands: list[str] | None = None,
+        cognitive_levels: list[str] | None = None,
         task_ids: list[int] | None = None,
         node_ids: list[int] | None = None,
         source_types: list[str] | None = None,
@@ -99,6 +121,8 @@ class QuestionSelector:
             qs = qs.filter(status__in=statuses)
         if difficulty_bands:
             qs = qs.filter(difficulty_band__in=difficulty_bands)
+        if cognitive_levels:
+            qs = _apply_cognitive_filter(qs, cognitive_levels)
         if task_ids:
             qs = qs.filter(task_id__in=task_ids)
         if node_ids:
@@ -364,6 +388,7 @@ class QuestionSelector:
         node_ids: list[int] | None = None,
         question_types: list[str] | None = None,
         difficulty_bands: list[str] | None = None,
+        cognitive_levels: list[str] | None = None,
         keyword: str = "",
     ) -> QuerySet[Question]:
         """取可用于组卷的题目。
@@ -401,6 +426,8 @@ class QuestionSelector:
             qs = qs.filter(type__in=question_types)
         if difficulty_bands:
             qs = qs.filter(difficulty_band__in=difficulty_bands)
+        if cognitive_levels:
+            qs = _apply_cognitive_filter(qs, cognitive_levels)
         if keyword:
             qs = qs.filter(
                 Q(stem_text__icontains=keyword)

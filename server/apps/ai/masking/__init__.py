@@ -249,6 +249,27 @@ def _mask_texts(
                         if isinstance(opt.get(tkey), str):
                             opt[tkey] = mask_str(opt[tkey], tkey)
 
+    # ── 列表里的结构化条目（生题的 `kb_entries` / `existing_questions` 等）──
+    #
+    # ★★ 为什么必须补这一段：`_mask_texts` 原来只看**顶层**键。
+    #   生题的正文全在 `kb_entries[i].content_text` 里（`TEXT_KEYS` 里明明
+    #   有这个键名，但它在列表里，从来没被扫到）—— 于是那句
+    #   「脱敏（第一重强制）：出站前把正文里的姓名/校名/电话换 token」
+    #   对生题链路**一行都没生效**，而它不报错、日志也看不出来。
+    #
+    # ★ 只扫 `TEXT_KEYS` 范围内的键，不做全量递归：
+    #   全量递归会把 `weight`、`entry_id` 这类结构化值一起扫，
+    #   既没有意义，又可能把数字串误伤成 token。
+    for key, val in list(clean.items()):
+        if key in OPTION_KEYS or not isinstance(val, list):
+            continue
+        for item in val:
+            if not isinstance(item, dict):
+                continue
+            for tkey in TEXT_KEYS:
+                if isinstance(item.get(tkey), str):
+                    item[tkey] = mask_str(item[tkey], tkey)
+
 
 def _make_token(
     hit: str, kind: str, mapping: dict[str, str],

@@ -29,6 +29,10 @@ from __future__ import annotations
 import math
 from typing import Any
 
+# ★ 选项挂载点拼法只有一份（`OPTION_A` 这类字符串），见该模块头注释：
+#   导入挂图与读图解析必须用同一个函数，否则键对不上但不报错。
+from apps.questionbank.figures import option_attach_point
+
 #: 图注与图片的最大距离（PDF 点）。真试卷图注通常在图下方 5–60pt。
 CAPTION_MAX_DIST = 140.0
 
@@ -301,7 +305,7 @@ def bind_figures(
                 host = owner
                 method = M_OPTION_POS
                 confidence = 0.90
-                attach = f"OPTION_{str(label.get('text') or '').upper()}"
+                attach = option_attach_point(label.get("text"))
             elif owner is host or (
                 caption_host
                 and _rect_distance(fig_rect, _rect(label)) <= 30.0
@@ -309,7 +313,7 @@ def bind_figures(
                 # 图注已定宿主 → 字母只决定挂到哪个选项。
                 # ★ 字母的 y 可能落在上一题（图在题右侧、字母贴图），
                 #   所以图注宿主 + 字母紧贴图片时以「贴图」为准（I8 用例）。
-                attach = f"OPTION_{str(label.get('text') or '').upper()}"
+                attach = option_attach_point(label.get("text"))
 
         # ── 3) 空间位置 ──
         if host is None:
@@ -361,7 +365,7 @@ def bind_figures(
             key=lambda i: (_rect(figures[i])[1], _rect(figures[i])[0]),
         )
         for label, i in zip(labels, ordered):
-            bindings[i]["attach_point"] = f"OPTION_{label}"
+            bindings[i]["attach_point"] = option_attach_point(label)
             bindings[i]["method"] = M_OPTION_POS
             bindings[i]["confidence"] = max(
                 float(bindings[i].get("confidence") or 0), 0.75)

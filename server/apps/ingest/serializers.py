@@ -25,6 +25,10 @@ class IngestUploadSerializer(serializers.Serializer):
             choices=["assist", "explain", "answer", "node", "difficulty"]),
         required=False, default=list,
     )
+    #: 用途。`MANUAL` = 框选录入真题（不切题，只备页表与行坐标）。
+    purpose = serializers.ChoiceField(
+        choices=["BANK", "MANUAL"], required=False, default="BANK",
+    )
 
 
 class IngestItemPatchSerializer(serializers.Serializer):
@@ -88,3 +92,32 @@ class IngestApplySerializer(serializers.Serializer):
     """
 
     explain_missing = serializers.BooleanField(required=False, default=True)
+
+
+class IngestRecognizeSerializer(serializers.Serializer):
+    """框选识别入参（P0-3）。
+
+    `rect` 是**图 px** 的 `[x0, y0, x1, y1]`（200dpi），不是 PDF 点。
+    ★ 只校验形状，不做坐标换算 —— 换算只允许发生在 `pages.pts_to_px()` 一处。
+    """
+
+    page = serializers.IntegerField(min_value=1, default=1)
+    rect = serializers.ListField(
+        child=serializers.FloatField(), min_length=4, max_length=4,
+    )
+    field = serializers.ChoiceField(choices=[
+        "ITEM", "STEM", "OPTIONS", "ANSWER", "ANALYSIS", "SCORE",
+        "OPTION_A", "OPTION_B", "OPTION_C", "OPTION_D",
+        "OPTION_E", "OPTION_F", "OPTION_G", "OPTION_H",
+    ], default="ITEM")
+    #: 题型只影响前端填哪个格子，识别层不据此改写内容
+    qtype = serializers.CharField(required=False, allow_blank=True, default="")
+
+    def validate_rect(self, value):  # noqa: ANN001
+        x0, y0, x1, y1 = value
+        if x1 <= x0 or y1 <= y0:
+            raise serializers.ValidationError(
+                "框的右下角必须大于左上角（收到 "
+                f"{value}）"
+            )
+        return value

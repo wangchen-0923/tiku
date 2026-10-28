@@ -119,6 +119,29 @@ export interface GeneratedQuestion {
   /** 模型自评置信度（0–1，可能为 null） */
   confidence: number | null
   has_explanation: boolean
+  /**
+   * 这道题需不需要配图（B5）。
+   * ★ 不需要图的题**没有这个键**，不是带一个空对象。
+   */
+  figure?: FigureBrief
+}
+
+/**
+ * 配图需求摘要（后端拼好的那句话，前端只负责显示）。
+ *
+ * ★ `text` 由后端给，不要在前端按 `kind` 自己拼 ——
+ *   `OPTION = 4 张同族图` 是后端契约（`buildOptionSet` 恒出 4 张），
+ *   前端拼一份就多一处会分叉的口径。
+ */
+export interface FigureBrief {
+  /** `STEM` 题干图 / `OPTION` 四选项图 / 空串 = 模型没说清 */
+  kind: '' | 'STEM' | 'OPTION'
+  /** 界面上直接显示的那句中文 */
+  text: string
+  /** 图上画的是什么零件/机构（图库检索线索） */
+  subject_shape: string
+  /** 这张图要画成什么样 */
+  description: string
 }
 
 /** 一条失败项。 */
@@ -171,6 +194,44 @@ export interface GenerateResult {
    *   实际是同步跑完的，耗时会明显更长。
    */
   dispatch_fallback: string
+  /**
+   * 引证回执（P1-A）：申报了依据的题数 / 其中 quote 真在条目原文里的题数。
+   * ★ 老任务没有这个字段（undefined），界面不要拿它判成败。
+   */
+  citation?: {
+    cited: number
+    supported: number
+    unsupported: number
+    unverified: number
+    missing: number
+    dropped_ids: number
+  }
+  /**
+   * 答案反查回执（P1-B）：`suspect > 0` 时界面**必须说一句** ——
+   * 反查花了钱却什么都没告诉老师，等于白花。
+   */
+  answer_verify?: {
+    checked: number
+    confirmed: number
+    suspect: number
+    skipped: number
+  }
+  /**
+   * 配图需求回执（B5）：这批里几道要配图。
+   *
+   * 四档之和应当等于 `created_count`：
+   *   `stem` 题干图 / `option` 四选项图 / `unknown` 要图但没说清是哪类
+   *   `undeclared` 题干提到图但模型没声明 —— ★ 这一类会被组卷门禁拦住
+   *                （「提到图但无图」），界面必须单独说一句
+   *
+   * ★ 老任务没有这个字段（undefined），不要拿它判成败。
+   */
+  figure_needed?: {
+    stem: number
+    option: number
+    undeclared: number
+    unknown: number
+  }
   // ── 闸门与可用性证据（「凭什么允许生成」）──
   knowledge_node_ids: number[]
   knowledge_node_codes: string[]

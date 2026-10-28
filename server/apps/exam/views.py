@@ -1,0 +1,354 @@
+"""真题库 · 视图层。
+
+职责：参数校验、权限、调 Service/Selector、序列化。
+★ 禁止业务判断、禁止直接 ORM 写。
+
+接口一览
+--------
+| 方法 | 路径 | 干什么 |
+|---|---|---|
+| GET/POST | `/exams/papers/` | 列卷子 / 建卷子 |
+| GET/PATCH/DELETE | `/exams/papers/{id}/` | 单卷读写删 |
+| POST | `/exams/papers/{id}/verify/` | 标记 / 取消「已校对」（过完整性闸门） |
+| GET/POST | `/exams/papers/{id}/items/` | 卷内题列表 / 录一道题 |
+| GET/PATCH/DELETE | `/exams/items/{id}/` | 单题读写删 |
+| GET | `/exams/profile/nodes/{node_id}/` | **考点画像**（考几次 / 考到哪层 / 爱配图） |
+| GET | `/exams/profile/nodes/?course_id=` | 课程内各知识点热度排行 |
+| GET/PUT | `/exams/specs/{course_id}/` | 课程级命题规范 |
+| POST | `/exams/specs/{course_id}/reset/` | 恢复默认 6 条 |
+
+★ 画像接口用 `?verified=0` 才关掉「只算已校卷」，默认是开着的。
+  响应里必定带 `scope.verified_only`，前端要显示出来 —— 统计口径不能只有
+  后端知道，否则老师拿着一份含未校卷的数字去定出题深度，没有任何提示。
+"""
+
+from __future__ import annotations
+
+from django.db.models import Count, Q
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.request import Request
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from apps.common.exceptions import ErrorCode, ZfError
+from apps.common.pagination import StandardPagination
+from apps.common.permissions import IsTeacherAccount
+from apps.common.responses import created, ok
+
+from .models import ExamItem, ExamPaper
+from .selectors import ExamProfile
+from .serializers import (
+    ExamItemSerializer,
+    ExamItemUpdateSerializer,
+    ExamItemWriteSerializer,
+    ExamPaperSerializer,
+    ExamPaperUpdateSerializer,
+    ExamPaperWriteSerializer,
+    ExamSpecWriteSerializer,
+)
+from .services import ExamItemService, ExamPaperService, ExamSpecService
+
+
+def _org_id(request: Request) -> int:
+    org_id = getattr(request.user, "org_id", None)
+    if not org_id:
+        raise ZfError(ErrorCode.AUTH_FORBIDDEN, detail="当前账号未绑定机构")
+    return int(org_id)
+
+
+def _int(q, key: str) -> int | None:
+    v = q.get(key)
+    if v in (None, ""):
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        raise ZfError(
+            ErrorCode.COMMON_VALIDATION_ERROR, detail=f"参数 {key} 必须是整数"
+        )
+
+
+def _bool(q, key: str, *, default: bool) -> bool:
+    """解析布尔查询参数。
+
+    ★ 只认 `0/1/true/false/yes/no`，其余**报错**而不是当默认值。
+      「随手写个 no 就当默认」正是本项目吃过大亏的一类静默降级：
+      调用方以为关掉了某个过滤，实际开着，结论反了还查不出原因。
+    """
+    v = q.get(key)
+    if v in (None, ""):
+        return default
+    s = str(v).strip().lower()
+    if s in ("1", "true", "yes", "y"):
+        return True
+    if s in ("0", "false", "no", "n"):
+        return False
+    raise ZfError(
+        ErrorCode.COMMON_VALIDATION_ERROR,
+        detail=f"参数 {key} 只接受 0/1/true/false",
+    )
+
+
+def _reject_unknown(payload, allowed, *, where: str) -> None:
+    """请求里出现未知字段 → 400。
+
+    ★★ DRF 对未声明字段是**静默丢弃**的，于是 `PATCH {"verified": true}`
+      会返回 200 而什么都不改 —— 老师以为标好了，画像里却没有这套卷，
+      而且不会有任何提示。这类「收了不用」的静默降级在本项目
+      （`QuestionOption.image_asset` 那次）已经吃过一次，这里直接拒。
+    """
+    unknown = sorted(set(payload) - set(allowed))
+    if unknown:
+        raise ZfError(
+            ErrorCode.COMMON_VALIDATION_ERROR,
+            detail=f"{where}不支持这些字段：{unknown}",
+        )
+
+
+def _paper_qs(org_id: int):
+    """列表用查询集：把「已录题数」一次算出来，避免每行一次 count。"""
+    return (
+        ExamPaper.objects.for_org(org_id)
+        .select_related("course")
+        .annotate(
+            recorded_count=Count(
+                "items", filter=Q(items__deleted_at__isnull=True), distinct=True
+            )
+        )
+        # ★ `annotate` 会让 Django 丢掉 `Meta.ordering`，不显式排回来
+        #   分页会给出「每次顺序不同」的结果（同一个老师刷新两次看到两种排法）。
+        .order_by("-year", "-id")
+    )
+
+
+# ══════════════════════════════════════════════════════════════
+#  试卷
+# ══════════════════════════════════════════════════════════════
+
+
+class ExamPaperListCreateView(APIView):
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request) -> Response:
+        org_id = _org_id(request)
+        qs = _paper_qs(org_id)
+        if (course_id := _int(request.query_params, "course_id")):
+            qs = qs.filter(course_id=course_id)
+        if (year := _int(request.query_params, "year")):
+            qs = qs.filter(year=year)
+        exam_type = request.query_params.get("exam_type")
+        if exam_type:
+            qs = qs.filter(exam_type=exam_type)
+        verified = _bool(request.query_params, "verified", default=False)
+        if verified:
+            qs = qs.filter(verified=True)
+
+        paginator = StandardPagination()
+        page = paginator.paginate_queryset(qs, request, view=self)
+        return paginator.get_paginated_response(
+            ExamPaperSerializer(page, many=True).data
+        )
+
+    def post(self, request: Request) -> Response:
+        org_id = _org_id(request)
+        s = ExamPaperWriteSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        paper = ExamPaperService.create(org_id=org_id, **s.validated_data)
+        return created(ExamPaperSerializer(paper).data, message="试卷已建立")
+
+
+class ExamPaperDetailView(APIView):
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        paper = _paper_qs(org_id).filter(pk=pk).first()
+        if paper is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="试卷不存在")
+        return ok(ExamPaperSerializer(paper).data)
+
+    def patch(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        _reject_unknown(request.data, ExamPaperUpdateSerializer().fields, where="试卷")
+        s = ExamPaperUpdateSerializer(data=request.data, partial=True)
+        s.is_valid(raise_exception=True)
+        # ★ 只取「请求里真的出现的字段」：序列化器的 default 会让缺席字段
+        #   也进 validated_data，直接透传会把没提的字段一并覆盖成默认值。
+        fields = {k: v for k, v in s.validated_data.items() if k in request.data}
+        paper = ExamPaperService.update(org_id=org_id, paper_id=pk, **fields)
+        return ok(ExamPaperSerializer(paper).data, message="已保存")
+
+    def delete(self, request: Request, pk: int) -> Response:
+        ExamPaperService.remove(org_id=_org_id(request), paper_id=pk)
+        return ok({"deleted": True})
+
+
+class ExamPaperVerifyView(APIView):
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        verified = _bool(request.data, "verified", default=True)
+        paper = ExamPaperService.set_verified(
+            org_id=org_id, paper_id=pk, verified=verified
+        )
+        msg = "已标记为已校对，这套卷会进考点画像" if verified else "已取消校对"
+        return ok(ExamPaperSerializer(paper).data, message=msg)
+
+
+# ══════════════════════════════════════════════════════════════
+#  卷内题目
+# ══════════════════════════════════════════════════════════════
+
+
+def _item_qs(org_id: int):
+    return (
+        ExamItem.objects.for_org(org_id)
+        .select_related("paper")
+        .prefetch_related("node_links__knowledge_node", "figure_links")
+    )
+
+
+class ExamPaperItemListCreateView(APIView):
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        # ★ 先确认试卷存在且属于本机构：否则 `/papers/999/items/` 会返回空列表，
+        #   看起来像「这套卷还没录题」，实际是卷子根本不存在。
+        ExamPaperService.must_get(org_id, pk)
+        qs = _item_qs(org_id).filter(paper_id=pk)
+        paginator = StandardPagination()
+        page = paginator.paginate_queryset(qs, request, view=self)
+        return paginator.get_paginated_response(
+            ExamItemSerializer(page, many=True).data
+        )
+
+    def post(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        s = ExamItemWriteSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        item = ExamItemService.create(
+            org_id=org_id, paper_id=pk, **s.validated_data
+        )
+        item = _item_qs(org_id).get(pk=item.pk)
+        paper = item.paper
+        msg = f"已录第 {item.seq} 题（这套卷 {paper.items.count()}/{paper.item_count or '?'}）"
+        return created(ExamItemSerializer(item).data, message=msg)
+
+
+class ExamItemDetailView(APIView):
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        item = _item_qs(org_id).filter(pk=pk).first()
+        if item is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="真题题目不存在")
+        return ok(ExamItemSerializer(item).data)
+
+    def patch(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        _reject_unknown(request.data, ExamItemUpdateSerializer().fields, where="真题题目")
+        s = ExamItemUpdateSerializer(data=request.data, partial=True)
+        s.is_valid(raise_exception=True)
+        fields = {k: v for k, v in s.validated_data.items() if k in request.data}
+        ExamItemService.update(org_id=org_id, item_id=pk, **fields)
+        item = _item_qs(org_id).get(pk=pk)
+        return ok(ExamItemSerializer(item).data, message="已保存")
+
+    def delete(self, request: Request, pk: int) -> Response:
+        ExamItemService.remove(org_id=_org_id(request), item_id=pk)
+        return ok({"deleted": True})
+
+
+# ══════════════════════════════════════════════════════════════
+#  考点画像
+# ══════════════════════════════════════════════════════════════
+
+
+class ExamNodeProfileView(APIView):
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, node_id: int) -> Response:
+        org_id = _org_id(request)
+        verified_only = _bool(request.query_params, "verified", default=True)
+        course_id = _int(request.query_params, "course_id")
+
+        from apps.knowledge.models import KnowledgeNode
+
+        node = KnowledgeNode.objects.filter(pk=node_id).first()
+        if node is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="知识点不存在")
+        # ★ 节点要么属于本机构，要么是平台通用点（org 为空）。
+        #   否则会变成「输入任意 id 就能看别校的真题统计」——那比看不到更糟。
+        if node.org_id and node.org_id != org_id:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="知识点不存在")
+
+        data = ExamProfile.node_profile(
+            org_id=org_id,
+            node_id=node_id,
+            course_id=course_id or node.course_id,
+            verified_only=verified_only,
+        )
+        data["node"] = {
+            "id": node.id,
+            "name": node.name,
+            "code": node.code,
+            "course_id": node.course_id,
+        }
+        return ok(data)
+
+
+class ExamCourseHeatView(APIView):
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request) -> Response:
+        org_id = _org_id(request)
+        course_id = _int(request.query_params, "course_id")
+        if not course_id:
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR, detail="必须指定 course_id"
+            )
+        limit = _int(request.query_params, "limit")
+        data = ExamProfile.course_heat(
+            org_id=org_id,
+            course_id=course_id,
+            verified_only=_bool(request.query_params, "verified", default=True),
+            limit=limit,
+        )
+        return ok(data)
+
+
+# ══════════════════════════════════════════════════════════════
+#  命题规范
+# ══════════════════════════════════════════════════════════════
+
+
+class ExamSpecView(APIView):
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, course_id: int) -> Response:
+        return ok(ExamSpecService.get(org_id=_org_id(request), course_id=course_id))
+
+    def put(self, request: Request, course_id: int) -> Response:
+        s = ExamSpecWriteSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        data = ExamSpecService.upsert(
+            org_id=_org_id(request),
+            course_id=course_id,
+            rules=s.validated_data["rules"],
+            derived_from=s.validated_data.get("derived_from") or {},
+            user=request.user,
+        )
+        return ok(data, message="命题规范已保存")
+
+
+class ExamSpecResetView(APIView):
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, course_id: int) -> Response:
+        data = ExamSpecService.reset(
+            org_id=_org_id(request), course_id=course_id, user=request.user
+        )
+        return ok(data, message="已恢复默认 6 条规则")

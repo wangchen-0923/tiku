@@ -30,13 +30,17 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.common.exceptions import ErrorCode, ValidationFailed, ZfError
-from apps.ingest.extract import ExtractError, extract_lines
+from apps.ingest.extract import OCR_DPI, ExtractError, extract_lines
 from apps.ingest.models import (
+    PURPOSE_BANK,
+    PURPOSE_MANUAL,
     IngestBatch,
     IngestBatchStatus,
     IngestItem,
     IngestItemStatus,
+    IngestPage,
 )
+from apps.ingest.pages import lines_per_page
 from apps.ingest.segmenter import segment_questions
 
 logger = logging.getLogger(__name__)
@@ -333,6 +337,192 @@ def normalize_item(raw: dict[str, Any]) -> dict[str, Any]:
 # ══════════════════════════════════════════════════════════════
 
 
+def _segment_document(
+    *,
+    all_lines: list[str],
+    page_of: list[int],
+    meta: dict[str, Any],
+    pages: int,
+    scope: list[str],
+    org_id: int,
+    user,
+) -> tuple[
+    list[dict[str, Any]], dict[str, Any], str,
+    list[dict[str, Any]], list[dict[str, Any]],
+]:
+    """切题主流程（题库导入路径）。
+
+    ★ 抽成函数只为一件事：框选录入（`purpose=MANUAL`）**不该跑切题** ——
+      它要的是页表与行坐标，边界由老师在画布上框。若让 MANUAL 也跑切题，
+      会凭空生成一套永远不用的 `IngestItem`，然后在「导入批次」列表里挂
+      25 条「待确认题」，老师会以为有一批活没干。
+      算法本身**一行没改**，只是搬了个位置。
+    """
+    line_y = meta.get("line_y") or []
+    line_bboxes = meta.get("line_bboxes") or []
+    page_heights = meta.get("page_heights") or {}
+    # ★ `pages` 由调用方传进来（它同时要用来摊页表），这里**不再从 extracted 取**
+    #   —— 那会让本函数偷偷依赖一个自己看不见的局部变量。
+    # ★★ 先把「分析/计算/材料题：大题 + (1)(2) 小题」整块摘出来，
+    #    再对剩余行切题（否则小题会被题号正则拆散/并错）
+    (lines, page_of, kept_y, kept_bbox, kept_orig,
+     group_blocks) = _extract_group_blocks(
+        all_lines, page_of, line_y, line_bboxes)
+    # ★ AI 辅助识别：只有**勾选**时才注入视觉兜底回调；
+    #   未勾选时 `vision_fn=None`，三级调度不会再调 AI。
+    vision_fn = None
+    if "assist" in scope:
+        from apps.ingest import ai_assist
+
+        vision_fn = ai_assist.build_vision_fn(
+            org_id=org_id, teacher_id=getattr(user, "id", None),
+            lines=lines, page_of=page_of)
+    # ★ 切题层要「行 + 行所在页 + 行 y」，配图归属靠它算题目的真实 y 范围。
+    #   ★★ Word/Excel 没有坐标：绝不能把「全 0 的 y」传给 Level2 ——
+    #   那会让行距聚类把所有题并成一段（实测：空括号题号从 2 题变 1 题）。
+    has_layout = bool(kept_y) and any(float(y or 0) > 0 for y in kept_y)
+    seg = segment_questions(
+        lines, lines_y=kept_y if has_layout else None,
+        page_count=pages, vision_fn=vision_fn)
+    raw_items = []
+    for it in seg["items"]:
+        idx = it.source_line
+        y0 = kept_y[idx] if 0 <= idx < len(kept_y) else None
+        tv_bbox = it.text_bbox
+        if y0 is None and tv_bbox:
+            # ★ 视觉切题（Level3）没有行坐标，但模型会返回 bbox；
+            #   有它就用来做配图空间归属。
+            y0 = float(tv_bbox[1])
+        orig = (kept_orig[idx] if 0 <= idx < len(kept_orig) else idx)
+        end_idx = it.line_end
+        end_orig = (kept_orig[end_idx] if 0 <= end_idx < len(kept_orig)
+                    else orig)
+        raw = {
+            "seq": it.seq,
+            "stem_text": it.stem_text,
+            "options": it.options,
+            "answer": it.answer,
+            "explanation": it.explanation,
+            "group_title": it.group_title,
+            "warnings": it.warnings,
+            "page": (page_of[idx] if 0 <= idx < len(page_of)
+                     else it.page),
+            # ★ 配图绑定：原始行号 + 原始 y（不能再用 anchors[k] 下标对齐）
+            "source_line": orig,
+            "line_end": end_orig,
+            "printed_seq": it.printed_seq or it.seq,
+            "y0": y0,
+            "bbox": (kept_bbox[idx] if 0 <= idx < len(kept_bbox)
+                     else None),
+        }
+        raw_items.append(normalize_item(raw))
+    # ★ 题组块 → 「题组头 + 小题」/独立计算题两条流
+    for gno, block in enumerate(group_blocks, 1):
+        if block.get("kind") == "single":
+            one = normalize_item({
+                "seq": 0, "stem_text": block["stem"],
+                "options": block.get("options") or [],
+                "answer": block.get("answer") or None,
+                "explanation": block.get("explanation") or "",
+                "group_title": block.get("section_title") or "",
+                "warnings": [], "page": block["page"],
+                "source_line": block.get("line_start"),
+                "line_end": block.get("line_end"),
+                "printed_seq": block.get("printed_seq"),
+                "y0": block.get("y"), "bbox": block.get("bbox"),
+            })
+            # ★ 大题已明确是计算/分析：不被「无选项 → 简答」覆盖；
+            #   但如果这题确实带了 3+ 个选项，仍按选择题处理（否则
+            #   入库时「主观题带 4 个选项」会被校验拒绝）。
+            if not one.get("options"):
+                one["qtype"] = block.get("qtype") or one["qtype"]
+            one["answer"], one["answer_raw"], one["warnings"] = (
+                _answer_pair(one["qtype"], block.get("answer") or "",
+                             one.get("warnings") or []))
+            one["kind"] = "single"
+            one["section_title"] = block.get("section_title") or ""
+            raw_items.append(one)
+            continue
+
+        header = normalize_item({
+            "seq": 0, "stem_text": block["stem"], "options": [],
+            "answer": None, "explanation": "",
+            "group_title": block.get("section_title") or "",
+            "warnings": [], "page": block["page"],
+            "source_line": block.get("line_start"),
+            "line_end": block.get("line_end"),
+            "printed_seq": block.get("printed_seq"),
+            "y0": block.get("y"), "bbox": block.get("bbox"),
+        })
+        header.update({
+            "kind": "group", "group_no": gno, "qtype": "",
+            "group_kind": block.get("group_kind") or "ANALYSIS",
+            "warnings": (header.get("warnings") or [])
+            + ["GROUP_HEADER: 题组（材料/分析/计算题）"],
+        })
+        raw_items.append(header)
+        for i, ch in enumerate(block["children"], 1):
+            child = normalize_item({
+                "seq": 0, "stem_text": ch["stem"],
+                "options": ch.get("options") or [],
+                "answer": ch.get("answer") or None,
+                "explanation": ch.get("explanation") or "",
+                "group_title": block.get("section_title") or "",
+                "warnings": [], "page": ch["page"],
+                "source_line": ch.get("line_start"),
+                "line_end": ch.get("line_end"),
+                "printed_seq": i,
+                "y0": ch.get("y"), "bbox": ch.get("bbox"),
+            })
+            # ★ 分析题小题 = ANALYSIS；计算题小题 = CALCULATION
+            #   （带 3+ 选项的仍保留选择题题型，避免选项无法入库）
+            if not child.get("options"):
+                child["qtype"] = block.get("qtype") or child["qtype"]
+            child["answer"], child["answer_raw"], child["warnings"] = (
+                _answer_pair(child["qtype"], ch.get("answer") or "",
+                             child.get("warnings") or []))
+            child.update({
+                "kind": "child", "parent_group_no": gno, "group_seq": i,
+                "warnings": (child.get("warnings") or [])
+                + ["GROUP_CHILD: 题组小题，请确认题型与答案"],
+            })
+            raw_items.append(child)
+    # ★★ 题组块是后追加的，必须按「页 + 来源行号」并回文档顺序：
+    #   配图归属与题号都依赖真实顺序；否则题组会被排到卷尾。
+    raw_items.sort(key=lambda it: (
+        int(it.get("page") or 1),
+        int(it["source_line"]) if isinstance(it.get("source_line"), int)
+        and it["source_line"] >= 0 else 10 ** 9,
+    ))
+    quality = seg.get("quality") or {}
+    strategy = seg.get("strategy") or ""
+    # ★ OCR 通道（扫描 PDF / 图片）标成 VISION：页面上要能看出
+    #   「这是机器识别的，校对要更仔细」。全写 TEXT_LAYER 会误导。
+    if meta.get("strategy_hint"):
+        strategy = str(meta["strategy_hint"])
+    attempts = seg.get("attempts") or []
+    # ★★ 剔掉卷头/考试说明（「本次考试时间：60 分钟」之类会被当成题）
+    kept: list[dict[str, Any]] = []
+    dropped: list[dict[str, Any]] = []
+    for it in raw_items:
+        # 题组头不是题，不参与卷头判定
+        if it.get("kind") == "group" or not _is_meta_item(it):
+            kept.append(it)
+        else:
+            dropped.append({"seq": it.get("seq"),
+                            "stem": (it.get("stem_text") or "")[:40]})
+    raw_items = kept
+    dropped_meta = dropped
+    if dropped:
+        logger.info("剔除卷头/说明 %s 条", len(dropped))
+    # ★★ 配图：先按「图注 → 选项字母 → 空间位置」判归属，
+    #    再上传；判据全部基于题目的**真实行号/y 范围**。
+    _bind_figures(org_id=org_id, user=user, meta=meta,
+                  raw_items=raw_items,
+                  page_heights=page_heights)
+    return raw_items, quality, strategy, attempts, dropped_meta
+
+
 def start_batch(
     *,
     org_id: int,
@@ -340,12 +530,19 @@ def start_batch(
     filename: str,
     data: bytes,
     ai_scope: list[str] | None = None,
+    purpose: str = PURPOSE_BANK,
 ) -> dict[str, Any]:
     """上传并切题。返回 `{batch_id, detected, warnings, items}`。
 
     ★ 切题结果**不静默丢弃**：质量门不通过也照样落成 items（带
       `UNCERTAIN` 告警），由老师在页面上逐题确认 —— 这是「必须逐题确认」
       这条规则的自然结果：解析器不替老师做决定。
+
+    ★★ `purpose=MANUAL`（框选录入真题）走的是**同一条抽行与页表**，
+      但**不切题**：边界由老师在画布上框，切题结果没人用，
+      凭空生成只会让「导入批次」列表里多一条 25 题待确认的假活。
+      两种 purpose 落的是同一张 `ingest_batch` 表 —— 它们共享的就是
+      「源文件 + 页图 + 行坐标」这三样，其余全部不同。
     """
     try:
         extracted = extract_lines(data, filename)
@@ -358,9 +555,21 @@ def start_batch(
 
     meta = extracted.get("meta") or {}
     kind = meta.get("kind")
+    if purpose == PURPOSE_MANUAL and kind == "XLSX":
+        # ★ Excel 题目表**没有版面坐标**（每行是一道题，不是一张图），
+        #   没有坐标就没有画布可框。硬放进来会得到一个空页表，
+        #   而前端只会显示「0 页」—— 那看起来像文件坏了。
+        raise ZfError(
+            ErrorCode.COMMON_VALIDATION_ERROR,
+            detail="框选录入只支持 PDF 与图片；Excel 题目表请走「导入题目」",
+            extra={"code": "INGEST.PURPOSE_MISMATCH"},
+        )
     dropped_meta: list[dict[str, Any]] = []
     scope = [s for s in (ai_scope or [])
              if s in {"assist", "explain", "answer", "node", "difficulty"}]
+
+    # 页级行表（框选切题的取景底座）。Excel 没有坐标，保持空。
+    page_rows: dict[int, list[dict[str, Any]]] = {}
 
     if kind == "XLSX":
         raw_items = [normalize_item(x) for x in meta.get("items") or []]
@@ -371,167 +580,29 @@ def start_batch(
     else:
         all_lines = extracted["lines"]
         page_of = meta.get("page_of") or [1] * len(all_lines)
-        line_y = meta.get("line_y") or []
-        line_bboxes = meta.get("line_bboxes") or []
-        page_heights = meta.get("page_heights") or {}
+        # ★★ 必须在 `_extract_group_blocks()` **之前**摊页表：
+        #   那个函数会把 `page_of` 改成「摘掉题组后的子集」，
+        #   拿它配全量 `all_lines` 会整体错位（页号对不上行）。
+        page_rows = lines_per_page(
+            lines=all_lines,
+            page_of=page_of,
+            bboxes_px=meta.get("line_bboxes_px") or None,
+            bboxes_pts=meta.get("line_bboxes") or None,
+        )
         pages = int(extracted.get("pages") or 1)
-        # ★★ 先把「分析/计算/材料题：大题 + (1)(2) 小题」整块摘出来，
-        #    再对剩余行切题（否则小题会被题号正则拆散/并错）
-        (lines, page_of, kept_y, kept_bbox, kept_orig,
-         group_blocks) = _extract_group_blocks(
-            all_lines, page_of, line_y, line_bboxes)
-        # ★ AI 辅助识别：只有**勾选**时才注入视觉兜底回调；
-        #   未勾选时 `vision_fn=None`，三级调度不会再调 AI。
-        vision_fn = None
-        if "assist" in scope:
-            from apps.ingest import ai_assist
-
-            vision_fn = ai_assist.build_vision_fn(
-                org_id=org_id, teacher_id=getattr(user, "id", None),
-                lines=lines, page_of=page_of)
-        # ★ 切题层要「行 + 行所在页 + 行 y」，配图归属靠它算题目的真实 y 范围。
-        #   ★★ Word/Excel 没有坐标：绝不能把「全 0 的 y」传给 Level2 ——
-        #   那会让行距聚类把所有题并成一段（实测：空括号题号从 2 题变 1 题）。
-        has_layout = bool(kept_y) and any(float(y or 0) > 0 for y in kept_y)
-        seg = segment_questions(
-            lines, lines_y=kept_y if has_layout else None,
-            page_count=pages, vision_fn=vision_fn)
-        raw_items = []
-        for it in seg["items"]:
-            idx = it.source_line
-            y0 = kept_y[idx] if 0 <= idx < len(kept_y) else None
-            tv_bbox = it.text_bbox
-            if y0 is None and tv_bbox:
-                # ★ 视觉切题（Level3）没有行坐标，但模型会返回 bbox；
-                #   有它就用来做配图空间归属。
-                y0 = float(tv_bbox[1])
-            orig = (kept_orig[idx] if 0 <= idx < len(kept_orig) else idx)
-            end_idx = it.line_end
-            end_orig = (kept_orig[end_idx] if 0 <= end_idx < len(kept_orig)
-                        else orig)
-            raw = {
-                "seq": it.seq,
-                "stem_text": it.stem_text,
-                "options": it.options,
-                "answer": it.answer,
-                "explanation": it.explanation,
-                "group_title": it.group_title,
-                "warnings": it.warnings,
-                "page": (page_of[idx] if 0 <= idx < len(page_of)
-                         else it.page),
-                # ★ 配图绑定：原始行号 + 原始 y（不能再用 anchors[k] 下标对齐）
-                "source_line": orig,
-                "line_end": end_orig,
-                "printed_seq": it.printed_seq or it.seq,
-                "y0": y0,
-                "bbox": (kept_bbox[idx] if 0 <= idx < len(kept_bbox)
-                         else None),
-            }
-            raw_items.append(normalize_item(raw))
-        # ★ 题组块 → 「题组头 + 小题」/独立计算题两条流
-        for gno, block in enumerate(group_blocks, 1):
-            if block.get("kind") == "single":
-                one = normalize_item({
-                    "seq": 0, "stem_text": block["stem"],
-                    "options": block.get("options") or [],
-                    "answer": block.get("answer") or None,
-                    "explanation": block.get("explanation") or "",
-                    "group_title": block.get("section_title") or "",
-                    "warnings": [], "page": block["page"],
-                    "source_line": block.get("line_start"),
-                    "line_end": block.get("line_end"),
-                    "printed_seq": block.get("printed_seq"),
-                    "y0": block.get("y"), "bbox": block.get("bbox"),
-                })
-                # ★ 大题已明确是计算/分析：不被「无选项 → 简答」覆盖；
-                #   但如果这题确实带了 3+ 个选项，仍按选择题处理（否则
-                #   入库时「主观题带 4 个选项」会被校验拒绝）。
-                if not one.get("options"):
-                    one["qtype"] = block.get("qtype") or one["qtype"]
-                one["answer"], one["answer_raw"], one["warnings"] = (
-                    _answer_pair(one["qtype"], block.get("answer") or "",
-                                 one.get("warnings") or []))
-                one["kind"] = "single"
-                one["section_title"] = block.get("section_title") or ""
-                raw_items.append(one)
-                continue
-
-            header = normalize_item({
-                "seq": 0, "stem_text": block["stem"], "options": [],
-                "answer": None, "explanation": "",
-                "group_title": block.get("section_title") or "",
-                "warnings": [], "page": block["page"],
-                "source_line": block.get("line_start"),
-                "line_end": block.get("line_end"),
-                "printed_seq": block.get("printed_seq"),
-                "y0": block.get("y"), "bbox": block.get("bbox"),
-            })
-            header.update({
-                "kind": "group", "group_no": gno, "qtype": "",
-                "group_kind": block.get("group_kind") or "ANALYSIS",
-                "warnings": (header.get("warnings") or [])
-                + ["GROUP_HEADER: 题组（材料/分析/计算题）"],
-            })
-            raw_items.append(header)
-            for i, ch in enumerate(block["children"], 1):
-                child = normalize_item({
-                    "seq": 0, "stem_text": ch["stem"],
-                    "options": ch.get("options") or [],
-                    "answer": ch.get("answer") or None,
-                    "explanation": ch.get("explanation") or "",
-                    "group_title": block.get("section_title") or "",
-                    "warnings": [], "page": ch["page"],
-                    "source_line": ch.get("line_start"),
-                    "line_end": ch.get("line_end"),
-                    "printed_seq": i,
-                    "y0": ch.get("y"), "bbox": ch.get("bbox"),
-                })
-                # ★ 分析题小题 = ANALYSIS；计算题小题 = CALCULATION
-                #   （带 3+ 选项的仍保留选择题题型，避免选项无法入库）
-                if not child.get("options"):
-                    child["qtype"] = block.get("qtype") or child["qtype"]
-                child["answer"], child["answer_raw"], child["warnings"] = (
-                    _answer_pair(child["qtype"], ch.get("answer") or "",
-                                 child.get("warnings") or []))
-                child.update({
-                    "kind": "child", "parent_group_no": gno, "group_seq": i,
-                    "warnings": (child.get("warnings") or [])
-                    + ["GROUP_CHILD: 题组小题，请确认题型与答案"],
-                })
-                raw_items.append(child)
-        # ★★ 题组块是后追加的，必须按「页 + 来源行号」并回文档顺序：
-        #   配图归属与题号都依赖真实顺序；否则题组会被排到卷尾。
-        raw_items.sort(key=lambda it: (
-            int(it.get("page") or 1),
-            int(it["source_line"]) if isinstance(it.get("source_line"), int)
-            and it["source_line"] >= 0 else 10 ** 9,
-        ))
-        quality = seg.get("quality") or {}
-        strategy = seg.get("strategy") or ""
-        # ★ OCR 通道（扫描 PDF / 图片）标成 VISION：页面上要能看出
-        #   「这是机器识别的，校对要更仔细」。全写 TEXT_LAYER 会误导。
-        if meta.get("strategy_hint"):
-            strategy = str(meta["strategy_hint"])
-        attempts = seg.get("attempts") or []
-        # ★★ 剔掉卷头/考试说明（「本次考试时间：60 分钟」之类会被当成题）
-        kept: list[dict[str, Any]] = []
-        dropped: list[dict[str, Any]] = []
-        for it in raw_items:
-            # 题组头不是题，不参与卷头判定
-            if it.get("kind") == "group" or not _is_meta_item(it):
-                kept.append(it)
-            else:
-                dropped.append({"seq": it.get("seq"),
-                                "stem": (it.get("stem_text") or "")[:40]})
-        raw_items = kept
-        dropped_meta = dropped
-        if dropped:
-            logger.info("剔除卷头/说明 %s 条", len(dropped))
-        # ★★ 配图：先按「图注 → 选项字母 → 空间位置」判归属，
-        #    再上传；判据全部基于题目的**真实行号/y 范围**。
-        _bind_figures(org_id=org_id, user=user, meta=meta,
-                      raw_items=raw_items,
-                      page_heights=page_heights)
+        if purpose == PURPOSE_MANUAL:
+            # ★ 框选录入：只要页表 + 行坐标。不切题、不建 IngestItem、不调 AI。
+            raw_items = []
+            quality = {"ok": True, "issues": [], "blocked": [],
+                       "source": "MANUAL"}
+            strategy = str(meta.get("strategy_hint") or "MANUAL")
+            attempts = []
+        else:
+            (raw_items, quality, strategy, attempts,
+             dropped_meta) = _segment_document(
+                all_lines=all_lines, page_of=page_of, meta=meta,
+                pages=pages, scope=scope, org_id=org_id, user=user,
+            )
 
     # ★★ AI 辅助（逐项）：只有老师勾选的项才调用。
     #   未勾选 → 不产生任何 AI 调用，也不写 AI 建议。
@@ -553,13 +624,59 @@ def start_batch(
                 "strategy": strategy,
             }
 
-    if not raw_items:
+    if purpose == PURPOSE_MANUAL:
+        # ★★ 框选录入**本来就不切题**，`raw_items` 必空 ——
+        #   拿「没切出题」去拦它，等于这条路第一步就走不通。
+        #   它真正该拦的是「一页也没有」：没有页图就没有画布，
+        #   老师进来只能看一片空白，而空白会被理解成「页面加载失败」。
+        if not page_rows:
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail="这份文件没有可显示的页面（未抽到任何文本行），"
+                       "无法框选录入",
+                extra={"code": "INGEST.NO_PAGES"},
+            )
+    elif not raw_items:
         raise ZfError(
             ErrorCode.COMMON_VALIDATION_ERROR,
             detail="没有切出任何题目：请确认文件里题号是「1.」「2、」这类格式，"
                    "或改用 Excel 题目表",
             extra={"code": "INGEST.NO_QUESTIONS"},
         )
+
+    # ══════════════════════════════════════════════════════════
+    #  源文件留档（P0-1）
+    # ══════════════════════════════════════════════════════════
+    #
+    # ★★ 以前这里**什么都不存**：`IngestBatch.file_keys` 建了列、写了
+    #   help_text，全项目却**零写入点**；`media` 里 `UPLOAD_SOURCE` 的
+    #   kind、扩展名白名单、730 天保留期也都配好了，同样零写入点。
+    #   两个配好却没接上的东西，后果是**源文件读完就丢**。
+    #
+    #   为什么现在必须留：
+    #     · 框选切题要按框重裁配图，且要 **300dpi** —— 200dpi 页图上的
+    #       细实线/虚线已经糊了，而"虚实线画错"正是制图题的考点；
+    #     · 页图可以从源文件重生成，源文件丢了就只能靠页图凑，不可逆。
+    #
+    #   ★ 存储失败**不阻断导入**（存储不是导入的前置条件），但也**不静默**：
+    #     写一条 `SOURCE_NOT_ARCHIVED` 告警，老师与验收脚本都看得见。
+    #     这和「静默降级」那一族的分界线就在这里 —— 降级可以，瞒着不行。
+    source_asset_id: int | None = None
+    source_warnings: list[str] = []
+    try:
+        from apps.media.services import MediaService
+
+        source_asset = MediaService.upload_directly(
+            org_id=org_id,
+            kind="UPLOAD_SOURCE",
+            filename=filename,
+            data=data,
+            created_by_id=getattr(user, "id", None),
+        )
+        source_asset_id = source_asset.id
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("源文件留档失败（不影响本次切题）：%s", exc)
+        source_warnings.append(f"SOURCE_NOT_ARCHIVED: {exc}")
 
     with transaction.atomic():
         source_type = _source_type(filename)
@@ -571,7 +688,10 @@ def start_batch(
             created_by=user,
             source_type=source_type,
             status=IngestBatchStatus.SEGMENTED,
+            purpose=purpose,
             detected_count=len(raw_items),
+            # ★ 源文件留档：框选切题靠它按 300dpi 重裁配图与重渲染页图
+            file_keys=[source_asset_id] if source_asset_id else [],
             parse_log={
                 "strategy": strategy,
                 "attempts": attempts,
@@ -595,7 +715,8 @@ def start_batch(
                 "ocr": bool(meta.get("ocr")),
             },
             warnings=(list(quality.get("issues") or [])
-                      + list(meta.get("figure_issues") or [])),
+                      + list(meta.get("figure_issues") or [])
+                      + source_warnings),
         )
         IngestItem.objects.bulk_create([
             IngestItem(
@@ -607,10 +728,23 @@ def start_batch(
             )
             for i, raw in enumerate(raw_items, 1)
         ])
+        # ★ 页表：行 + bbox 落库，框选才能"吸附"，也不必每次重跑 OCR。
+        #   `asset` 留空 —— 页图按需渲染（见 `pages.ensure_page_asset`）。
+        if page_rows:
+            IngestPage.objects.bulk_create([
+                IngestPage(
+                    batch=batch, page_no=no, lines=rows,
+                    dpi=OCR_DPI, width=0, height=0,
+                )
+                for no, rows in sorted(page_rows.items())
+            ])
 
     return {
         "batch_id": batch.id,
+        "purpose": purpose,
         "detected": len(raw_items),
+        #: 页数。框选录入靠它决定画布要翻几页；题库导入也可用来提示「这是一份 6 页卷」
+        "pages": pages,
         "strategy": strategy,
         "warnings": (list(quality.get("issues") or [])
                      + list(meta.get("figure_issues") or [])),

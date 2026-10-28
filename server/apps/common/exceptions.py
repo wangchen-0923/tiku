@@ -73,6 +73,11 @@ class ErrorCode:
     FIGURE_MISSING_REFERENCED = "FIGURE.MISSING_REFERENCED"
     FIGURE_SPLIT_BY_PAGE = "FIGURE.SPLIT_BY_PAGE"
     FIGURE_DUPLICATE_ASSET = "FIGURE.DUPLICATE_ASSET"
+    #: ★ 图族不够「1 正 3 错」，不能出 F3 题。与 PENDING_CONFIRM 不同：
+    #:   那条是「图还没确认」，这条是「图根本没有」。
+    FIGURE_FAMILY_INCOMPLETE = "FIGURE.FAMILY_INCOMPLETE"
+    #: 入族的图与族不一致（视图种类 / 共同形体）。
+    FIGURE_FAMILY_MISMATCH = "FIGURE.FAMILY_MISMATCH"
 
     # ── 答题卡 ──
     SHEET_BIND_MISMATCH = "SHEET.BIND_MISMATCH"
@@ -144,6 +149,17 @@ class ErrorCode:
     #:   而那些编码已经写进了题目与老师的手写备注里。
     KNOWLEDGE_CODE_LOCKED = "KNOWLEDGE.CODE_LOCKED"
 
+    # ── 真题库（P3）──
+    #: 同一机构内已有同课程同年同名的卷子（409）。
+    #: ★ 为什么是硬拦而不是「提示一下就放过」：重复录入不会报错，
+    #:   只会让考点画像里「这个点考了几次」凭空翻倍，而统计翻倍**看不出异常**。
+    EXAM_PAPER_DUPLICATE = "EXAM.PAPER_DUPLICATE"
+    #: 还没录完（已录题数 < 卷面题数）就想标「已人工校对」（409）。
+    #: ★ 校对的前提是题都在；缺题的卷子标成已校，等于把残缺数据放进了统计。
+    EXAM_PAPER_INCOMPLETE = "EXAM.PAPER_INCOMPLETE"
+    #: 卷内题号占用了（409）。
+    EXAM_ITEM_SEQ_CONFLICT = "EXAM.ITEM_SEQ_CONFLICT"
+
 
 #: 错误码 → 默认 HTTP 状态码。README 中同一码可映射多个状态码时，此处取主用值。
 ERROR_CODE_HTTP: dict[str, int] = {
@@ -171,6 +187,8 @@ ERROR_CODE_HTTP: dict[str, int] = {
     ErrorCode.FIGURE_MISSING_REFERENCED: status.HTTP_409_CONFLICT,
     ErrorCode.FIGURE_SPLIT_BY_PAGE: status.HTTP_409_CONFLICT,
     ErrorCode.FIGURE_DUPLICATE_ASSET: status.HTTP_409_CONFLICT,
+    ErrorCode.FIGURE_FAMILY_INCOMPLETE: status.HTTP_409_CONFLICT,
+    ErrorCode.FIGURE_FAMILY_MISMATCH: status.HTTP_400_BAD_REQUEST,
     ErrorCode.SHEET_BIND_MISMATCH: status.HTTP_409_CONFLICT,
     ErrorCode.SHEET_STUDENT_NO_OVERFLOW: status.HTTP_400_BAD_REQUEST,
     ErrorCode.SHEET_TEMPLATE_VERSION_IMMUTABLE: status.HTTP_409_CONFLICT,
@@ -204,6 +222,9 @@ ERROR_CODE_HTTP: dict[str, int] = {
     # ★ 409：被引用不能删 / 编码已锁定不能改（U08、U09）
     ErrorCode.KNOWLEDGE_IN_USE: status.HTTP_409_CONFLICT,
     ErrorCode.KNOWLEDGE_CODE_LOCKED: status.HTTP_409_CONFLICT,
+    ErrorCode.EXAM_PAPER_DUPLICATE: status.HTTP_409_CONFLICT,
+    ErrorCode.EXAM_PAPER_INCOMPLETE: status.HTTP_409_CONFLICT,
+    ErrorCode.EXAM_ITEM_SEQ_CONFLICT: status.HTTP_409_CONFLICT,
 }
 
 #: 默认中文提示文案（可在 raise 时覆盖）
@@ -232,6 +253,8 @@ ERROR_CODE_MESSAGE: dict[str, str] = {
     ErrorCode.FIGURE_MISSING_REFERENCED: "题干提到图但无配图",
     ErrorCode.FIGURE_SPLIT_BY_PAGE: "配图将被分页切断",
     ErrorCode.FIGURE_DUPLICATE_ASSET: "该图与已有配图相似",
+    ErrorCode.FIGURE_FAMILY_INCOMPLETE: "图族不足 1 正 3 错，不能出选项图题",
+    ErrorCode.FIGURE_FAMILY_MISMATCH: "该图与图族的视图种类或共同形体不一致",
     ErrorCode.SHEET_BIND_MISMATCH: "答题卡与试卷结构不匹配",
     ErrorCode.SHEET_STUDENT_NO_OVERFLOW: "学号区超出页面",
     ErrorCode.SHEET_TEMPLATE_VERSION_IMMUTABLE: "模板版本只能新增，不能原地修改",
@@ -266,6 +289,10 @@ ERROR_CODE_MESSAGE: dict[str, str] = {
         "该知识库条目关联的知识点下已有题目，不能修改或删除",
     ErrorCode.KNOWLEDGE_IN_USE: "该对象被其他数据引用，不能删除",
     ErrorCode.KNOWLEDGE_CODE_LOCKED: "编码已被下级节点使用，不能修改",
+    ErrorCode.EXAM_PAPER_DUPLICATE: "这套卷子已经录过了（同课程、同年、同名）",
+    ErrorCode.EXAM_PAPER_INCOMPLETE:
+        "这套卷还没录完，不能标记为已校对",
+    ErrorCode.EXAM_ITEM_SEQ_CONFLICT: "该题号已被占用",
 }
 
 
@@ -401,6 +428,19 @@ def exception_handler(exc, context):
     )
 
 
+#: 存储层「输入不符合要求」的错误码（→ HTTP 400）。
+#:
+#: ★ 用白名单而不是 `MEDIA.` 前缀：同族的 `MEDIA.STORAGE_ERROR` /
+#:   `MEDIA.STORAGE_NOT_CONFIGURED` 是真故障（重试无用、要告警），
+#:   必须继续 500，不能被误标成「你文件传错了」。
+_MEDIA_INPUT_ERROR_CODES = frozenset({
+    "MEDIA.KIND_NOT_ALLOWED",
+    "MEDIA.EXTENSION_NOT_ALLOWED",
+    "MEDIA.FILE_TOO_LARGE",
+    "MEDIA.CONTENT_TYPE_MISMATCH",
+})
+
+
 def _map_domain_exception(exc):
     """把**领域异常**映射成业务错误码。
 
@@ -440,6 +480,26 @@ def _map_domain_exception(exc):
             f"练习结构约束被破坏（内部问题，请反馈）：{exc}",
             {"kind": "STRUCTURE_CONSTRAINT"},
             status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
+
+    # ★★ 存储层的**输入校验**异常 → 400，不能落到 500。
+    #
+    #   `apps/media/storage.py` 里 `KindNotAllowed` / `ExtensionNotAllowed` /
+    #   `FileTooLarge` / `ContentTypeMismatch` 各自带 `code`，但它们刻意
+    #   不继承 `ZfError`（存储层不依赖 common 的异常体系）。
+    #   不映射的话「老师传了个 .docx 当配图」会变成
+    #   「服务内部错误，请稍后重试」—— 他会一直重试同一个文件。
+    #
+    #   ★ 只映射**输入类**四个码。`MEDIA.STORAGE_ERROR` /
+    #     `MEDIA.STORAGE_NOT_CONFIGURED` 是真故障（重试无用、要告警），
+    #     必须继续走 500，不能伪装成"你文件传错了"。
+    media_code = getattr(exc, "code", None)
+    if media_code in _MEDIA_INPUT_ERROR_CODES:
+        return (
+            media_code,
+            str(exc) or "上传的文件不符合要求",
+            {"kind": media_code},
+            status.HTTP_400_BAD_REQUEST,
         )
 
     return None

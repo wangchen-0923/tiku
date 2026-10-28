@@ -39,6 +39,7 @@ import { useRouter } from 'vue-router'
 
 import * as Ai from '@/api/ai'
 import type {
+  FigureBrief,
   GenerateFailure,
   GeneratedQuestion,
   GateRejectedData,
@@ -372,6 +373,13 @@ interface Outcome {
   failed: GenerateFailure[]
   createdCount: number
   failedCount: number
+  /** 答案反查判为「与标准答案不一致」的题数（0 = 没查或全一致） */
+  answerSuspect: number
+  /**
+   * 配图需求（B5）。★ 老任务没有这个键 → 全 0（不是「全部待配图」）。
+   * `undeclared` 单独留着：那几道会被组卷门禁拦住，值得单独说一句。
+   */
+  figureNeeded: { stem: number; option: number; undeclared: number; unknown: number }
   cost: number
   provider: string
   model: string
@@ -381,6 +389,8 @@ interface Outcome {
   /** 需要额外说明的话（回退同步 / worker 丢失） */
   note: string
 }
+
+const NO_FIGURE = { stem: 0, option: 0, undeclared: 0, unknown: 0 }
 
 function fromTask(t: TaskRunDetail | null): Outcome {
   const r = (t?.result ?? {}) as Record<string, unknown>
@@ -405,6 +415,11 @@ function fromTask(t: TaskRunDetail | null): Outcome {
     failed,
     createdCount: Number(r.created_count ?? fill.length ?? 0),
     failedCount: Number(r.failed_count ?? failed.length ?? 0),
+    // ★ 老任务没有这个键 → 0（不是「全部待复核」）
+    answerSuspect: Number(
+      (r.answer_verify as { suspect?: number } | undefined)?.suspect ?? 0,
+    ),
+    figureNeeded: (r.figure_needed as Outcome['figureNeeded'] | undefined) ?? NO_FIGURE,
     cost: Number(r.cost_yuan ?? 0),
     provider: String(r.provider ?? ''),
     model: String(r.model ?? ''),
@@ -423,6 +438,8 @@ const outcome = computed<Outcome | null>(() => {
       failed: r.failed,
       createdCount: r.created_count,
       failedCount: r.failed_count,
+      answerSuspect: r.answer_verify?.suspect ?? 0,
+      figureNeeded: r.figure_needed ?? NO_FIGURE,
       cost: r.cost_yuan,
       provider: r.provider,
       model: r.model,
@@ -447,11 +464,26 @@ const verdict = computed(() => {
       detail: o.error || '模型没有返回可落库的题目，可调整题型或知识点后重试',
     }
   }
+  // ★ 反查有疑点时**降一档语气**：明明有 3 道答案待复核却报「全部成功绿」，
+  //   老师会直接批量通过 —— 那这次反查就白花钱了。
   if (o.failedCount > 0) {
     return {
       tone: 'warning' as const,
       title: `生成 ${o.createdCount} 道，${o.failedCount} 道未成`,
-      detail: '未成的条目见下方明细；成功的那几道已作为草稿入库',
+      detail:
+        '未成的条目见下方明细；成功的那几道已作为草稿入库'
+        + (o.answerSuspect > 0
+          ? `。其中 ${o.answerSuspect} 道答案待复核（打开题目会标红）`
+          : ''),
+    }
+  }
+  if (o.answerSuspect > 0) {
+    return {
+      tone: 'warning' as const,
+      title: `已生成 ${o.createdCount} 道草稿，${o.answerSuspect} 道答案待复核`,
+      detail:
+        '「独立作答与标准答案不一致」不等于一定错（模型也可能错），'
+        + '但比逐题重算成本低得多；打开题目即可看到它给出的答案与理由',
     }
   }
   return {
@@ -459,6 +491,38 @@ const verdict = computed(() => {
     title: `已生成 ${o.createdCount} 道草稿`,
     detail: '草稿不参与组卷，需审核通过后才会出现在「可用于组卷」的题里',
   }
+})
+
+/**
+ * 配图需求的一句补充（B5）。
+ *
+ * ★ 为什么它要单独一行、不并进 `verdict.detail`：
+ *   「有 3 道要配图」不是结论语气的一部分 —— 题目确实生成成功了。
+ *   并进 detail 会让「生成 3 道」的绿色 alert 底下挂一句像警告的话，
+ *   老师会以为哪里出了问题。分开渲染，语义才对。
+ *
+ * ★ `undeclared` 必须单独说：那几道题的题干提到了图、模型没说清要什么图，
+ *   而 `usable_for_paper()` 的「提到图但无图」会**直接把它们拦在组卷池外**。
+ *   不说这句，老师只会看到「这题进不了组卷」，永远猜不到原因是缺图。
+ */
+const figureHintText = computed(() => {
+  const f = outcome.value?.figureNeeded
+  if (!f) return ''
+  const need = f.stem + f.option + f.unknown
+  const parts: string[] = []
+  if (need > 0) {
+    parts.push(
+      `其中 ${need} 道需要配图（列表里标了「需配图」，写明要配什么），`
+      + '配好图才能进组卷池',
+    )
+  }
+  if (f.undeclared > 0) {
+    parts.push(
+      `另有 ${f.undeclared} 道题干提到了图，但没说明要配什么图 —— `
+      + '这类题会被「提到图但无图」拦在组卷池外，建议打开检查',
+    )
+  }
+  return parts.join('。')
 })
 
 const progress = computed(() => {
@@ -499,6 +563,17 @@ function rebuild(): void {
 function confPct(v: number | null | undefined): string {
   if (typeof v !== 'number') return '—'
   return `${Math.round(v * 100)}%`
+}
+
+/**
+ * 配图标签的悬停说明：图上要画什么、标什么。
+ *
+ * ★ 模型什么都没说时给一句「没说明要配什么图」，不留空白 ——
+ *   悬停出现一个空 tooltip 比没有 tooltip 更让人困惑。
+ */
+function figureTitle(f: FigureBrief): string {
+  const parts = [f.subject_shape, f.description].filter(Boolean)
+  return parts.length ? parts.join(' · ') : '模型没说明要配什么图'
 }
 
 /**
@@ -733,6 +808,10 @@ function costText(cost: number): string {
         :description="verdict.detail"
       />
 
+      <div v-if="figureHintText" class="ai-hint ai-hint--note">
+        {{ figureHintText }}
+      </div>
+
       <div v-if="outcome?.note" class="ai-hint ai-hint--note">
         {{ outcome.note }}
       </div>
@@ -765,6 +844,15 @@ function costText(cost: number): string {
           <el-tag size="small" type="info">草稿</el-tag>
           <el-tag v-if="c.has_explanation" size="small" type="success">
             有解析
+          </el-tag>
+          <!-- ★ 悬停给「配什么图」：老师不用点开就知道该去图库找什么 -->
+          <el-tag
+            v-if="c.figure"
+            size="small"
+            :type="c.figure.kind ? 'warning' : 'danger'"
+            :title="figureTitle(c.figure)"
+          >
+            {{ c.figure.text }}
           </el-tag>
           <span class="ai-item__conf zf-dim">置信 {{ confPct(c.confidence) }}</span>
         </div>

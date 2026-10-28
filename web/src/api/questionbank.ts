@@ -43,6 +43,8 @@ export interface QuestionBrief {
   difficulty_effective: string
   difficulty_band: string
   difficulty_source: string
+  /** ★ NULL = 未标注（不是默认档），不要当成"理解"显示 */
+  cognitive_level: string | null
   has_figure: boolean
   figure_count: number
   answer_count: number
@@ -86,6 +88,17 @@ export interface QuestionKnowledgeLink {
 export interface QuestionFigure {
   id: number
   asset_id: number
+  /**
+   * 出图路径（后端决定，前端**不要**自己拼）。
+   *
+   * ★★ 两种情况走**不同端点**，而且必须不同：
+   *   · 本校题配图   → `/api/v1/media/assets/{id}/content/`
+   *   · 公共题配图   → `/api/v1/media/public-figures/{id}/content/`
+   *     公共题的图归平台机构，本校端点读不到；而 `asset_id` 只在机构内
+   *     唯一 —— 自己拼 `/assets/12/content/` 会把「平台 12 号」和
+   *     「本校 12 号」当成一张图（缓存串图，表现为「图显示了但不是这张」）。
+   */
+  content_url: string
   attach_point: string
   seq_in_question: number
   caption: string
@@ -139,18 +152,68 @@ export interface QuestionDetail {
   difficulty_effective: string
   difficulty_source: string
   difficulty_band: string
+  cognitive_level: string | null
   has_figure: boolean
   figure_count: number
   figures: QuestionFigure[]
+  /** ★ 干扰项质量提示（D5，空数组=没问题）。**只告警不阻断** —— 
+   *  这四条都是「可疑」不是「错误」，改不改由老师定 */
+  quality_warnings: QualityWarning[]
   knowledge_links: QuestionKnowledgeLink[]
   correct_rate: number | null
   source_type: string
-  source_ref: string
+  /** 溯源与质量信号（AI 生成的题才有内容） */
+  source_ref: QuestionSourceRef
   status: string
   ai_evidence: unknown
   reviewed_at: string | null
   created_at: string
   updated_at: string
+}
+
+/** 干扰项质量提示（后端 `check_distractors` 的产出）。 */
+export interface QualityWarning {
+  rule: 'SENTINEL' | 'ECHO' | 'LENGTH' | 'POLARITY'
+  message: string
+  labels: string[]
+}
+
+/** 引证是否成立（后端 `generation._verify_quote` 的结论）。 */
+export type CitationState = 'SUPPORTED' | 'UNSUPPORTED' | 'UNVERIFIED' | 'MISSING'
+
+/** 答案反查结论（后端 `generation._verify_answers` 的产出）。 */
+export type AnswerCheckState = 'CONFIRMED' | 'SUSPECT' | 'SKIPPED'
+
+/**
+ * 题目溯源（`question.source_ref`）。
+ *
+ * ★ 这是 AI 题的「凭据」：哪次调用生成的、引了哪几条知识库条目、
+ *   依据是否成立、答案反查结论。老师复核时看的就是这里。
+ * ★ 字段全部可选：老师手写的题没有 `source_ref`（后端存 `{}`）。
+ */
+export interface QuestionSourceRef {
+  ai_call_log_id?: number
+  prompt_template?: string
+  prompt_version?: number | null
+  /** 本次**注入**的全部条目（成本口径） */
+  kb_entry_ids?: number[]
+  /** 这道题**自报**用了哪几条（两级计分只认这个） */
+  cited_entry_ids?: number[]
+  /** 申报了但不在注入范围内的 id（模型在凭印象编 id 的证据） */
+  cited_entry_ids_dropped?: number[]
+  evidence_quote?: string
+  citation_state?: CitationState
+  citation_hit_entry_id?: number
+  answer_check?: {
+    state: AnswerCheckState
+    /** 模型独立作答得到的答案 */
+    model_answer?: string
+    reason?: string
+    confident?: boolean
+  }
+  confidence?: number
+  index?: number
+  [key: string]: unknown
 }
 
 export interface ListQuestionParams {
@@ -160,6 +223,8 @@ export interface ListQuestionParams {
   type?: string
   status?: string
   difficultyBand?: string
+  /** ★ `''` 表示「只看未标注的题」；不传 = 不筛 */
+  cognitiveLevel?: string
   sourceType?: string
   hasFigure?: boolean
   /** ★ 只看「配图待确认」的题（挡住组卷，首页待办卡的入口） */
@@ -191,6 +256,11 @@ export async function listQuestions(
     type: params.type,
     status: params.status,
     difficulty_band: params.difficultyBand,
+    // ★★ 这一行漏过一次：`difficultyBand` 有映射、`cognitiveLevel` 没有，
+    //    于是选了「未标注」→ 下拉显示对了 → 列表**一条都没过滤**。
+    //    这类错不报错，只有真发请求比对总条数才看得见。
+    //    ★ 新增任何 `ListQuestionParams` 字段，必须同时加进这张映射表。
+    cognitive_level: params.cognitiveLevel,
     source_type: params.sourceType,
     has_figure: params.hasFigure === undefined
       ? undefined
@@ -254,6 +324,8 @@ export interface CreateQuestionBody {
   task_id?: number | null
   explanation?: string
   difficulty?: number | null
+  /** 识记/理解/应用/分析；不传 = 未标注 */
+  cognitive_level?: string | null
   source_type?: string
   source_ref?: string
   check_duplicate?: boolean
@@ -285,6 +357,8 @@ export interface UpdateQuestionBody {
   explanation?: string
   /** ★ 写入 `difficulty_manual`，1–5（允许 0.5 步长） */
   difficulty?: number | null
+  /** ★ 传 `''` = 清空为未标注；不传 = 不改 */
+  cognitive_level?: string | null
   task_id?: number | null
   node_ids?: number[]
 }
@@ -417,7 +491,14 @@ export interface SubmitToPublicResult {
   public_question_id: number
   status: string
   submitted_at: string
-  /** 来源题带图时被丢弃的张数（公共库不支持跨机构图片） */
+  /**
+   * 跟着题一起进公共库的配图数。
+   *
+   * ★ B4·方案三：配图默认**一起带过去**（后端把每张图的字节复制成
+   *   平台机构自己的一份 asset）。所以「提交后掉图」已经不存在了。
+   */
+  shared_figures: number
+  /** 明确选择「不带配图」而丢掉的张数（走 `dropFigures` 逃生门时 > 0） */
   dropped_figures: number
   node_codes: string[]
 }
@@ -425,10 +506,13 @@ export interface SubmitToPublicResult {
 /**
  * 把本校私有题提交到公共库（**复制**，本校那道题不受影响）。
  *
- * ★★ `dropFigures` 是「显式确认丢掉配图」的开关，**默认必须传 false**。
- *   带配图的题提交会掉图（图片按机构授权，不能跨机构共享），
- *   后端会返回 409 并说明原因；老师点过确认之后才传 true。
- *   ★ 不要为了「让他能提交」而默认传 true —— 那是静默丢图。
+ * ★ 配图默认一起带过去（B4·方案三）。后端对**未确认**的图会返回 409
+ *   （`data.unconfirmed_count` / `data.unconfirmed_image_ids`）——
+ *   那是在说「请先去确认配图」，不是「请丢掉配图」。
+ *
+ * ★★ `dropFigures` 是**逃生门**而不是主路径：只有老师明确
+ *   「这题的图不方便共享」时才传 true。
+ *   ★ 不要为了「让他能提交」而在这条分支里默认传 true —— 那是静默丢图。
  */
 export async function submitToPublic(
   id: number,
@@ -454,6 +538,9 @@ export interface PublicReviewItem {
   submitted_at: string | null
   submit_note: string
   node_codes: string[]
+  /** 提交时带进公共库的配图数（B4·方案三） */
+  shared_figures: number
+  /** 提交时明确丢弃的配图数（与 `shared_figures` 互斥） */
   dropped_figures: number
   /** 已等待小时数：> 72 应在界面上标红（R7 堆积可见） */
   waiting_hours: number | null
@@ -544,7 +631,16 @@ export interface DownloadResult {
   mapped_nodes: { code: string; node_id: number }[]
   /** 在本机构树上找不到同 code 的知识点（没带过来，需要手工补） */
   unmapped_node_codes: string[]
-  /** 来源题当初提交时丢掉的配图数 */
+  /** 跟着题一起复制到本校的配图数（B4·方案三，含 F3 的选项图） */
+  copied_figures: number
+  /**
+   * 拷贝失败的配图（存储里源对象不在了）。题照常下载，但**这几张图没有**。
+   *
+   * ★ 空数组 = 全都过来了。非空时必须显式告诉老师「自己补这几张」——
+   *   静默跳过的话，他看到的是一道「题干写着『如图』但没有图」的题。
+   */
+  missing_figures: { image_id: number; attach_point: string; reason: string }[]
+  /** 来源题当初提交时就没带图的数量（与 `missing_figures` 是两回事） */
   lost_figures: number
 }
 
@@ -686,6 +782,52 @@ export const DIFFICULTY_BAND_LABEL: Record<string, string> = {
   MEDIUM: '中',
   HARD: '难',
 }
+
+/**
+ * 认知层级（后端 `cognitive_level`）→ 中文。
+ *
+ * ★ 与难度档**不是一回事**，界面上不要并成一个字段：
+ *   难度是「这对学生有多难」，认知层级是「这题在考什么思维动作」。
+ *   一道识记题可以很难（生僻术语默写），一道应用题可以很容易（套公式）。
+ */
+export const COGNITIVE_LEVEL_LABEL: Record<string, string> = {
+  REMEMBER: '识记',
+  UNDERSTAND: '理解',
+  APPLY: '应用',
+  ANALYZE: '分析',
+}
+
+/** 认知层级下拉项。`''` = 未标注（对应后端 NULL）。 */
+export const COGNITIVE_LEVEL_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '', label: '未标注' },
+  { value: 'REMEMBER', label: '识记' },
+  { value: 'UNDERSTAND', label: '理解' },
+  { value: 'APPLY', label: '应用' },
+  { value: 'ANALYZE', label: '分析' },
+]
+
+/**
+ * 「未标注」的筛选哨兵，与后端 `COGNITIVE_LEVEL_UNSET` 同值。
+ *
+ * ★ 为什么筛选不能复用上一份选项：那一份里 `''` 已经表示「未标注」，
+ *   而筛选还需要一个「不限」（不筛）。两个语义挤在同一个空串上，
+ *   老师选「未标注」就会看到全部题 —— 这类混淆在界面上看不出来，
+ *   只会让人觉得「筛了没用」。
+ */
+export const COGNITIVE_LEVEL_UNSET = '__UNSET__'
+
+/** 认知层级筛选项。`''` = 不限，`__UNSET__` = 只看没标注的。 */
+export const COGNITIVE_LEVEL_FILTER_OPTIONS: Array<{
+  value: string
+  label: string
+}> = [
+  { value: '', label: '不限认知' },
+  { value: COGNITIVE_LEVEL_UNSET, label: '未标注' },
+  { value: 'REMEMBER', label: '识记' },
+  { value: 'UNDERSTAND', label: '理解' },
+  { value: 'APPLY', label: '应用' },
+  { value: 'ANALYZE', label: '分析' },
+]
 
 export const QUESTION_STATUS_LABEL: Record<string, string> = {
   DRAFT: '草稿',

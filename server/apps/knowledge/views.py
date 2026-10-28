@@ -404,8 +404,16 @@ class CourseHealthView(APIView):
             "covered_nodes": h.covered_nodes,
             "total_entries": h.total_entries,
             "adopted_entries": h.adopted_entries,
+            # ★ 两级计分的两个读数：引用（用过）与采纳（有用）。
+            #   `adoption_efficiency` 低而 `citation_rate` 高 = 依据写得含糊，
+            #   或模型在乱引 —— 这是唯一能诊断「知识库到底有没有用」的数。
+            "cited_entries": h.cited_entries,
+            "cited_total": h.cited_total,
+            "adopted_total": h.adopted_total,
             "coverage": h.coverage,
             "utilisation": h.utilisation,
+            "citation_rate": h.citation_rate,
+            "adoption_efficiency": h.adoption_efficiency,
             "sufficient_for_generation": h.is_sufficient_for_generation,
         })
 

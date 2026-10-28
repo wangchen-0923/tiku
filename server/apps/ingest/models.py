@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+from django.core.validators import MinValueValidator
 from django.db import models
 from django.utils.translation import gettext_lazy as _
 
@@ -58,6 +59,27 @@ class IngestItemStatus(models.TextChoices):
     DISCARDED = "DISCARDED", "已丢弃"
 
 
+class IngestPurpose(models.TextChoices):
+    """批次用途。★ 两条动线共用一张表，但**不共用一个列表**。
+
+    - `BANK`：上传 → 自动切题 → 逐题校对 → 入库成 `question`
+    - `MANUAL`：上传 → 老师框选切题 → 直接落 `exam_item`（真题）
+
+    为什么必须分开（而不是靠 `detected_count==0` 认出来）：
+    MANUAL 批次如果也跑切题，会生成一批永远不用的 `IngestItem`，
+    在「导入批次」列表里显示成「25 题待确认」——老师会以为有一批活没干。
+    靠计数猜用途属于「不报错的错」，加一列是唯一可靠的做法。
+    """
+
+    BANK = "BANK", "题库导入"
+    MANUAL = "MANUAL", "框选录入"
+
+
+#: 供 `pipeline.start_batch()` 用的短别名（那里 lambda 太多，写全名太吵）
+PURPOSE_BANK = IngestPurpose.BANK
+PURPOSE_MANUAL = IngestPurpose.MANUAL
+
+
 class IngestBatch(models.Model):
     """导入批次。"""
 
@@ -75,6 +97,12 @@ class IngestBatch(models.Model):
     file_keys = models.JSONField(
         _("源文件"), default=list, blank=True,
         help_text=_("asset id 列表"),
+    )
+    #: 用途。★ 必须能索引：导入列表按它过滤，而列表是最高频的查询。
+    purpose = models.CharField(
+        _("用途"), max_length=12, choices=IngestPurpose.choices,
+        default=IngestPurpose.BANK, db_index=True,
+        help_text=_("BANK=题库导入（自动切题）；MANUAL=框选录入（真题）"),
     )
 
     status = models.CharField(
@@ -120,6 +148,61 @@ class IngestBatch(models.Model):
         if not self.detected_count:
             return 0.0
         return self.confirmed_count / self.detected_count
+
+
+class IngestPage(models.Model):
+    """批次的**页级**中间结果：页图 + 该页的 OCR 行表（含 bbox）。
+
+    ★★ 为什么必须落库（P0-1 三个硬缺口之一）：
+      框选切题是「上传之后的第 N 次请求」——老师打开第 3 页、框了 5 次。
+      在此之前行坐标只活在 `start_batch()` 的栈上，源文件读完就丢，
+      于是要么每次框选重开 PDF 重跑 OCR（20 页扫描件是分钟级），
+      要么拿不到行坐标、框吸附不了任何东西（框歪 2px 就带进下一行）。
+
+    ★ 坐标口径：**一律图 px**（渲染 DPI 见 `dpi` 字段，默认 200）。
+      文本层 PDF 的行 bbox 是 **PDF 点**，入这张表前必须过
+      `pages.pts_to_px()` 换算 —— 不换算会整体偏移且不报错。
+
+    ★ `asset` 用 SET_NULL 而不是 PROTECT：页图是**可重生成的派生件**，
+      它挡住 `Asset` 清理就等于给媒体回收加了个永久钉子
+      （V-62 那族：`PROTECT` 让清理脚本删不掉东西）。置空后按源文件重渲染即可。
+    """
+
+    batch = models.ForeignKey(
+        IngestBatch, on_delete=models.CASCADE, related_name="pages",
+        verbose_name=_("导入批次"),
+    )
+    page_no = models.PositiveIntegerField(_("页码"), validators=[
+        MinValueValidator(1)
+    ])
+    asset = models.ForeignKey(
+        "media.Asset", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+", verbose_name=_("页图"),
+    )
+    width = models.IntegerField(_("宽 px"), default=0)
+    height = models.IntegerField(_("高 px"), default=0)
+    dpi = models.SmallIntegerField(_("渲染 DPI"), default=200)
+
+    lines = models.JSONField(
+        _("行表"), default=list, blank=True,
+        help_text=_("[{text, bbox:[x0,y0,x1,y1], y}]，bbox 为图 px"),
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "ingest_page"
+        verbose_name = _("导入页")
+        verbose_name_plural = _("导入页")
+        constraints = [
+            models.UniqueConstraint(
+                fields=["batch", "page_no"], name="uq_ingest_page_batch_no"
+            ),
+        ]
+        ordering = ["batch_id", "page_no"]
+
+    def __str__(self) -> str:
+        return f"批次{self.batch_id} 第{self.page_no}页"
 
 
 class IngestItem(models.Model):

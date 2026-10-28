@@ -749,6 +749,329 @@ def main() -> int:
               and code_of(r_dl_arch) == "QUESTION_BANK.SOURCE_UNAVAILABLE",
               f"HTTP {r_dl_arch.status_code} {code_of(r_dl_arch)}")
 
+        # ══════════════════════════════════════════════════
+        print("\n【B4】带图双轨（配图随题一起走，方案三）")
+        # ══════════════════════════════════════════════════
+        #
+        # ★★ 这一组要拦的是「图在某个环节悄悄没了」：
+        #
+        #   方案三之前，带图的题**根本提交不了**（默认 409，只能丢图）。
+        #   现在它能提交了，于是新的失效形态是「提交成功、但公共题没图」
+        #   或「下载成功、但本校副本没图」—— 两者都返回 201/200，
+        #   只在老师打开那道题时才发现，而那时他已经找不到原因。
+        #
+        #   所以每一条都要断到**图本身**：归哪个机构、状态是什么、
+        #   挂载点是不是还在、字节是不是同一份。
+        #
+        # ★ 用内存存储：对象存储里的**字节不随事务回滚**，
+        #   用 LocalStorage 会往 `.zf-storage/` 留下真文件（清理清单又长一条）。
+        import io as _io
+
+        from PIL import Image as _Image
+
+        from apps.media.models import Asset, AssetKind
+        from apps.media.services import MediaService
+        from apps.media.storage import MemoryStorage, get_backend, set_backend
+        from apps.questionbank.models import (
+            FigureAttachPoint,
+            FigureConfirmMethod,
+            FigureReviewStatus,
+            QuestionImage,
+        )
+
+        mem = get_backend()
+        if not isinstance(mem, MemoryStorage):
+            mem = MemoryStorage()
+            set_backend(mem)
+
+        def _png(rgb: tuple[int, int, int]) -> bytes:
+            buf = _io.BytesIO()
+            _Image.new("RGB", (120, 80), rgb).save(buf, format="PNG")
+            return buf.getvalue()
+
+        def _attach(q, point: str, seq: int, rgb, confirmed: bool = True):
+            a = MediaService.upload_directly(
+                org_id=ORG_ID, kind=AssetKind.QUESTION_FIGURE,
+                filename="g.png", data=_png(rgb), mime="image/png",
+                created_by_id=submitter.id, width=120, height=80,
+            )
+            img = QuestionService.attach_figure(
+                org_id=ORG_ID, question_id=q.id, asset_id=a.id,
+                attach_point=point, seq_in_question=seq,
+            )
+            if confirmed:
+                img.confirm(FigureConfirmMethod.CLICK, user=submitter)
+            return img
+
+        _fig_opts = [
+            {"label": "A", "content_text": "甲", "is_correct": True},
+            {"label": "B", "content_text": "乙", "is_correct": False},
+            {"label": "C", "content_text": "丙", "is_correct": False},
+            {"label": "D", "content_text": "丁", "is_correct": False},
+        ]
+
+        q_fig = QuestionService.create_question(
+            org_id=ORG_ID, course_id=course, question_type="SINGLE_CHOICE",
+            stem_text=f"{TAG}带两张选项图的题", answer={"value": "A"},
+            options=_fig_opts, check_duplicate=False,
+            created_by_id=submitter.id,
+        )
+        img_a = _attach(q_fig, FigureAttachPoint.OPTION_A, 1, (200, 30, 30))
+        _attach(q_fig, FigureAttachPoint.OPTION_B, 2, (30, 200, 30))
+        q_fig.refresh_from_db()
+        check("★ 造图就位：2 张已确认的选项图",
+              q_fig.figure_count == 2, f"figure_count={q_fig.figure_count}")
+
+        r_fig = c_submitter.post(
+            f"/api/v1/questions/{q_fig.id}/submit-to-public/",
+            {"note": "带图题"}, format="json")
+        check("★★ 带图题提交 → 201（不再是「必须先丢图」）",
+              r_fig.status_code == 201,
+              f"HTTP {r_fig.status_code} {code_of(r_fig)} {detail_of(r_fig)}")
+        fig_body = data(r_fig) or {}
+        pub_fig_id = fig_body.get("public_question_id")
+        check("★★ 回执如实报「带过去 2 张」",
+              fig_body.get("shared_figures") == 2
+              and fig_body.get("dropped_figures") == 0,
+              str(fig_body)[:160])
+        check("★ 提示语不再说「已丢弃配图」",
+              "丢弃" not in str(raw(r_fig).get("message") or ""),
+              str(raw(r_fig).get("message"))[:100])
+
+        pub_fig = Question._base_manager.filter(pk=pub_fig_id).first() \
+            if pub_fig_id else None
+        fig_imgs = list(
+            QuestionImage.objects.filter(
+                question_id=pub_fig_id, deleted_at__isnull=True,
+            ).select_related("asset").order_by("seq_in_question")
+        ) if pub_fig_id else []
+        check("★★ 公共题上有 2 张图（不是「提交成功但没图」）",
+              len(fig_imgs) == 2, f"{len(fig_imgs)} 张")
+        check("★★ 公共题的图归**平台机构**（不是共享源校那一行）",
+              all(i.org_id == pf.id and i.asset.org_id == pf.id for i in fig_imgs),
+              str([(i.org_id, i.asset.org_id) for i in fig_imgs]))
+        check("★★ 图的 oss_key 在平台命名空间下（源校清理不影响公共库）",
+              all(i.asset.oss_key.startswith(f"zf/{pf.id}/") for i in fig_imgs),
+              str([i.asset.oss_key for i in fig_imgs])[:160])
+        check("★★ 源校那张 asset 没有被搬走（复制而非迁移）",
+              Asset.objects.filter(pk=img_a.asset_id, org_id=ORG_ID).exists())
+        check("★★ 公共题的图是 CONFIRMED + IMPORT（上游已确认，不必再审一遍）",
+              all(i.review_status == FigureReviewStatus.CONFIRMED
+                  and i.confirm_method == FigureConfirmMethod.IMPORT
+                  for i in fig_imgs),
+              str([(i.review_status, i.confirm_method) for i in fig_imgs]))
+        check("★★ 确认人不填（本校没人做过这个动作，填名字会指向无关的人）",
+              all(i.confirmed_by_id is None for i in fig_imgs))
+        check("★★ 引用计数从 0 起算并挂 1 次（沿用源值会让它永远删不掉）",
+              all(i.asset.ref_count == 1 for i in fig_imgs),
+              str([i.asset.ref_count for i in fig_imgs]))
+        check("★★ F3 的挂载点原样保留（丢了就变成「四张图全在题干上」）",
+              [i.attach_point for i in fig_imgs]
+              == [FigureAttachPoint.OPTION_A, FigureAttachPoint.OPTION_B],
+              str([i.attach_point for i in fig_imgs]))
+        check("★ 反规范化缓存对齐（列表说有几张就真有几张）",
+              pub_fig is not None and pub_fig.figure_count == 2
+              and pub_fig.has_figure is True,
+              f"{getattr(pub_fig, 'figure_count', None)}")
+
+        # ── 未确认的图：拒，且不留半成品 ──
+        q_unconf = QuestionService.create_question(
+            org_id=ORG_ID, course_id=course, question_type="SINGLE_CHOICE",
+            stem_text=f"{TAG}有未确认配图的题", answer={"value": "A"},
+            options=_fig_opts, check_duplicate=False,
+            created_by_id=submitter.id,
+        )
+        _attach(q_unconf, FigureAttachPoint.STEM, 1, (9, 9, 9), confirmed=False)
+        n_pub_before = Question.objects.all_orgs().filter(bank_id=pub.id).count()
+        r_unconf = c_submitter.post(
+            f"/api/v1/questions/{q_unconf.id}/submit-to-public/", {}, format="json")
+        check("★★ 有未确认的图 → 409（不能把「配图待定」的题塞进公共库）",
+              r_unconf.status_code == 409,
+              f"HTTP {r_unconf.status_code} {code_of(r_unconf)}")
+        unconf_data = data(r_unconf) or {}
+        check("★★ 回执带 unconfirmed_count（前端靠它区别「去确认」与「真丢图」）",
+              (unconf_data.get("unconfirmed_count") or 0) == 1,
+              str(unconf_data)[:160])
+        check("★★ 被拒之后公共库里**没有半成品**",
+              Question.objects.all_orgs().filter(bank_id=pub.id).count()
+              == n_pub_before)
+
+        # ── drop_figures 仍是逃生门 ──
+        q_drop = QuestionService.create_question(
+            org_id=ORG_ID, course_id=course, question_type="SINGLE_CHOICE",
+            stem_text=f"{TAG}明确不带图提交的题", answer={"value": "A"},
+            options=_fig_opts, check_duplicate=False,
+            created_by_id=submitter.id,
+        )
+        _attach(q_drop, FigureAttachPoint.STEM, 1, (50, 50, 200))
+        r_drop = c_submitter.post(
+            f"/api/v1/questions/{q_drop.id}/submit-to-public/",
+            {"drop_figures": True}, format="json")
+        drop_body = data(r_drop) or {}
+        check("★ drop_figures=true 仍可用（逃生门）",
+              r_drop.status_code == 201,
+              f"HTTP {r_drop.status_code} {code_of(r_drop)}")
+        check("★ 丢弃时如实报数（shared=0 / dropped=1）",
+              drop_body.get("shared_figures") == 0
+              and drop_body.get("dropped_figures") == 1,
+              str(drop_body)[:160])
+
+        # ── 审核队列能看到「带几张图」 ──
+        r_q_fig = c_admin.get("/api/v1/questions/public/review-queue/?limit=200")
+        q_items = (data(r_q_fig) or {}).get("items") or []
+        item_fig = next(
+            (x for x in q_items if int(x.get("id") or 0) == int(pub_fig_id or 0)),
+            None)
+        check("★★ 审核队列项带 shared_figures（审核员要看得见这道题带图）",
+              item_fig is not None and item_fig.get("shared_figures") == 2,
+              str(item_fig)[:160] if item_fig else "队列里没找到这道题")
+
+        r_appr_fig = c_admin.post(
+            f"/api/v1/questions/public/{pub_fig_id}/review/",
+            {"action": "APPROVE"}, format="json")
+        check("★★ 带图的公共题能通过审核（配图门禁不误伤）",
+              r_appr_fig.status_code == 200,
+              f"HTTP {r_appr_fig.status_code} {code_of(r_appr_fig)} "
+              f"{detail_of(r_appr_fig)}")
+
+        r_dl_fig = c_school.post(
+            f"/api/v1/questions/public/{pub_fig_id}/download/",
+            {"course_id": course}, format="json")
+        check("★★ 带图题下载 → 201", r_dl_fig.status_code == 201,
+              f"HTTP {r_dl_fig.status_code} {code_of(r_dl_fig)} "
+              f"{detail_of(r_dl_fig)}")
+        dl_fig = data(r_dl_fig) or {}
+        copy_fig_id = dl_fig.get("question_id")
+        check("★★ 回执如实报「复制过来 2 张」",
+              dl_fig.get("copied_figures") == 2
+              and not (dl_fig.get("missing_figures") or []),
+              str({k: dl_fig.get(k) for k in
+                   ("copied_figures", "missing_figures", "lost_figures")})[:160])
+
+        copy_imgs = list(
+            QuestionImage.objects.filter(
+                question_id=copy_fig_id, deleted_at__isnull=True,
+            ).select_related("asset").order_by("seq_in_question")
+        ) if copy_fig_id else []
+        check("★★ 本校副本上有 2 张图",
+              len(copy_imgs) == 2, f"{len(copy_imgs)} 张")
+        check("★★ 副本的图归**本校**（与公共库那份互相独立）",
+              all(i.org_id == ORG_ID and i.asset.org_id == ORG_ID
+                  for i in copy_imgs),
+              str([(i.org_id, i.asset.org_id) for i in copy_imgs]))
+        check("★★ 副本的图与公共库的图是两行 asset（不是共享指针）",
+              {i.asset_id for i in copy_imgs}.isdisjoint(
+                  {i.asset_id for i in fig_imgs}),
+              "asset_id 有交集")
+        check("★★ 副本的图是 CONFIRMED + IMPORT（下载来就能用）",
+              all(i.review_status == FigureReviewStatus.CONFIRMED
+                  and i.confirm_method == FigureConfirmMethod.IMPORT
+                  for i in copy_imgs),
+              str([(i.review_status, i.confirm_method) for i in copy_imgs]))
+        check("★★ 字节是同一份（读回来比对，不是只看元数据）",
+              len(copy_imgs) == 2 and all(
+                  mem.get(c.asset.oss_key)
+                  == mem.get(p.asset.oss_key)
+                  for c, p in zip(copy_imgs, fig_imgs)
+              ), "字节不一致")
+        check("★★ 挂载点一起过来（F3 的四个选项才点得到图）",
+              [i.attach_point for i in copy_imgs]
+              == [FigureAttachPoint.OPTION_A, FigureAttachPoint.OPTION_B],
+              str([i.attach_point for i in copy_imgs]))
+
+        # ★★ 方案三存在的唯一理由：下载来就能用
+        QuestionService.approve_question(
+            org_id=ORG_ID, question_id=copy_fig_id,
+            operator_id=school.id, reason="带图副本，本校确认适用",
+        )
+        check("★★ 带图副本能过本校审核（图不需要再逐张确认）",
+              Question._base_manager.get(pk=copy_fig_id).status
+              == QuestionStatus.APPROVED)
+        check("★★ 且直接进得了组卷池",
+              Question.objects.for_org(ORG_ID).usable_for_paper()
+              .filter(pk=copy_fig_id).exists())
+
+        # ══════════════════════════════════════════════════
+        print("\n【B5】公共题配图『看得见』（跨机构只开这一个口子）")
+        # ══════════════════════════════════════════════════
+        #
+        # ★★ 这一组守的是「为了看得见，别把媒体授权整个放开」：
+        #
+        #   公共题的图归**平台机构**，外校走老端点必然 404，于是详情页
+        #   只能显示 `asset #12` 这行字 —— 老师要决定「要不要下载这道
+        #   公共题」，却看不到图上画的是什么。这是公共库真正卡住的地方。
+        #
+        #   放开的正确做法是**新开一条白名单**，不是放宽 `for_org()`：
+        #     · 只放 `kind=QUESTION_FIGURE`
+        #     · 只放「随已审公共题的已确认图」
+        #     · 老端点一行不改
+        #
+        #   所以每条正向断言都要配一条**反向断言**：老端点仍是 404、
+        #   私有题的图仍然读不到、扫描原图仍然读不到。
+        pub_asset_id = fig_imgs[0].asset_id if fig_imgs else None
+        PUB_URL = "/api/v1/media/public-figures/{}/content/"
+        ORG_URL = "/api/v1/media/assets/{}/content/"
+
+        r_pub_read = c_partner.get(PUB_URL.format(pub_asset_id))
+        check("★★ 外校能取到公共题配图 → 200（这道题现在真的看得见了）",
+              r_pub_read.status_code == 200,
+              f"HTTP {r_pub_read.status_code} {code_of(r_pub_read)}")
+        check("★★ 字节与公共库那份完全一致（不是占位图/空响应）",
+              r_pub_read.status_code == 200
+              and r_pub_read.content == mem.get(fig_imgs[0].asset.oss_key),
+              f"{len(getattr(r_pub_read, 'content', b''))} 字节")
+        check("★★ 老端点对外校仍是 404（没有顺手把 for_org 放宽）",
+              c_partner.get(ORG_URL.format(pub_asset_id)).status_code == 404)
+        check("★ 本校读公共题的图也走同一条白名单（不按 viewer 机构分叉）",
+              c_submitter.get(PUB_URL.format(pub_asset_id)).status_code == 200)
+
+        # ── 反向：私有题的图不能因为「开了个新端点」被外校读到 ──
+        q_priv_fig = QuestionService.create_question(
+            org_id=ORG_ID, course_id=course, question_type="SINGLE_CHOICE",
+            stem_text=f"{TAG}私有题的图不该外泄", answer={"value": "A"},
+            options=_fig_opts, check_duplicate=False,
+            created_by_id=submitter.id,
+        )
+        priv_img = _attach(q_priv_fig, FigureAttachPoint.STEM, 1, (7, 7, 7))
+        check("★★ 私有题的图：外校走白名单端点 → 404（机构隔离仍在）",
+              c_partner.get(PUB_URL.format(priv_img.asset_id)).status_code == 404)
+
+        # ── 详情里的 content_url 必须指向对的端点 ──
+        # ★ 先做这一步再挂 SCAN_RAW：那一步会把脏图挂到公共题上，
+        #   而脏图**本来就不该**出现在白名单里（content_url 会退回
+        #   本机构端点）—— 那会让这里的断言变成「测了个中间态」。
+        r_pub_detail = c_partner.get(f"/api/v1/questions/{pub_fig_id}/")
+        pub_figs = ((data(r_pub_detail) or {}).get("figures") or [])
+        check("★★ 公共题详情的 content_url 走白名单端点",
+              r_pub_detail.status_code == 200 and pub_figs
+              and all(str(f.get("content_url") or "").startswith(
+                  "/api/v1/media/public-figures/") for f in pub_figs),
+              str([f.get("content_url") for f in pub_figs])[:160])
+
+        r_priv_detail = c_school.get(f"/api/v1/questions/{q_priv_fig.id}/")
+        priv_figs = ((data(r_priv_detail) or {}).get("figures") or [])
+        check("★★ 私有题详情的 content_url 仍走本机构端点",
+              r_priv_detail.status_code == 200 and priv_figs
+              and all(str(f.get("content_url") or "").startswith(
+                  "/api/v1/media/assets/") for f in priv_figs),
+              str([f.get("content_url") for f in priv_figs])[:160])
+        check("★★ 两个端点前缀不同（同一 asset_id 在两张表里是两个文件）",
+              bool(pub_figs) and bool(priv_figs)
+              and pub_figs[0]["content_url"] != priv_figs[0]["content_url"])
+
+        # ── 反向：扫描原图即使被公共题引用也不能读 ──
+        # ★ 只判「有没有公共题引用」是不够的：整页扫描图里有别人的
+        #   答卷、姓名、学号。必须连 `kind` 一起判。
+        raw_img = _attach(q_priv_fig, FigureAttachPoint.STEM, 2, (8, 8, 8))
+        Asset.objects.filter(pk=raw_img.asset_id).update(
+            kind=AssetKind.SCAN_RAW)
+        QuestionImage.objects.filter(pk=raw_img.pk).update(
+            question_id=pub_fig_id, org_id=pf.id,
+            review_status=FigureReviewStatus.CONFIRMED,
+        )
+        check("★★ kind=SCAN_RAW 即使被已审公共题引用 → 仍 404（整页原图不外泄）",
+              c_partner.get(PUB_URL.format(raw_img.asset_id)).status_code == 404)
+
         transaction.set_rollback(True)
 
     print("\n" + "=" * 74)

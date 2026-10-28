@@ -340,8 +340,18 @@ onMounted(() => void load())
           <template #default="{ row }">
             <span v-if="row.node_codes.length">{{ row.node_codes.length }} 个</span>
             <span v-else class="zf-dim">无</span>
+            <!-- ★ 「带图」与「丢图」互斥：一个来自 `shared_figures`、
+                 一个是 `dropped_figures`。用 else-if 保证不会两个都亮。 -->
             <el-tag
-              v-if="row.dropped_figures"
+              v-if="row.shared_figures"
+              size="small"
+              type="success"
+              class="drop-tag"
+            >
+              图 {{ row.shared_figures }}
+            </el-tag>
+            <el-tag
+              v-else-if="row.dropped_figures"
               size="small"
               type="warning"
               class="drop-tag"

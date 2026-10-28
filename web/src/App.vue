@@ -99,6 +99,11 @@ function handleLogout(): void {
         <RouterLink class="zf-navlink" :to="{ name: 'Classroom' }">
           班级
         </RouterLink>
+        <!-- ★ 真题：与「题库」并列，因为答案的问题不同 ——
+             题库答「我有什么题」，真题答「这个考点往年考多深」。 -->
+        <RouterLink class="zf-navlink" :to="{ name: 'ExamProfile' }">
+          真题
+        </RouterLink>
         <RouterLink class="zf-navlink" :to="{ name: 'PaperList' }">
           试卷
         </RouterLink>

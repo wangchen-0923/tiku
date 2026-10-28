@@ -60,6 +60,31 @@ def _no_recompute(monkeypatch):
     )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_ai_idem_cache():
+    """清掉 AI 幂等缓存，让「同一份作答只计一次费」这条断言可重复。
+
+    ★★ 幂等键（`zf:ai:idem:*`）落在**共享 Redis** 上，不随 `django_db`
+      的事务回滚。于是这个文件「跑第二遍必红」：第一次调用就命中上一次
+      运行留下的键，`EchoProvider.calls` 是空列表，断言
+      `len(p.calls) == 1` 失败 —— 看上去像「重复计费」的真故障，
+      实际是测试自己没隔离。
+
+      实测：`pytest apps/grading/tests/test_error_tag_judge.py`
+      第一遍 30 passed，第二遍 1 failed；加 `ZF_CACHE=locmem` 后必过。
+      这正是「复跑能不能证明现在还绿」被破坏的样子 ——
+      一条永远红的用例会让人对整份结果失去信任。
+
+    ★ 用 `cache.clear()` 而不是按前缀删：Django 内置 `RedisCache`
+      没有 `delete_pattern`，硬写 `scan_iter` 等于把测试绑死在 rs-py 上。
+      本文件的测试各自建全校—班—卷—题—作答，不依赖任何跨测试缓存。
+    """
+    from django.core.cache import cache
+
+    cache.clear()
+    yield
+
+
 @pytest.fixture()
 def world():
     """一套最小可用的「校—班—卷—题—作答—评分」。

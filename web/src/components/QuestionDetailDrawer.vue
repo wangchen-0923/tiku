@@ -20,19 +20,35 @@
  *   全是 3.00（默认值），而个性化练习按掌握度反推难度区间，
  *   于是永远选不出题。**这里是唯一能人工补标注的入口。**
  */
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElImageViewer, ElMessage, ElMessageBox } from 'element-plus'
 import { computed, reactive, ref, watch } from 'vue'
 
 import * as Q from '@/api/questionbank'
 import type { OptionInput, QuestionDetail } from '@/api/questionbank'
+import { figureAttachLabel } from '@/utils/figureLabel'
+import { loadFigureImage } from '@/utils/figureImage'
+import FigureImage from './FigureImage.vue'
 import MathText from './MathText.vue'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   modelValue: boolean
   questionId: number | null
   /** 课程 id：新建时必填（后端 `course_id` 是必填项） */
   courseId?: number
-}>()
+  /**
+   * 只读（公共题库 Tab）。
+   *
+   * ★★ 公共题**不归本校**：它的 `org_id` 是平台机构。后端 `_must_get`
+   *   按机构过滤，所以「编辑 / 通过 / 驳回 / 删除」这四个按钮点下去
+   *   只会得到 404。留着它们等于让老师点四次才知道「这里不让改」。
+   *
+   * ★ 为什么不在组件里自己判断「这道题是不是公共题」：
+   *   判据在列表页（`bank=public` 那个 Tab），抽屉只拿到一个 id。
+   *   组件里再判一次就得为它查一次库或多传一个字段 —— 传 `readonly`
+   *   是把「谁决定的」留在决定的地方。
+   */
+  readonly?: boolean
+}>(), { courseId: undefined, readonly: false })
 
 const emit = defineEmits<{
   'update:modelValue': [v: boolean]
@@ -61,6 +77,36 @@ const error = ref('')
 const revokedHint = ref('')
 const detail = ref<QuestionDetail | null>(null)
 
+// ── 配图大图预览 ──
+// ★ 走 `ElImageViewer` 而不是新开页签：老师的动作是「看一眼就回来改题」，
+//   新页签会把抽屉挤掉（抽屉是弹层，切页签回来状态还在但滚动位置丢了）。
+// ★ 列表里是 blob 链接，靠 `figureImage.ts` 的缓存命中，点开几乎无等待。
+const previewUrls = ref<string[]>([])
+const previewIndex = ref(0)
+const previewOpen = ref(false)
+
+/** 待确认的配图数。>0 才会出现那行组卷提示（没这问题就别占一行字）。 */
+const pendingFigureCount = computed(
+  () => (detail.value?.figures ?? []).filter(
+    (f) => f.review_status !== 'CONFIRMED').length,
+)
+
+async function openPreview(index: number): Promise<void> {
+  const figs = detail.value?.figures ?? []
+  if (!figs.length) return
+  try {
+    // ★ 用 `content_url` 而不是 `asset_id`：公共题的图归平台机构，
+    //   本校端点读不到；且同一数字在两边是两张不同的图。
+    previewUrls.value = await Promise.all(
+      figs.map((f) => loadFigureImage(f.content_url)),
+    )
+    previewIndex.value = index
+    previewOpen.value = true
+  } catch {
+    ElMessage.warning('配图加载失败，请稍后重试')
+  }
+}
+
 /** AI 生成解析的状态与结果提示 */
 const aiLoading = ref(false)
 const aiMeta = ref('')
@@ -71,6 +117,8 @@ const form = reactive({
   stem_text: '',
   explanation: '',
   difficulty: null as number | null,
+  /** ★ `''` = 未标注。编辑时清空它会显式写回 NULL（见 submit） */
+  cognitive_level: '',
   task_id: null as number | null,
   node_ids: [] as number[],
   /** 选择题/判断题的选项 */
@@ -97,6 +145,54 @@ const typeLabel = computed(() =>
   detail.value?.type ??
   '',
 )
+
+/**
+ * 需要老师看一眼的地方：干扰项规则（D5）+ 引证（P1-A）+ 答案反查（P1-B）。
+ *
+ * ★ 只列**可疑**的三种，合成一个区块显示：
+ *   `SUPPORTED`（依据命中）/ `CONFIRMED`（答案一致）/ `UNVERIFIED`（没给原文）
+ *   都不打扰 —— 一个每次打开都出现的「一切正常」提示，等于没有提示。
+ *
+ * ★ 三种信号放一起而不是各占一块：老师关心的是「这题要不要改」，
+ *   不是「问题属于哪个子系统」。分三块会让人以为要分三次处理。
+ */
+const reviewWarns = computed(() => {
+  const out: Array<{ key: string; label: string; message: string }> = []
+
+  for (const w of detail.value?.quality_warnings ?? []) {
+    out.push({
+      key: `q-${w.rule}-${w.labels.join('')}`,
+      label: w.labels.join(' / '),
+      message: w.message,
+    })
+  }
+
+  const src = detail.value?.source_ref
+  const check = src?.answer_check
+  if (check?.state === 'SUSPECT') {
+    out.push({
+      key: 'answer-suspect',
+      label: '答案待复核',
+      message: `不含答案独立作答得到「${check.model_answer || '—'}」，与标准答案不一致${
+        check.reason ? `：${check.reason}` : ''
+      }`,
+    })
+  }
+  if (src?.citation_state === 'UNSUPPORTED') {
+    out.push({
+      key: 'cite-unsupported',
+      label: '依据待核',
+      message: '申报的引用原文在所引知识库条目里找不到（可能是转述，也可能不是这条依据）',
+    })
+  } else if (src?.citation_state === 'MISSING') {
+    out.push({
+      key: 'cite-missing',
+      label: '无依据',
+      message: '这道题没有申报知识库依据，建议补依据后再定稿',
+    })
+  }
+  return out
+})
 
 /** 把后端 `answer` 反解成表单字段 */
 function answerToForm(d: QuestionDetail): void {
@@ -146,6 +242,7 @@ function loadIntoForm(d: QuestionDetail): void {
     : // ★ 没人工标注过时**不预填 effective** —— 那会让老师在
       //   不知情的情况下「确认」了一个默认值 3.00。
       null
+  form.cognitive_level = d.cognitive_level ?? ''
   form.task_id = d.task_id
   form.node_ids = (d.knowledge_links ?? []).map((k) => k.knowledge_node_id)
   form.options = (d.options ?? []).map((o) => ({
@@ -278,6 +375,8 @@ async function save(): Promise<void> {
     answer: formToAnswer(),
     explanation: form.explanation,
     difficulty: form.difficulty,
+    // ★ 传空串 = 显式清空为未标注（后端区分「不传」与「传空」）
+    cognitive_level: form.cognitive_level || '',
     task_id: form.task_id,
     node_ids: form.node_ids,
   }
@@ -486,6 +585,15 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
           <span v-if="detail.has_figure" class="zf-dim qd__meta">
             含图 {{ detail.figure_count }} 张
           </span>
+          <span class="zf-dim qd__meta">
+            认知
+            <b>
+              {{ detail.cognitive_level
+                ? (Q.COGNITIVE_LEVEL_LABEL[detail.cognitive_level]
+                  ?? detail.cognitive_level)
+                : '未标注' }}
+            </b>
+          </span>
         </div>
 
         <!-- ★★ 提醒只在**真的没人工标注**时出现。
@@ -515,6 +623,21 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
             </span>
           </template>
         </el-alert>
+
+        <!-- ★ 需要复核的地方（D5 干扰项 / P1-A 引证 / P1-B 答案反查）：
+             只提示、**不阻断**保存。逐条列出来而不是打包成一句，
+             因为老师要改的是「B、C 两个选项」或「这道题的答案」，
+             只说「有 2 处问题」他还要自己找。 -->
+        <div v-if="reviewWarns.length" class="qd__warns">
+          <div
+            v-for="w in reviewWarns"
+            :key="w.key"
+            class="qd__warn"
+          >
+            <b v-if="w.label">{{ w.label }}</b>
+            <span>{{ w.message }}</span>
+          </div>
+        </div>
 
         <!-- ── 题干 ── -->
         <section class="qd__sec">
@@ -593,31 +716,57 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
 
         <!-- ── 配图 ── -->
         <section v-if="detail.figures.length" class="qd__sec">
-          <h4 class="qd__h">配图</h4>
-          <div v-for="f in detail.figures" :key="f.id" class="qd__fig">
-            <el-tag
-              size="small"
-              :type="f.review_status === 'CONFIRMED' ? 'success' : 'warning'"
+          <h4 class="qd__h">
+            配图
+            <span class="zf-dim">{{ detail.figures.length }} 张</span>
+          </h4>
+          <div class="qd__figs">
+            <button
+              v-for="(f, i) in detail.figures"
+              :key="f.id"
+              type="button"
+              class="qd__fig"
+              :title="`${figureAttachLabel(f.attach_point)} · 点击看大图`"
+              @click="openPreview(i)"
             >
-              {{ f.review_status }}
-            </el-tag>
-            <span class="zf-dim">
-              asset #{{ f.asset_id }} · {{ f.attach_point || '未指定位置' }}
-            </span>
+              <!-- ★ 槽位高度固定、图在其中 `contain`：技术图不能被裁
+                   （裁掉一条线就画错了），但格子高度也不能跟着原图比例走
+                   —— 一张 3:1 的图和一张 1:1 的图并排，标签行会参差。 -->
+              <span class="qd__figbox">
+                <FigureImage
+                  :content-url="f.content_url"
+                  :alt="figureAttachLabel(f.attach_point)"
+                />
+              </span>
+              <span class="qd__figmeta">
+                <span class="qd__figtag">
+                  {{ figureAttachLabel(f.attach_point) }}
+                </span>
+                <!-- ★ 徽标放标签行而不是浮在图上：浮层会盖住图的一角，
+                     而技术图的一角常常正是要看的剖视图/标注。 -->
+                <span
+                  v-if="f.review_status !== 'CONFIRMED'"
+                  class="qd__figwarn"
+                >待确认</span>
+              </span>
+              <span v-if="f.caption" class="qd__figcap">{{ f.caption }}</span>
+            </button>
           </div>
-          <p class="zf-dim qd__hint">
-            ★ 配图未确认（`PENDING`）会**阻止**该题用于组卷 ——
-            这是三条不可绕过的保证之一。
+          <p v-if="pendingFigureCount" class="zf-dim qd__hint">
+            {{ pendingFigureCount }} 张配图待确认，组卷前需逐张确认。
           </p>
         </section>
 
         <!-- ── 操作 ── -->
-        <div class="qd__actions">
+        <div v-if="!readonly" class="qd__actions">
           <el-button type="primary" @click="startEdit">编辑</el-button>
           <el-button @click="review(true)">通过</el-button>
           <el-button @click="review(false)">驳回</el-button>
           <el-button type="danger" plain @click="remove">删除</el-button>
         </div>
+        <p v-else class="zf-dim qd__hint qd__readonly">
+          公共题只读 —— 需要修改请先下载到本校（副本归本校，随便改）。
+        </p>
       </template>
 
       <!-- ══════════ 编辑 ══════════ -->
@@ -747,23 +896,33 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
           <el-form-item label="难度">
             <!-- ★ 人工难度是 **IntegerField**（实测），只能填整数 1–5。
                  给 0.5 步长会被后端静默取整，那比不让填更糟。 -->
-            <el-select
-              v-model="form.difficulty"
-              clearable
-              placeholder="未标注（沿用默认值）"
-              style="width: 200px"
-            >
-              <el-option
-                v-for="c in Q.DIFFICULTY_CHOICES"
-                :key="c.value"
-                :label="c.label"
-                :value="c.value"
-              />
-            </el-select>
-            <span class="zf-dim qd__hint" style="margin-left: 8px">
-              ★ 人工标注优先级**最高**。留空表示不标注。
-              全库都是默认值 3.00 会让个性化练习选不出题
-            </span>
+            <div class="qd__inline">
+              <el-select
+                v-model="form.difficulty"
+                clearable
+                placeholder="未标注"
+                style="width: 128px"
+              >
+                <el-option
+                  v-for="c in Q.DIFFICULTY_CHOICES"
+                  :key="c.value"
+                  :label="c.label"
+                  :value="c.value"
+                />
+              </el-select>
+              <el-select
+                v-model="form.cognitive_level"
+                placeholder="认知层级"
+                style="width: 136px"
+              >
+                <el-option
+                  v-for="c in Q.COGNITIVE_LEVEL_OPTIONS"
+                  :key="c.value"
+                  :label="c.label"
+                  :value="c.value"
+                />
+              </el-select>
+            </div>
           </el-form-item>
 
           <el-form-item label="知识点">
@@ -797,6 +956,16 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
       </template>
     </div>
   </el-drawer>
+
+  <!-- 配图大图预览。★ `teleported`：抽屉本身是弹层，不 teleport 会被
+       抽屉的层级与 `overflow` 裁掉（大图只显示左上角一块）。 -->
+  <ElImageViewer
+    v-if="previewOpen"
+    :url-list="previewUrls"
+    :initial-index="previewIndex"
+    teleported
+    @close="previewOpen = false"
+  />
 </template>
 
 <style scoped>
@@ -829,8 +998,38 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
   flex-wrap: wrap;
   margin-bottom: 14px;
 }
+/* 干扰项质量提示：淡黄底、逐条一行，不抢题干的位置 */
+.qd__warns {
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border-radius: 4px;
+  background: var(--zf-warning-light, #fdf6ec);
+  font-size: var(--zf-text-xs);
+  line-height: 1.6;
+}
+.qd__warn {
+  /* ★ 用 flex + gap 而不是只给 <b> 加 margin-right：
+     实测在「标签是 4 个汉字」时，行内 margin 会被浏览器的
+     中文字距吞掉一部分，看起来像「答案待复核不含答案…」连在一起。
+     gap 是布局层面的间距，不会被字体度量吃掉。 */
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+}
+.qd__warn b {
+  flex: none;
+  margin-right: 6px;
+  color: var(--zf-warning, #b88230);
+}
 .qd__meta {
   font-size: var(--zf-text-xs);
+}
+/* 同一行并排两个下拉（难度 / 认知层级） */
+.qd__inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
 }
 .qd__sec {
   margin-bottom: 18px;
@@ -876,11 +1075,78 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
   gap: 6px;
   flex-wrap: wrap;
 }
+/* ★ 缩略图网格：`auto-fill` 而不是固定 4 列 —— 一道题可能有 1 张
+   也可能有 6 张（材料题 + 四选项图），固定列数会让 1 张图时格子
+   空出三个灰框，看着像「还有三张没加载出来」。 */
+.qd__figs {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 8px;
+}
 .qd__fig {
   display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+  text-align: left;
+  cursor: zoom-in;
+  background: var(--zf-bg-surface);
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-sm);
+  transition: border-color 0.15s ease;
+}
+.qd__fig:hover,
+.qd__fig:focus-visible {
+  border-color: var(--zf-brand);
+  outline: none;
+}
+/* ★ 槽高固定：技术图不能被裁（裁掉一条线就画错了），但格子高度
+   也不能跟着原图比例走 —— 3:1 的图和 1:1 的图并排，标签行会参差。 */
+.qd__figbox {
+  display: block;
+  height: 88px;
+  padding: 4px;
+}
+.qd__figbox :deep(.fig) {
+  height: 100%;
+  aspect-ratio: auto;
+  background: transparent;
+}
+.qd__figmeta {
+  display: flex;
+  gap: 4px;
   align-items: center;
-  gap: 8px;
-  padding: 5px 0;
+  justify-content: space-between;
+  padding: 0 6px 3px;
+}
+.qd__figtag {
+  overflow: hidden;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* ★ 徽标放标签行而不是浮在图上：浮层会盖住图的一角，
+   而技术图的一角常常正是要看的剖视图/标注。 */
+.qd__figwarn {
+  flex: none;
+  padding: 0 5px;
+  font-size: 11px;
+  color: var(--zf-warning-text, #8a5a00);
+  background: var(--zf-warning-bg, #fff4e0);
+  border-radius: var(--zf-radius-xs);
+}
+.qd__figcap {
+  padding: 0 6px 5px;
+  overflow: hidden;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-tertiary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qd__readonly {
+  padding-top: 14px;
+  border-top: 1px solid var(--zf-border-subtle);
 }
 .qd__hint {
   font-size: var(--zf-text-xs);

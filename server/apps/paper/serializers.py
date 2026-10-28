@@ -25,6 +25,7 @@ from rest_framework import serializers
 
 from apps.common.mathtext import truncate_keep_math
 from apps.paper.models import Paper, PaperEquivalence, PaperItem
+from apps.questionbank.figures import resolve_option_images, snapshot_images
 
 
 # ══════════════════════════════════════════════════════════════
@@ -164,11 +165,16 @@ class PaperPreviewSerializer(serializers.ModelSerializer):
                         "label": o.get("label"),
                         "content_html": o.get("content_html", ""),
                         "content_text": o.get("content_text", ""),
+                        # ★ 选项图不在快照 `options[]` 里，由 `images[]` 的
+                        #   `attach_point=OPTION_A~D` 解析（见 questionbank/figures.py）
                         "image_asset_id": o.get("image_asset_id"),
                     }
-                    for o in (snap.get("options") or [])
+                    for o in resolve_option_images(
+                        snap.get("options"), snapshot_images(snap)
+                    )
                 ],
-                "figures": snap.get("figures") or [],
+                # ★ 快照键名是 `images`；对外仍叫 `figures`（前端契约）
+                "figures": snapshot_images(snap),
                 "option_order": it.option_order,
                 "layout_flags": it.layout_flags,
                 # ★ `figure_display_scale` 是 **JSONField**（dict），

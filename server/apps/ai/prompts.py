@@ -40,10 +40,12 @@ logger = logging.getLogger(__name__)
 #: 模板 key 前缀（06 文档 8.x 的命名空间）。
 KEY_PREFIX = "jxzc.secondary_vocational."
 
-#: 需要提示词的 **12 个场景**。
+#: 需要提示词的场景：`routing.ALL_TASKS` **减去** `embed_text`。
 #:
-#: ★ 这是 `routing.ALL_TASKS` **减去** `embed_text`：
-#:   向量化是纯数值计算，没有提示词可写。
+#: ★ 向量化是纯数值计算，没有提示词可写 —— 这是唯一一个「有任务无提示词」
+#:   的例外，也是 `len(PROMPT_SCENES) == len(ALL_TASKS) - 1` 这条判据的由来。
+#:   ★ 不要在这里写死条数：写死过一次（「12 个场景」），
+#:   加第 13 个场景时那条断言必然红，而它守的并不是被测行为。
 #:   顺序刻意与「命题 → 组卷 → 批改 → 分析」的业务动线一致，
 #:   便于人工审阅模板时按流程比对。
 PROMPT_SCENES: tuple[str, ...] = (
@@ -56,6 +58,8 @@ PROMPT_SCENES: tuple[str, ...] = (
     "design_distractors",     # 生成干扰项
     "gen_explanation",        # 生成解析
     "generate_question",      # AI 生题
+    # ★ 紧跟生题：它只对刚生成出来的那批题有意义（P1-B 答案反查）。
+    "verify_answer",          # 答案反查校验（不含答案再解一遍）
     "kb_cite",                # 知识库引证
     "parse_kb_document",      # 文档拆条归类
     # ★ 动线的最后一环（批改 → 分析）：前 11 个场景都发生在

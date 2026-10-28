@@ -108,9 +108,23 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         print(f"  XX  {name}   {detail}")
 
 
+#: 反查（verify_answer）的默认回放：一道都不答。
+#:
+#: ★ 为什么必须给：P1-B 之后**每次成功生题都会多发一次调用**
+#:   （任务 `verify_answer`）。不给这条，反查会去消费生题脚本里的下一条，
+#:   表现为「第一题正常、后面拿到的是反查 JSON」的错位 ——
+#:   而错误信息只会说「题干过短」，完全指不到真正原因。
+#: ★ 一道都不答 = 全 `SKIPPED`：本脚本验的是生题主链路，
+#:   反查的信号由 `test_answer_verify.py` 与 `verify_citation_contract.py` 管。
+VERIFY_REPLY: dict = {"answers": []}
+
+
 def arm(script: list) -> EchoProvider:
-    """替换 echo provider，注入本次要它返回的内容。"""
-    p = EchoProvider(script=list(script))
+    """替换 echo provider，注入本次要它返回的内容。
+
+    ★ 末尾自动追加一条反查回放（见 `VERIFY_REPLY` 的注释）。
+    """
+    p = EchoProvider(script=list(script) + [VERIFY_REPLY])
     register(p)
     return p
 
@@ -123,6 +137,13 @@ def _data(resp) -> dict:
 
 
 def choice(stem: str, answer: str = "A", **kw) -> dict:
+    """模型输出形态的一道单选题。
+
+    ★ `cited_entry_ids` 必给：引证契约（P1-A）默认强制，不申报的题
+      不会落库 —— 那是正确行为。这里补的是「一个合规模型会怎么输出」。
+    ★ `evidence_quote` 同样给一句真原文：不给只会判 `UNVERIFIED`，
+      不影响落库，但让脚本同时覆盖到「quote 命中」那条路径更值。
+    """
     return {
         "stem": stem,
         "options": [
@@ -135,6 +156,8 @@ def choice(stem: str, answer: str = "A", **kw) -> dict:
         "explanation": "螺纹自锁条件为升角小于当量摩擦角。",
         "difficulty": 3.0,
         "confidence": 0.8,
+        "cited_entry_ids": [entries[0].id],
+        "evidence_quote": "螺纹升角小于当量摩擦角时，连接具有自锁性。",
         **kw,
     }
 
@@ -275,6 +298,9 @@ try:
                     {"label": "错", "content": "错误"}],
         "answer": {"value": "正确"},
         "explanation": "冲击使摩擦力瞬时减小。",
+        # ★ 引证契约强制：不申报依据的题不会落库（见 generation 模块顶部）
+        "cited_entry_ids": [entries[0].id],
+        "evidence_quote": "预紧力过大会使螺栓屈服",
     }]}])
     gen({"question_type": "TRUE_FALSE", "count": 1})
     q2 = qs().order_by("-id").first()
@@ -430,6 +456,61 @@ try:
 
     check("H5 回退时题库仍新增（H1 的行为面）", n_q() == n_before + 1,
           f"{n_before} → {n_q()}")
+
+    # ══════════════════════════════════════════════════════════
+    print("\n── I · 配图声明 figure_spec（B5）与同步回执 ──")
+    # ══════════════════════════════════════════════════════════
+    #
+    # ★★ I1/I2 守的是**同步路径的漏键**：`citation` / `answer_verify`
+    #    原本只有 `tasks.py`（异步）透传，`views.py` 同步路径漏了 ——
+    #    于是同步生成时前端读到 undefined 后一律按 0 显示，
+    #    「有 3 道答案待复核」「有 2 道要配图」永远出不来，
+    #    而功能看起来是好的（题目确实落库了）。这是最典型的一类静默降级。
+    #
+    # ★ I3~I5 守的是 B5 的**接住**：schema 里加了 `figure_spec` 而
+    #    `_normalize` 不读它，模型给了也白给 —— 同样不报错。
+
+    arm([{"questions": [choice(
+        "如图所示的阶梯轴，主视图漏画了哪条线？",
+        figure_spec={
+            "needed": True, "kind": "OPTION", "figure_type": "THREE_VIEW",
+            "view_kind": "FRONT", "subject_shape": "阶梯轴",
+            "description": "四个主视图，其中一个漏画中心线",
+        },
+    )]}])
+    d = _data(gen({"count": 1}))
+    check("I1 同步路径带 citation / answer_verify 回执",
+          "citation" in d and "answer_verify" in d,
+          f"缺 {[k for k in ('citation', 'answer_verify') if k not in d]}")
+    check("I2 同步路径带 figure_needed 回执",
+          isinstance(d.get("figure_needed"), dict), d.get("figure_needed"))
+    check("I3 模型声明的选项图被接住（created 带 figure 摘要）",
+          ((d.get("created") or [{}])[0].get("figure") or {}).get("kind")
+          == "OPTION",
+          (d.get("created") or [{}])[0])
+    check("I4 计数进 figure_needed.option",
+          (d.get("figure_needed") or {}).get("option") == 1,
+          d.get("figure_needed"))
+    q_last = qs().order_by("-id").first()
+    spec = ((q_last.source_ref or {}).get("figure_spec") or {}) if q_last else {}
+    check("I5 figure_spec 落 source_ref（kind + subject_shape）",
+          spec.get("kind") == "OPTION" and spec.get("subject_shape") == "阶梯轴",
+          spec)
+
+    arm([{"questions": [choice("螺纹升角的定义是什么？")]}])
+    d = _data(gen({"count": 1}))
+    c0 = (d.get("created") or [{}])[0]
+    check("I6 不需要图的题不带 figure 键", "figure" not in c0, c0)
+    check("I7 不需要图时四档计数全为 0",
+          bool(d.get("figure_needed"))
+          and all(v == 0 for v in d["figure_needed"].values()),
+          d.get("figure_needed"))
+
+    arm([{"questions": [choice("如图所示的四杆机构，AB 是曲柄吗？")]}])
+    d = _data(gen({"count": 1}))
+    check("I8 题干提图但未声明 → 记 undeclared（不猜要什么图）",
+          (d.get("figure_needed") or {}).get("undeclared") == 1,
+          d.get("figure_needed"))
 
 finally:
     # ══════════════════════════════════════════════════════════

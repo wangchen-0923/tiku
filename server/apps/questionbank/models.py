@@ -34,6 +34,7 @@ from apps.common.constants import (
     DIFFICULTY_RATIO,
     FIGURE_GATE_PASSED_STATUSES,
     QUESTION_USABLE_STATUSES,
+    CognitiveLevel,
     Difficulty,
     FigureConfirmMethod,
     FigureQualityFlag,
@@ -597,6 +598,15 @@ class Question(SoftDeleteModel):
         default=Difficulty.MEDIUM, db_index=True,
         help_text=_("由有效难度归入易/中/难，供组卷按比例抽题"),
     )
+    cognitive_level = models.CharField(
+        _("认知层级"), max_length=20, choices=CognitiveLevel.choices,
+        null=True, blank=True, db_index=True,
+        help_text=_(
+            "识记/理解/应用/分析。★ 与 difficulty_band 是两个维度："
+            "这里记的是「考什么思维动作」，难度记的是「对学生有多难」。"
+            "NULL = 未标注，**不要**回填默认档——那会让教研统计看起来有数据"
+        ),
+    )
 
     # ── 统计 ──
     answer_count = models.IntegerField(_("作答次数"), default=0)
@@ -666,20 +676,32 @@ class Question(SoftDeleteModel):
     # ── 组卷可用性 ──
     @property
     def is_usable_for_paper(self) -> bool:
-        """★ 单题层面的组卷可用性（与 QuerySet 版判据共用同一常量）。
+        """★ 单题层面的组卷可用性 —— **转调唯一判据**，不重写条件。
 
-        ★ 双轨之后**必须**与 QuerySet 版判据完全一致：公共题一律不可组卷
-          （决策 3：先下载到私有库）。这两处判据历史上就分叉过一次
-          （单题版少了「题干提到图但无配图」这一条），所以两处都显式写出来。
+        ★★ 为什么不是把条件再抄一遍（2026-10-27 改成转调）：
+
+          这里原来是手抄版，抄漏了两条 —— 「题干提到图但无配图」
+          和「题组小题不单独进池」。而它的 docstring 当时写着
+          "两处都显式写出来、历史分叉过一次"，**注释在说谎，代码没有**。
+
+          手抄版每加一条条件就要同步一次，漏一次的后果是最坏的那种：
+          组卷放行了这道题，定稿时才被挡回来，老师看到
+          「定稿失败：第 3 题…」却不知道该怎么绕过。
+
+          现在判据只有 `usable_for_paper()` 一处，这里自动跟随。
+          代价是一次查询 —— 原来也是（`images.exists()`），没有变贵。
+
+        ★ 反向也成立：`apps/questionbank/tests/test_paper_gate_figures.py`
+          用 6 个场景逐例对账本属性与 QuerySet 结果，改任一处不同步立刻红。
         """
-        if self.status != QuestionStatus.APPROVED:
+        if self.pk is None:
             return False
-        if self.bank_id is not None and self.bank.kind == QuestionBankKind.PUBLIC:
-            return False
-        return not self.images.filter(
-            deleted_at__isnull=True,
-            review_status__in=_figure_blocked_statuses(),
-        ).exists()
+        return (
+            Question.objects.for_org(self.org_id)
+            .usable_for_paper()
+            .filter(pk=self.pk)
+            .exists()
+        )
 
     @property
     def has_unconfirmed_figure(self) -> bool:

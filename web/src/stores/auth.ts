@@ -23,6 +23,7 @@ import type { User } from '@/api/auth'
 import { ApiError, Unauthorized, tokenStore } from '@/api/http'
 import { ROLE_LABEL, can as canDo, levelOf } from '@/constants/permissions'
 import type { Capability, Role } from '@/constants/permissions'
+import { releaseFigureImages } from '@/utils/figureImage'
 
 export const useAuthStore = defineStore('auth', () => {
   const user = ref<User | null>(null)
@@ -107,6 +108,10 @@ export const useAuthStore = defineStore('auth', () => {
     apiLogout()
     user.value = null
     resolved.value = true
+    // ★ 图库图片缓存按 `assetId` 存，而 `assetId` 是**机构内**的编号。
+    //   同一个浏览器换账号登录后不清，会看到上一个机构留在内存里的图
+    //   （不报错、不提示，只是「图不对」）。登出是唯一必须回收的时机。
+    releaseFigureImages()
   }
 
   return {

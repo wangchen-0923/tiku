@@ -1389,17 +1389,41 @@ class KnowledgeEntryService:
 
     @staticmethod
     @transaction.atomic
-    def mark_adopted(*, org_id: int, entry_ids: list[int]) -> int:
-        """把条目计为「被 AI 采纳」。
+    def mark_cited(*, org_id: int, entry_ids: list[int]) -> int:
+        """把条目计为「被 AI 引用过一次」。
 
-        ★ 用 F 表达式原子自增，避免并发丢更新。
-          采纳率是知识库健康度的核心指标之一。
+        ★★ 入参必须是**题目自报**的 `cited_entry_ids`，不是注入的
+          `kb_entry_ids`。用后者会把一次引用平摊给 6 条（其中 5 条模型
+          根本没看），引用率立刻变成 100%，这个指标就废了。
+
+        ★ 与 `mark_adopted` 分开计数：引用是「用过」，采纳是「有用」。
+          两者的比值才是依据质量的度量。
         """
         if not entry_ids:
             return 0
         return (
             KnowledgeEntry.objects.for_org(org_id)
-            .filter(id__in=entry_ids)
+            .filter(id__in=list(dict.fromkeys(entry_ids)))
+            .update(cited_count=F("cited_count") + 1)
+        )
+
+    @staticmethod
+    @transaction.atomic
+    def mark_adopted(*, org_id: int, entry_ids: list[int]) -> int:
+        """把条目计为「被 AI 采纳」。
+
+        ★ 用 F 表达式原子自增，避免并发丢更新。
+          采纳率是知识库健康度的核心指标之一。
+
+        ★ 调用点是 `QuestionService.approve_question`（单条审核与批量审核
+          都收口在那里），入参用题目的 `source_ref.cited_entry_ids`。
+          手动端点 `POST /entries/adopt/` 是教研推荐标记，与这里语义不同。
+        """
+        if not entry_ids:
+            return 0
+        return (
+            KnowledgeEntry.objects.for_org(org_id)
+            .filter(id__in=list(dict.fromkeys(entry_ids)))
             .update(adopted_count=F("adopted_count") + 1)
         )
 

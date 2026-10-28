@@ -75,6 +75,9 @@ RETAIN_DAYS: dict[str, int | None] = {
     "SCAN_RAW": 180,
     "EXPORT_ZIP": 1,           # 24 小时 → 1 天
     "UPLOAD_SOURCE": 730,      # 与 ingest_batch 同寿
+    # 页图是源文件的派生件，**同寿**：源文件没了留着页图没有意义
+    # （要回看原卷时源文件已不在，页图反而造成「有图没上下文」）。
+    "INGEST_PAGE": 730,
     "SCAN_RECTIFIED": 180,
     # ★★ 以下三类原来**不在表里** → `retain_until_for()` 返回 None
     #   → 被当成「永久资产」，永远不进清理范围（V-67）。
@@ -408,6 +411,84 @@ class MediaService:
         return a
 
     # ══════════════════════════════════════════════════════════
+    #  ★ 跨机构复制（公共库带图，B4·方案三）
+    # ══════════════════════════════════════════════════════════
+    @staticmethod
+    @transaction.atomic
+    def copy_to_org(
+        *,
+        src_org_id: int,
+        asset_id: int,
+        target_org_id: int,
+        created_by_id: int | None = None,
+    ) -> Asset:
+        """把一个机构的资源**物理复制**一份到另一个机构。
+
+        ═════════ 为什么必须是「真复制」而不是「共享同一行」 ═════════
+
+        `Asset` 的读权限按机构签发（`get_url()` 走 `for_org()` 过滤 +
+        按机构签名）。跨机构引用同一个 asset 行等于**绕过媒体授权**：
+        目标机构能拿到源机构文件的签名 URL，而文件的归属、保留期、
+        删除决策全在源机构手里 —— 源机构一次清理，目标机构的题
+        立刻全裂，**且删除当时没有任何报错**（等到图片 404 才发现）。
+
+        ═════════ 复制什么 / 不复制什么 ═════════
+
+        复制：**字节**（新 key，`zf/{target}/...`）、mime、宽高、dpi、
+        页数、`phash`、`sha256`。
+
+        ★ `phash` / `sha256` 原样沿用而不是重算：它们描述的是**内容**，
+          复制后内容一个字节都没变，重算只会得到同一个值。
+          重算还多一个风险：`sha256` 重算要再读一遍全量字节。
+
+        ★ `ref_count` **从 0 开始**：新行的引用由调用方自己 `attach()`。
+          沿用源机构的计数会让新行「凭空有引用」—— `delete_asset()`
+          那条「`ref_count > 0` 就拒删」的铁律会永远拦住它，
+          而它其实一个引用者都没有。
+
+        ★ 不复用 `register_upload()`：那条路假设「对象已由前端直传到存储」，
+          会 `verify_exists()` + 按存储实测值覆盖 `byte_size`，还要校验
+          前端自报的 key 形态。这里的字节本来就在服务端手里，
+          直接 `put()` 更短也更准。
+
+        源对象不在存储里（`get()` 抛 `StorageError`）时整笔回滚 ——
+        「asset 记录建好了、文件没拷过来」比直接失败更难查。
+        """
+        src = (
+            Asset.objects.all_orgs()
+            .filter(pk=asset_id, org_id=src_org_id)
+            .first()
+        )
+        if src is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="源资源不存在")
+        if src.org_id == target_org_id:
+            # ★ 同机构「复制」的唯一结果是凭空多一份重复行 + 多占一份存储，
+            #   而调用方以为自己拿到了一张独立的图。直接拒绝，别静默返回自己。
+            raise ValidationFailed(detail="源资源已属于目标机构，无需复制")
+
+        ext = src.oss_key.rsplit(".", 1)[-1] if "." in src.oss_key else "bin"
+        key = build_key(org_id=target_org_id, kind=src.kind, ext=ext)
+
+        backend = get_backend()
+        data = backend.get(src.oss_key)
+        info = backend.put(key, data, mime=src.mime)
+
+        return MediaService._create_asset(
+            org_id=target_org_id,
+            kind=src.kind,
+            key=key,
+            info=info,
+            mime=src.mime,
+            created_by_id=created_by_id,
+            width=src.width,
+            height=src.height,
+            dpi=src.dpi,
+            page_count=src.page_count,
+            phash=src.phash,
+            content_sha=src.sha256,
+        )
+
+    # ══════════════════════════════════════════════════════════
     #  引用计数
     # ══════════════════════════════════════════════════════════
     @staticmethod
@@ -571,6 +652,91 @@ class MediaService:
         if a is None:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资源不存在")
         return a
+
+    # ══════════════════════════════════════════════════════════
+    #  公共题配图：跨机构的**唯一**读取口径
+    # ══════════════════════════════════════════════════════════
+    @staticmethod
+    def read_public_figure_bytes(*, asset_id: int) -> tuple[Asset, bytes]:
+        """取「公共库已审题目的配图」字节 —— 学校账号也能读。
+
+        ═════════ 为什么需要这个口子 ═════════
+
+        公共题的图挂在**平台机构**下（`QuestionBank.kind=PUBLIC` 的题
+        是平台的题）。学校用户走 `read_bytes(org_id=本校)` 会被
+        `for_org()` 挡成 404，于是 `QuestionDetailDrawer` 只能显示
+        `asset #12` 这行文字 —— 老师要决定「要不要下载这道公共题」，
+        却看不到图上画的是什么。公共库的实际价值全卡在这一步。
+
+        ═════════ 为什么不是「放宽 for_org」 ═════════
+
+        放宽 `for_org()` 等于把**整个平台的扫描原图、导出包、答题卡
+        切图**一起放给所有学校 —— 那是几百 MB 的原始试卷和学生答卷。
+        所以这里不碰 `for_org()`，改成**一条独立的白名单**：
+
+        | 闸门 | 挡住什么 |
+        |---|---|
+        | `asset.kind == QUESTION_FIGURE` | 扫描原图 / 主观题切图 / PDF / 导出包 |
+        | `asset` 未软删 | 已清理的图 |
+        | 存在 `QuestionImage` 引用且 `CONFIRMED` | 归属没确认的图（可能是错的） |
+        | 该 `QuestionImage` 的题 `status=APPROVED` | 草稿 / 待审 / 被驳回 / 已归档的题 |
+        | 题在 `bank.kind=PUBLIC` 且库挂在 `OrgType.PLATFORM` | 私有库的题（含手改 kind 的脏数据） |
+
+        ★★ 五条**同时**满足才放行。少一条就回到 404（**不返回 403**）
+          ——「该 id 存在但你无权看」本身就是越权信息。
+
+        ★ 本方法**不接收 `viewer_org_id`**，这不是漏参数：放行判据是
+          「这张图是否已经随一道已审公共题公开」，与调用者是哪个学校
+          无关。传进来只会诱使下一个人写成 `if viewer_org == ...`。
+        """
+        from apps.common.constants import AssetKind, FigureReviewStatus, QuestionStatus
+        from apps.org.models import OrgType
+        from apps.questionbank.models import QuestionBankKind, QuestionImage
+
+        asset = Asset.objects.filter(pk=asset_id).first()
+        if asset is None or asset.kind != AssetKind.QUESTION_FIGURE:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资源不存在")
+
+        exposed = QuestionImage.objects.filter(
+            asset_id=asset_id,
+            deleted_at__isnull=True,
+            review_status=FigureReviewStatus.CONFIRMED,
+            question__deleted_at__isnull=True,
+            question__status=QuestionStatus.APPROVED,
+            question__bank__kind=QuestionBankKind.PUBLIC,
+            question__bank__org__type=OrgType.PLATFORM,
+        ).exists()
+        if not exposed:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资源不存在")
+
+        return asset, get_backend().get(asset.oss_key)
+
+    @staticmethod
+    def public_figure_asset_ids(asset_ids: list[int]) -> set[int]:
+        """批量版白名单：给定一批 asset id，返回其中**可公开读**的那些。
+
+        序列化时给 `content_url` 要用它。★ 批量查一次，不要每张图
+        各发一条 SQL —— 一道公共题 4 张图，一个 20 题的列表就是 80 条。
+        """
+        if not asset_ids:
+            return set()
+        from apps.common.constants import AssetKind, FigureReviewStatus, QuestionStatus
+        from apps.org.models import OrgType
+        from apps.questionbank.models import QuestionBankKind, QuestionImage
+
+        return set(
+            QuestionImage.objects.filter(
+                asset_id__in=list(set(asset_ids)),
+                deleted_at__isnull=True,
+                review_status=FigureReviewStatus.CONFIRMED,
+                question__deleted_at__isnull=True,
+                question__status=QuestionStatus.APPROVED,
+                question__bank__kind=QuestionBankKind.PUBLIC,
+                question__bank__org__type=OrgType.PLATFORM,
+                asset__kind=AssetKind.QUESTION_FIGURE,
+                asset__deleted_at__isnull=True,
+            ).values_list("asset_id", flat=True)
+        )
 
     # ══════════════════════════════════════════════════════════
     #  生命周期清理

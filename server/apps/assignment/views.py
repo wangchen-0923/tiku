@@ -55,6 +55,7 @@ from apps.common.pagination import StandardPagination
 from apps.common.scoping import assert_classroom_manage, scope_owned_or_public
 from apps.common.permissions import IsTeacherAccount
 from apps.common.responses import branch, created, ok
+from apps.questionbank.figures import resolve_option_images, snapshot_images
 
 logger = logging.getLogger(__name__)
 
@@ -727,9 +728,13 @@ def _student_questions(a: Assignment, ordering, row) -> list[dict]:
 
         # 选项按卷面顺序重排
         printed = ordering.printed_labels(pid)
+        # ★ 选项图由 `images[]` 的 attach_point 解析（快照 options 无此键）
+        snap_options = resolve_option_images(
+            snap.get("options"), snapshot_images(snap)
+        )
         by_label = {
             str(o.get("label", "")).upper(): o
-            for o in (snap.get("options") or [])
+            for o in snap_options
         }
         q_type = snap.get("type") or q.type
         # ★★ 判断题兜底（2026-10-17 线上缺陷）：
@@ -771,7 +776,8 @@ def _student_questions(a: Assignment, ordering, row) -> list[dict]:
             "stem_html": snap.get("stem_html") or q.stem_html,
             "stem_text": snap.get("stem_text") or q.stem_text,
             "options": options,
-            "figures": snap.get("figures") or [],
+            # ★ 快照键名是 `images`；对外仍叫 `figures`（前端契约）
+            "figures": snapshot_images(snap),
             # 以下**刻意不返回**：answer / answer_text /
             # explanation_html / explanation_text / knowledge_nodes /
             # difficulty_* / question_id

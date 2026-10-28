@@ -67,13 +67,23 @@ class AITask(models.TextChoices):
     CALIBRATE_DIFFICULTY = "calibrate_difficulty", "难度校准"
     GENERATE_QUESTION = "generate_question", "AI 生题"
     KB_CITE = "kb_cite", "知识库引证"
+    # ── 生成后校验（P1-B）──
+    #
+    # ★★ 单独成一个任务，**不复用** `generate_question`：
+    #   两者成本与失败语义完全不同 —— 生题失败 = 一道题都没有；
+    #   反查失败 = 题照常在，只是少一个质量信号。
+    #   混在一个任务里，成本报表看不出「反查花了多少」，
+    #   而它正是「1.3 倍成本」这笔账的唯一凭据。
+    #
+    # ★ 归 `TEXT_TASKS`（不另开一组）：它发生在**题目编辑阶段**
+    #   （生成后、审核前），输入输出都是文本，与生成同类。
+    VERIFY_ANSWER = "verify_answer", "答案反查校验"
     # ── 支撑能力 ──
     EMBED_TEXT = "embed_text", "文本向量化"
     EXTRACT_FIGURES = "extract_figures", "配图识别"
     VERIFY_FIGURE_BINDING = "verify_figure_binding", "配图归属校验"
     FILL_BLANK_EQUIV = "fill_blank_equiv", "填空等价判定"
     # ── 知识库运营 ──
-    #
     # ★ 需求 3 / `P1-18c`：把一份文档拆成多个条目 + 自动归类（8 种类型）
     #   + 建议知识点关联。★ 它是**知识库导入**任务，不是「编辑题目阶段」
     #   的文本任务（`TEXT_TASKS` 那句注释：只在新建/编辑题目阶段使用），

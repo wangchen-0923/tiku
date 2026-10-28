@@ -516,6 +516,15 @@ class KnowledgeEntry(SoftDeleteModel):
         _("状态"), max_length=20, choices=KnowledgeEntryStatus.choices,
         default=KnowledgeEntryStatus.ACTIVE,
     )
+    #: 被 AI 生成**引用**（申报为某道题的依据）的次数。
+    #:
+    #: ★★ 与 `adopted_count` 是两件事，别混：
+    #:   `cited_count`  = 「生成时被引用」 → 度量**引用率**
+    #:   `adopted_count`= 「引用后题目通过审核」 → 度量**依据质量**
+    #: 只有一个计数时语义是糊的：条目被引用很多但一道题都没过审，
+    #: 「利用率」照样 100%，而事实是这条依据写得很含糊。
+    #: 写入点只有一处：`generation.py` 落库成功后按**题目自报的**条目 id +1。
+    cited_count = models.IntegerField(_("被 AI 引用次数"), default=0)
     #: 被 AI 生成采纳的次数（健康度「采纳率」用）
     adopted_count = models.IntegerField(_("被采纳次数"), default=0)
 

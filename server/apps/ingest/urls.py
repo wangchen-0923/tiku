@@ -12,6 +12,11 @@ from apps.ingest.views import (
     IngestBatchApplyView,
     IngestBatchDetailView,
     IngestBatchListCreateView,
+    IngestBatchFigureCropView,
+    IngestBatchPageImageView,
+    IngestBatchPagesView,
+    IngestBatchPageView,
+    IngestBatchRecognizeView,
     IngestItemDetailView,
     IngestItemFigureMoveView,
     IngestItemFigureView,
@@ -25,6 +30,20 @@ urlpatterns: list = [
          name="batch-detail"),
     path("batches/<int:pk>/apply/", IngestBatchApplyView.as_view(),
          name="batch-apply"),
+    # ── 框选切题的取景底座（P0-2）──
+    path("batches/<int:pk>/pages/", IngestBatchPagesView.as_view(),
+         name="batch-pages"),
+    path("batches/<int:pk>/pages/<int:no>/", IngestBatchPageView.as_view(),
+         name="batch-page"),
+    # ★ 页图字节流：JWT 在 localStorage，`<img src>` 带不了头，只能 fetch→blob
+    path("batches/<int:pk>/pages/<int:no>/image/",
+         IngestBatchPageImageView.as_view(), name="batch-page-image"),
+    # ★ 框选识别：一个框 → 一个字段值（或整题）
+    path("batches/<int:pk>/recognize/", IngestBatchRecognizeView.as_view(),
+         name="batch-recognize"),
+    # ★ 配图裁剪：按框从源文件 300dpi 裁出 QUESTION_FIGURE
+    path("batches/<int:pk>/figures/", IngestBatchFigureCropView.as_view(),
+         name="batch-figure-crop"),
     path("items/<int:pk>/", IngestItemDetailView.as_view(),
          name="item-detail"),
     # ★ 配图字节流（前端 fetch 成 blob 显示，理由见视图 docstring）

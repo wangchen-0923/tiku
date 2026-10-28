@@ -68,12 +68,45 @@ const router = createRouter({
       meta: { title: '知识点补标' },
     },
     {
-      // ★ 试卷导入（2026-10-17）：上传 → 切题 → 逐题确认 → 入库。
-      //   只进题库、不生成试卷；未确认的题不入库（需求方口径）。
+      // ★★ 图库（P2）：配图的统一管理台。
+      //
+      //   与 `/questions` 并列而不是塞进题库页：题库是**找题**，
+      //   图库是**找图**，两者的检索条件与结果形态完全不同
+      //   （表格 vs 图片网格），硬合在一起会让两边都变差。
+      //
+      //   ★ 入口在题库页工具栏，不占一级导航 ——
+      //     按 App.vue 的判定标准（老师每天进、进去就干活）它还不够格；
+      //     找图发生在「要出题的这一刻」，跟着那个场景走更合适。
+      path: '/figures',
+      name: 'FigureLibrary',
+      component: () => import('@/views/FigureLibraryView.vue'),
+      meta: { title: '图库' },
+    },
+    {
       path: '/import',
       name: 'ImportPaper',
       component: () => import('@/views/ImportView.vue'),
       meta: { title: '导入题目' },
+    },
+    {
+      // ★ 真题 / 考点画像（P3）。一级导航，因为它是**独立模块**：
+      //   问的是「这个考点往年怎么考」，答案不挂在题库、也不挂在知识体系里——
+      //   知识体系讲「教什么」，真题讲「考多深」，两者不能互相替代。
+      path: '/exams',
+      name: 'ExamProfile',
+      component: () => import('@/views/ExamProfileView.vue'),
+      meta: { title: '真题' },
+    },
+    {
+      // ★★ 真题录入是**二级页**，不占一级导航（P0-5，2026-10-28）。
+      //   一级导航有守卫尺子（固定清单 + 固定顺序 + 1280px 宽度实测），
+      //   而且「录入」是一学期动几次的动作，不是天天打开的门。
+      //   入口挂在真题页页头：看着「某个考点往年考多深」时，
+      //   想到的下一步才是「我这儿也有一套卷要录」。
+      path: '/exams/entry',
+      name: 'ExamEntry',
+      component: () => import('@/views/ExamEntryView.vue'),
+      meta: { title: '真题录入' },
     },
     {
       path: '/knowledge',

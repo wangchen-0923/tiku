@@ -46,6 +46,10 @@ ALLOWED_KINDS: frozenset[str] = frozenset({
     # ★ 21 文档任务一：主观题切图（单题答题区裁片，JPEG）
     "SUBJECTIVE_CROP",
     "PAPER_PDF", "SHEET_PDF", "SHEET_PREVIEW", "UPLOAD_SOURCE",
+    # ★ 21 文档之外的新增（2026-10-28 P0-2）：导入批次的页图，
+    #   框选切题的画布就是渲染它。不入这张表 → `KindNotAllowed`，
+    #   而报错发生在"老师打开框选页"那一刻，看着像前端坏了。
+    "INGEST_PAGE",
     "REPORT_PDF", "KNOWLEDGE_ATTACH", "EXPORT_ZIP",
 })
 
@@ -87,8 +91,13 @@ KIND_EXTENSIONS: dict[str, frozenset[str]] = {
     "PAPER_PDF": frozenset({"pdf", "docx"}),
     "SHEET_PDF": frozenset({"pdf"}),
     "SHEET_PREVIEW": frozenset({"png", "jpg", "jpeg"}),
-    "UPLOAD_SOURCE": frozenset({"pdf", "docx", "png", "jpg", "jpeg",
+    # ★ `xlsx` 是 2026-10-28 补的：导入支持「Excel 题目表」，
+    #   而 UPLOAD_SOURCE 的扩展名白名单里原本没有它 —— 源文件留档一上线，
+    #   Excel 导入就会在 `ExtensionNotAllowed` 上崩（切题本身是好的）。
+    #   这类"白名单漏一项"不会在校验单测里暴露，只有真跑一次该格式才会炸。
+    "UPLOAD_SOURCE": frozenset({"pdf", "docx", "xlsx", "png", "jpg", "jpeg",
                                 "webp", "zip"}),
+    "INGEST_PAGE": frozenset({"png"}),
     "REPORT_PDF": frozenset({"pdf", "xlsx"}),
     "KNOWLEDGE_ATTACH": frozenset({"pdf", "png", "jpg", "jpeg", "webp",
                                    "docx", "xlsx", "txt"}),
@@ -111,6 +120,8 @@ KIND_MAX_BYTES: dict[str, int] = {
     "REPORT_PDF": 30 * 1024 * 1024,
     "KNOWLEDGE_ATTACH": 20 * 1024 * 1024,
     "EXPORT_ZIP": 500 * 1024 * 1024,
+    # A4@200dpi 的 PNG 正常 300KB~1MB，给 5MB 余量（大幅面扫描卷）
+    "INGEST_PAGE": 5 * 1024 * 1024,
 }
 
 DEFAULT_MAX_BYTES = 20 * 1024 * 1024

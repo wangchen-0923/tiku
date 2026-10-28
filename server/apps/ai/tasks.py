@@ -51,6 +51,8 @@ def _result_from_summary(summary: dict[str, Any]) -> dict[str, Any]:
 
     ★ 截到 20 条：`count` 上限是 10，留一倍余量防将来放宽。
     """
+    from apps.ai.generation import empty_receipts
+
     return {
         "created": list(summary.get("created") or [])[:20],
         "created_count": summary.get("created_count", 0),
@@ -64,6 +66,16 @@ def _result_from_summary(summary: dict[str, Any]) -> dict[str, Any]:
         "model": summary.get("model", ""),
         "cost_yuan": summary.get("cost_yuan", 0.0),
         "kb_entry_ids": summary.get("kb_entry_ids") or [],
+        # ★ P1/B5 的三组回执：queued 模式下前端**只能**从这里读到它们。
+        #   漏掉的话，异步路径上「有 3 道答案待复核」「有 2 道要配图」
+        #   永远传不到老师眼前，而同步路径却能显示 —— 同一个功能在两条路径上
+        #   表现不同，是最典型的「只测了同步那条」的后果。
+        # ★ 用 `empty_receipts()` 兜底而不是各写一份零值：加第四组回执时
+        #   只需要改 `generation.empty_receipts()`，这里与 `views.py` 都自动跟上。
+        **{
+            key: (summary.get(key) or blank)
+            for key, blank in empty_receipts().items()
+        },
     }
 
 

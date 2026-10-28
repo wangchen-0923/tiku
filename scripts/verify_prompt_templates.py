@@ -2,7 +2,7 @@
 
 ★★ 验的是「模板真的被用上了」，而不是「表里有 11 行数据」：
 
-  ① 11 个场景全覆盖，每场景恰好 1 条 `ACTIVE`、`version=1`
+  ① 全部场景（= 任务数 - embed_text）全覆盖，每场景恰好 1 条 `ACTIVE`
   ② 用真实 payload 渲染，**变量缺失必须为 0**（模板笔误的照妖镜）
   ③ 机构模板优先于平台默认；机构只有 DRAFT 时回退平台
   ④ 编排器实际取到模板，`ai_call_log.prompt_version` 落库
@@ -124,6 +124,16 @@ SAMPLE_PAYLOAD: dict[str, dict] = {
         "answer": "ReL",
         "kb_entries": [{"id": 1, "content": "..."}],
     },
+    # ★ P1-B：反查的输入是「题干 + 选项」，**不含答案**
+    "verify_answer": {
+        "questions": [{
+            "index": 1,
+            "stem": "螺纹连接的自锁条件是？",
+            "options": [{"label": "A", "content": "升角小于当量摩擦角"},
+                        {"label": "B", "content": "升角大于当量摩擦角"}],
+            "type": "SINGLE_CHOICE",
+        }],
+    },
     # ★ U32：错因判定读的是「学生写了什么」，前 11 个场景都没有这类输入
     "judge_error_tag": {
         "course_code": "JXJC",
@@ -190,9 +200,15 @@ def _run_checks(
     )
     have = set(actives.values_list("key", flat=True))
 
-    check("12 个场景全覆盖", expected == have,
+    check(f"{len(PROMPT_SCENES)} 个场景全覆盖", expected == have,
           f"缺 {sorted(expected - have)} 多 {sorted(have - expected)}")
-    check("场景数恰为 12", len(PROMPT_SCENES) == 12, str(len(PROMPT_SCENES)))
+    # ★ 判据改成**结构性**的：场景清单恒等于「全部任务 - embed_text」。
+    #   原来写死 `== 12`，加第 13 个场景时它必然红 —— 而它红的原因
+    #   不是「模板有问题」，是「这条断言自己过期了」。
+    #   结构性判据在加场景时自动跟上，只有真的漏写场景才会红。
+    check("场景数 == 全部任务 - embed_text",
+          len(PROMPT_SCENES) == len(ALL_TASKS) - 1,
+          f"{len(PROMPT_SCENES)} vs {len(ALL_TASKS)}-1")
     check(
         "场景清单 == ALL_TASKS - embed_text",
         set(PROMPT_SCENES) == (set(ALL_TASKS) - {"embed_text"}),
@@ -203,10 +219,28 @@ def _run_checks(
     for row in actives:
         per_key.setdefault(row.key, []).append(row)
     check("每场景恰好 1 条 ACTIVE",
-          all(len(v) == 1 for v in per_key.values()) and len(per_key) == 12,
+          all(len(v) == 1 for v in per_key.values())
+          and len(per_key) == len(PROMPT_SCENES),
           str({k: len(v) for k, v in per_key.items() if len(v) != 1}))
-    check("全部 version=1", all(r.version == 1 for r in actives),
-          str([(r.key, r.version) for r in actives if r.version != 1]))
+    # ★★ 原判据是「全部 version == 1」，它隐含假设「基线从来没改过」。
+    #    但改基线 + `--bump` 是**正常运维动作**（本轮就给
+    #    `generate_question` 升到 v2 了）。从那一刻起这条断言必然红，
+    #    而红的原因与被测行为毫无关系 —— 会让人误以为升版流程坏了，
+    #    实际它工作得很好（v1 归档、v2 启用）。
+    #
+    #    真正要守的是：**ACTIVE 必须是该 key 的最新版本**。
+    #    至于「seed 幂等、不会无端升版」，由本函数开头那次不带 `--bump`
+    #    的 seed 调用守 —— 库与基线不一致时它直接抛错。
+    all_rows = AIPromptTemplate.objects.filter(org__isnull=True)
+    max_version: dict[str, int] = {}
+    for r in all_rows:
+        max_version[r.key] = max(max_version.get(r.key, 0), r.version)
+    check(
+        "ACTIVE 是该 key 的最新版本",
+        all(r.version == max_version.get(r.key) for r in actives),
+        str([(r.key, r.version, max_version.get(r.key))
+             for r in actives if r.version != max_version.get(r.key)]),
+    )
     check("key 与 task 自洽",
           all(r.key == scene_key(r.task) for r in actives),
           str([(r.key, r.task) for r in actives if r.key != scene_key(r.task)]))
@@ -280,7 +314,7 @@ def _run_checks(
         rendered = P.render_template(row, ctx)
         if rendered.missing:
             all_missing[task] = rendered.missing
-    check("12 个场景用典型 payload 渲染，缺变量为 0", not all_missing,
+    check(f"{len(PROMPT_SCENES)} 个场景用典型 payload 渲染，缺变量为 0", not all_missing,
           str(all_missing))
 
     # 变量真的被替换了（不是原样留着）

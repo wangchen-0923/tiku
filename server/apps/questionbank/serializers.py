@@ -64,14 +64,40 @@ class QuestionFigureSerializer(serializers.ModelSerializer):
       在序列化器里签名会让「一份 25 题的卷子」为每张图各签一次，
       既慢又容易把过期时间算错。前端拿 `asset_id` 去
       `/media/{id}/url/` 换即可（那里可以批量签）。
+
+    ═════════ `content_url` 为什么由后端给，而不是前端拼 ═════════
+
+    `asset_id` **只在机构内唯一**：A 校自己的 12 号图，和平台公共题引用的
+    12 号图，是两个完全不同的文件。而前端 `figureImage.ts` 的缓存键就是
+    请求 URL —— 前端自己拼 `assets/12/content/` 的话，先看本校题再打开
+    公共题，第二张图会**命中第一张的缓存**，表现是「图显示了，但不是这张」。
+
+    所以出图端点由后端决定：
+      · 不在公共白名单 → `/media/assets/{id}/content/`（本机构口径）
+      · 在公共白名单   → `/media/public-figures/{id}/content/`（跨机构口径）
+
+    两个路径本身就是两个缓存键，串不了。前端只管照着取。
+
+    ★ 白名单结果由 `QuestionDetailSerializer.to_representation()` **批量**
+      算好后放进 `context["public_figure_ids"]`。这里绝不能单张去查库 ——
+      一道 4 图的题配一个 20 题的详情列表，就是 80 条 SQL。
     """
+
+    content_url = serializers.SerializerMethodField()
 
     class Meta:
         model = QuestionImage
-        fields = ["id", "asset_id", "attach_point", "seq_in_question",
+        fields = ["id", "asset_id", "content_url", "attach_point",
+                  "seq_in_question",
                   "caption", "figure_category", "description",
                   "review_status", "binding_confidence", "binding_method",
                   "quality_score", "quality_flags"]
+
+    def get_content_url(self, obj: QuestionImage) -> str:
+        public_ids = self.context.get("public_figure_ids") or set()
+        if obj.asset_id in public_ids:
+            return f"/api/v1/media/public-figures/{obj.asset_id}/content/"
+        return f"/api/v1/media/assets/{obj.asset_id}/content/"
 
 
 class QuestionListSerializer(serializers.ModelSerializer):
@@ -98,6 +124,7 @@ class QuestionListSerializer(serializers.ModelSerializer):
             "id", "uuid", "type", "subject", "grade_band",
             "stem_preview", "status", "source_type",
             "difficulty_effective", "difficulty_band", "difficulty_source",
+            "cognitive_level",
             "has_figure", "figure_count",
             "answer_count", "correct_rate",
             "task_id", "task_name", "created_at",
@@ -147,6 +174,7 @@ class QuestionDetailSerializer(serializers.ModelSerializer):
         source="images", many=True, read_only=True)
     task_name = serializers.CharField(
         source="task.name", read_only=True, default="")
+    quality_warnings = serializers.SerializerMethodField()
 
     class Meta:
         model = Question
@@ -158,12 +186,60 @@ class QuestionDetailSerializer(serializers.ModelSerializer):
             "explanation_html", "explanation_text",
             "difficulty_manual", "difficulty_ai", "difficulty_stat",
             "difficulty_effective", "difficulty_source", "difficulty_band",
+            "cognitive_level",
             "has_figure", "figure_count", "figures",
+            "quality_warnings",
             "knowledge_links",
             "correct_rate", "source_type", "source_ref",
             "status", "ai_evidence",
             "reviewed_at", "created_at", "updated_at",
         ]
+
+    def to_representation(self, instance):
+        """先把「公共白名单」批量算好，再交给字段渲染。
+
+        ★ 为什么在这里而不是 `__init__`：`__init__` 时 `instance`
+          还没绑定（`many=True` 时更是拿不到每个对象）。
+          `to_representation` 是父级先把结果算出来、再逐字段渲染的入口，
+          此刻放 context 正好能让 nested 的 `figures` 读到。
+
+        ★ 为什么不 try/except：白名单查询错了就是数据/代码有问题，
+          吞掉会让**所有公共题的图静默退回老端点**（全校都看不到图，
+          日志里一条错误都没有）。宁可 500。
+        """
+        from apps.media.services import MediaService
+
+        asset_ids = [img.asset_id for img in instance.images.all()]
+        self.context["public_figure_ids"] = (
+            MediaService.public_figure_asset_ids(asset_ids)
+        )
+        return super().to_representation(instance)
+
+    def get_quality_warnings(self, obj) -> list[dict]:
+        """干扰项质量提示（D5）。空数组 = 没问题。
+
+        ★ **不阻断**任何流程：这四条规则命中的是「可疑」而不是「错误」。
+          数学题的「以上都不对」有时是唯一正确表述；正确项长一点常常
+          是因为它要给出完整条件。阻断会逼老师去改本来正确的题。
+
+        ★ 只在**详情**里算，列表不算：
+          1945 道题每题跑一遍规则，列表接口会明显变慢，
+          而列表页也没有地方显示它。
+        """
+        from apps.questionbank.distractor import check_distractors
+
+        return check_distractors(
+            question_type=obj.type,
+            stem_text=obj.stem_text,
+            options=[
+                {
+                    "label": o.label,
+                    "content_text": o.content_text,
+                    "is_correct": o.is_correct,
+                }
+                for o in obj.options.all()
+            ],
+        )
 
 
 # ══════════════════════════════════════════════════════════════
@@ -202,6 +278,9 @@ class QuestionCreateSerializer(serializers.Serializer):
         allow_blank=True, required=False, default="")
     difficulty = serializers.FloatField(
         required=False, allow_null=True, min_value=1.0, max_value=5.0)
+    cognitive_level = serializers.CharField(
+        required=False, allow_null=True, allow_blank=True, max_length=20,
+        help_text="识记/理解/应用/分析；不传=未标注（NULL，不是默认档）")
     source_type = serializers.CharField(
         required=False, default="TEACHER_INPUT", max_length=30)
     source_ref = serializers.JSONField(required=False, default=dict)
@@ -234,6 +313,8 @@ class QuestionUpdateSerializer(serializers.Serializer):
         allow_blank=True, required=False)
     difficulty = serializers.FloatField(
         required=False, allow_null=True, min_value=1.0, max_value=5.0)
+    cognitive_level = serializers.CharField(
+        required=False, allow_null=True, allow_blank=True, max_length=20)
     task_id = serializers.IntegerField(required=False, allow_null=True)
     node_ids = serializers.ListField(
         child=serializers.IntegerField(), required=False)
@@ -269,9 +350,11 @@ class QuestionReviseSerializer(serializers.Serializer):
 class QuestionSubmitPublicSerializer(serializers.Serializer):
     """提交到公共库的输入（U13）。
 
-    ★ `drop_figures` 是**显式确认位**，默认 False：
-      带配图的题提交会掉图（图片按机构授权，不能跨机构共享），
-      所以必须由人明确点过一次才允许，「静默丢图」是最坏的处理方式。
+    ★ 配图默认**一起带过去**（B4·方案三：后端把每张图的字节复制成
+      平台机构自己的一份 asset）。所以这里不再有「提交就掉图」的路径。
+
+    ★ `drop_figures` 现在是**逃生门**：只有老师明确「这题的图不方便共享」
+      时才传 true。「静默丢图」仍然是最坏的处理方式，默认值必须保持 False。
     """
 
     note = serializers.CharField(
@@ -280,7 +363,7 @@ class QuestionSubmitPublicSerializer(serializers.Serializer):
     )
     drop_figures = serializers.BooleanField(
         required=False, default=False,
-        help_text="确认丢弃配图后提交（公共库不支持跨机构图片）",
+        help_text="明确不带配图提交（默认会把配图一起复制过去）",
     )
 
 
@@ -504,6 +587,7 @@ class QuestionMarkSerializer(serializers.ModelSerializer):
             "answer", "options",
             "difficulty_manual", "difficulty_effective",
             "difficulty_band", "difficulty_source",
+            "cognitive_level",
             "task_id", "task_name", "chapter_name",
             "has_figure",
         ]

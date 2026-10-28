@@ -19,6 +19,7 @@ from rest_framework import serializers
 
 from apps.common.mathtext import truncate_keep_math
 from apps.practice.models import PracticeSet, PracticeSetItem
+from apps.questionbank.figures import resolve_option_images, snapshot_images
 
 
 class PracticeSetItemSerializer(serializers.ModelSerializer):
@@ -146,10 +147,15 @@ class StudentPracticeSerializer(serializers.ModelSerializer):
                         "label": o.get("label"),
                         "content_html": o.get("content_html", ""),
                         "content_text": o.get("content_text", ""),
+                        # ★ 与试卷预览 / 答题页同一份形状（选项图由 images[] 解析）
+                        "image_asset_id": o.get("image_asset_id"),
                     }
-                    for o in (snap.get("options") or [])
+                    for o in resolve_option_images(
+                        snap.get("options"), snapshot_images(snap)
+                    )
                 ],
-                "figures": snap.get("figures") or [],
+                # ★ 快照键名是 `images`；对外仍叫 `figures`
+                "figures": snapshot_images(snap),
             })
         return out
 

@@ -21,6 +21,7 @@ import * as I from '@/api/ingest'
 import type { IngestBatch, IngestItem, IngestApplyResult } from '@/api/ingest'
 import * as KM from '@/api/knowledgeMark'
 import type { KnowledgeNodeRow } from '@/api/knowledge'
+import { figureAttachLabel } from '@/utils/figureLabel'
 
 const file = ref<File | null>(null)
 const uploading = ref(false)
@@ -858,13 +859,8 @@ async function loadFigure(
   }
 }
 
-/** 配图当前挂载点的中文说明 */
-function attachLabel(f: { attach_point?: string }): string {
-  const p = f.attach_point || 'STEM'
-  if (p === 'STEM') return '题干'
-  if (p === 'MATERIAL') return '材料'
-  return `选项 ${p.replace('OPTION_', '')}`
-}
+/** 配图当前挂载点的中文说明（唯一真源在 `utils/figureLabel`） */
+const attachLabel = figureAttachLabel
 
 function figureKey(it: IngestItem, index: number): string {
   return `${it.id}:${index}`
@@ -1518,7 +1514,7 @@ onBeforeUnmount(() => {
                           {{ f.caption || `第 ${detailItem.seq} 题图` }}
                         </el-tag>
                         <el-tag size="small" type="info" effect="plain">
-                          {{ attachLabel(f) }}
+                          {{ attachLabel(f.attach_point) }}
                         </el-tag>
                         <span class="imp__hint">
                           {{ f.binding_method || 'SEQUENCE' }}

@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from django.db.models import Count, Q, QuerySet
+from django.db.models import Count, Q, QuerySet, Sum
 
 from apps.common.constants import KB_MIN_ENTRIES, KnowledgeEntryStatus
 from apps.knowledge.models import (
@@ -81,12 +81,28 @@ class CourseTree:
 
 @dataclass
 class KbHealth:
-    """知识库健康度（覆盖率 / 利用率 / 采纳率）。"""
+    """知识库健康度（覆盖率 / 利用率 / 引用率 / 采纳效率）。
+
+    ★ 四个比例各自回答一个不同的问题，**不要合成一个分数**：
+      · `coverage`          知识点里有多少条内容 → 「够不够出题」
+      · `utilisation`       条目里有多少被采纳过 → 「有多少内容真产出过题」
+      · `citation_rate`     条目里有多少被引用过 → 「有多少内容真被用上」
+      · `adoption_efficiency` 被引用的量里有多大比例过审 → 「依据写得好不好」
+
+    ★ 引用高、采纳低 = 依据含糊或模型在乱引。这是最好的诊断信号，
+      合成一个「健康分」就看不到它了。
+    """
 
     total_nodes: int
     covered_nodes: int
     total_entries: int
     adopted_entries: int
+    #: 被引用过的条目数（`cited_count > 0`）
+    cited_entries: int = 0
+    #: 全部 ACTIVE 条目的 `cited_count` 之和（采纳效率的分母）
+    cited_total: int = 0
+    #: 全部 ACTIVE 条目的 `adopted_count` 之和（采纳效率的分子）
+    adopted_total: int = 0
 
     @property
     def coverage(self) -> float:
@@ -101,6 +117,29 @@ class KbHealth:
         if not self.total_entries:
             return 0.0
         return self.adopted_entries / self.total_entries
+
+    @property
+    def citation_rate(self) -> float:
+        """引用率 = 被引用过的条目 / 全部条目。
+
+        ★ 这是「引证契约到底生效没有」的唯一直接证据。
+          契约上线前它是 0（没有任何写入点），上线后必须 > 0；
+          否则说明模型在申报、代码没在记，或者压根没落库成功。
+        """
+        if not self.total_entries:
+            return 0.0
+        return self.cited_entries / self.total_entries
+
+    @property
+    def adoption_efficiency(self) -> float:
+        """采纳效率 = 过审题数 / 引用次数。
+
+        ★ 分母为 0 返回 0.0 而不是 1.0：从没被引用过时，
+          「效率」是没有意义的，给 1 会让人以为依据质量满分。
+        """
+        if not self.cited_total:
+            return 0.0
+        return self.adopted_total / self.cited_total
 
     @property
     def is_sufficient_for_generation(self) -> bool:
@@ -595,12 +634,23 @@ class KnowledgeEntrySelector:
         adopted = entry_qs.filter(
             status=KnowledgeEntryStatus.ACTIVE, adopted_count__gt=0
         ).count()
+        cited = entry_qs.filter(
+            status=KnowledgeEntryStatus.ACTIVE, cited_count__gt=0
+        ).count()
+        # ★ 两个总和用一次 aggregate 取，不写两条 SUM 查询：
+        #   健康度端点会在每次打开页面时被调，多一条全表聚合没有意义。
+        sums = entry_qs.filter(status=KnowledgeEntryStatus.ACTIVE).aggregate(
+            c=Sum("cited_count"), a=Sum("adopted_count"),
+        )
 
         return KbHealth(
             total_nodes=total_nodes,
             covered_nodes=covered,
             total_entries=total_entries,
             adopted_entries=adopted,
+            cited_entries=cited,
+            cited_total=int(sums["c"] or 0),
+            adopted_total=int(sums["a"] or 0),
         )
 
     @staticmethod

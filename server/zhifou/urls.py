@@ -48,6 +48,10 @@ api_v1 = [
     path("knowledge/", include("apps.knowledge.urls")),
     path("media/", include("apps.media.urls")),
     path("questions/", include("apps.questionbank.urls")),
+    path("figures/", include("apps.figure.urls")),
+    # ★ 真题库（P3）：往年考卷原本与考点画像。**不是题库**——
+    #   真题不进组卷池，只用来算「这个点考了几次 / 考到哪层 / 爱配图」。
+    path("exams/", include("apps.exam.urls")),
     path("ingest/", include("apps.ingest.urls")),
     path("ai/", include("apps.ai.urls")),
     # ★ 计费（积分）：`/api/v1/billing/account/` = 我的余额与流水

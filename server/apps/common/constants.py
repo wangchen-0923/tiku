@@ -131,6 +131,12 @@ class FigureConfirmMethod(models.TextChoices):
     REPLACE = "REPLACE", "换图"
     MANUAL_CAPTURE = "MANUAL_CAPTURE", "手动截图"
     BATCH = "BATCH", "批量确认"
+    #: ★ 随题跨机构导入（公共库带图，B4·方案三）。
+    #:   这类图**没人点过确认**——它在上游已被确认过、上游的题也过了平台审，
+    #:   到本机构时直接进 CONFIRMED。单独立一个值而不是复用 `CLICK`：
+    #:   复用了以后查「谁确认的」永远查不出「这张图是随题进来的」，
+    #:   而这正是「图不可信时该找谁」的唯一线索。
+    IMPORT = "IMPORT", "随题导入"
 
 
 class FigureQualityFlag(models.TextChoices):
@@ -587,6 +593,37 @@ DIFFICULTY_RATIO = {
     Difficulty.MEDIUM: 0.30,
     Difficulty.HARD: 0.40,
 }
+
+
+class CognitiveLevel(models.TextChoices):
+    """认知层级（4 档）。
+
+    ★ 为什么是 4 档而不是 Bloom 六档：
+      中职专业课的书面命题实际只区分「记得住 / 讲得清 / 做得出 / 说得通」。
+      「评价」「创造」在笔试里几乎用不上，硬列上去的结果是老师全选中间档，
+      统计出来的分布没有任何区分度 —— 多两档等于少两档。
+
+    ★★ 与 :class:`Difficulty` **不是一回事**，不能合并成一个字段：
+      难度是「这对学生有多难」，认知层级是「这道题在考什么思维动作」。
+      一道「识记」题可以很难（生僻术语默写），一道「应用」题可以很容易
+      （把数代进公式）。混成一个维度，就永远回答不了
+      「这次月考是不是只考了记诵」这个教研组一定会问的问题。
+    """
+
+    REMEMBER = "REMEMBER", "识记"
+    UNDERSTAND = "UNDERSTAND", "理解"
+    APPLY = "APPLY", "应用"
+    ANALYZE = "ANALYZE", "分析"
+
+
+#: 「未标注」的查询哨兵（`cognitive_level IS NULL`）。
+#:
+#: ★ 为什么需要哨兵：前端按单值筛选，而「未标注」不是枚举里的一个值，
+#:   它是**没有值**。用空串会与「不筛选」混淆（HTTP 里两者都是缺省），
+#:   于是老师选了「未标注」却看到全部题。
+#: ★ 值刻意用双下划线包起来：真实枚举值都是大写单词，
+#:   不可能撞上，也不会被当成业务数据误存。
+COGNITIVE_LEVEL_UNSET = "__UNSET__"
 
 
 # ══════════════════════════════════════════════════════════════

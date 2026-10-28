@@ -8,7 +8,7 @@
     队列里有消息、`/api/v1/tasks/{id}/` 返回 SUCCESS、界面显示「已完成」，
     而题库里一道题都没有。这比明确返回「未接线」更难查。
 
-## 三条不可让步的约束
+## 四条不可让步的约束
 
 1. **必须走 `invoke_with_kb_gate`，不调 `invoke()`。**
    没有知识库依据的生题一定是幻觉：模型会按常见考点编一道「像样」的题，
@@ -25,6 +25,20 @@
    （题干哈希）命中时会抛 `QUESTION_DUPLICATE`。这里把它记成一条失败项
    并给出重复的题目 id —— 老师需要知道「我要 5 道、只成了 3 道、2 道和已有题重复」，
    而不是一个笼统的「部分失败」。
+
+4. **每道题必须申报依据（引证契约，P1）。**
+   注入 ≠ 依据：把 6 条条目塞进 payload，系统**无法区分**「模型用了条目」
+   和「模型无视条目编了一道」。于是 `adopted_count` 全 0、`weight` 全 1.00，
+   知识库在数据上完全看不出被用过。
+
+   契约的做法是让模型逐题申报「我用了哪几条」（`cited_entry_ids`）
+   和「哪句原文支撑它」（`evidence_quote`），由**服务端**校验：
+     · 申报的 id 必须是本次**注入过**的 id（越界过滤掉，不静默接受）；
+     · quote 必须在所引条目的**完整正文**里子串命中（用截断前的正文比对，
+       否则落在第 1501 字之后的证据会被误判成编造）。
+
+   ★ 校验用的是 `restored_data()` 之后的内容（本次调用的 payload 是脱敏的，
+     模型回抄的 quote 里带 token；不还原就永远匹配不上）。
 
 ## 为什么一次调用生成 N 道，而不是调 N 次
 
@@ -52,6 +66,7 @@
 from __future__ import annotations
 
 import logging
+import unicodedata
 from typing import Any
 
 from apps.ai.base import AIRequest
@@ -87,6 +102,187 @@ MAX_STEM_CHARS = 2000
 
 #: 难度默认值（1–5 的中位）。模型没给时用它。
 DEFAULT_DIFFICULTY = 3.0
+
+# ══════════════════════════════════════════════════════════════
+#  figure_spec（B5）：模型声明「这道题需要什么图」
+# ══════════════════════════════════════════════════════════════
+#
+# ★★ 为什么必须有这个字段，而不是继续「AI 不碰图」：
+#
+#    改之前 system prompt 第 2 条写的是「不允许出现『如图所示』而实际没有图」。
+#    这条规则的实际效果不是「题都自洽」，而是**模型干脆不出需要图的题** ——
+#    机械制图、机构简图、零件图这些课的题，几乎全部要配图才能成立。
+#    于是 AI 生成在这个专业方向上等于不可用。
+#
+# ★ 但 AI **不生成图**（24 号文档 §4.2 / 25 号 §五-7）。它只能声明需求，
+#   图由老师从图库选（F1 底图 / F3 图族）。所以这个字段是**待办事项**，
+#   不是图片内容 —— 别哪天顺着它加一个「AI 画图」。
+#
+# ★★ 落点为什么是 `source_ref.figure_spec` 而不是新建字段：
+#    它是**本次生题的元信息**，跟着这次 AI 调用走，不该占据题目表的一列；
+#    且它是「可选、可缺、老题没有」的形态，加字段要迁移 + 所有读路径判空。
+#    代价：想按「哪些题还缺配图」查询时得走 JSON 键查找
+#    （`source_ref__figure_spec__needed=True`，PG jsonb / SQLite 都支持）。
+#    这一点在 P3 做「配图待办」列表时再评估要不要提列。
+
+#: `figure_spec.kind` 的两档，与 `QuestionImage.attach_point` 的前缀一一对应：
+#:   `STEM`      → `attach_point="STEM"`（题干配 1 张图）
+#:   `OPTION`    → `attach_point="OPTION_A~D"`（四个选项各一张，即 F3 图族）
+FIGURE_KIND_STEM = "STEM"
+FIGURE_KIND_OPTION = "OPTION"
+
+#: `figure_spec.source`：这份需求从哪来。
+#:   `MODEL`      模型自己声明的（可以据此引导老师配图）
+#:   `UNDECLARED` 题干命中了提图关键词，但模型没声明要什么图
+#:                → 不猜，如实告诉老师「这题提到图但没说清要什么」
+FIGURE_SOURCE_MODEL = "MODEL"
+FIGURE_SOURCE_UNDECLARED = "UNDECLARED"
+
+#: 「这道图怎么画」的描述上限。★ 截断而不是拒题：描述是给老师看的提示，
+#: 不参与任何门禁，缺一半也照样有用。
+MAX_FIGURE_DESC_CHARS = 300
+
+#: 图上要标注的符号个数上限（A/B/C/D、φ、σ 这类）。
+MAX_FIGURE_LABELS = 8
+
+#: `subject_shape`（图上画的是什么零件/机构）的长度上限。
+#: ★ 这一维是**图族匹配的键**（`FigureFamily.subject_shape` 同族必须一致），
+#: 所以它比 description 重要得多：没有它，P3 的「按需求找族」无从做起。
+MAX_SUBJECT_SHAPE_CHARS = 60
+
+#: `figure_spec.kind` 的中文说法 → 枚举值。
+#: ★ schema 里给了 enum，但模型用中文答同一件事是可预期的（它的世界是中文）。
+#:   与 `_COGNITIVE_ALIASES` 同性质：只收**同义**，不收需要猜的近义。
+_KIND_ALIASES = {
+    "题干": FIGURE_KIND_STEM, "题干图": FIGURE_KIND_STEM,
+    "配图": FIGURE_KIND_STEM, "图片": FIGURE_KIND_STEM,
+    "选项": FIGURE_KIND_OPTION, "选项图": FIGURE_KIND_OPTION,
+    "图片选项": FIGURE_KIND_OPTION,
+}
+
+#: `figure_type` 的中文说法 → 枚举值。
+#: ★ 「结构图→装配图」这类**需要判断**的不收：填错会让图库按错误条件筛出
+#:   一批无关的图，比留空更费老师的时间（留空至少是「你自己看一眼」）。
+_FIGURE_TYPE_ALIASES = {
+    "装配图": "ASSEMBLY", "装配": "ASSEMBLY",
+    "零件图": "PART", "零件": "PART",
+    "机构简图": "KINEMATIC", "机构运动简图": "KINEMATIC", "机构图": "KINEMATIC",
+    "剖视图": "SECTION", "剖视": "SECTION",
+    "公差标注": "TOLERANCE", "公差": "TOLERANCE",
+    "工艺流程图": "PROCESS", "工艺图": "PROCESS", "工序图": "PROCESS",
+    "三视图": "THREE_VIEW", "投影图": "THREE_VIEW",
+}
+
+#: `view_kind` 的中文说法 → 枚举值。★ 「轴测」常被写成「立体图」。
+_VIEW_KIND_ALIASES = {
+    "主视": "FRONT", "主视图": "FRONT", "正视图": "FRONT", "正面": "FRONT",
+    "俯视": "TOP", "俯视图": "TOP", "顶视": "TOP",
+    "左视": "LEFT", "左视图": "LEFT", "侧视": "LEFT", "侧视图": "LEFT",
+    "剖视": "SECTION", "剖视图": "SECTION",
+    "轴测": "AXONO", "轴测图": "AXONO", "立体图": "AXONO", "等轴测": "AXONO",
+}
+
+#: 提示词里「已有题目」的条数与单条截断长度。
+#: ★ 不是越多越好：模型看到 30 条既有题会开始**改写**它们（换个说法交上来），
+#:   查重照样命中，等于白花一次调用。8 条足够让它识别问法。
+EXISTING_QUESTION_LIMIT = 8
+EXISTING_QUESTION_CHARS = 80
+
+#: `evidence_quote` 的落库上限。★ 提示词要求 ≤80 字，这里给到 200 是
+#: 给「模型贴了一整段」留余量而不是留后门：超过就截断，quote 只是证据摘要，
+#: 不是正文副本（正文在 `knowledge_entry.content`，不在这里再存一遍）。
+MAX_QUOTE_CHARS = 200
+
+#: 引证校验的四种结论。★ 存进 `source_ref.citation_state`，
+#: 是「这道题的依据是否成立」的唯一机器可读口径。
+#:
+#:   `SUPPORTED`   quote 在所引条目的完整正文里子串命中
+#:   `UNSUPPORTED` 申报了条目，但 quote 在正文里找不到（可能是合理转述，
+#:                 也可能是编造）→ 不丢题，`confidence × 0.7` 并记 warning
+#:   `UNVERIFIED`  申报了条目但没给 quote（或 quote 只剩标点）→ 无从校验
+#:   `MISSING`     一条都没申报。★ 只有它是「按幻觉处理」：
+#:                 `ai.require_citation` 开着时直接判这道题失败。
+CITATION_SUPPORTED = "SUPPORTED"
+CITATION_UNSUPPORTED = "UNSUPPORTED"
+CITATION_UNVERIFIED = "UNVERIFIED"
+CITATION_MISSING = "MISSING"
+
+#: 判断题的「真/假」说法。★ 生成（`_normalize_answer`）与反查（`_answer_equal`）
+#: **共用同一张表**：两处各写一份的话，一处认「√」另一处不认，
+#: 表现是「答案反查把判断题全标成不一致」。
+_TRUE_WORDS = frozenset({"true", "t", "1", "正确", "对", "是", "√", "yes", "y"})
+_FALSE_WORDS = frozenset({"false", "f", "0", "错误", "错", "否", "×", "no", "n"})
+
+
+def _figure_enum_values() -> tuple[list[str], list[str]]:
+    """取图库的两个枚举，供 `figure_spec` 的 schema 与归一化共用。
+
+    ★ 不在这里写死一份字面量：图库加一种视图（比如再加「斜视」）时，
+      schema 里的 enum 若不同步，模型就永远填不出新值 ——
+      而它不报错，只是「模型从来不给这个值」。
+    ★ 函数内 import：`apps.figure.models` 只在 Django 起来后可用，
+      而本模块可能被工具脚本单独 import（验收脚本就是这么干的）。
+    """
+    from apps.figure.models import FigureType, ViewKind
+
+    return list(FigureType.values), list(ViewKind.values)
+
+
+def _figure_spec_schema() -> dict[str, Any]:
+    """`figure_spec` 的 JSON Schema 片段（B5）。"""
+    figure_types, view_kinds = _figure_enum_values()
+    return {
+        "type": "object",
+        "description": (
+            "这道题需不需要配图。不需要图就整条省略，或给 {\"needed\": false}。"
+            "★★ 需要图时**必须**声明：系统不生成图，图要由老师从图库选，"
+            "你不声明，这道题就永远配不上图，也就永远进不了卷子。"
+        ),
+        "properties": {
+            "needed": {
+                "type": "boolean",
+                "description": "是否需要配图",
+            },
+            "kind": {
+                "type": "string",
+                "enum": [FIGURE_KIND_STEM, FIGURE_KIND_OPTION],
+                "description": (
+                    "STEM=题干配一张图（看图答问）；"
+                    "OPTION=四个选项各是一张图（找出正确的那张画法）"
+                ),
+            },
+            "figure_type": {
+                "type": "string",
+                "enum": figure_types,
+                "description": "图的种类，用于到图库检索",
+            },
+            "view_kind": {
+                "type": "string",
+                "enum": view_kinds,
+                "description": (
+                    "视图方向。★ kind=OPTION 时四张图必须同一种视图，"
+                    "否则选项之间不可比"
+                ),
+            },
+            "subject_shape": {
+                "type": "string",
+                "description": (
+                    "图上画的是什么零件/机构，如「四杆机构」「阶梯轴」「支架」。"
+                    "★ 这是到图库里找同族图的唯一线索，务必写具体"
+                ),
+            },
+            "description": {
+                "type": "string",
+                "description": "这张图要画成什么样：标什么、剖哪里、缺什么线",
+            },
+            "labels": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "图上要标注的字母或符号，如 [\"A\",\"B\",\"φ20\"]",
+            },
+        },
+    }
+
 
 #: 输出结构。★ `questions` 是数组：一次调用出 N 道。
 #:   每题 `stem` / `answer` 必填；`options` 按题型给（问答类为空数组）。
@@ -137,6 +333,43 @@ OUTPUT_SCHEMA: dict[str, Any] = {
                         "type": "number",
                         "description": "1–5，3 为中等",
                     },
+                    "cognitive_level": {
+                        "type": "string",
+                        "enum": ["REMEMBER", "UNDERSTAND", "APPLY", "ANALYZE"],
+                        "description": (
+                            "这道题考什么思维动作："
+                            "识记=记得住、理解=讲得清、应用=做得出、分析=说得通。"
+                            "与难度是两回事：识记题也可以很难"
+                        ),
+                    },
+                    # ── 配图声明（B5）──
+                    #
+                    # ★ 与引证同理**不进** `items.required`：不给 figure_spec
+                    #   在绝大多数题上都是正确输出（不需要图）。把它设成必填，
+                    #   会让模型为了凑字段给每道题都编一张图。
+                    #   真正的约束在 `_normalize_figure_spec` 与 system prompt。
+                    "figure_spec": _figure_spec_schema(),
+                    # ── 引证契约（P1-A）──
+                    #
+                    # ★★ 刻意**不进** `items.required`：沿用本文件既有分工 ——
+                    #   Schema 拦「整体结构不对」，`_normalize` 拦「某题字段脏」。
+                    #   缺字段让整次调用 SCHEMA_INVALID，会把「模型漏申报一道题」
+                    #   放大成「这一批 10 道全没了」。
+                    "cited_entry_ids": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": (
+                            "这道题的依据来自 kb_entries 里的哪几条"
+                            "（填 entry_id，至少一条）"
+                        ),
+                    },
+                    "evidence_quote": {
+                        "type": "string",
+                        "description": (
+                            "从所引条目原文照抄的一句支撑性原文，"
+                            "不超过 80 字，不要改写"
+                        ),
+                    },
                     "confidence": {
                         "type": "number",
                         "description": "0–1，对这道题可用性的估计",
@@ -152,10 +385,22 @@ DEFAULT_SYSTEM_PROMPT = (
     "与知识库条目出题。\n"
     "严格遵守以下规则：\n"
     "1. 只依据给定的知识库条目出题，不要引入条目之外的事实、数据或案例。\n"
-    "2. 题干必须自洽可解：不允许出现「如图所示」而实际没有图。\n"
+    "2. 需要配图才能成立的题（三视图、机构简图、零件图、装配图等）**照常出**，\n"
+    "   但必须做两件事：题干里用「如图」指代那张图；同时在 figure_spec 里\n"
+    "   声明需要什么图（kind 选 STEM 或 OPTION，写清 subject_shape 和 description）。\n"
+    "   不需要图的题就不要提「如图」「下图」——提了却配不上图，这道题会被拦在组卷之外。\n"
+    "   ★ kind=OPTION 表示四个选项各是一张图：此时 options 的 content 写\n"
+    "   每张图「该怎么画/错在哪」的一句话说明（配图时会被替换掉），\n"
+    "   正确选项只有一张，其余三张是画法有缺陷的干扰图。\n"
     "3. 选择题的干扰项必须似是而非，不能出现「以上都对」这类送分项。\n"
     "4. 解析要说明正确答案的依据，并指出其他选项错在哪。\n"
     "5. 输出题目数量必须等于要求的值；出不满就少给，不要用重复题凑数。\n"
+    "6. 输入里的 existing_questions 是题库已有的题。不要换个说法重出，\n"
+    "   也不要只改数值、改人名就当成新题——那算重复。\n"
+    "7. 每道题都要申报依据：cited_entry_ids 填 kb_entries 里真正支撑这道题的\n"
+    "   entry_id（至少一条），evidence_quote 从所引条目原文**照抄**一句\n"
+    "   支撑性原文（不超过 80 字，不要改写、不要拼接）。\n"
+    "   只能引用 kb_entries 里出现过的 entry_id，凭印象编造 id 或原文会被服务端拒绝。\n"
     "只输出 JSON，不要输出任何解释性文字。"
 )
 
@@ -165,10 +410,20 @@ DEFAULT_SYSTEM_PROMPT = (
 # ══════════════════════════════════════════════════════════════
 
 
-def _resolve_prompt(org_id: int, grade_band: str) -> tuple[str, str, int | None]:
+def _resolve_prompt(
+    org_id: int, grade_band: str, *,
+    task: str = TASK,
+    default_key: str = PROMPT_KEY,
+    fallback: str = DEFAULT_SYSTEM_PROMPT,
+) -> tuple[str, str, int | None]:
     """取生效模板；没有模板行时回落内置提示词。
 
     返回 `(prompt_template_key, system_prompt, prompt_version)`。
+
+    ★ 反查（`verify_answer`）复用这个入口而不是自己查表：两个任务各写一份
+      「取模板 + 兜底 + 版本记录」的逻辑，迟早会出现一处记版本、一处不记。
+    ★ key 回退时必须用**该任务自己的** key（`default_key`），不能一律
+      `generate_question.v1` —— 否则反查的成本与日志会被算进生题里。
 
     ★ 回退时 `version` 必须是 `None` 而不是 `0`/`1` —— 写入
       `ai_call_log.prompt_version` 后，`NULL` 的语义是「这次没取到模板」，
@@ -176,15 +431,15 @@ def _resolve_prompt(org_id: int, grade_band: str) -> tuple[str, str, int | None]
       「模板缺失」与「模板内容有问题」。
     """
     tpl = PromptTemplateSelector.get_active(
-        org_id, task=TASK, grade_band=grade_band or "")
+        org_id, task=task, grade_band=grade_band or "")
     if tpl is None:
-        return PROMPT_KEY, DEFAULT_SYSTEM_PROMPT, None
+        return default_key, fallback, None
     body = (getattr(tpl, "system_prompt", "") or "").strip()
     if not body:
         body = (getattr(tpl, "content", "") or "").strip()
     return (
-        getattr(tpl, "key", "") or PROMPT_KEY,
-        body or DEFAULT_SYSTEM_PROMPT,
+        getattr(tpl, "key", "") or default_key,
+        body or fallback,
         getattr(tpl, "version", None),
     )
 
@@ -230,13 +485,192 @@ def _kb_payload(org_id: int, entry_ids: list[int]) -> list[dict[str, Any]]:
     return out
 
 
+def _existing_questions(org_id: int, node_ids: list[int]) -> list[dict[str, Any]]:
+    """取同知识点下**已有题目**的题干，作为「避免重复」的实参。
+
+    ★ 为什么必须放在**生成前**：
+      `create_question(check_duplicate=True)` 是**落库时**的拦截 ——
+      那时钱已经花完、token 已经烧掉，只换来一条「重复了」的失败项。
+      把既有题干喂给模型，是在它落笔前就告诉它"这些问法已经有了"，
+      成本差一个数量级，而且老师能真的拿到 5 道不重复的题。
+
+    ★ 只要题干和题型，不要答案、不要选项：
+      答案不影响「问法是否重复」的判定，带上只会多烧 token。
+      题干按 `EXISTING_QUESTION_CHARS` 截断——判重看的是前 80 字里的
+      设问方式，不是末尾的数值。
+
+    ★ 包含 DRAFT：老师自己刚建还没提交的题，同样不希望 AI 重复。
+    """
+    from apps.questionbank.models import Question
+
+    if not node_ids:
+        return []
+
+    rows = (
+        Question.objects.for_org(org_id)
+        .filter(knowledge_links__knowledge_node_id__in=list(node_ids))
+        .order_by("-id")
+        .values_list("stem_text", "type")
+        .distinct()[:EXISTING_QUESTION_LIMIT]
+    )
+    out: list[dict[str, Any]] = []
+    for stem, qtype in rows:
+        text = " ".join((stem or "").split())
+        if not text:
+            # 空题干在库里是数据问题，但不该让模型看到一条空字符串
+            continue
+        out.append({
+            "type": qtype,
+            "stem": text[:EXISTING_QUESTION_CHARS],
+        })
+    return out
+
+
+# ══════════════════════════════════════════════════════════════
+#  引证契约（P1-A）：申报 → 过滤 → 比对
+# ══════════════════════════════════════════════════════════════
+
+
+def _org_for_config(org_id: int):
+    """取机构对象，供 `get_config(org=...)` 用（机构级开关落在 `org.ai_config`）。
+
+    ★ 只带 `org_id` 时 `get_config` 取不到机构级配置（`CallContext.org`
+      恒返回 None），所以这里显式查一次。一次生成只差一次主键查询。
+    """
+    from apps.org.models import Org
+
+    return Org.objects.filter(pk=org_id).first()
+
+
+def _ai_flag(org_id: int, key: str, *, default: bool = True) -> bool:
+    """读一个 AI 行为开关。
+
+    ★ 读配置失败**不吞**：记 exception 并按 `default` 走。
+      配置坏了不该让老师连题都生成不出来，但必须在日志里现形 ——
+      静默按默认值跑，事后没人知道「为什么这次没做反查」。
+    """
+    try:
+        return bool(get_config(key, org=_org_for_config(org_id)))
+    except Exception:  # noqa: BLE001
+        logger.exception("读取配置 %s 失败 org=%s，按默认 %s", key, org_id, default)
+        return default
+
+
+def require_citation(org_id: int) -> bool:
+    """本机构是否强制申报依据。
+
+    ★ 走 `get_config` 而不是读 `settings`：机构级开关落在 `org.ai_config`，
+      学校可以临时关掉（小模型频繁不申报时，宁可先拿到题）。
+    ★ 关掉**不是**「允许无依据」：每题仍记 `citation_state=MISSING`，
+      指标上照样能算出「有多少题没有依据」。静默放行才是要避免的。
+    """
+    return _ai_flag(org_id, "ai.require_citation", default=True)
+
+
+def _as_int_list(v: Any) -> list[int]:
+    """把模型给的 `cited_entry_ids` 压成 int 列表。
+
+    ★ 宽容三类实测形态：`[3, 5]`、`["3", "5"]`、`"3"`（单值没包数组）。
+      不是「模型答错」，是格式随意；判成失败会让 cited 非空率假性偏低。
+    ★ 非数字项**丢弃**而不是抛错：模型偶尔会写 `["条目1", 3]`，
+      整题判废比丢掉那个词更亏 —— 但它必须在 `dropped` 里留痕，不静默吞。
+    """
+    if v is None:
+        return []
+    items = v if isinstance(v, (list, tuple, set)) else [v]
+    out: list[int] = []
+    for it in items:
+        if isinstance(it, bool):
+            continue
+        if isinstance(it, int):
+            out.append(it)
+            continue
+        s = str(it).strip()
+        if s.isdigit():
+            out.append(int(s))
+    # 去重且保序：模型常把同一条引用写两遍
+    return list(dict.fromkeys(out))
+
+
+def _norm_for_match(s: str) -> str:
+    """比对用的归一化：全角转半角、转小写、去掉空白与标点符号。
+
+    ★ 为什么必须归一化再比：模型「照抄」时几乎一定会在标点/全半角/
+      大小写上走样（`σ=F/A` 与 `σ＝F／A`、`0.5mm` 与 `0.5 mm`）。
+      按原样子串比对会把**真引用**判成编造，误伤率极高。
+
+    ★ 但**不**做同义词、不排序、不做模糊匹配：那样「匹配上」就不再是
+      「原文里有这句话」的证据，引证契约会退化成一句空话。
+    """
+    if not s:
+        return ""
+    s = unicodedata.normalize("NFKC", str(s)).lower()
+    return "".join(
+        ch for ch in s
+        if not ch.isspace() and unicodedata.category(ch)[0] not in ("P", "S")
+    )
+
+
+def _entry_contents(org_id: int, entry_ids: list[int]) -> dict[int, str]:
+    """取条目的**完整正文**，专供 quote 比对。
+
+    ★★ 不能用 `_kb_payload()` 里那份：那是给模型看的，按
+      `MAX_KB_ENTRY_CHARS` 截断过。用截断后的正文比对，等于把
+      「引用落在第 1501 字之后的合法证据」判成编造 —— 而这个错误
+      只有老师看到「依据不成立」才会暴露，排查成本极高。
+    """
+    from apps.knowledge.models import KnowledgeEntry
+
+    if not entry_ids:
+        return {}
+    rows = (
+        KnowledgeEntry.objects.for_org(org_id)
+        .filter(pk__in=entry_ids)
+        .values("id", "content")
+    )
+    return {r["id"]: (r["content"] or "") for r in rows}
+
+
+def _verify_quote(
+    quote: str, cited: list[int], contents: dict[int, str],
+) -> tuple[str, int | None]:
+    """quote 是否在所引条目的完整正文里？返回 `(状态, 命中条目 id)`。"""
+    nq = _norm_for_match(quote)
+    if not nq:
+        return CITATION_UNVERIFIED, None
+    for eid in cited:
+        if nq and nq in _norm_for_match(contents.get(eid, "")):
+            return CITATION_SUPPORTED, eid
+    return CITATION_UNSUPPORTED, None
+
+
+def _empty_citation_stats() -> dict[str, int]:
+    """`citation` 统计的空壳。★ 所有返回分支都带上它，避免前端拿到
+    有时有、有时没有的键（少一个键的表现是「界面不显示引证一栏」）。"""
+    return {
+        "cited": 0, "supported": 0,
+        "unsupported": 0, "unverified": 0,
+        "missing": 0, "dropped_ids": 0,
+    }
+
+
 # ══════════════════════════════════════════════════════════════
 #  输出归一化（AI 的自由形态 → 落库的严格形态）
 # ══════════════════════════════════════════════════════════════
 
 
 class _InvalidQuestion(Exception):
-    """单题不可用（缺题干、答案越界等）。由调用方记成失败项。"""
+    """单题不可用（缺题干、答案越界等）。由调用方记成失败项。
+
+    `code` 是给机器读的原因码（写进失败项的 `reason`）：
+    `CITATION_MISSING` 与 `INVALID` 的处理含义完全不同 ——
+    前者是「模型没按契约申报」，后者是「这道题本身不成立」。
+    只给一句中文错误信息，事后无法按原因分类统计。
+    """
+
+    def __init__(self, message: str, code: str = "INVALID") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def _as_text(v: Any) -> str:
@@ -271,6 +705,219 @@ def _clamp01(v: Any) -> float:
     except (TypeError, ValueError):
         return 0.0
     return max(0.0, min(1.0, f))
+
+
+#: 模型写中文件的常见说法 → 枚举值。
+#: ★ 只收「同义」不收「近义」：把「了解」映射到识记是对的，
+#:   把「掌握」「理解」混在一起就会让统计失去意义。
+_COGNITIVE_ALIASES = {
+    "识记": "REMEMBER", "记忆": "REMEMBER", "了解": "REMEMBER",
+    "知道": "REMEMBER",
+    "理解": "UNDERSTAND", "领会": "UNDERSTAND", "说明": "UNDERSTAND",
+    "应用": "APPLY", "运用": "APPLY", "计算": "APPLY", "操作": "APPLY",
+    "分析": "ANALYZE", "比较": "ANALYZE", "判断": "ANALYZE",
+    "综合": "ANALYZE",
+}
+
+
+def _clamp_cognitive(v: Any) -> str | None:
+    """模型给的认知层级 → 4 档之一；认不出就 `None`。
+
+    ★ 不猜：模型偶尔会写「评价」「创造」（Bloom 六档的词汇），
+      或者写一句「中等偏上」这种话。猜一个最接近的档填进去，
+      会让教研统计里混进系统编的数——那比空着更糟。
+      `None` 在库里是「未标注」，报表能如实显示「还有多少题没标」。
+    """
+    from apps.common.constants import CognitiveLevel
+
+    if v is None:
+        return None
+    raw = str(v).strip()
+    if not raw:
+        return None
+    if raw.upper() in CognitiveLevel.values:
+        return raw.upper()
+    return _COGNITIVE_ALIASES.get(raw)
+
+
+def _normalize_figure_spec(
+    raw: Any, *, question_type: str,
+) -> dict[str, Any] | None:
+    """把模型声明的「这道题需要什么图」压成落库形态。
+
+    返回 `None` 表示「这道题不需要图」，此时**不留任何痕迹** ——
+    绝大多数题都属于这一类，给它们每道都记一个
+    `{"needed": false}` 只会让 `source_ref` 变胖、让「有配图需求」这个
+    查询条件永远为真。
+
+    ★★ 三条不能违背的规则：
+
+    1. **不猜。** `kind` / `figure_type` / `view_kind` 认不出就留空并记进
+       `dropped`，绝不「最接近的那个顶上去」。填错比空着更有害：
+       空着是「老师自己看一眼」，填错是「图库按 wrong 条件筛出一批无关的图」。
+    2. **不因为 spec 有问题就废掉整道题。** 它只是附加信息，题目本身
+       仍然可能是一道好题。非法值降到 `dropped` 里留痕，题照常落库。
+    3. **`needed=False` 与「给出了图片描述」是矛盾的**，按不需要图处理
+       （模型明确的否定优先），但记一条 warning —— 这种自相矛盾往往是
+       「模型其实想出配图题，但把 needed 写反了」的信号。
+
+    ★ `subject_shape` 单独截断而不是整个 spec 丢掉：它是图族匹配的键
+      （`FigureFamily.subject_shape`），P3 要拿它去找族。
+    """
+    if not isinstance(raw, dict):
+        return None
+
+    declared_needed = raw.get("needed")
+    # ★ 先查中文别名再转大写：模型给「选项图」与给 "option" 是同一件事，
+    #   而 `.upper()` 对中文不起作用，顺序反了中文就永远匹配不上。
+    kind = _as_text(raw.get("kind"))
+    kind = _KIND_ALIASES.get(kind, kind.upper())
+    desc = _as_text(raw.get("description"))[:MAX_FIGURE_DESC_CHARS]
+    shape = _as_text(raw.get("subject_shape"))[:MAX_SUBJECT_SHAPE_CHARS]
+    figure_type = _as_text(raw.get("figure_type"))
+    figure_type = _FIGURE_TYPE_ALIASES.get(figure_type, figure_type.upper())
+    view_kind = _as_text(raw.get("view_kind"))
+    view_kind = _VIEW_KIND_ALIASES.get(view_kind, view_kind.upper())
+
+    # ★ 判定「空壳」必须看**全部五个**维度，不能只看 kind/desc/shape：
+    #   `{"needed": true, "figure_type": "三视图"}` 是模型给的**有效**声明
+    #   （图库正是按 figure_type 检索的），漏掉它会把这类声明当空壳丢掉 ——
+    #   而丢掉之后 `_undeclared_figure_spec` 会接管，结果看起来像
+    #   「模型只是提了图、没说明要什么」，把一条精确需求降级成了一条模糊提示。
+    if declared_needed is False:
+        if kind or desc or shape or figure_type or view_kind:
+            logger.warning(
+                "生题 figure_spec 声明不需要图却给出了图的描述"
+                "（按不需要图处理）kind=%r desc=%r", kind, desc[:40])
+        return None
+
+    if not (kind or desc or shape or figure_type or view_kind):
+        # `{"needed": true}` 这种空壳不落库：它会让前端显示「需配图」，
+        # 而老师打开后看不到任何线索。
+        return None
+
+    figure_types, view_kinds = _figure_enum_values()
+    dropped: list[str] = []
+    conflict = ""
+
+    if kind and kind not in (FIGURE_KIND_STEM, FIGURE_KIND_OPTION):
+        dropped.append(f"kind={kind}")
+        kind = ""
+
+    if figure_type and figure_type not in figure_types:
+        dropped.append(f"figure_type={figure_type}")
+        figure_type = ""
+
+    if view_kind and view_kind not in view_kinds:
+        dropped.append(f"view_kind={view_kind}")
+        view_kind = ""
+
+    # ★ 选项图只能落在选择题上：`buildOptionSet()` 恒出 4 张图绑
+    #   `OPTION_A~D`，而填空/简答题根本没有选项行。题型是老师指定的，
+    #   不能因为模型声明了就改题型 —— 只把不成立的那部分降级。
+    if kind == FIGURE_KIND_OPTION and question_type not in (
+        QuestionType.SINGLE_CHOICE, QuestionType.MULTIPLE_CHOICE,
+    ):
+        conflict = f"选项图只能用于选择题，本次题型是 {question_type}"
+        kind = ""
+
+    labels: list[str] = []
+    raw_labels = raw.get("labels")
+    if isinstance(raw_labels, list):
+        for x in raw_labels:
+            # ★ 模型偶尔把标注写成 `{"text":"A","x":0.3}` 这种对象。
+            #   `str(dict)` 会把它变成一长串 Python 字面量塞进 `labels`，
+            #   而 `labels` 是要显示给老师看的「图上标什么」—— 宁可丢掉。
+            if isinstance(x, (dict, list, tuple)):
+                continue
+            t = _as_text(x)[:8]
+            if t and t not in labels:
+                labels.append(t)
+            if len(labels) >= MAX_FIGURE_LABELS:
+                break
+
+    if dropped or conflict:
+        logger.warning(
+            "生题 figure_spec 有不可识别的内容（已降级，题照常落库）"
+            "dropped=%s conflict=%r", dropped, conflict)
+
+    return {
+        "needed": True,
+        "source": FIGURE_SOURCE_MODEL,
+        "kind": kind,
+        "figure_type": figure_type,
+        "view_kind": view_kind,
+        "subject_shape": shape,
+        "description": desc,
+        "labels": labels,
+        **({"dropped": dropped} if dropped else {}),
+        **({"conflict": conflict} if conflict else {}),
+    }
+
+
+def _undeclared_figure_spec(stem: str) -> dict[str, Any] | None:
+    """题干提到图、但模型没声明要什么图 → 如实留痕。
+
+    ★★ 为什么这一步必须存在：`Question.referenced_figure_missing` 与
+      `QuestionQuerySet.usable_for_paper()` 都靠**题干关键词**判「提了图但没配图」。
+      于是这种题落库后会被**永久拦在组卷之外**，而拦住它的那一刻
+      没有任何地方告诉老师「它是缺图，不是审批没过」。
+      这里补的就是那句提示。
+
+    ★ 但**不猜需要什么图**：`kind` 留空、`description` 留空，
+      只写一句「模型没说明」。猜一个 `STEM` 会让老师按错误的方向去图库找，
+      比明确说「不知道」更费时间。
+    """
+    from apps.questionbank.models import FIGURE_MENTION_KEYWORDS
+
+    text = stem or ""
+    hits = [k for k in FIGURE_MENTION_KEYWORDS if k in text]
+    if not hits:
+        return None
+    logger.info("生题题干提到图但未声明 figure_spec hits=%s", hits)
+    return {
+        "needed": True,
+        "source": FIGURE_SOURCE_UNDECLARED,
+        "kind": "",
+        "figure_type": "",
+        "view_kind": "",
+        "subject_shape": "",
+        "description": "",
+        "labels": [],
+        "mention_keywords": hits,
+    }
+
+
+def _figure_brief(spec: dict[str, Any] | None) -> dict[str, Any] | None:
+    """`figure_spec` → 给界面看的一句摘要（写进生题返回的 `created[]`）。
+
+    ★ 界面**不该**自己去拼这句中文：`kind` 的含义（OPTION = 4 张同族图）
+      是后端契约，前端拼一份就多一处会分叉的口径。
+    """
+    if not spec:
+        return None
+    kind = spec.get("kind") or ""
+    if kind == FIGURE_KIND_OPTION:
+        text = "需配 4 张同族图"
+    elif kind == FIGURE_KIND_STEM:
+        text = "需配 1 张题干图"
+    elif spec.get("source") == FIGURE_SOURCE_UNDECLARED:
+        text = "题干提到图，但没说明要配什么图"
+    else:
+        text = "需要配图"
+    return {
+        "kind": kind,
+        "text": text,
+        "subject_shape": spec.get("subject_shape") or "",
+        "description": spec.get("description") or "",
+    }
+
+
+def _empty_figure_stats() -> dict[str, int]:
+    """`figure_needed` 统计的空壳。★ 所有返回分支都带上它 ——
+    少一个键的表现是前端把「没有这道统计」读成 `undefined` 后直接不显示，
+    于是「这批题里有 3 道要配图」永远到不了老师眼前。"""
+    return {"stem": 0, "option": 0, "undeclared": 0, "unknown": 0}
 
 
 def _normalize_options(raw: Any, question_type: str) -> list[dict[str, str]]:
@@ -333,9 +980,9 @@ def _normalize_answer(raw: Any, question_type: str) -> dict[str, Any]:
         if isinstance(v, bool):
             return {"value": v}
         s = _as_text(v).lower()
-        if s in {"true", "t", "1", "正确", "对", "是", "√", "yes", "y"}:
+        if s in _TRUE_WORDS:
             return {"value": True}
-        if s in {"false", "f", "0", "错误", "错", "否", "×", "no", "n"}:
+        if s in _FALSE_WORDS:
             return {"value": False}
         raise _InvalidQuestion(f"判断题答案无法识别：{v!r}")
 
@@ -382,10 +1029,18 @@ def _normalize_answer(raw: Any, question_type: str) -> dict[str, Any]:
 
 def _normalize(
     raw: Any, *, question_type: str,
+    injected_ids: set[int] | None = None,
+    require_cite: bool = False,
 ) -> dict[str, Any]:
     """把模型输出的**一道题**变成 `create_question` 的入参。
 
     抛 `_InvalidQuestion` 表示这道题不可用（记成失败项，不影响其他题）。
+
+    `injected_ids` —— 本次**注入过**的条目 id。引用的唯一合法集合：
+      越界的 id 被过滤（记进 `citation["dropped"]` 留痕），不静默接受。
+      传 `None` 表示「调用方不校验引证」（只出现在直接调 `_normalize`
+      做形态测试的场景），此时不做过滤。
+    `require_cite` —— 过滤后一条不剩时是否判这道题失败。
     """
     if not isinstance(raw, dict):
         raise _InvalidQuestion("模型输出的题目不是对象")
@@ -413,14 +1068,323 @@ def _normalize(
             raise _InvalidQuestion(
                 f"答案 {missing} 不在选项 {sorted(labels)} 里")
 
+    # ── 配图声明（B5）──
+    #
+    # ★★ 这一步是 B5 的**全部意义所在**：schema 里加了 `figure_spec`
+    #    而 `_normalize` 不读它，模型给了也白给 —— 而「白给」不报错，
+    #    表现只是「AI 好像从来不需要配图」。这一节就是那个接住的手。
+    #
+    # ★ `_undeclared_figure_spec` 只在模型**没声明**时兜底：题干提了
+    #   「如图」，而 `usable_for_paper()` 正是靠这几个关键词把这题拦在
+    #   组卷之外。不在这里留痕，老师只会看到「这题进不了组卷池」，
+    #   永远猜不到原因是缺图。
+    figure_spec = _normalize_figure_spec(
+        raw.get("figure_spec"), question_type=question_type)
+    if figure_spec is None:
+        figure_spec = _undeclared_figure_spec(stem)
+
+    # ── 引证：申报 → 过滤越界 → 缺省判失败 ──
+    declared = _as_int_list(raw.get("cited_entry_ids"))
+    if injected_ids is None:
+        cited, dropped = declared, []
+    else:
+        cited = [i for i in declared if i in injected_ids]
+        dropped = [i for i in declared if i not in injected_ids]
+    if dropped:
+        # ★ 记 warning 而不是静默：越界 id 说明模型在「凭印象编 id」，
+        #   这是引证契约要抓的行为本身，不该只体现在一个计数上。
+        logger.warning(
+            "生题引用了未注入的条目 id=%s（已过滤，剩余 %s）", dropped, cited)
+    if require_cite and not cited:
+        raise _InvalidQuestion(
+            "未申报有效依据（cited_entry_ids 为空或全部不在注入范围内）",
+            code="CITATION_MISSING",
+        )
+
     return {
         "stem_text": stem,
         "answer": answer,
         "options": options,
         "explanation": _as_text(raw.get("explanation")),
         "difficulty": _clamp_difficulty(raw.get("difficulty")),
+        "cognitive_level": _clamp_cognitive(raw.get("cognitive_level")),
         "confidence": _clamp01(raw.get("confidence")),
+        "citation": {
+            "entry_ids": cited,
+            "dropped": dropped,
+            "quote": _as_text(raw.get("evidence_quote"))[:MAX_QUOTE_CHARS],
+        },
+        # ★ 恒有键，值是 `None` 或字典 —— 不写成「有需求才带这个键」：
+        #   两个分支的形状不同，调用方少一次 `in` 判断，也少一处会漏判的地方。
+        "figure_spec": figure_spec,
     }
+
+
+# ══════════════════════════════════════════════════════════════
+#  答案反查（P1-B · solve-then-verify）
+# ══════════════════════════════════════════════════════════════
+#
+# ★★ 这是整条生成链路里**唯一客观可判定**的质量信号：
+#    「模型独立作答」与「出题时给的答案」是否一致 —— 一致/不一致是二值的，
+#    不像 LLM-as-judge 的分数那样有解释空间。
+#
+# ★ 但它只能抓**矛盾**，不能证明「一致就一定对」：两次都错成一样是存在的
+#   （同源偏差）。所以结论写成「待复核」，不写「答案错误」。
+#
+# ★ 反查**只做客观题**（单选/多选/判断）：
+#   填空题有多个空、每个空又有多个可接受写法，二值比对会把「同义答案」
+#   判成矛盾，误标率高于收益 —— 那类题交给老师，比给一个假信号好。
+
+#: 反查的提示词 key。★ 与 `prompt_baseline.VERIFY_ANSWER` 同场景。
+VERIFY_PROMPT_KEY = "verify_answer.v1"
+
+#: 取不到模板时的兜底提示词（与基线同口径，只是没有分节排版）。
+DEFAULT_VERIFY_PROMPT = (
+    "你在独立作答：输入只有题干和选项，没有答案。\n"
+    "1. 只依据题干与选项作答，信息不足时 answer 给空串、confident 给 false。\n"
+    "2. 单选填一个字母；多选填逗号分隔的字母；判断题填「正确」或「错误」。\n"
+    "3. reason 写清依据；凭感觉视为没有依据。\n"
+    "只输出 JSON，不要输出任何解释性文字。"
+)
+
+ANSWER_CONFIRMED = "CONFIRMED"
+ANSWER_SUSPECT = "SUSPECT"
+ANSWER_SKIPPED = "SKIPPED"
+
+#: 可反查的题型（客观、二值可判）。
+VERIFYABLE_TYPES = frozenset({
+    QuestionType.SINGLE_CHOICE,
+    QuestionType.MULTIPLE_CHOICE,
+    QuestionType.TRUE_FALSE,
+})
+
+VERIFY_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["answers"],
+    "properties": {
+        "answers": {
+            "type": "array",
+            "description": "逐题作答，题号必须与输入一一对应",
+            "items": {
+                "type": "object",
+                "required": ["index", "answer"],
+                "properties": {
+                    "index": {"type": "integer"},
+                    "answer": {
+                        "type": "string",
+                        "description": (
+                            "单选 `A`；多选 `A,C`；判断题 `正确`/`错误`；"
+                            "无法作答给空字符串"
+                        ),
+                    },
+                    "reason": {"type": "string"},
+                    "confident": {"type": "boolean"},
+                },
+            },
+        },
+    },
+}
+
+
+def _empty_answer_stats() -> dict[str, int]:
+    """`answer_check` 统计的空壳（所有返回分支都带上同一个形状）。"""
+    return {"checked": 0, "confirmed": 0, "suspect": 0, "skipped": 0}
+
+
+def empty_receipts() -> dict[str, dict[str, int]]:
+    """生题的三组回执空壳：`citation` / `answer_verify` / `figure_needed`。
+
+    ★★ 公开给 `views.py`（同步路径）与 `tasks.py`（异步路径）共用。
+    在这之前，异步路径透传了 `citation` / `answer_verify`，同步路径**漏了** ——
+    于是「有 3 道答案待复核」只在异步时显示得出来，同步时前端读到
+    `undefined` 后一律按 0 处理，功能看起来是好的（题目确实落库了）。
+
+    ★ 这个函数的唯一价值就是「两处别分叉」：以后再加一个回执组，
+      只改这里 + 各路径的 `summary` 产出，不用再想起第三个调用点。
+    """
+    return {
+        "citation": _empty_citation_stats(),
+        "answer_verify": _empty_answer_stats(),
+        "figure_needed": _empty_figure_stats(),
+    }
+
+
+def _answer_equal(
+    expected: dict[str, Any], given: str, question_type: str,
+) -> bool | None:
+    """模型独立作答与既定答案是否一致。`None` = 无法判定（按 SKIPPED 计）。"""
+    got = _as_text(given)
+    if not got:
+        return None
+
+    if question_type == QuestionType.TRUE_FALSE:
+        s = got.lower()
+        if s in _TRUE_WORDS:
+            got_v: Any = True
+        elif s in _FALSE_WORDS:
+            got_v = False
+        else:
+            return None
+        return got_v is expected.get("value")
+
+    if question_type == QuestionType.SINGLE_CHOICE:
+        want = str(expected.get("value") or "").strip().upper()
+        # 模型可能写「A. 升角小于…」→ 取首字母
+        head = got.strip().upper()[:1]
+        return bool(want) and head == want
+
+    if question_type == QuestionType.MULTIPLE_CHOICE:
+        import re as _re
+
+        got_set = {
+            x.strip().upper()[:1]
+            for x in _re.split(r"[,，、;；\s]+", got) if x.strip()
+        }
+        want_set = {
+            str(x).strip().upper()[:1]
+            for x in (expected.get("value") or []) if str(x).strip()
+        }
+        return bool(want_set) and got_set == want_set
+
+    return None
+
+
+def _verify_answers(
+    *,
+    org_id: int,
+    operator_id: int | None,
+    question_type: str,
+    items: list[tuple[int, dict[str, Any]]],
+    grade_band: str = "",
+) -> dict[int, dict[str, Any]]:
+    """把这一批题**不含答案**地再问模型一遍，逐题比对。
+
+    返回 `{index: {"state", "model_answer", "reason", "confident"}}`。
+
+    ★★ 一次调用问整批，不按题调用：10 道题分批问 = 10 次 system prompt
+      开销，而 `count` 上限本来就是 10。
+    ★ 不是客观题 / 关掉开关 / 调用失败 → 返回空字典或全 `SKIPPED`，
+      **不影响题目落库**。反查是附加信号，不是门禁。
+    """
+    if question_type not in VERIFYABLE_TYPES or not items:
+        return {}
+
+    payload, mapping, field_names = sanitize(
+        {
+            "questions": [
+                {
+                    "index": idx,
+                    "type": question_type,
+                    "stem": norm["stem_text"],
+                    "options": [
+                        # ★ 兼容两种键名：`_normalize_options` 给的是 `content`，
+                        #   而判断题走 `canonical_true_false_options()` 给的是
+                        #   `content_text`（系统规范值）。只读 `content` 会在
+                        #   判断题上 KeyError —— 而它发生在反查里，表现为
+                        #   「生成了题但反查整批炸掉」，比没有反查更难查。
+                        {"label": o.get("label", ""),
+                         "content": o.get("content") or o.get("content_text") or ""}
+                        for o in norm["options"]
+                    ],
+                }
+                for idx, norm in items
+            ],
+        },
+        org_id=org_id,
+        grade_band=grade_band,
+        persist_mapping=False,
+    )
+
+    template_key, system_prompt, prompt_version = _resolve_prompt(
+        org_id, grade_band,
+        task=AITask.VERIFY_ANSWER,
+        default_key=VERIFY_PROMPT_KEY,
+        fallback=DEFAULT_VERIFY_PROMPT,
+    )
+
+    req = AIRequest(
+        task=AITask.VERIFY_ANSWER,
+        prompt_template_key=template_key,
+        payload=payload,
+        org_id=org_id,
+        teacher_id=operator_id,
+        output_schema=VERIFY_SCHEMA,
+        # ★ 温度 0：同一道题问两遍应该得到同一个答案，否则这个信号是噪声。
+        options={"temperature": 0.0},
+    )
+    ctx = CallContext(
+        org_id=org_id,
+        teacher_id=operator_id,
+        business_type=None,
+        business_id=None,
+        system_prompt=system_prompt,
+        prompt_version=prompt_version,
+        mapping=mapping,
+        field_names=field_names,
+    )
+
+    def _all_skipped(reason: str) -> dict[int, dict[str, Any]]:
+        return {
+            idx: {"state": ANSWER_SKIPPED, "model_answer": "", "reason": reason}
+            for idx, _ in items
+        }
+
+    try:
+        # ★ 走 `invoke` 不走 `invoke_with_kb_gate`：输入就是这道题本身，
+        #   没有「依据不足」这回事。闸门在这里只会误杀。
+        res = AIOrchestrator.invoke(req, ctx=ctx)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("答案反查调用失败 org=%s", org_id)
+        return _all_skipped(f"{type(exc).__name__}: {exc}"[:120])
+
+    if res.status != STATUS_SUCCESS:
+        logger.warning(
+            "答案反查未成功 org=%s status=%s reason=%s",
+            org_id, res.status, res.error_message or res.reject_reason,
+        )
+        return _all_skipped(res.error_message or res.reject_reason
+                            or res.status)
+
+    data = res.restored_data(mapping) or {}
+    rows = data.get("answers")
+    if not isinstance(rows, list):
+        return _all_skipped("反查输出缺少 answers 数组")
+
+    by_index: dict[int, dict[str, Any]] = {}
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        try:
+            idx = int(r.get("index"))
+        except (TypeError, ValueError):
+            continue
+        by_index[idx] = r
+
+    out: dict[int, dict[str, Any]] = {}
+    for idx, norm in items:
+        r = by_index.get(idx)
+        if r is None:
+            # ★ 漏答不能当「一致」：模型没答这道题，信息量为零。
+            out[idx] = {
+                "state": ANSWER_SKIPPED, "model_answer": "",
+                "reason": "模型未对这道题作答",
+            }
+            continue
+        given = _as_text(r.get("answer"))
+        same = _answer_equal(norm["answer"], given, question_type)
+        if same is None:
+            state = ANSWER_SKIPPED
+        elif same:
+            state = ANSWER_CONFIRMED
+        else:
+            state = ANSWER_SUSPECT
+        out[idx] = {
+            "state": state,
+            "model_answer": given[:120],
+            "reason": _as_text(r.get("reason"))[:200],
+            "confident": bool(r.get("confident")),
+        }
+    return out
 
 
 # ══════════════════════════════════════════════════════════════
@@ -456,6 +1420,7 @@ def generate_questions(
       而原因只是其中一道重复 —— 那 3 道有用的题被浪费了。
     """
     from apps.knowledge.selectors import KnowledgeNodeSelector
+    from apps.knowledge.services import KnowledgeEntryService
     from apps.questionbank.services import QuestionService
 
     nodes = list(KnowledgeNodeSelector.by_ids(org_id, node_ids))
@@ -482,10 +1447,21 @@ def generate_questions(
             "failed_count": 1,
             "kb_entry_ids": [], "call_log_id": None,
             "provider": "", "model": "", "cost_yuan": 0.0,
+            "citation": _empty_citation_stats(),
+            "answer_verify": _empty_answer_stats(),
+            "figure_needed": _empty_figure_stats(),
         }
 
     # ── 章节校验：不传错的 id 给外键 ──
     task_id = _validated_task_id(org_id, chapter_id)
+
+    # ── 已有题目：喂给模型「别重复这些」（在花钱之前约束，而不是落库才拦） ──
+    existing = _existing_questions(org_id, list(node_ids))
+
+    # ── 引证契约开关：默认强制（见 `require_citation` 的注释）──
+    require_cite = require_citation(org_id)
+    # ── 答案反查开关（P1-B）：默认开 ──
+    verify_answers = _ai_flag(org_id, "ai.answer_verify", default=True)
 
     # ── 脱敏（第一重强制）：出站前把正文里的姓名/校名/电话换 token ──
     payload, mapping, field_names = sanitize(
@@ -497,6 +1473,10 @@ def generate_questions(
             "knowledge_points": [{"node_name": n.name} for n in nodes],
             "course_code": getattr(nodes[0], "subject", "") or "",
             "kb_entries": kb,
+            # ★ 键名就是提示词里的 `{{existing_questions}}`：
+            #   模型实际收到的是「输入：<payload JSON>」，不是一个渲染好的
+            #   模板正文。名字对不上，模型就看不到这批既有题。
+            "existing_questions": existing,
         },
         org_id=org_id,
         grade_band=grade_band,
@@ -557,6 +1537,9 @@ def generate_questions(
             "call_log_id": None, "provider": "", "model": "",
             "prompt_template": template_key, "prompt_version": prompt_version,
             "kb_entry_ids": entry_ids, "cost_yuan": 0.0,
+            "citation": _empty_citation_stats(),
+            "answer_verify": _empty_answer_stats(),
+            "figure_needed": _empty_figure_stats(),
         }
 
     base: dict[str, Any] = {
@@ -588,9 +1571,12 @@ def generate_questions(
             "failed": [{"index": 0, "error": reason}],
             "failed_count": want,
             "reject_reason": result.reject_reason or "",
+            "citation": _empty_citation_stats(),
+            "answer_verify": _empty_answer_stats(),
+            "figure_needed": _empty_figure_stats(),
         }
 
-    data = result.data or {}
+    data = result.restored_data(mapping) or {}
     raw_items = data.get("questions")
     if not isinstance(raw_items, list):
         raw_items = []
@@ -600,10 +1586,86 @@ def generate_questions(
 
     created: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
+    cite_stats = _empty_citation_stats()
 
+    # ── ① 先全部归一化，再统一落库 ──
+    #
+    # ★ 为什么拆两步：quote 校验要拿「本批所有被引条目的完整正文」，
+    #   一次查完比逐题查省 N-1 次查询。而且归一化失败（题干过短、
+    #   答案越界、没申报依据）根本不需要查正文。
+    prepared: list[tuple[int, dict[str, Any]]] = []
+    injected = set(entry_ids)
     for idx, raw in enumerate(raw_items, start=1):
+        # ★ 越界 id 的留痕**必须在归一化之前**统计：
+        #   一旦归一化抛 `CITATION_MISSING`（过滤后一条不剩），
+        #   就走不到返回值了 —— 而「模型凭印象编 id」正是最该被看见的情况。
+        if isinstance(raw, dict):
+            declared = _as_int_list(raw.get("cited_entry_ids"))
+            cite_stats["dropped_ids"] += sum(
+                1 for i in declared if i not in injected)
         try:
-            norm = _normalize(raw, question_type=question_type)
+            norm = _normalize(
+                raw, question_type=question_type,
+                injected_ids=injected, require_cite=require_cite,
+            )
+        except _InvalidQuestion as exc:
+            failed.append({
+                "index": idx, "error": str(exc)[:200], "reason": exc.code,
+            })
+            if exc.code == "CITATION_MISSING":
+                cite_stats["missing"] += 1
+            _bump_many(run_id, ok=0, bad=1)
+            continue
+        prepared.append((idx, norm))
+
+    # ── ② 一次取齐被引条目的完整正文，逐题判 quote ──
+    cited_all = sorted({
+        eid for _, n in prepared for eid in n["citation"]["entry_ids"]
+    })
+    contents = _entry_contents(org_id, cited_all)
+
+    cite_states: dict[int, tuple[str, int | None]] = {}
+    for idx, norm in prepared:
+        citation = norm["citation"]
+        state, hit_id = _verify_quote(
+            citation["quote"], citation["entry_ids"], contents)
+        if not citation["entry_ids"]:
+            state = CITATION_MISSING
+        if state == CITATION_UNSUPPORTED:
+            # ★ 不丢题：模型可能是合理转述，也可能在编。降权后交给老师
+            #   优先复核 —— 直接毙掉会把「换了个说法但依据成立」的题也毙了。
+            #   降权是**唯一**正确的惩罚方式：`confidence` 是排序与优先复核的依据。
+            logger.warning(
+                "生题引证未支持 org=%s index=%s cited=%s quote=%r",
+                org_id, idx, citation["entry_ids"], citation["quote"][:40],
+            )
+            norm["confidence"] = round(norm["confidence"] * 0.7, 4)
+        cite_states[idx] = (state, hit_id)
+
+    # ── ③ 答案反查（P1-B）：不含答案再问一遍模型，逐题比对 ──
+    #
+    # ★ 放在落库**之前**：反查结果要写进 `source_ref`，落库后再补就要多一次
+    #   UPDATE，而且中间那一瞬题目的「质量信号」是缺失的。
+    # ★ 失败/关掉 → 空字典，题目照常落库（反查是附加信号，不是门禁）。
+    checks: dict[int, dict[str, Any]] = {}
+    if verify_answers and prepared:
+        checks = _verify_answers(
+            org_id=org_id, operator_id=operator_id,
+            question_type=question_type, items=prepared,
+            grade_band=grade_band,
+        )
+
+    answer_stats = _empty_answer_stats()
+    figure_stats = _empty_figure_stats()
+    for idx, norm in prepared:
+        citation = norm["citation"]
+        state, hit_id = cite_states[idx]
+        check = checks.get(idx) or {}
+        # ★ 配图需求摘要：给界面用的那句中文由后端拼（见 `_figure_brief`），
+        #   前端只负责显示，不自己解释 `kind`。
+        figure = _figure_brief(norm["figure_spec"])
+
+        try:
             q = QuestionService.create_question(
                 org_id=org_id,
                 course_id=course_id,
@@ -614,6 +1676,7 @@ def generate_questions(
                 node_ids=list(node_ids),
                 explanation=norm["explanation"],
                 difficulty=norm["difficulty"],
+                cognitive_level=norm["cognitive_level"],
                 # ★ 恒 DRAFT + AI_GENERATED：本函数不接受覆盖。
                 status="DRAFT",
                 source_type=QuestionSourceType.AI_GENERATED,
@@ -621,7 +1684,27 @@ def generate_questions(
                     "ai_call_log_id": result.call_log_id,
                     "prompt_template": template_key,
                     "prompt_version": prompt_version,
+                    # 注入的全部条目（成本与检索口径）
                     "kb_entry_ids": entry_ids,
+                    # ★ 这道题**自报**用了哪几条 —— 两级计分只认这个，
+                    #   不认上面那份注入清单（否则会把采纳平摊给无关条目）。
+                    "cited_entry_ids": citation["entry_ids"],
+                    "evidence_quote": citation["quote"],
+                    "citation_state": state,
+                    **({"citation_hit_entry_id": hit_id} if hit_id else {}),
+                    **({"cited_entry_ids_dropped": citation["dropped"]}
+                       if citation["dropped"] else {}),
+                    # ★ 答案反查结论（P1-B）。没有反查就不写这个键 ——
+                    #   写成 `{"state": "SKIPPED"}` 会让「关掉开关」与
+                    #   「反查过但模型没答」变成同一件事。
+                    **({"answer_check": check} if check else {}),
+                    # ★★ 配图需求（B5）。**不需要图的题不写这个键** ——
+                    #   写成 `{"needed": false}` 会让「按需配图筛题」这个
+                    #   查询条件恒成立（每道题都有这个键）。
+                    # ★ 落 `source_ref` 而不是新建列：它是「这次生题的元信息」，
+                    #   跟着 AI 调用走，不该占题目表一列（详见模块顶部注释）。
+                    **({"figure_spec": norm["figure_spec"]}
+                       if norm["figure_spec"] else {}),
                     "node_ids": list(node_ids),
                     "confidence": norm["confidence"],
                     "index": idx,
@@ -637,11 +1720,57 @@ def generate_questions(
                 "difficulty": norm["difficulty"],
                 "confidence": norm["confidence"],
                 "has_explanation": bool(norm["explanation"]),
+                "citation_state": state,
+                # ★ 界面上「答案待复核」的那面小旗子就靠这个字段。
+                #   没有反查的题不带这个键（不是 SKIPPED）。
+                **({"answer_state": check["state"]} if check else {}),
+                # ★ 需不需要配图（B5）。不需要图的题**不带这个键** ——
+                #   写成 `{"kind": ""}` 会让界面给每道题都挂一个空标签。
+                **({"figure": figure} if figure else {}),
             })
+            if check:
+                answer_stats["checked"] += 1
+                answer_stats[{
+                    ANSWER_CONFIRMED: "confirmed",
+                    ANSWER_SUSPECT: "suspect",
+                    ANSWER_SKIPPED: "skipped",
+                }[check["state"]]] += 1
+            # ★ 统计只在**落库成功**后累加：查重命中的题没有进题库，
+            #   算进「引用非空率」会把一次失败的生成算成有效引用。
+            #
+            # ★ 配图计数同理：一道查重命中的配图题没有进题库，
+            #   算进「这批有 3 道要配图」会让老师去题库里找不存在的题。
+            if figure:
+                if figure["kind"] == FIGURE_KIND_OPTION:
+                    figure_stats["option"] += 1
+                elif figure["kind"] == FIGURE_KIND_STEM:
+                    figure_stats["stem"] += 1
+                elif (norm["figure_spec"] or {}).get("source") \
+                        == FIGURE_SOURCE_UNDECLARED:
+                    figure_stats["undeclared"] += 1
+                else:
+                    figure_stats["unknown"] += 1
+            cite_stats["cited"] += 1
+            cite_stats[{
+                CITATION_SUPPORTED: "supported",
+                CITATION_UNSUPPORTED: "unsupported",
+                CITATION_UNVERIFIED: "unverified",
+                CITATION_MISSING: "missing",
+            }[state]] += 1
+            # ── 两级计分：只有**落库成功**的题才算「引用过」 ──
+            #
+            # ★ 不计失败项：查重命中/落库异常的题不存在，给它记引用
+            #   等于虚报知识库有用。
+            # ★ 计数失败不吞成静默：记日志，但**不能**让老师丢一道好题
+            #   （计数器是派生指标，题目才是产物）。
+            try:
+                KnowledgeEntryService.mark_cited(
+                    org_id=org_id, entry_ids=citation["entry_ids"])
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "引用计数失败 org=%s question=%s cited=%s",
+                    org_id, q.id, citation["entry_ids"])
             _bump_many(run_id, ok=1, bad=0)
-        except _InvalidQuestion as exc:
-            failed.append({"index": idx, "error": str(exc)[:200]})
-            _bump_many(run_id, ok=0, bad=1)
         except ZfError as exc:
             # ★ 查重命中会走这里（`QUESTION_DUPLICATE`）。带上重复的题目 id，
             #   老师能直接去题库看是不是同一道题。
@@ -682,6 +1811,18 @@ def generate_questions(
         "failed": failed[:50],
         "failed_count": len(failed),
         "requested": want,
+        # ★ 引证契约的可读回执：`cited` 是「申报了依据的题数」，
+        #   `supported` 是「quote 真的在正文里」的题数。
+        #   两者之差就是老师需要优先复核的那批（`UNSUPPORTED` 已降权）。
+        "citation": cite_stats,
+        # ★ 答案反查回执：`suspect > 0` 时界面必须给出「这批里有答案待复核」，
+        #   否则这次反查花了钱却什么都没传到老师眼前。
+        "answer_verify": answer_stats,
+        # ★ 配图需求回执（B5）：这批里有几道要配图、配的是题干图还是选项图。
+        #   `stem + option + undeclared + unknown` 应当等于 `created_count`。
+        #   ★ `undeclared > 0` 是要**单独说一句**的：那几道题模型没说清要什么图，
+        #     而且它们会被 `usable_for_paper()` 的「提到图但无图」拦住。
+        "figure_needed": figure_stats,
     }
 
 

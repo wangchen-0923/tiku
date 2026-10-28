@@ -55,6 +55,14 @@ LOCAL_APPS = [
     "apps.knowledge",
     "apps.media",
     "apps.questionbank",
+    # ★ 图库：依赖 `media`（Asset）、`knowledge`（Course/KnowledgeNode）、
+    #   `questionbank`（FigureOptionSet → Question）。放在这三者之后，
+    #   依赖方向单一（图库 → 题库），不会形成环。
+    "apps.figure",
+    # ★ 真题库：只依赖 `knowledge`（课程/知识点）、`media`（原卷与配图）、
+    #   `org`。**刻意不依赖 `questionbank`**——真题不进题库，
+    #   依赖方向保持单向，将来把真题变成「照它新建一道题」也不会成环。
+    "apps.exam",
     "apps.ingest",
     "apps.ai",
     # ★ 计费（积分账户/流水/三段式）：独立 app 而不是塞进 `ai`。

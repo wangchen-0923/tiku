@@ -22,38 +22,14 @@ from __future__ import annotations
 
 import pytest
 
-from apps.accounts.models import Role, User
 from apps.ai.generation import generate_questions
-from apps.ai.providers import EchoProvider, register
 from apps.common import task_runs
 from apps.common.constants import QuestionSourceType, QuestionStatus
 from apps.common.models import TaskKind, TaskRunStatus
-from apps.knowledge.models import (
-    Course,
-    KnowledgeEntry,
-    KnowledgeEntryNode,
-    KnowledgeNode,
-)
-from apps.org.models import Org, OrgType
+from apps.knowledge.models import KnowledgeEntry, KnowledgeEntryNode
 from apps.questionbank.models import Question
 
 pytestmark = pytest.mark.django_db
-
-
-@pytest.fixture(autouse=True)
-def _keep_db_connection(monkeypatch):
-    """★ 屏蔽 task 里的 `close_old_connections()`。
-
-    那是 **worker 语义**：长驻进程里丢弃可能已过期的连接，避免
-    「server has gone away」。但 pytest 在同一个线程里包着事务跑，
-    提前关连接会让后续查询全部 `OperationalError: the connection is closed`
-    —— 看起来像「生题落库失败」，其实是测试环境不适用（V-40）。
-
-    ★ 不能靠「测试里不调 task 体」绕开：task 体的状态机落库本身就要测。
-    """
-    import django.db
-
-    monkeypatch.setattr(django.db, "close_old_connections", lambda: None)
 
 
 class AllModelsDown(Exception):
@@ -73,73 +49,8 @@ class AllModelsDown(Exception):
 #  夹具
 # ══════════════════════════════════════════════════════════════
 
-
-@pytest.fixture()
-def world():
-    """机构 + 老师 + 课程 + 知识点 + 两条知识库条目。
-
-    ★ 两条条目而不是一条：闸门默认阈值是 1，但只造 1 条时
-      「闸门检索」与「按 id 取正文」两步会走同一行，
-      取正文那步的排序逻辑就测不出来。
-    """
-    org = Org.objects.create(name="ZFAI 生题测试校", type=OrgType.SCHOOL)
-    teacher = User.objects.create_user(
-        username="ai_t1", password="x", role=Role.TEACHER, org=org,
-    )
-    course = Course.objects.create(
-        org=org, name="机械基础", code="JXJC",
-    )
-    node = KnowledgeNode.objects.create(
-        org=org, course=course, subject="JXJC", name="螺纹连接",
-        code="JXJC-C01-T01-K01",
-    )
-    for i, (title, body) in enumerate([
-        ("螺纹的自锁条件", "螺纹升角小于当量摩擦角时，连接具有自锁性。"),
-        ("预紧力控制", "预紧力过大会使螺栓屈服，常用扭矩法或转角法控制。"),
-    ], start=1):
-        e = KnowledgeEntry.objects.create(
-            org=org, course=course, title=title, content=body,
-        )
-        KnowledgeEntryNode.objects.create(
-            org=org, entry=e, node=node, weight=1.0,
-        )
-
-    # ★★ 必须充值，否则编排层在**调模型之前**就以「余额不足」拦下。
-    #
-    #   这不是测试的额外工作，而是产品真实行为：AI 生题要消耗积分，
-    #   余额为 0 时老师点生题会得到 402「还差 x 积分」。
-    #   不充值的话这一组测试会全红在 `CreditInsufficient` 上，
-    #   看起来像「生题代码写错了」。
-    from decimal import Decimal
-
-    from apps.billing.services import grant_to_user
-
-    grant_to_user(
-        org_id=org.id, user_id=teacher.id,
-        amount=Decimal("1000"), period="2026-10",
-    )
-    return {"org": org, "teacher": teacher, "course": course, "node": node}
-
-
-@pytest.fixture()
-def echo():
-    """替换全局 echo provider，测试结束后还原。
-
-    ★ 必须还原：注册表是进程级全局的，不还原会让**后续所有测试**
-      都拿到这个带 script 的实例，表现为「另一组测试莫名其妙地
-      拿到生题的 JSON」。
-    """
-    from apps.ai.providers import get_provider
-
-    old = get_provider("echo")
-
-    def install(script):
-        p = EchoProvider(script=script)
-        register(p)
-        return p
-
-    yield install
-    register(old)
+# ★ `world` / `echo` / `_keep_db_connection` 在 `conftest.py`：
+#   新增的提示词用例也要用同一份，复制会分叉。
 
 
 def _single_choice(stem: str, answer: str = "A", **kw):
@@ -158,6 +69,22 @@ def _single_choice(stem: str, answer: str = "A", **kw):
         "confidence": 0.8,
         **kw,
     }
+
+
+def _out(world, items):
+    """把若干「模型输出形态的题」包成一次模型输出，并补上引证。
+
+    ★ 为什么补 `cited_entry_ids`：引证契约（P1-A）默认**强制**，
+      不申报的题会被判 `CITATION_MISSING` 并拒绝落库 —— 那是正确行为。
+      所以这里补的是「一个合规模型会怎么输出」，不是给测试开后门。
+      要测「不申报」的场景，直接构造原始 dict，别走这个 helper。
+    """
+    ids = world["entry_ids"][:1]
+    filled = [
+        it if "cited_entry_ids" in it else {**it, "cited_entry_ids": ids}
+        for it in items
+    ]
+    return {"questions": filled}
 
 
 def _gen(world, **kw):
@@ -180,11 +107,11 @@ def _gen(world, **kw):
 def test_generates_draft_questions(world, echo):
     """正常生成：3 道题落在题库，状态 DRAFT、来源 AI_GENERATED。"""
     echo([
-        {"questions": [
+        _out(world, [
             _single_choice("螺纹自锁的条件是什么？"),
             _single_choice("螺纹升角越大越容易自锁吗？", answer="B"),
             _single_choice("预紧力过大会导致什么？", answer="C"),
-        ]},
+        ]),
     ])
 
     out = _gen(world, count=3)
@@ -215,7 +142,7 @@ def test_draft_status_cannot_be_overridden_by_model_output(world, echo):
     item = _single_choice("螺纹自锁的判定依据？")
     item["status"] = "APPROVED"
     item["reviewed_by"] = 1
-    echo([{"questions": [item]}])
+    echo([_out(world, [item])])
 
     out = _gen(world)
     assert out["created_count"] == 1
@@ -240,7 +167,7 @@ def test_lowercase_option_labels_are_normalized(world, echo):
     for o in item["options"]:
         o["label"] = o["label"].lower()
     item["answer"] = {"value": "a"}
-    echo([{"questions": [item]}])
+    echo([_out(world, [item])])
 
     out = _gen(world)
     assert out["created_count"] == 1, out
@@ -258,13 +185,13 @@ def test_true_false_chinese_answer_becomes_bool(world, echo):
       `answer["value"] is True`。结果**所有判断题都算错**，
       而界面上看不出任何异常。
     """
-    echo([{"questions": [{
+    echo([_out(world, [{
         "stem": "螺纹连接在振动下会自行松脱。",
         "options": [{"label": "对", "content": "正确"},
                     {"label": "错", "content": "错误"}],
         "answer": {"value": "正确"},
         "explanation": "振动会使摩擦力瞬时减小，导致松脱。",
-    }]}])
+    }])])
 
     out = _gen(world, question_type="TRUE_FALSE")
     assert out["created_count"] == 1, out
@@ -279,7 +206,7 @@ def test_true_false_chinese_answer_becomes_bool(world, echo):
 def test_answer_outside_options_is_a_failed_item(world, echo):
     """答案 E 不在 A–D 里 → 记失败项，不落库。"""
     item = _single_choice("螺纹自锁条件？", answer="E")
-    echo([{"questions": [item]}])
+    echo([_out(world, [item])])
 
     out = _gen(world)
     assert out["created_count"] == 0
@@ -296,7 +223,7 @@ def test_html_stem_is_flattened(world, echo):
       在老师眼里是同一道题。
     """
     item = _single_choice("<p>螺纹自锁的<strong>条件</strong>是什么？</p>")
-    echo([{"questions": [item]}])
+    echo([_out(world, [item])])
 
     out = _gen(world)
     assert out["created_count"] == 1, out
@@ -334,10 +261,10 @@ def test_duplicate_stem_is_reported_as_failed_item(world, echo):
     )
     dup_id = Question.objects.get(stem_text="螺纹自锁的条件是什么？").id
 
-    echo([{"questions": [
+    echo([_out(world, [
         _single_choice("螺纹自锁的条件是什么？"),   # 与已有题重复
         _single_choice("预紧力的控制方法有哪些？", answer="B"),
-    ]}])
+    ])])
 
     out = _gen(world, count=2)
 
@@ -354,10 +281,10 @@ def test_model_returns_fewer_than_requested_still_reaches_total(world, echo):
     ★ 这条防的是「假完成」：不补差额的话 `done/total` 停在 2/5，
       进度条永远转圈，而任务其实已经结束 —— 老师会一直等。
     """
-    echo([{"questions": [
+    echo([_out(world, [
         _single_choice("螺纹自锁条件是什么？"),
         _single_choice("预升角与自锁的关系？", answer="B"),
-    ]}])
+    ])])
 
     run = task_runs.create_run(
         org_id=world["org"].id, kind=TaskKind.AI_GENERATE,
@@ -378,10 +305,10 @@ def test_more_questions_than_requested_are_trimmed(world, echo):
 
     ★ 多出的不落库：老师说 2 道，生成 4 道会让人以为要审核 4 道。
     """
-    echo([{"questions": [
+    echo([_out(world, [
         _single_choice(f"螺纹自锁条件是什么（第 {i} 问）？")
         for i in range(4)
-    ]}])
+    ])])
 
     out = _gen(world, count=2)
     assert out["created_count"] == 2
@@ -402,7 +329,7 @@ def test_no_kb_entries_rejects_without_calling_model(world, echo):
     KnowledgeEntryNode.objects.all().delete()
     KnowledgeEntry.objects.all().delete()
 
-    p = echo([{"questions": [_single_choice("不该被用到的题干内容")]}])
+    p = echo([_out(world, [_single_choice("不该被用到的题干内容")])])
     out = _gen(world)
 
     assert out["status"] == "REJECTED_NO_KB"
@@ -464,10 +391,10 @@ def test_task_is_success_when_all_created(world, echo):
     """全部成功 → SUCCESS 且 `question_ids` 可在任务详情里查到。"""
     from apps.ai.tasks import generate_questions_task
 
-    echo([{"questions": [
+    echo([_out(world, [
         _single_choice("螺纹自锁条件是什么？"),
         _single_choice("预紧力如何控制？", answer="B"),
-    ]}])
+    ])])
 
     run = task_runs.create_run(
         org_id=world["org"].id, kind=TaskKind.AI_GENERATE,
@@ -518,10 +445,10 @@ def test_partial_when_some_duplicated(world, echo):
         ],
         check_duplicate=False,
     )
-    echo([{"questions": [
+    echo([_out(world, [
         _single_choice("螺纹自锁条件是什么？"),
         _single_choice("预紧力如何控制？", answer="B"),
-    ]}])
+    ])])
 
     run = task_runs.create_run(
         org_id=world["org"].id, kind=TaskKind.AI_GENERATE,
@@ -537,3 +464,197 @@ def test_partial_when_some_duplicated(world, echo):
     assert run.status == TaskRunStatus.PARTIAL
     assert run.failed == 1
     assert run.result["failed"][0].get("duplicate_id")
+
+
+# ══════════════════════════════════════════════════════════════
+#  认知层级（D1）
+# ══════════════════════════════════════════════════════════════
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        ("APPLY", "APPLY"),
+        ("apply", "APPLY"),
+        ("应用", "APPLY"),
+        ("识记", "REMEMBER"),
+        ("分析", "ANALYZE"),
+        # ★ Bloom 六档里的词汇：**不猜**最近的档
+        ("评价", None),
+        ("创造", None),
+        ("中等偏上", None),
+        (None, None),
+    ],
+)
+def test_cognitive_level_normalization(world, echo, given, expected):
+    """模型给的认知层级 → 4 档；认不出就留空。
+
+    ★ 为什么「评价/创造」必须留空而不是映射成「分析」：
+      猜一个最近的档填进去，教研统计里就混进了系统编的数。
+      空着至少能如实显示「还有多少题没标」。
+    """
+    from apps.questionbank.models import Question
+
+    extra = {} if given is None else {"cognitive_level": given}
+    echo([_out(world, [_single_choice("螺纹自锁条件是什么？", **extra)])])
+
+    out = _gen(world, count=1)
+
+    assert out["created_count"] == 1, out
+    q = Question.objects.get(pk=out["created"][0]["question_id"])
+    assert q.cognitive_level == expected
+
+
+# ══════════════════════════════════════════════════════════════
+#  配图声明（B5 · figure_spec）
+# ══════════════════════════════════════════════════════════════
+#
+# ★★ 这一组守的是「模型说了，系统收了吗」。
+#
+#    B5 之前 system prompt 写的是「不允许出现『如图所示』而实际没有图」，
+#    实际效果不是「题都自洽」，而是**模型干脆不出需要图的题** ——
+#    机械制图、机构简图这类课，题几乎全部要配图才成立。
+#
+#    加了 `figure_spec` 之后，最典型的失效形态是「模型给了、`_normalize`
+#    没读、落库时丢掉」，而它**不报错**：题目照样落库、接口照样 200，
+#    只是 `source_ref` 里没有这个键。表现是「AI 好像从来不需要配图」。
+#
+#    所以每条用例都从**模型输出**开始，一路断到 `source_ref` 与返回回执。
+
+
+def _figure_question(stem: str, spec: dict | None, **kw):
+    """造一条带 `figure_spec` 的模型输出形态的单选题。"""
+    extra = {} if spec is None else {"figure_spec": spec}
+    return _single_choice(stem, **extra, **kw)
+
+
+def test_figure_spec_lands_in_source_ref(world, echo):
+    """模型声明「四个选项各是一张图」→ 落 `source_ref.figure_spec`。"""
+    spec = {
+        "needed": True,
+        "kind": "OPTION",
+        "figure_type": "THREE_VIEW",
+        "view_kind": "FRONT",
+        "subject_shape": "阶梯轴",
+        "description": "四个主视图，其中一个漏画中心线",
+        "labels": ["φ20"],
+    }
+    echo([_out(world, [
+        _figure_question("如图所示的阶梯轴，主视图漏画了哪条线？", spec),
+    ])])
+
+    out = _gen(world, count=1)
+
+    assert out["created_count"] == 1, out
+    q = Question.objects.get(pk=out["created"][0]["question_id"])
+    got = (q.source_ref or {}).get("figure_spec")
+    assert got is not None, "figure_spec 没落进 source_ref"
+    assert got["kind"] == "OPTION"
+    assert got["source"] == "MODEL"
+    # ★ 这一维是图族匹配的键，丢了就等于「模型说了要什么，系统没记住」
+    assert got["subject_shape"] == "阶梯轴"
+    assert got["figure_type"] == "THREE_VIEW"
+    assert got["view_kind"] == "FRONT"
+    # ★ 界面上那句中文由后端拼（前端不解释 kind）
+    assert out["created"][0]["figure"]["text"] == "需配 4 张同族图"
+    assert out["figure_needed"] == {
+        "stem": 0, "option": 1, "undeclared": 0, "unknown": 0,
+    }
+
+
+def test_no_figure_spec_key_when_not_needed(world, echo):
+    """不需要图的题**不留下** `figure_spec` 键。
+
+    ★ 写成 `{"needed": false}` 会让「按需配图筛题」这个条件恒成立 ——
+      每道题都有这个键，等于这个字段没有区分度。
+    """
+    echo([_out(world, [_figure_question("螺纹自锁条件是什么？", None)])])
+
+    out = _gen(world, count=1)
+
+    assert out["created_count"] == 1, out
+    q = Question.objects.get(pk=out["created"][0]["question_id"])
+    assert "figure_spec" not in (q.source_ref or {})
+    # ★ 返回里也不带 `figure` 键（不是带一个空对象）
+    assert "figure" not in out["created"][0]
+    assert out["figure_needed"] == {
+        "stem": 0, "option": 0, "undeclared": 0, "unknown": 0,
+    }
+
+
+def test_undeclared_figure_mention_is_recorded(world, echo):
+    """题干提了「如图」但模型没声明 → 如实留痕，不猜要什么图。
+
+    ★★ 这道题落库后会被 `usable_for_paper()` 的「提到图但无图」永久拦住。
+      不留痕的话，老师只看到「这题进不了组卷池」，永远猜不到原因是缺图。
+    """
+    echo([_out(world, [
+        _figure_question("如图所示的四杆机构，AB 是曲柄吗？", None),
+    ])])
+
+    out = _gen(world, count=1)
+
+    assert out["created_count"] == 1, out
+    q = Question.objects.get(pk=out["created"][0]["question_id"])
+    got = (q.source_ref or {}).get("figure_spec")
+    assert got is not None and got["source"] == "UNDECLARED"
+    # ★ 不猜：kind/description 都留空，只写「模型没说明」
+    assert got["kind"] == ""
+    assert got["description"] == ""
+    assert "如图" in got["mention_keywords"]
+    assert out["figure_needed"]["undeclared"] == 1
+    assert out["created"][0]["figure"]["text"] == "题干提到图，但没说明要配什么图"
+
+
+def test_option_kind_on_non_choice_is_downgraded_not_fatal(world, echo):
+    """简答题声明了选项图 → 降级留痕，题照常落库。
+
+    ★ 题型是老师指定的，不能因为模型声明了就改题型；
+      但也不能因为一句说明不成立就废掉一道题 —— spec 是附加信息。
+    """
+    echo([_out(world, [
+        {
+            "stem": "简述螺纹连接的自锁条件。",
+            "options": [],
+            "answer": {"value": "升角小于当量摩擦角"},
+            "figure_spec": {"needed": True, "kind": "OPTION",
+                            "description": "四张图选一张"},
+        },
+    ])])
+
+    out = _gen(world, count=1, question_type="SHORT_ANSWER")
+
+    assert out["created_count"] == 1, out
+    q = Question.objects.get(pk=out["created"][0]["question_id"])
+    got = (q.source_ref or {})["figure_spec"]
+    assert got["kind"] == "", "kind 应被降级为空（不能落成 OPTION）"
+    assert "选项图只能用于选择题" in got["conflict"]
+    # ★ 冲突没被算进任何一种已知分类
+    assert out["figure_needed"]["unknown"] == 1
+
+
+@pytest.mark.parametrize(
+    ("spec", "bad_field"),
+    [
+        ({"needed": True, "kind": "FIGURE"}, "kind"),
+        ({"needed": True, "figure_type": "结构图"}, "figure_type"),
+        ({"needed": True, "view_kind": "斜视"}, "view_kind"),
+    ],
+)
+def test_unrecognized_figure_field_is_dropped_not_guessed(
+    world, echo, spec, bad_field,
+):
+    """`kind` / `figure_type` / `view_kind` 认不出 → 留空 + 进 `dropped`。
+
+    ★ 不猜的理由：填错会让图库按**错误条件**筛出一批无关的图，
+      比留空更费老师时间（留空至少是「你自己看一眼」）。
+    """
+    echo([_out(world, [_figure_question("如图所示，该零件怎么加工？", spec)])])
+
+    out = _gen(world, count=1)
+
+    assert out["created_count"] == 1, f"spec 有问题不该废掉整道题：{out}"
+    q = Question.objects.get(pk=out["created"][0]["question_id"])
+    got = (q.source_ref or {})["figure_spec"]
+    assert got[bad_field] == ""
+    assert any(d.startswith(bad_field + "=") for d in got["dropped"])

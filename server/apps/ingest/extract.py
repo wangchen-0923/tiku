@@ -151,12 +151,23 @@ def _ocr_engine() -> Any:
     return _OCR_ENGINE
 
 
-def _ocr_text_lines(image_bytes: bytes, *, page: int = 1
-                    ) -> tuple[list[str], list[int]]:
-    """对一张图做 OCR，返回（按阅读顺序的行，逐行页码）。
+def _ocr_text_lines(image_bytes: bytes, *, page: int = 1,
+                    with_bbox: bool = False
+                    ) -> tuple[list[str], list[int]] | tuple[
+                        list[str], list[int], list[list[float]]]:
+    """对一张图做 OCR，返回（按阅读顺序的行，逐行页码[, 逐行 bbox]）。
 
     ★ 排序口径：先按 y 聚行（容差 `OCR_ROW_TOLERANCE_PX`），
       同一行内再按 x 左→右。OCR 的返回顺序**不是**阅读顺序。
+
+    ★★ `with_bbox=True` 时额外返回**行 bbox（图 px，非 PDF 点）**。
+      为什么必须给：框选切题要把老师的框吸附到「最近的一行字」，
+      没有行 bbox 就只能按字符数估位置 —— 那等于没有吸附。
+      只画框、不做吸附的话，手抖 2px 就把下一行带进题干。
+
+      ★ 返回的单位是**该图自身的像素**。扫描件按 `OCR_DPI=200` 渲染，
+        所以这里就是 200dpi px；与文本层 PDF 的 `line_bboxes`（PDF 点）
+        **不是同一个坐标系**，混用会静默错位（见 `pages.pts_to_px`）。
     """
     engine = _ocr_engine()
     try:
@@ -164,7 +175,9 @@ def _ocr_text_lines(image_bytes: bytes, *, page: int = 1
     except Exception as exc:  # noqa: BLE001
         raise ExtractError("OCR_FAILED", f"OCR 识别失败：{exc}") from exc
 
-    blocks: list[tuple[float, float, str]] = []
+    # ★ 每个块除了「排序用的 y/x」还要留住完整 bbox：
+    #   行 bbox 是各块 bbox 的并集，丢了就拼不回来。
+    blocks: list[tuple[float, float, str, tuple[float, float, float, float]]] = []
     for row in (result or []):
         try:
             box, text, score = row[0], row[1], float(row[2])
@@ -175,41 +188,71 @@ def _ocr_text_lines(image_bytes: bytes, *, page: int = 1
         t = (text or "").strip()
         if not t:
             continue
-        ys = [p[1] for p in box]
-        xs = [p[0] for p in box]
-        blocks.append((min(ys), min(xs), t))
+        ys = [float(p[1]) for p in box]
+        xs = [float(p[0]) for p in box]
+        blocks.append(
+            (min(ys), min(xs), t, (min(xs), min(ys), max(xs), max(ys)))
+        )
 
     if not blocks:
-        return [], []
+        return ([], [], []) if with_bbox else ([], [])
 
     blocks.sort(key=lambda b: (b[0], b[1]))
-    lines: list[list[Any]] = []       # [y, [(x, text)]]
-    for y, x, t in blocks:
+    lines: list[list[Any]] = []       # [y, [(x, text, bbox)]]
+    for y, x, t, bb in blocks:
         if lines and abs(y - lines[-1][0]) <= OCR_ROW_TOLERANCE_PX:
-            lines[-1][1].append((x, t))
+            lines[-1][1].append((x, t, bb))
         else:
-            lines.append([y, [(x, t)]])
+            lines.append([y, [(x, t, bb)]])
 
     out: list[str] = []
+    out_bboxes: list[list[float]] = []
     for _y, parts in lines:
         parts.sort(key=lambda p: p[0])
         # ★ 同一行内多块按 x 排序后直接拼接：中文题面里块之间通常没有空格，
         #   而选择题选项（A.xxx）本来就是分开的块。
-        out.append(" ".join(p[1] for p in parts).strip())
-    return [x for x in out if x], [page] * len([x for x in out if x])
+        text = " ".join(p[1] for p in parts).strip()
+        if not text:
+            continue
+        out.append(text)
+        out_bboxes.append([
+            min(p[2][0] for p in parts), min(p[2][1] for p in parts),
+            max(p[2][2] for p in parts), max(p[2][3] for p in parts),
+        ])
+    page_of = [page] * len(out)
+    if with_bbox:
+        return out, page_of, out_bboxes
+    return out, page_of
+
+
+def _image_px_size(data: bytes) -> tuple[int, int]:
+    """图片像素尺寸。取不到就返回 (0, 0) —— 不为一个辅助值打断导入。"""
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as im:
+            return int(im.width), int(im.height)
+    except Exception:  # noqa: BLE001
+        return 0, 0
 
 
 def _extract_image(data: bytes) -> dict[str, Any]:
     """图片（拍照/扫描）→ OCR 文本行。"""
-    lines, page_of = _ocr_text_lines(data, page=1)
+    lines, page_of, bboxes = _ocr_text_lines(data, page=1, with_bbox=True)
     if not lines:
         raise ExtractError(
             "OCR_EMPTY",
             "图片里没有识别出文字：请确认图片清晰、亮度正常、文字方向正确",
         )
+    w, h = _image_px_size(data)
     return {"lines": lines, "pages": 1,
             "meta": {"page_of": page_of, "kind": "IMAGE", "ocr": True,
-                     "strategy_hint": "VISION"}}
+                     "strategy_hint": "VISION",
+                     # ★ 框选要用的三种「图 px」坐标，与文本层 PDF 的
+                     #   `line_bboxes`（PDF 点）**不同坐标系**，所以另起 key。
+                     "line_bboxes_px": bboxes,
+                     "line_y_px": [b[1] for b in bboxes],
+                     "page_px": {1: [w, h]} if w and h else {}}}
 
 
 # ══════════════════════════════════════════════════════════════
@@ -394,12 +437,17 @@ def _extract_scanned_pdf(doc: Any) -> dict[str, Any]:
     """扫描版 PDF：逐页渲染成图再 OCR。"""
     lines: list[str] = []
     page_of: list[int] = []
+    line_bboxes_px: list[list[float]] = []
+    page_px: dict[int, list[int]] = {}
     for i, page in enumerate(doc, 1):
         pix = page.get_pixmap(dpi=OCR_DPI)
         img = pix.tobytes("png")
-        page_lines, _ = _ocr_text_lines(img, page=i)
+        page_lines, _, page_bboxes = _ocr_text_lines(
+            img, page=i, with_bbox=True)
+        page_px[i] = [int(pix.width), int(pix.height)]
         lines.extend(page_lines)
         page_of.extend([i] * len(page_lines))
+        line_bboxes_px.extend(page_bboxes)
 
     if not lines:
         raise ExtractError(
@@ -410,7 +458,13 @@ def _extract_scanned_pdf(doc: Any) -> dict[str, Any]:
     return {"lines": lines, "pages": doc.page_count,
             "meta": {"page_of": page_of, "kind": "PDF_SCANNED", "ocr": True,
                      "strategy_hint": "VISION",
-                     "pages_count": doc.page_count}}
+                     "pages_count": doc.page_count,
+                     # ★ 框选用的图 px 坐标（OCR_DPI=200 渲染出来的像素）。
+                     #   不要塞进 `line_bboxes`：那个 key 是**PDF 点**，
+                     #   两处单位不同，塞混了框会整体偏移且不报错。
+                     "line_bboxes_px": line_bboxes_px,
+                     "line_y_px": [b[1] for b in line_bboxes_px],
+                     "page_px": page_px}}
 
 
 # ══════════════════════════════════════════════════════════════

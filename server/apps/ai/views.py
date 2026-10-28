@@ -29,6 +29,7 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.ai import generation
 from apps.ai.selectors import (
     AIFeedbackSelector,
     AICallLogSelector,
@@ -255,6 +256,17 @@ def _enqueue_generation(
         "cost_yuan": summary.get("cost_yuan", 0.0),
         "latency_ms": summary.get("latency_ms", 0),
         "dispatch_fallback": res.get("dispatch_fallback", ""),
+        # ── 三组回执（P1-A 引证 / P1-B 反查 / B5 配图）──
+        #
+        # ★★ 这一组原本**只**在 `tasks.py`（异步路径）里透传，同步路径漏了。
+        #    后果很隐蔽：同步生成时前端读到 `undefined`，`?? 0` 后一律显示 0 ——
+        #    「有 3 道答案待复核」「有 2 道要配图」永远出不来，
+        #    而功能看起来是好的（题目确实落库了）。
+        #    用 `empty_receipts()` 兜底而不是各写一份零值：两处字面量迟早分叉。
+        **{
+            key: (summary.get(key) or blank)
+            for key, blank in generation.empty_receipts().items()
+        },
         # ── 闸门与可用性证据（保留：老师能看到「凭什么允许生成」）──
         "knowledge_node_ids": [n.id for n in nodes],
         "knowledge_node_codes": [n.code for n in nodes],

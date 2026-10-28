@@ -30,7 +30,10 @@ from apps.questionbank.dedup import (
     simhash,
 )
 from apps.questionbank.models import (
+    FIGURE_GATE_PASSED_STATUSES,
+    FigureConfirmMethod,
     FigureReviewStatus,
+    FigureSrcPath,
     KnowledgeLinkSource,
     Question,
     QuestionBank,
@@ -45,6 +48,7 @@ from apps.questionbank.models import (
     QuestionStatus,
     QuestionType,
 )
+from apps.questionbank.figures import option_attach_point
 
 #: 选项标签顺序（选择题固定 A–D；判断题 A/B）
 CHOICE_LABELS = ("A", "B", "C", "D")
@@ -312,8 +316,12 @@ class QuestionBankService:
           · **配图** —— `question_image.asset` 指向 `media.Asset`，
             而 Asset 是按机构授权的（签名 URL 按 org 签发）。
             跨机构引用别人的 Asset 等于绕过媒体授权。
-            → `drop_figures=True` 时丢弃并记 `dropped_figures`；
-              默认**拒绝提交**，让老师知道「这道题带图，进公共库会掉图」。
+            → **默认连同图片一起复制**（B4·方案三）：字节复制成平台机构
+              自己的一份 asset，公共题上挂 `question_image`，
+              `ref_count` 从 0 起算。源机构的图怎么处置都影响不到公共库。
+              只收**已确认**的图（未确认的带过去，下载方会被配图门禁拦住
+              且查不出原因）；`drop_figures=True` 时仍可丢弃并记
+              `dropped_figures` —— 那是「这题的图我不方便共享」的逃生门。
 
           · **题组** —— 材料题的题干在 `QuestionGroup` 上（也是机构资产）。
             小题单独进公共库会变成「没有材料的小题」。
@@ -361,18 +369,41 @@ class QuestionBankService:
                 detail="材料题的小题不能单独提交，请提交整组（暂不支持）",
             )
 
-        figures = src.images.filter(deleted_at__isnull=True)
-        n_fig = figures.count()
-        if n_fig and not drop_figures:
-            raise ZfError(
-                ErrorCode.QUESTION_BANK_INVALID_STATE,
-                detail=(
-                    f"该题有 {n_fig} 张配图。公共库的图片按机构授权，"
-                    f"暂时不能跨机构共享，提交后会**丢失全部配图**。"
-                    f"确认不带配图提交请传 drop_figures=true"
-                ),
-                extra={"figure_count": n_fig},
-            )
+        figures = list(
+            src.images.filter(deleted_at__isnull=True)
+            .order_by("seq_in_question", "id")
+        )
+        n_fig = len(figures)
+        #: 带图进公共库（B4·方案三）。`drop_figures=True` 时走老的「丢弃」路径。
+        share_figures = n_fig > 0 and not drop_figures
+        if share_figures:
+            # ★ 只带**已确认**的图。
+            #
+            #   未确认（PENDING）/ 判为非配图（DELETED）的图带过去，等于把一道
+            #   「配图待定」的题塞进公共库。下载方那边 `usable_for_paper()` 的
+            #   配图门禁会把它拦在组卷池外 —— 而那时没人知道原因是
+            #   「上游那所学校没确认」，而不是「我们学校的问题」。
+            #
+            #   ★ 也不能替它确认：`attach_figure()` 的契约是「新挂的图必须人工确认」，
+            #     机器替人确认一遍等于把门禁的意义取消掉。
+            bad = [
+                f for f in figures
+                if f.review_status not in FIGURE_GATE_PASSED_STATUSES
+            ]
+            if bad:
+                raise ZfError(
+                    ErrorCode.QUESTION_BANK_INVALID_STATE,
+                    detail=(
+                        f"该题有 {n_fig} 张配图，其中 {len(bad)} 张还没确认。"
+                        f"公共库只收已确认的配图——请先确认这些图"
+                        f"（或传 drop_figures=true 不带配图提交）"
+                    ),
+                    extra={
+                        "figure_count": n_fig,
+                        "unconfirmed_count": len(bad),
+                        "unconfirmed_image_ids": [f.id for f in bad][:20],
+                    },
+                )
 
         bank = QuestionBankService.ensure_public_bank(created_by_id=operator.pk)
         platform_org = OrgService.require_platform_org()
@@ -415,7 +446,10 @@ class QuestionBankService:
             "submit_note": (note or "").strip(),
             # ★ 下载方靠这两项重建知识点与「这题本来有图」的提示
             "source_node_codes": [c for c in node_codes if c],
-            "dropped_figures": n_fig if n_fig else 0,
+            # `shared_figures` = 真的带过去的图数；`dropped_figures` = 明确丢弃的。
+            # 两个字段同时存在而不是一个：`0` 分不清「本来没图」与「有图但丢了」。
+            "shared_figures": n_fig if share_figures else 0,
+            "dropped_figures": n_fig if (n_fig and drop_figures) else 0,
         }
 
         pub = Question.objects.create(
@@ -435,6 +469,9 @@ class QuestionBankService:
             stem_text=src.stem_text,
             stem_hash=src.stem_hash,
             simhash=src.simhash,
+            # ★ 先置空，图复制完再 `sync_figure_counters()` 对齐：
+            #   这两个字段是反规范化缓存，手写数字迟早与配图表漂移，
+            #   而漂移的表现是「列表说有图、点开没图」这种查不出原因的错。
             has_figure=False,
             figure_count=0,
             answer=src.answer,
@@ -446,6 +483,7 @@ class QuestionBankService:
             difficulty_effective=src.difficulty_effective,
             difficulty_source=src.difficulty_source,
             difficulty_band=src.difficulty_band,
+            cognitive_level=src.cognitive_level,
             # ★ 统计不带：见 docstring
             answer_count=0,
             correct_rate=None,
@@ -465,9 +503,34 @@ class QuestionBankService:
                 sort_order=opt.sort_order,
                 is_correct=opt.is_correct,
                 error_reason=opt.error_reason,
-                # ★ 选项配图同样是机构资产，一律不带（见 docstring）
+                # ★ `QuestionOption.image_asset` 是 B2 那个死字段，一律不带。
+                #   ★★ F3 的「选项就是图」走的是 `QuestionImage.attach_point`
+                #   （`OPTION_A`~`OPTION_D`），在下面连图一起复制 —— 两条路
+                #   不是一回事：`image_asset` 是本机构资产指针，`QuestionImage`
+                #   才是配图与门禁的唯一真源。
                 image_asset=None,
             )
+
+        # ── 带图：逐张复制到平台机构（B4·方案三）──
+        #
+        # ★ 物理复制，不是共享 asset 行：公共库的图必须归平台机构所有，
+        #   否则源学校清理一次媒体库，公共库里所有下载过这道题的学校全裂。
+        copied = 0
+        if share_figures:
+            for f in figures:
+                QuestionService._copy_figure_across_orgs(
+                    src_img=f,
+                    target_org_id=platform_org.id,
+                    target_question=pub,
+                    created_by_id=getattr(operator, "pk", None),
+                    # ★ 源图已确认（上面的门禁保证），公共副本直接 CONFIRMED：
+                    #   平台审核员审的是「这道题该不该进公共库」，
+                    #   让他再逐张点 4 次「这张图对不对」是把同一件事做两遍。
+                    review_status=FigureReviewStatus.CONFIRMED,
+                    confirm_method=FigureConfirmMethod.IMPORT,
+                )
+                copied += 1
+            pub.sync_figure_counters(save=True)
 
         audit_log.record(
             A_BANK_SUBMIT,
@@ -478,6 +541,7 @@ class QuestionBankService:
             after={
                 "public_question_id": pub.id,
                 "public_status": pub.status,
+                "shared_figures": copied,
                 "dropped_figures": source_ref["dropped_figures"],
                 "node_codes": source_ref["source_node_codes"][:20],
             },
@@ -488,6 +552,7 @@ class QuestionBankService:
             "public_question_id": pub.id,
             "status": pub.status,
             "submitted_at": now.isoformat(),
+            "shared_figures": copied,
             "dropped_figures": source_ref["dropped_figures"],
             "node_codes": source_ref["source_node_codes"],
         }
@@ -729,9 +794,19 @@ class QuestionBankService:
         ★ 为什么不静默丢弃未映射的知识点：知识点决定学情与个性化练习，
           静默丢会让「这道题怎么不参与学情」变成一个查不出来的问题。
 
-        ★★ 覆盖面：**配图不复制**（公共题库里本来就没有配图，见 U13）。
-          若来源题当初是带图提交的，`source_ref["dropped_figures"] > 0`，
-          返回里带 `lost_figures` —— 老师要能知道「这题的图没有跟过来」。
+        ★★ 覆盖面：**配图连同图片字节一起复制**（B4·方案三）。
+          公共题的每张 `question_image` 都在这里复制一份本机构自己的
+          asset（物理拷贝，不共享公共库的对象），并挂到新题上。
+          复制过来的图直接是 `CONFIRMED` / `confirm_method=IMPORT`：
+          它在上游已被确认、这道题也过了平台审，让本校老师再逐张点 4 次
+          「这张图对不对」是把同一件事做两遍。
+          ★ `confirmed_by` 置空 —— 平台上没有人替本校做过这个确认动作，
+            填一个名字会让「图不对该找谁」指向一个无关的人。
+
+          `source_ref["dropped_figures"] > 0` 表示来源题提交时就没带图，
+          返回里带 `lost_figures`；单张图拷贝失败时返回里带
+          `missing_figures`（含 image_id 与原因），题目照常落库 ——
+          老师至少拿到题干，补一张图只要几十秒，整笔失败则什么都没有。
 
         ★ 幂等：同一机构同一个人对同一道公共题只保留一份副本
           （重复下载返回 409 + 已有副本 id）。理由：副本是「引用」，
@@ -824,6 +899,9 @@ class QuestionBankService:
             difficulty_effective=src.difficulty_effective,
             difficulty_source=src.difficulty_source,
             difficulty_band=src.difficulty_band,
+            # ★ 认知层级跟着题目走（它描述的是这道题在考什么，
+            #   不是机构资产，复制/下载都不该丢）
+            cognitive_level=src.cognitive_level,
             answer_count=0,
             correct_rate=None,
             source_type=src.source_type,
@@ -853,8 +931,43 @@ class QuestionBankService:
                 sort_order=opt.sort_order,
                 is_correct=opt.is_correct,
                 error_reason=opt.error_reason,
+                # ★ `image_asset` 是 B2 那个死字段，一律不带；
+                #   F3 的选项图走 `QuestionImage.attach_point`，在下面连图复制。
                 image_asset=None,
             )
+
+        # ── 带图：逐张复制成本机构自己的 asset（B4·方案三）──
+        from apps.media.storage import StorageError
+
+        src_figures = list(
+            src.images.filter(deleted_at__isnull=True)
+            .order_by("seq_in_question", "id")
+        )
+        copied = 0
+        missing: list[dict[str, Any]] = []
+        for f in src_figures:
+            try:
+                QuestionService._copy_figure_across_orgs(
+                    src_img=f,
+                    target_org_id=org_id,
+                    target_question=new_q,
+                    created_by_id=operator_id,
+                    review_status=FigureReviewStatus.CONFIRMED,
+                    confirm_method=FigureConfirmMethod.IMPORT,
+                )
+                copied += 1
+            except StorageError as exc:
+                # ★ 单张拷不过来**不废掉整道题**：老师至少拿到题干，
+                #   自己补一张图几十秒；整笔失败则连题都没有，还得重下一遍。
+                #   ★ 但必须留痕 —— 静默跳过的话，老师看到的是
+                #   「一道题干写着『如图』但没有图的题」，而原因查不到。
+                missing.append({
+                    "image_id": f.id,
+                    "attach_point": f.attach_point,
+                    "reason": str(exc)[:120],
+                })
+        if copied:
+            new_q.sync_figure_counters(save=True)
 
         # ── 知识点按 code 重映射 ──
         codes = [
@@ -886,6 +999,8 @@ class QuestionBankService:
                 "source_version": source_version,
                 "mapped_nodes": len(mapped),
                 "unmapped_node_codes": unmapped[:20],
+                "copied_figures": copied,
+                "missing_figure_ids": [m["image_id"] for m in missing][:20],
                 "course_id": course.id,
             },
             reason=f"从公共库下载题目 #{src.id}",
@@ -900,7 +1015,13 @@ class QuestionBankService:
             "task_id": new_q.task_id,
             "mapped_nodes": mapped,
             "unmapped_node_codes": unmapped,
-            # ★ 来源题当初提交时丢掉的配图数（U13 记录）
+            # ★ 跟着题一起过来的图数（B4·方案三）
+            "copied_figures": copied,
+            # ★ 拷失败的图（storage 里源对象不在了）。空数组 = 全都过来了。
+            "missing_figures": missing,
+            # ★ 来源题当初提交时就没带图的数量（U13 记录）。
+            #   与 `missing_figures` 是两回事：前者「上游本来没有」，
+            #   后者「上游有，但拷贝时文件不在了」。
             "lost_figures": int((src.source_ref or {}).get("dropped_figures") or 0),
         }
 
@@ -969,6 +1090,7 @@ class QuestionService:
         node_ids: list[int] | None = None,
         explanation: str = "",
         difficulty: float | None = None,
+        cognitive_level: str | None = None,
         source_type: str = "TEACHER_INPUT",
         source_ref: dict | None = None,
         created_by_id: int | None = None,
@@ -1001,6 +1123,21 @@ class QuestionService:
 
         if question_type not in OPTION_COUNT_BY_TYPE:
             raise ValidationFailed(detail=f"不支持的题型：{question_type}")
+
+        # ★ 非法认知层级**直接拒**，不静默存成一个不在枚举里的脏值：
+        #   `CharField(choices=)` 在数据库层零约束，写进去也不报错，
+        #   结果就是统计报表里出现一个谁也没定义的档位。
+        if cognitive_level:
+            from apps.common.constants import CognitiveLevel
+
+            # ★ 与 `update_question` 同一规则（trim + 大写），
+            #   两处口径分叉的话，同一个前端传 `remember`，
+            #   建题报错、编辑却能存进去。
+            cognitive_level = str(cognitive_level).strip().upper()
+            if cognitive_level not in CognitiveLevel.values:
+                raise ValidationFailed(
+                    detail=f"认知层级取值不合法：{cognitive_level}"
+                )
 
         opts = options or []
         # ★★ 判断题**没有选项行**是历史数据缺陷（618/619 道）——
@@ -1068,6 +1205,9 @@ class QuestionService:
             difficulty_manual=difficulty,
             difficulty_effective=difficulty if difficulty is not None else 3.00,
             difficulty_source="MANUAL" if difficulty is not None else "DEFAULT",
+            # ★ 不传就是 NULL（未标注），**不填默认档**：
+            #   填了「理解」，教研组看到的分布就有一半是系统编的。
+            cognitive_level=cognitive_level or None,
             source_type=source_type,
             source_ref=source_ref or {},
             status=status,
@@ -1079,7 +1219,19 @@ class QuestionService:
         )
 
         # 选项
+        #
+        # ★★ 选项图（F3：四个选项各是一张图）走 `QuestionImage.attach_point`
+        #   = `OPTION_A~D`，**不写** `QuestionOption.image_asset`。
+        #   原因有两条，都不可绕：
+        #     1. 组卷门禁 `usable_for_paper()` 只认 `QuestionImage`
+        #        （`FIGURE_BLOCKING_STATUSES`），走 option 外键等于**绕过逐图确认**；
+        #     2. `update_question()` 会 `delete()` 后重建选项、`option.id` 全变，
+        #        外键绑定必然全丢；字符串挂载点不受影响。
+        #   ★ 2026-10-27 之前这里**根本不读** `image_asset_id`：
+        #     序列化器 ✅ 收、前端 ✅ 传、服务层静默丢弃、接口返 200 ——
+        #     这就是 `question_image` 长期 0 行、「配图从未跑通一次」的成因。
         correct = set(QuestionService._correct_labels(question_type, answer))
+        option_figures: list[tuple[str, int]] = []
         for i, o in enumerate(opts, 1):
             label = str(o["label"]).strip().upper()
             content = str(o.get("content_text") or o.get("text") or "").strip()
@@ -1091,6 +1243,30 @@ class QuestionService:
                 content_text=content,
                 sort_order=i,
                 is_correct=label in correct,
+            )
+            raw_asset = o.get("image_asset_id")
+            if raw_asset not in (None, ""):
+                try:
+                    asset_id = int(raw_asset)
+                except (TypeError, ValueError):
+                    # ★ 不静默丢弃：传了图却存不进去，接口还返 200 是最坏形态
+                    raise ValidationFailed(
+                        detail=f"选项 {label} 的 image_asset_id 不是整数：{raw_asset!r}"
+                    )
+                option_figures.append((option_attach_point(label), asset_id))
+
+        # ★ 复用 `attach_figure()`，不在这里裸建 `QuestionImage`：
+        #   它同时做「资源存在性校验 + 引用计数 + has_figure/figure_count 同步 +
+        #   review_status 恒 PENDING」，四处少做一处就会出现「图存了但计数为 0」
+        #   或「题看起来有图却进不了组卷池」。
+        for seq, (attach_point, asset_id) in enumerate(option_figures, 1):
+            QuestionService.attach_figure(
+                org_id=org_id,
+                question_id=q.id,
+                asset_id=asset_id,
+                attach_point=attach_point,
+                seq_in_question=seq,
+                src_path=FigureSrcPath.MANUAL,
             )
 
         # 知识点关联
@@ -1303,12 +1479,53 @@ class QuestionService:
         before = {"status": q.status}
         # ★ 直接调模型层入口，不在这里重复配图判断
         q.approve(user=operator)
+        # ── 两级计分（P1-C）：采纳只记在这道题**引用过**的条目上 ──
+        #
+        # ★ 放在审核通过之后、审计日志之前：审计日志失败会抛
+        #   `record_strict` 的异常让整笔回滚，此时计数也一起回滚，
+        #   口径一致（要么都算，要么都不算）。
+        QuestionService._backfill_adopted(org_id=org_id, q=q)
         audit_log.record_strict(
             A_QUESTION_APPROVE, q, operator_id,
             before=before, after={"status": q.status},
             reason=reason,
         )
         return q
+
+    @staticmethod
+    def _backfill_adopted(*, org_id: int, q: Question) -> None:
+        """审核通过 → 题目引用的知识库条目 `adopted_count + 1`。
+
+        ★★ 只认 `source_ref.cited_entry_ids`（题目**自报**的依据），
+          不认 `kb_entry_ids`（注入清单）。用注入清单会把一次采纳
+          平摊给 6 条，其中 5 条模型根本没引用 —— 采纳率瞬间失真，
+          而这正是「知识库到底有没有用」唯一要看的指标。
+
+        ★ 幂等靠 `source_ref.adopted_counted`：打回后重新通过会把
+          采纳数算两遍，而这个错误在指标上只表现为「采纳率偏高」，
+          没有任何报错可查。
+
+        ★ 非 AI 生成的题（老师手写）没有 `cited_entry_ids`，直接跳过：
+          它们的依据不是知识库条目。
+        """
+        ref = dict(q.source_ref or {})
+        if ref.get("adopted_counted"):
+            return
+        ids = [i for i in (ref.get("cited_entry_ids") or [])
+               if isinstance(i, int) and not isinstance(i, bool)]
+        if not ids:
+            return
+
+        from apps.knowledge.services import KnowledgeEntryService
+
+        n = KnowledgeEntryService.mark_adopted(org_id=org_id, entry_ids=ids)
+        if not n:
+            # 条目已被硬删：不写标记，下次通过时它会再试一次 ——
+            # 但不会报错阻断审核（条目的存亡不该挡住老师过题）。
+            return
+        ref["adopted_counted"] = True
+        Question.objects.for_org(org_id).filter(pk=q.pk).update(source_ref=ref)
+        q.source_ref = ref
 
     @staticmethod
     @transaction.atomic
@@ -1568,6 +1785,68 @@ class QuestionService:
             after={"detached": True},
             reason=reason or "解挂配图",
         )
+
+    # ── 跨机构复制配图（公共库带图，B4·方案三）──
+    @staticmethod
+    def _copy_figure_across_orgs(
+        *,
+        src_img: QuestionImage,
+        target_org_id: int,
+        target_question: Question,
+        created_by_id: int | None,
+        review_status: str,
+        confirm_method: str,
+    ) -> QuestionImage:
+        """把一张配图**连同它的 asset** 复制到另一个机构。
+
+        ★ 不复制「谁确认的」：`confirmed_by` 置空。
+          原机构的确认人对目标机构没有意义，留着会让审计与界面
+          显示成「是我们学校某人确认的」—— 而那个人根本没看过这张图。
+
+        ★ `confirmed_at` 只在 `review_status=CONFIRMED` 时写。
+          给 PENDING 的图写确认时间是自相矛盾的记录，
+          而 `gate_passed` 只看状态不看时间，这种矛盾永远不会报错。
+
+        ★ 调用方负责 `sync_figure_counters()`：单张调用时它没必要，
+          批量复制后调一次更准确（也少几条 UPDATE）。
+        """
+        from apps.media.services import MediaService
+
+        asset = MediaService.copy_to_org(
+            src_org_id=src_img.org_id,
+            asset_id=src_img.asset_id,
+            target_org_id=target_org_id,
+            created_by_id=created_by_id,
+        )
+        confirmed = review_status == FigureReviewStatus.CONFIRMED
+        img = QuestionImage.objects.create(
+            org_id=target_org_id,
+            question=target_question,
+            asset=asset,
+            attach_point=src_img.attach_point,
+            seq_in_question=src_img.seq_in_question,
+            caption=src_img.caption,
+            figure_category=src_img.figure_category,
+            description=src_img.description,
+            # ★ `text_inside` 用 list() 深拷一层：JSONField 存的是同一个引用时，
+            #   改了副本会连带改原图 —— 复制出的两份从此不独立。
+            text_inside=list(src_img.text_inside or []),
+            src_path=src_img.src_path,
+            source_ref={
+                **(src_img.source_ref or {}),
+                # ★ 留一条回源线索：这张图是从哪家机构哪个 asset 复制来的。
+                #   图显示不对时（水印、旧版本、裁切区域错）这是唯一追溯入口 ——
+                #   `QuestionImage` 本身没有「上一手」字段，删了记录就永远查不到。
+                "copied_from_org_id": src_img.org_id,
+                "copied_from_asset_id": src_img.asset_id,
+            },
+            review_status=review_status,
+            confirm_method=confirm_method,
+            confirmed_by=None,
+            confirmed_at=timezone.now() if confirmed else None,
+        )
+        MediaService.attach(org_id=target_org_id, asset_id=asset.id, count=1)
+        return img
 
     @staticmethod
     @transaction.atomic
@@ -2190,6 +2469,7 @@ class QuestionEditService:
         explanation: str | None = None,
         difficulty: float | None = None,
         difficulty_source: str | None = None,
+        cognitive_level: str | None = None,
         task_id: int | None = None,
         node_ids: list[int] | None = None,
         operator_id: int | None = None,
@@ -2270,6 +2550,21 @@ class QuestionEditService:
             q.sync_difficulty_band(save=False)
             changed += ["difficulty_manual", "difficulty_source",
                         "difficulty_effective", "difficulty_band"]
+
+        if cognitive_level is not None:
+            # ★ 三态要分清：不传 = 不改；传 "" = 清空为未标注；
+            #   传值 = 改成该档。合并成 truthy 判断的话，
+            #   老师就永远没法把标错的层级去掉（只能改成另一个错的值）。
+            from apps.common.constants import CognitiveLevel
+
+            level = (cognitive_level or "").strip().upper()
+            if level and level not in CognitiveLevel.values:
+                raise ValidationFailed(
+                    detail=f"认知层级取值不合法：{cognitive_level}"
+                )
+            before["cognitive_level"] = q.cognitive_level
+            q.cognitive_level = level or None
+            changed.append("cognitive_level")
 
         if explanation is not None:
             before["explanation_text"] = q.explanation_text

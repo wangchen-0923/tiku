@@ -147,6 +147,7 @@ class QuestionListCreateView(APIView):
                 node_ids=_int_list(q.get("node_id")),
                 question_types=_str_list(q.get("type")),
                 difficulty_bands=_str_list(q.get("difficulty_band")),
+                cognitive_levels=_str_list(q.get("cognitive_level")),
                 # ★★ `keyword` 必须传下来。
                 #   原来漏了这一行，于是 `only_usable=true` 时关键词被
                 #   **静默忽略**、返回全库（实测 1945 条）。而题库列表页
@@ -160,6 +161,7 @@ class QuestionListCreateView(APIView):
                 question_types=_str_list(q.get("type")),
                 statuses=_str_list(q.get("status")),
                 difficulty_bands=_str_list(q.get("difficulty_band")),
+                cognitive_levels=_str_list(q.get("cognitive_level")),
                 task_ids=_int_list(q.get("task_id")),
                 node_ids=_int_list(q.get("node_id")),
                 source_types=_str_list(q.get("source_type")),
@@ -218,6 +220,10 @@ class QuestionListCreateView(APIView):
             node_ids=v.get("node_ids") or [],
             explanation=v.get("explanation", ""),
             difficulty=v.get("difficulty"),
+            # ★ 视图**逐字段列举**，漏一个就是「序列化器收了、服务层支持、
+            #   这里丢掉，接口还返 201」。实测就是这么漏掉 cognitive_level 的：
+            #   界面选好「应用」，落库是 NULL，列表显示「—」。
+            cognitive_level=v.get("cognitive_level"),
             source_type=v.get("source_type", "TEACHER_INPUT"),
             source_ref=v.get("source_ref") or {},
             created_by_id=request.user.id,
@@ -260,6 +266,7 @@ class QuestionDetailView(APIView):
             options=v.get("options"),
             explanation=v.get("explanation"),
             difficulty=v.get("difficulty"),
+            cognitive_level=v.get("cognitive_level"),
             task_id=v.get("task_id"),
             node_ids=v.get("node_ids"),
             operator_id=request.user.id,
@@ -379,6 +386,10 @@ class QuestionSubmitToPublicView(APIView):
             message=(
                 "已提交到公共库，等待平台审核"
                 + (
+                    f"（{result['shared_figures']} 张配图已一同提交）"
+                    if result["shared_figures"] else ""
+                )
+                + (
                     f"（已丢弃 {result['dropped_figures']} 张配图）"
                     if result["dropped_figures"] else ""
                 )
@@ -466,6 +477,9 @@ class PublicReviewQueueView(APIView):
                     r.created_at.isoformat() if r.created_at else None),
                 "submit_note": ref.get("submit_note", ""),
                 "node_codes": ref.get("source_node_codes") or [],
+                # ★ 审核员要知道这道题**带几张图**：图是这道题能不能用的
+                #   关键，而它是纯文字页面上唯一看不出来的东西。
+                "shared_figures": ref.get("shared_figures") or 0,
                 "dropped_figures": ref.get("dropped_figures") or 0,
                 # ★ 等待时长（天/小时）：R7「提交堆积、教师等不到反馈」
                 #   唯一的可视化抓手。超过 72 小时该在界面上变红。

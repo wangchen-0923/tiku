@@ -47,6 +47,9 @@ VISION_TASKS: frozenset[str] = frozenset({
 TEXT_TASKS: frozenset[str] = frozenset({
     "polish_stem", "gen_explanation", "design_distractors",
     "calibrate_difficulty", "tag_question", "generate_question", "kb_cite",
+    # ★ P1-B 答案反查：生成后、审核前跑，输入是题目本身、输出是「我对答案的判断」。
+    #   归这一组是因为它确实发生在题目编辑阶段（C5 的判据不受影响）。
+    "verify_answer",
 })
 
 #: 检索类
@@ -108,6 +111,10 @@ CITATION_EXEMPT_TASKS: frozenset[str] = frozenset({
     #   放进豁免名单是为了让口径自洽：否则 `citation_required()` 会为它
     #   返回 True，而没有任何代码真的去校验它的引用。
     "judge_error_tag",
+    # ★ `verify_answer`（P1-B）：输入就是**这道题自己**（题干 + 选项），
+    #   要它独立作答，不需要任何知识库依据。若留在要求引用的名单里，
+    #   「引用覆盖率」会把它算成一条永远为 0 的记录，凭空拉低指标。
+    "verify_answer",
 })
 
 
@@ -162,6 +169,11 @@ DEFAULT_ROUTES: dict[str, list[ModelRoute]] = {
     "kb_cite": [
         ModelRoute("echo", "text-strong", 2.0, 6.0),
         ModelRoute("echo", "text-fast", 0.5, 1.5),
+    ],
+    # ★ 答案反查用强模型：它的产出是「对/错」二值判断，
+    #   弱模型倾向顺着题干给答案（同源偏差），比不查更糟。
+    "verify_answer": [
+        ModelRoute("echo", "text-strong", 2.0, 6.0),
     ],
     # ── 知识库导入（P1-18c）:拆条 + 归类，错一条只坏一条，允许降级 ──
     "parse_kb_document": [

@@ -673,10 +673,13 @@ GENERATE_QUESTION = _scene(
 1. 只用给定知识库条目里的知识出题。条目里没有的内容，
    再常见也不许引入——引入的就是"模型记忆里的知识"，
    老师无法核对，学生可能学到错的东西。
-2. 每道题必须至少有一条 `citations`，`quote` 必须是条目原文的连续片段。
-   写不出引用，说明这道题不该出，换一道。
+2. 每道题必须申报依据：`cited_entry_ids` 填真正支撑这道题的 `entry_id`（至少一条），
+   `evidence_quote` 是从所引条目**原文照抄**的一句连续片段（≤80 字）。
+   改一个字这条引用就失去"可核对"的意义；写不出引用，说明这道题不该出，换一道。
+   ★ 只能填上面条目里出现过的 `entry_id` —— 凭印象编的 id 会被服务端过滤并判为无依据。
 3. 题干要**完整自足**：不给图也能读懂，不依赖上一题。
-4. 避免与所提供的既有题目重复（同知识点同问法算重复）。
+4. 避免与 `existing_questions` 里的既有题目重复：同一知识点、同一问法算重复；
+   只改数值或人名、不改问法，同样算重复。
 5. 难度按 `{{difficulty_band}}` 要求出；有多道时难度要有区分度。
 6. 计算题必须给出可验证的数据，不要出现"约为""大概"这类无法判分的表述。
 7. 判断题的题干必须是一个完整命题，不要写成疑问句。
@@ -704,7 +707,15 @@ GENERATE_QUESTION = _scene(
                 "type": "array",
                 "items": {
                     "type": "object",
-                    "required": ["stem", "type", "answer", "citations"],
+                    # ★★ 这份 `output_schema` 只是**模板中心的存档副本**：
+                    #   生题时 `AIRequest.output_schema` 传的是
+                    #   `apps/ai/generation.OUTPUT_SCHEMA`，它优先于这里
+                    #   （`prompts.render_for_request`：`req.output_schema or
+                    #   template.output_schema`）。
+                    #   两处字段名必须一致 —— 曾经这里写 `citations[{entry_id,
+                    #   quote}]`、代码读 `cited_entry_ids`，模型按提示词
+                    #   交了 `citations`，落库时一条都对不上，而**不报错**。
+                    "required": ["stem", "answer", "cited_entry_ids"],
                     "properties": {
                         "stem": {"type": "string"},
                         "type": {
@@ -732,17 +743,15 @@ GENERATE_QUESTION = _scene(
                             "type": "array",
                             "items": {"type": "integer"},
                         },
-                        "citations": {
+                        "cited_entry_ids": {
                             "type": "array",
                             "minItems": 1,
-                            "items": {
-                                "type": "object",
-                                "required": ["entry_id", "quote"],
-                                "properties": {
-                                    "entry_id": {"type": "integer"},
-                                    "quote": {"type": "string"},
-                                },
-                            },
+                            "items": {"type": "integer"},
+                            "description": "这段依据来自 kb_entries 里的哪几条 entry_id",
+                        },
+                        "evidence_quote": {
+                            "type": "string",
+                            "description": "从所引条目原文照抄的一句支撑性原文，≤80 字",
                         },
                     },
                 },
@@ -757,6 +766,78 @@ GENERATE_QUESTION = _scene(
     glossary=_GLOSSARY_MECH,
     kb_injection={"types": ["concept", "principle", "formula", "procedure"],
                   "top_k": 8, "min_weight": 0.3},
+)
+
+# ══════════════════════════════════════════════════════════════
+#  9b. 答案反查校验（P1-B · solve-then-verify）
+# ══════════════════════════════════════════════════════════════
+#
+# ★★ 这份提示词的全部价值在于「**没有答案**」这四个字。
+#    一旦输入里带上既定答案，模型就会顺着它走（同源偏差），
+#    反查退化成复读 —— 而它的输出看起来一切正常。
+#
+# ★ 它只能抓**矛盾**，不能证明一致就对。两次都错成一样的情况存在，
+#   所以结论写成「待复核」而不是「答案错误」：
+#   老师打开一道标红的题，看到的是「模型独立作答为 B，与给定 A 不同」。
+
+VERIFY_ANSWER = _scene(
+    task="verify_answer",
+    title="答案反查校验（不含答案独立作答）",
+    system_prompt="""
+你在**独立作答**一套题目。输入里只有题干和选项，**没有答案**，也不该去猜
+「出题人想考什么」——按题目本身作答，这是唯一的要求。
+
+必须遵守：
+1. 只依据题干与选项作答。题干信息不足时**不要硬猜**：
+   `answer` 给空字符串、`confident` 给 false，并在 `reason` 写清缺什么。
+2. 单选填一个字母（如 `A`）；多选填逗号分隔的字母（如 `A,C`，按字母序）；
+   判断题填 `正确` 或 `错误`。
+   ★ 不要写「对」「√」「T」「是」——比对是程序做的，写法不一致等于没答。
+3. `reason` 写清判断依据：用了哪个条件、哪一步算出了什么。
+   「感觉 A 更像答案」视为没有依据。
+4. `confident` 只在依据充分时为 true。你的作答会与出题时的答案比对，
+   **不一致的题会被标红交给老师复核** —— 宁可承认不确定，不要硬猜。
+5. 逐题作答，`index` 必须与输入里的题号一一对应，不要漏题、不要合并。
+""",
+    user_prompt="""
+待作答的题目：
+{{questions}}
+
+按以下结构输出：
+{{schema}}
+""",
+    output_schema={
+        "type": "object",
+        "required": ["answers"],
+        "properties": {
+            "answers": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["index", "answer"],
+                    "properties": {
+                        "index": {
+                            "type": "integer",
+                            "description": "题号，从 1 开始，与输入一致",
+                        },
+                        "answer": {
+                            "type": "string",
+                            "description": (
+                                "你的作答：单选 `A`；多选 `A,C`；"
+                                "判断题 `正确`/`错误`；无法作答给空字符串"
+                            ),
+                        },
+                        "reason": {"type": "string"},
+                        "confident": {"type": "boolean"},
+                    },
+                },
+            },
+        },
+    },
+    glossary=_GLOSSARY_MECH,
+    # ★ 不注入知识库：输入已经是完整的题目，检索进来只会让模型
+    #   「按条目找答案」而不是「按题干解题」，还会抬高一次调用的成本。
+    kb_injection={"types": [], "top_k": 0},
 )
 
 # ══════════════════════════════════════════════════════════════
@@ -1000,7 +1081,7 @@ JUDGE_ERROR_TAG = _scene(
 )
 
 
-#: ★ 12 条基线的入口。顺序与 `prompts.PROMPT_SCENES` 一致。
+#: 全部基线的入口。★ 顺序与 `prompts.PROMPT_SCENES` 一致（有脚本守着）。
 BASELINES: tuple[dict[str, Any], ...] = (
     OCR_QUESTION,
     EXTRACT_FIGURES,
@@ -1011,6 +1092,7 @@ BASELINES: tuple[dict[str, Any], ...] = (
     DESIGN_DISTRACTORS,
     GEN_EXPLANATION,
     GENERATE_QUESTION,
+    VERIFY_ANSWER,
     KB_CITE,
     PARSE_KB_DOCUMENT,
     JUDGE_ERROR_TAG,
