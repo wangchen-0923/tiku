@@ -118,3 +118,13 @@ server/db.sqlite3.dev-only.bak-*
 
 # 前端构建产物备份（每次 30MB+，不入库；正式产物走 web/dist/ 且也已忽略）
 web/dist.bak.*/
+
+# 本地一次性调试探针（只对本机/当次排查有意义，不入库）
+scripts/_probe_*.py
+scripts/_probe_*.js
+scripts/_debug_*.js
+scripts/_diag_*.py
+scripts/_shot_*.js
+scripts/_server_probe_*.py
+scripts/_server_tokens_*.py
+server/.cache_probe_*.py
