@@ -115,7 +115,10 @@ COMMIT_URL = KN + "/import/commit/"
 #:   `verify_knowledge_import_extract_api.py` 同名常量处的原因说明
 #:   （一人一棵树后「挂载 = 复制整棵树」，副本节点/条目计入总数）。
 EXPECTED_BASE = {
-    "knowledge_entry": 3182,
+    # ★ 2026-12-01 重新标定（3182 → 3255）：老师用 doc 63 真机确认入库 73 条。
+    #   这是**结构性计数**（只随正式导入/真机入库变，任何 verify 脚本都不动它），
+    #   所以它继续当尺子；下次正式导入后再同步改这里与交付报告。
+    "knowledge_entry": 3255,
     "knowledge_node": 730,
     "org": 2,
 }
@@ -731,6 +734,11 @@ def _run(base: dict[str, int], live: bool) -> int:  # noqa: C901
         "index", "title", "content", "entry_type", "source_ref",
         "suggested_node_ids", "confidence", "warnings", "section_no",
         "heading_path",
+        # P4.6：知识点来源（MODEL / HEADING / NONE）。新增字段必须同步契约，
+        # 否则「不多不少」这条会红——它本来就是为了逼出这种漏改。
+        "node_match_source",
+        # R54：候选序号（commit 幂等键），parse 阶段从 1 递增。
+        "candidate_seq",
     }
     check("★★ 候选字段与契约一致（不多不少）",
           bool(cands) and all(set(c) == expect_fields for c in cands),
@@ -1082,23 +1090,29 @@ def _run(base: dict[str, int], live: bool) -> int:  # noqa: C901
     catch_audit(before_audit4)
     MINE["entry"].update(res_c["created_entry_ids"])
 
-    check("★★★ 三桶数字：created=2 / skipped=1 / failed=3（逐条独立）",
-          (res_c["created"], res_c["skipped"], res_c["failed"]) == (2, 1, 3),
+    # ★ 2026-11-24 决策 D3/D7 停用 Q7 闸门后，④（有题知识点）不再被拦，
+    #   三桶从 2/1/3 变为 3/1/2。这是**产品行为变更**，不是回归。
+    check("★★★ 三桶数字：created=3 / skipped=1 / failed=2（逐条独立）",
+          (res_c["created"], res_c["skipped"], res_c["failed"]) == (3, 1, 2),
           f"created={res_c['created']} skipped={res_c['skipped']} "
           f"failed={res_c['failed']} requested={res_c['requested']}")
-    check("★★★ 一票坏候选**没有**连累其余（2 条照常入库）",
-          len(res_c["created_entry_ids"]) == 2
+    check("★★★ 一票坏候选**没有**连累其余（3 条照常入库）",
+          len(res_c["created_entry_ids"]) == 3
           and all(isinstance(i, int) for i in res_c["created_entry_ids"]),
           f"created_entry_ids={res_c['created_entry_ids']}")
-    check("★★★ 有题知识点上的候选被 **Q7** 拦下（code = KNOWLEDGE.ENTRY_IN_USE）",
-          any(f.get("code") == "KNOWLEDGE.ENTRY_IN_USE"
-              for f in res_c["failed_items"]),
+    # ★★ 2026-11-24 决策 D3/D7 已**停用** Q7（有题知识点不许新增条目）：
+    #   条目改为不可变版本快照 + 题目锁版本，闸门拆除后反而不该再拦。
+    #   这一条从「必须被拦」改成「必须放行」，否则脚本会一直红，
+    #   而红的原因会被人当成「闸门坏了」去修一个已经废弃的规则。
+    check("★★★ Q7 已停用：有题知识点上也能新增条目（D3/D7）",
+          not any(f.get("index") == 3 and f.get("code") == "KNOWLEDGE.ENTRY_IN_USE"
+                  for f in res_c["failed_items"]),
           str([(f.get("index"), f.get("code")) for f in res_c["failed_items"]]))
-    check("★★ Q7 的失败原因可照做（点名了是哪个知识点有题、多少题）",
-          any("题目" in str(f.get("detail") or "")
-              for f in res_c["failed_items"]),
-          str([f.get("detail") for f in res_c["failed_items"]
-               if f.get("code") == "KNOWLEDGE.ENTRY_IN_USE"])[:160])
+    check("★★ Q7 停用后不再产出「有题」失败文案",
+          not any("题目" in str(f.get("detail") or "")
+                  and "知识点" in str(f.get("detail") or "")
+                  for f in res_c["failed_items"]),
+          str([f.get("detail") for f in res_c["failed_items"]])[:160])
     check("★★ 空 content 进 failed（原因码 COMMON.VALIDATION_ERROR）",
           any(f.get("index") == 2
               and f.get("code") == "COMMON.VALIDATION_ERROR"
@@ -1113,17 +1127,20 @@ def _run(base: dict[str, int], live: bool) -> int:  # noqa: C901
           and res_c["skipped_items"][0]["duplicate_of_index"] == 0,
           str(res_c["skipped_items"])[:160])
 
-    check("★★★ commit 后 `knowledge_entry` 恰好多出 2 条",
-          KnowledgeEntry._base_manager.count() == before_entries4 + 2,
+    # ★ D3/D7 停用 Q7 后 ④ 也入库，条目数 +3（原 +2）。
+    check("★★★ commit 后 `knowledge_entry` 恰好多出 3 条",
+          KnowledgeEntry._base_manager.count() == before_entries4 + 3,
           f"{before_entries4} -> {KnowledgeEntry._base_manager.count()}")
-    check("★★★ 多知识点关联落库（1 + 2 = 多出 3 条 `knowledge_entry_node`）",
-          entry_node_count() == before_links4 + 3,
+    # ① 1 个点 + ② 2 个点 + ④ 1 个点 = 4 条关联
+    check("★★★ 多知识点关联落库（1 + 2 + 1 = 多出 4 条 `knowledge_entry_node`）",
+          entry_node_count() == before_links4 + 4,
           f"{before_links4} -> {entry_node_count()}")
 
     rows = list(KnowledgeEntry._base_manager.filter(
         id__in=res_c["created_entry_ids"]).order_by("id"))
-    check("★★★ `source_ref` 真的落库了（与提交的值逐字相同）",
-          [x.source_ref for x in rows] == [f"{MARKER}#1", f"{MARKER}#2"],
+    check("★★★ `source_ref` 真的落库了（显式值逐字相同、缺省值按批次补）",
+          [x.source_ref for x in rows] == [
+              f"{MARKER}#1", f"{MARKER}#2", f"{batch}#4"],
           str([x.source_ref for x in rows]))
     check("★★ `source_type` = UPLOADED_DOC（不是 TEACHER_INPUT / AI_GENERATED）",
           all(x.source_type == "UPLOADED_DOC" for x in rows),
@@ -1139,14 +1156,15 @@ def _run(base: dict[str, int], live: bool) -> int:  # noqa: C901
               (rows[0].id, CTX["node_ok"]),
               (rows[1].id, CTX["node_ok"]),
               (rows[1].id, CTX["node_ok2"]),
-          ]) if len(rows) == 2 else False,
+              (rows[2].id, CTX["node_busy"]),
+          ]) if len(rows) == 3 else False,
           str(sorted(links)))
 
     audits = list(AuditLog.objects.filter(
         action="knowledge_entry.import",
         target_id__in=res_c["created_entry_ids"]))
-    check("★★★ **逐条**写了 `knowledge_entry.import` 审计（恰好 2 条）",
-          len(audits) == 2, f"{len(audits)} 条")
+    check("★★★ **逐条**写了 `knowledge_entry.import` 审计（恰好 3 条）",
+          len(audits) == 3, f"{len(audits)} 条")
     check("★★ 审计 `after` 里带 batch_ref 与条目快照（可追溯这一批）",
           all((a.after or {}).get("batch_ref") == batch
               and (a.after or {}).get("source_ref") for a in audits),

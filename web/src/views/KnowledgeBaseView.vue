@@ -98,15 +98,126 @@ const allCandidatesSelected = computed(
   () => candidateRows.value.length > 0
     && candidateRows.value.every((c) => c.selected),
 )
-// ★ 91 条候选一次全渲染会明显拖慢抽屉；先显示前 20 条，可一键展开。
-//   提交用的是 candidateRows（含未显示的已勾选项），不是 visibleCandidates。
-const showAllCandidates = ref(false)
-const visibleCandidates = computed(
-  () => (showAllCandidates.value
-    ? candidateRows.value
-    : candidateRows.value.slice(0, 20)),
+
+// ── P4.7：按原文块分组 + 筛选（79 条平铺没法看，也拖慢抽屉）──
+type CandidateGroup = {
+  key: string
+  sectionNo: number | null
+  heading: string
+  rows: CandidateRow[]
+  needNode: number
+}
+const filterMode = ref<'ALL' | 'NEED_NODE' | 'HEADING' | 'LOW_CONF'>('ALL')
+/** 展开的块（key = section_no）。默认只展开「有问题」的块和前两块。 */
+const expandedGroups = ref<Set<string>>(new Set())
+/** 未挂知识点的条数（「待补点」筛选与角标都看它）。 */
+const needNodeCount = computed(
+  () => candidateRows.value.filter((c) => !c.node_ids.length).length,
 )
-// 批量设置知识点：一份没挂点的资料拆出几十条时，逐条选点不可用。
+const headingCount = computed(
+  () => candidateRows.value.filter((c) => c.node_match_source === 'HEADING').length,
+)
+const lowConfCount = computed(
+  () => candidateRows.value.filter((c) => (c.confidence ?? 1) < 0.6).length,
+)
+/** 已勾选但还没挂知识点的条数：提交会被拦，提前在底部说清楚。 */
+const selectedMissingNode = computed(
+  () => candidateRows.value.filter((c) => c.selected && !c.node_ids.length).length,
+)
+
+/** 筛选按钮（数量实时算，0 的按钮置灰但可点——老师点一下就知道为什么是 0）。 */
+const FILTERS = computed(() => [
+  { value: 'ALL' as const, label: '全部', count: candidateRows.value.length },
+  { value: 'NEED_NODE' as const, label: '待补点', count: needNodeCount.value },
+  { value: 'HEADING' as const, label: '标题匹配', count: headingCount.value },
+  { value: 'LOW_CONF' as const, label: '低置信', count: lowConfCount.value },
+])
+
+function groupKeyOf(c: CandidateRow): string {
+  return String(c.section_no ?? 0)
+}
+
+/** 全部块（不筛选），用于「全部展开 / 收起」。 */
+const allGroups = computed<CandidateGroup[]>(() => {
+  const map = new Map<string, CandidateGroup>()
+  for (const c of candidateRows.value) {
+    const key = groupKeyOf(c)
+    let g = map.get(key)
+    if (!g) {
+      g = {
+        key, sectionNo: c.section_no, heading: c.heading_path || '',
+        rows: [], needNode: 0,
+      }
+      map.set(key, g)
+    }
+    g.rows.push(c)
+    if (!c.node_ids.length) g.needNode += 1
+  }
+  return [...map.values()].sort(
+    (a, b) => (a.sectionNo ?? 0) - (b.sectionNo ?? 0),
+  )
+})
+
+const filteredGroups = computed<CandidateGroup[]>(() => {
+  const mode = filterMode.value
+  if (mode === 'ALL') return allGroups.value
+  return allGroups.value
+    .map((g) => ({
+      ...g,
+      rows: g.rows.filter((c) => {
+        if (mode === 'NEED_NODE') return !c.node_ids.length
+        if (mode === 'HEADING') return c.node_match_source === 'HEADING'
+        return (c.confidence ?? 1) < 0.6
+      }),
+    }))
+    .filter((g) => g.rows.length > 0)
+})
+
+const visibleCandidateCount = computed(
+  () => filteredGroups.value.reduce((n, g) => n + g.rows.length, 0),
+)
+
+function isGroupOpen(key: string): boolean {
+  return expandedGroups.value.has(key)
+}
+
+function toggleGroup(key: string): void {
+  const next = new Set(expandedGroups.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  expandedGroups.value = next
+}
+
+function expandAllGroups(): void {
+  expandedGroups.value = new Set(allGroups.value.map((g) => g.key))
+}
+
+function collapseAllGroups(): void {
+  expandedGroups.value = new Set()
+}
+
+/** 展开「有待补点的块」；没有待补点时只展开第一块。
+ *
+ *  ★ 不按「前 N 块」展开：一份 92 条的资料，前 6 块就是 50+ 张卡片，
+ *    抽屉一打开就要渲染 50 个 textarea + select——这正是旧版卡顿的原因。
+ *    老师第一眼要看的是「哪些块要补点」，其余按需展开。
+ */
+function initExpandedGroups(): void {
+  const open = new Set<string>()
+  for (const g of allGroups.value) if (g.needNode > 0) open.add(g.key)
+  if (!open.size && allGroups.value.length) open.add(allGroups.value[0].key)
+  expandedGroups.value = open
+}
+
+function isGroupAllSelected(g: CandidateGroup): boolean {
+  return g.rows.length > 0 && g.rows.every((c) => c.selected)
+}
+
+function toggleGroupAll(g: CandidateGroup, value: boolean): void {
+  for (const c of g.rows) c.selected = value
+}
+
+/** 批量设置知识点：一份没挂点的资料拆出几十条时，逐条选点不可用。 */
 const bulkNodeIds = ref<number[]>([])
 const bulkNodeOptions = ref<NodeOption[]>([])
 
@@ -331,6 +442,9 @@ function applyParseResult(r: KnowledgeParseResult): void {
     node_ids: [...(c.suggested_node_ids || [])],
     nodeOptions: buildNodeOptions(c.suggested_node_ids || []),
   }))
+  // ★ 默认只展开「有待补点的块 + 前两块」：79 条全渲染会明显拖慢抽屉，
+  //   而老师第一眼要看的是「哪些块需要我补点」。
+  initExpandedGroups()
   if (!candidateRows.value.length) {
     ElMessage.warning('AI 没有拆出候选，先看错误明细再重试')
   }
@@ -403,7 +517,8 @@ async function openParseDialog(force = false): Promise<void> {
   parseResult.value = null
   parseJob.value = null
   candidateRows.value = []
-  showAllCandidates.value = false
+  filterMode.value = 'ALL'
+  expandedGroups.value = new Set()
   bulkNodeIds.value = []
   bulkNodeOptions.value = buildNodeOptions([])
   try {
@@ -819,7 +934,7 @@ async function onDelete(id: number): Promise<void> {
 
     <!-- P4：AI 拆解候选 → 老师逐条确认 → 入库并绑原文块 -->
     <el-drawer
-      v-model="parseVisible" title="AI 拆解候选" size="760px"
+      v-model="parseVisible" title="AI 拆解候选" size="880px"
       :close-on-click-modal="false" @closed="stopParsePolling"
     >
       <div class="kb-parse">
@@ -903,56 +1018,91 @@ async function onDelete(id: number): Promise<void> {
             :model-value="allCandidatesSelected"
             @change="(v: any) => toggleAllCandidates(Boolean(v))"
           >全选</el-checkbox>
-          <span>已选 {{ selectedCandidateCount }} / {{ candidateRows.length }}</span>
+          <span class="kb-parse__stat">
+            已选 {{ selectedCandidateCount }} / {{ candidateRows.length }}
+            <template v-if="filterMode !== 'ALL'">
+              （当前筛选 {{ visibleCandidateCount }} 条）
+            </template>
+          </span>
+          <span class="kb-parse__spacer" />
+          <el-button
+            v-for="f in FILTERS" :key="f.value" size="small" plain
+            :type="filterMode === f.value ? 'primary' : 'default'"
+            :disabled="f.count === 0 && filterMode !== f.value"
+            @click="filterMode = f.value"
+          >{{ f.label }} {{ f.count }}</el-button>
+          <el-button link type="primary" size="small" @click="expandAllGroups">展开全部</el-button>
+          <el-button link type="primary" size="small" @click="collapseAllGroups">收起</el-button>
         </div>
-        <article
-          v-for="c in visibleCandidates" :key="c.candidate_seq"
-          class="kb-candidate" :class="{ 'kb-candidate--off': !c.selected }"
-        >
-          <div class="kb-candidate__head">
-            <el-checkbox v-model="c.selected" />
-            <el-tag size="small" effect="plain">#{{ c.candidate_seq }}</el-tag>
-            <el-tag size="small" type="info" effect="plain">块 {{ c.section_no ?? '?' }}</el-tag>
-            <span class="kb-candidate__path">{{ c.heading_path }}</span>
-            <!-- 知识点是按标题推出来的（模型没给），要让老师一眼看出并重点核对 -->
-            <el-tag
-              v-if="c.node_match_source === 'HEADING'"
-              size="small" type="warning" effect="plain"
-            >标题匹配</el-tag>
-            <el-tag
-              v-if="c.confidence != null" size="small" type="success" effect="plain"
-            >{{ Math.round((c.confidence || 0) * 100) }}%</el-tag>
-          </div>
-          <el-input
-            v-model="c.content" type="textarea" :rows="3"
-            placeholder="知识卡正文（可直接改）"
+        <div class="kb-parse__groups">
+          <section v-for="g in filteredGroups" :key="g.key" class="kb-group">
+            <header class="kb-group__head" @click="toggleGroup(g.key)">
+              <span class="kb-group__caret" :class="{ 'is-open': isGroupOpen(g.key) }">▸</span>
+              <span class="kb-group__title">块 {{ g.sectionNo ?? '?' }}</span>
+              <span class="kb-group__path" :title="g.heading">{{ g.heading || '未命名小节' }}</span>
+              <el-tag size="small" type="info" effect="plain">{{ g.rows.length }} 条</el-tag>
+              <el-tag v-if="g.needNode" size="small" type="warning" effect="plain">
+                {{ g.needNode }} 条待补点
+              </el-tag>
+              <span class="kb-group__spacer" />
+              <el-checkbox
+                :model-value="isGroupAllSelected(g)"
+                @click.stop
+                @change="(v: any) => toggleGroupAll(g, Boolean(v))"
+              >本组全选</el-checkbox>
+            </header>
+            <div v-show="isGroupOpen(g.key)" class="kb-group__body">
+              <article
+                v-for="c in g.rows" :key="c.candidate_seq"
+                class="kb-candidate" :class="{ 'kb-candidate--off': !c.selected }"
+              >
+                <div class="kb-candidate__head">
+                  <el-checkbox v-model="c.selected" />
+                  <el-tag size="small" effect="plain">#{{ c.candidate_seq }}</el-tag>
+                  <el-input
+                    v-model="c.title" size="small" class="kb-candidate__title"
+                    placeholder="条目标题"
+                  />
+                  <!-- 知识点是按标题推出来的（模型没给），要让老师一眼看出并重点核对 -->
+                  <el-tag
+                    v-if="c.node_match_source === 'HEADING'"
+                    size="small" type="warning" effect="plain"
+                  >标题匹配</el-tag>
+                  <el-tag
+                    v-if="c.confidence != null" size="small" type="success" effect="plain"
+                  >{{ Math.round((c.confidence || 0) * 100) }}%</el-tag>
+                </div>
+                <el-input
+                  v-model="c.content" type="textarea" :autosize="{ minRows: 2, maxRows: 8 }"
+                  placeholder="知识卡正文（可直接改）"
+                />
+                <div class="kb-candidate__nodes">
+                  <span class="kb-candidate__label">知识点</span>
+                  <el-select
+                    v-model="c.node_ids" multiple filterable remote reserve-keyword
+                    :remote-method="(q: string) => filterCandidateNodes(c, q)"
+                    :loading="nodeLoading" style="flex: 1"
+                    :class="{ 'kb-candidate__select--empty': !c.node_ids.length }"
+                    placeholder="这条卡还没有知识点，请选择"
+                  >
+                    <el-option
+                      v-for="n in c.nodeOptions" :key="n.id"
+                      :label="`${n.name}（${n.code}）`" :value="n.id"
+                    />
+                  </el-select>
+                </div>
+                <p
+                  v-for="(w, wi) in (c.warnings || [])" :key="`w${wi}`"
+                  class="kb-candidate__warn"
+                >{{ w }}</p>
+              </article>
+            </div>
+          </section>
+          <el-empty
+            v-if="!filteredGroups.length"
+            description="当前筛选下没有候选，切回「全部」看看"
+            :image-size="56"
           />
-          <div class="kb-candidate__nodes">
-            <span class="kb-candidate__label">知识点</span>
-            <el-select
-              v-model="c.node_ids" multiple filterable remote reserve-keyword
-              :remote-method="(q: string) => filterCandidateNodes(c, q)"
-              :loading="nodeLoading" style="flex: 1"
-              placeholder="选择这条卡所属知识点"
-            >
-              <el-option
-                v-for="n in c.nodeOptions" :key="n.id"
-                :label="`${n.name}（${n.code}）`" :value="n.id"
-              />
-            </el-select>
-          </div>
-          <p
-            v-for="(w, wi) in (c.warnings || [])" :key="`w${wi}`"
-            class="kb-candidate__warn"
-          >{{ w }}</p>
-        </article>
-        <div
-          v-if="!showAllCandidates && candidateRows.length > 20"
-          class="kb-parse__more"
-        >
-          <el-button link type="primary" @click="showAllCandidates = true">
-            显示全部 {{ candidateRows.length }} 条（当前显示前 20 条）
-          </el-button>
         </div>
         <el-empty
           v-if="!candidateRows.length && !parseFailed"
@@ -962,6 +1112,9 @@ async function onDelete(id: number): Promise<void> {
         </template>
       </div>
       <template #footer>
+        <span v-if="selectedMissingNode" class="kb-parse__foot-hint">
+          已选中有 {{ selectedMissingNode }} 条缺知识点，补齐后才能入库
+        </span>
         <el-button @click="parseVisible = false">取消</el-button>
         <el-button
           type="primary" :loading="committing"
@@ -1015,14 +1168,27 @@ async function onDelete(id: number): Promise<void> {
 .kb-parse__alert { margin-bottom: 8px; }
 .kb-parse__bulk { display: flex; align-items: center; gap: 10px; padding: 10px 12px; margin-bottom: 8px; background: var(--el-fill-color-lighter); border-radius: 6px; }
 .kb-parse__bulk-label { flex-shrink: 0; font-size: 13px; color: var(--el-text-color-regular); }
-.kb-parse__toolbar { display: flex; align-items: center; justify-content: space-between; margin: 6px 0 10px; font-size: 13px; color: var(--el-text-color-secondary); }
-.kb-parse__more { text-align: center; margin: 4px 0 12px; }
-.kb-candidate { border: 1px solid var(--el-border-color-lighter); border-radius: 8px; padding: 12px; margin-bottom: 12px; }
+.kb-parse__toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0 10px; font-size: 13px; color: var(--el-text-color-secondary); }
+.kb-parse__stat { font-variant-numeric: tabular-nums; }
+.kb-parse__spacer { flex: 1; }
+.kb-parse__groups { padding-bottom: 8px; }
+.kb-group { border: 1px solid var(--el-border-color-lighter); border-radius: 8px; margin-bottom: 8px; overflow: hidden; }
+.kb-group__head { display: flex; align-items: center; gap: 8px; padding: 9px 12px; background: var(--el-fill-color-lighter); cursor: pointer; user-select: none; }
+.kb-group__head:hover { background: var(--el-fill-color); }
+.kb-group__caret { display: inline-block; width: 12px; font-size: 12px; color: var(--el-text-color-secondary); transition: transform 0.15s; }
+.kb-group__caret.is-open { transform: rotate(90deg); }
+.kb-group__title { flex-shrink: 0; font-size: 13px; font-weight: 600; color: var(--el-text-color-primary); }
+.kb-group__path { flex: 1; min-width: 0; font-size: 12px; color: var(--el-text-color-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kb-group__spacer { flex-shrink: 0; }
+.kb-group__body { padding: 10px 12px 2px; }
+.kb-candidate { border: 1px solid var(--el-border-color-lighter); border-radius: 8px; padding: 12px; margin-bottom: 10px; }
 .kb-candidate--off { opacity: 0.55; }
 .kb-candidate__head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
-.kb-candidate__path { flex: 1; font-size: 12px; color: var(--el-text-color-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kb-candidate__title { flex: 1; min-width: 0; }
 .kb-candidate__nodes { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+.kb-candidate__select--empty :deep(.el-select__wrapper) { box-shadow: 0 0 0 1px var(--el-color-warning) inset; }
 .kb-candidate__label { width: 44px; flex-shrink: 0; font-size: 12px; color: var(--el-text-color-secondary); }
 .kb-candidate__warn { margin: 6px 0 0; font-size: 12px; color: var(--el-color-warning); }
+.kb-parse__foot-hint { margin-right: auto; font-size: 12px; color: var(--el-color-warning); }
 @media (max-width: 1024px) { .kb-layout { grid-template-columns: 1fr; } }
 </style>

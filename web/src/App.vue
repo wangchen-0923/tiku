@@ -100,6 +100,12 @@ function handleLogout(): void {
         <RouterLink class="zf-navlink" :to="{ name: 'KnowledgeBase' }">
           知识库
         </RouterLink>
+        <!-- ★ 考纲（P6）：一份考纲 = 一份知识点名单 = 组卷标签。
+             后端与页面早就有，但**没有导航入口**——老师只能靠猜 URL。
+             放在「知识体系 / 知识库」之后：它回答的是「这次考哪些点」。 -->
+        <RouterLink class="zf-navlink" :to="{ name: 'SyllabusManage' }">
+          考纲
+        </RouterLink>
 
         <RouterLink class="zf-navlink" :to="{ name: 'Classroom' }">
           班级

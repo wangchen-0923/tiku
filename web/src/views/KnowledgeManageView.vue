@@ -38,6 +38,7 @@ import { LEVEL } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import KnowledgeEntryPanel from '@/components/KnowledgeEntryPanel.vue'
 import NodeTagPanel from '@/components/NodeTagPanel.vue'
+import NodeOpsPanel from '@/components/NodeOpsPanel.vue'
 import StructuredEntryEditor from '@/components/StructuredEntryEditor.vue'
 
 // ══════════════════════════════════════════════════
@@ -220,6 +221,36 @@ function findNode(key: string): FlatNode | null {
 async function reloadAfterEntryChange(): Promise<void> {
   await loadCourse()
   if (selected.value?.type === 'NODE') await onNodeClick(selected.value)
+}
+
+/** 同任务下的知识点（合并目标只能在这里选：跨任务合并没有语义）。 */
+const siblingNodes = computed(() => {
+  const cur = selected.value
+  if (!cur || cur.type !== 'NODE') return []
+  for (const chapter of treeData.value) {
+    for (const task of chapter.children ?? []) {
+      const nodes = task.children ?? []
+      if (nodes.some((n) => n.id === cur.id)) {
+        return nodes.map((n) => ({ id: n.id, name: n.name, code: n.code }))
+      }
+    }
+  }
+  return []
+})
+
+/** 合并/回滚之后：源节点可能已被标记合并，重新选之前先确认它还在树里。 */
+async function reloadAfterNodeOps(): Promise<void> {
+  const keepId = selected.value?.id
+  await loadCourse()
+  if (!keepId) return
+  const exists = treeData.value.some((chapter) =>
+    (chapter.children ?? []).some((task) =>
+      (task.children ?? []).some((n) => n.id === keepId)))
+  if (exists) {
+    await onNodeClick(selected.value as FlatNode)
+  } else {
+    clearSelection()
+  }
 }
 
 function clearSelection(): void {
@@ -1190,6 +1221,13 @@ const REVIEW_LABEL: Record<string, string> = {
               <NodeTagPanel
                 :node-id="selected.id"
                 :node-name="selected.name"
+              />
+
+              <NodeOpsPanel
+                :node-id="selected.id"
+                :node-name="selected.name"
+                :siblings="siblingNodes"
+                @changed="reloadAfterNodeOps"
               />
             </template>
           </template>
