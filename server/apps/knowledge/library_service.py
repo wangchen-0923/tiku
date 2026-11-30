@@ -420,6 +420,12 @@ class KnowledgeLibraryService:
             blocks_called = 0
             all_ok = True
             first: dict[str, Any] | None = None
+            # 知识点匹配口径（跨批累加，见下面的 nm 处理）
+            pool_nodes = 0
+            pool_courses: list[int] = []
+            pool_truncated = False
+            heading_blocks = 0
+            heading_filled = 0
 
             # ★ 跨批累加：progress_cb 报的是「整份资料已拆完多少块」。
             #   按批重置会让前端进度条从 40/44 跳回 0/44（第二批），
@@ -455,6 +461,15 @@ class KnowledgeLibraryService:
                 merged_errors.extend(part.get("errors") or [])
                 merged_blocks.extend(part.get("blocks") or [])
                 merged_warnings.extend(part.get("warnings") or [])
+                # ★ 知识点匹配口径跨批累加：候选池大小取任一批（各批相同），
+                #   命中块数与补挂条数相加。不累加的话跨批资料会显示 0。
+                nm = part.get("node_match") or {}
+                if nm:
+                    pool_nodes = max(pool_nodes, int(nm.get("pool_nodes") or 0))
+                    pool_courses = pool_courses or list(nm.get("pool_courses") or [])
+                    pool_truncated = pool_truncated or bool(nm.get("pool_truncated"))
+                    heading_blocks += int(nm.get("blocks_with_heading_match") or 0)
+                    heading_filled += int(nm.get("candidates_filled_by_heading") or 0)
                 ai = part.get("ai") or {}
                 merged_calls.extend(ai.get("calls") or [])
                 for key, value in (ai.get("status_counts") or {}).items():
@@ -497,6 +512,15 @@ class KnowledgeLibraryService:
                 "status_counts": status_counts,
                 "cost_yuan_total": round(cost_total, 6),
                 "all_ok": bool(all_ok and blocks_called),
+            },
+            # ★ 知识点匹配口径：老师与排障都要能看出「候选池多大、
+            #   多少块的标题匹配上了、多少条是自动补挂的」。
+            "node_match": {
+                "pool_nodes": pool_nodes,
+                "pool_courses": pool_courses,
+                "pool_truncated": pool_truncated,
+                "blocks_with_heading_match": heading_blocks,
+                "candidates_filled_by_heading": heading_filled,
             },
             "warnings": merged_warnings,
             "persisted": False,

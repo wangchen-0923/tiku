@@ -865,6 +865,12 @@ async function onDelete(id: number): Promise<void> {
             共 {{ parseResult.blocks_total }} 块 · {{ parseResult.batch_count || 1 }} 批
           </el-tag>
           <el-tag size="small" type="info">拆出 {{ candidateRows.length }} 条</el-tag>
+          <el-tag
+            v-if="parseResult.node_match?.candidates_filled_by_heading"
+            size="small" type="warning"
+          >
+            {{ parseResult.node_match.candidates_filled_by_heading }} 条按标题补挂
+          </el-tag>
           <el-tag v-if="parseResult.errors.length" size="small" type="danger">
             {{ parseResult.errors.length }} 块失败
           </el-tag>
@@ -908,6 +914,11 @@ async function onDelete(id: number): Promise<void> {
             <el-tag size="small" effect="plain">#{{ c.candidate_seq }}</el-tag>
             <el-tag size="small" type="info" effect="plain">块 {{ c.section_no ?? '?' }}</el-tag>
             <span class="kb-candidate__path">{{ c.heading_path }}</span>
+            <!-- 知识点是按标题推出来的（模型没给），要让老师一眼看出并重点核对 -->
+            <el-tag
+              v-if="c.node_match_source === 'HEADING'"
+              size="small" type="warning" effect="plain"
+            >标题匹配</el-tag>
             <el-tag
               v-if="c.confidence != null" size="small" type="success" effect="plain"
             >{{ Math.round((c.confidence || 0) * 100) }}%</el-tag>

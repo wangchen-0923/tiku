@@ -1195,6 +1195,8 @@ export interface KnowledgeCandidate {
   entry_type: string
   source_ref: string
   suggested_node_ids: number[]
+  /** 知识点来源：MODEL=模型选的 / HEADING=按标题兜底补的 / NONE=没有。 */
+  node_match_source?: 'MODEL' | 'HEADING' | 'NONE'
   confidence?: number
   warnings?: string[]
   /** commit 后回写的实际绑定块 id（parse 阶段没有）。 */
@@ -1230,6 +1232,14 @@ export interface KnowledgeParseResult {
     over_cap: boolean
   }
   warnings: string[]
+  /** 知识点匹配的可观测口径（候选池 / 命中块数 / 补挂条数）。 */
+  node_match?: {
+    pool_nodes: number
+    pool_courses: number[]
+    pool_truncated: boolean
+    blocks_with_heading_match: number
+    candidates_filled_by_heading: number
+  }
   persisted: false
 }
 

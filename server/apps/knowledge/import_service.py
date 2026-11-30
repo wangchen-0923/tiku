@@ -73,6 +73,7 @@ from apps.knowledge.models import (
     KnowledgeNode,
     KnowledgeSourceBlock,
 )
+from apps.knowledge.node_match import auto_fill_nodes, match_block_nodes
 from apps.knowledge.services import (
     KnowledgeEntryService,
     recompute_entry_visibility,
@@ -135,6 +136,11 @@ MAX_CANDIDATES_PER_BLOCK = 20
 #: `node_hints` 最多多少个知识点（提示词长度与成本的护栏）。
 MAX_NODE_HINTS = 50
 
+#: 课程树最多展开多少个节点参与标题匹配。
+#: ★ 打分成对比较（块数 × 节点数），整门课 200+ 点时单份资料也只是几万次
+#:   字符串比较；封顶 600 是防「一本书挂了一门超大课程」把一次解析拖成分钟级。
+MAX_NODE_POOL = 600
+
 #: 一次 commit 最多多少条候选。★ 上限的意义与 `MAX_BLOCKS` 相同：
 #:   超出说明调用方在拿这个端点当批量导入工具用，而它是「老师确认后的
 #:   一次点击」——上限之外应当走导入向导分批。
@@ -171,10 +177,19 @@ DEFAULT_SYSTEM_PROMPT = (
     "1. 只依据给定文本，不得编造原文没有的内容；原文缺环节就在 warnings 里写明。\n"
     "2. 一个条目只讲一件事；原文里的表格、并列清单保持在一起，不要拆散。\n"
     "3. entry_type 只能取 entry_type_options 里的一个值（8 选 1）；拿不准用 CONCEPT。\n"
-    "4. suggested_node_ids 只能从 node_hints 里挑（填它的 node_id）；"
-    "一个都不匹配就返回空数组，不要猜别的 id。\n"
-    "5. content 用简明、可直接作为教学依据的中文陈述，不要保留 Markdown 标题符号。\n"
-    "6. source_ref 填能追溯回原文的定位（如「文档名 第 N 节」）。\n"
+    "4. ★★ 归类先看 heading_path（教材原文标题），再看正文：\n"
+    "   - node_candidates 是系统**按标题**从本课程知识点里预筛出的候选，"
+    "match=EXACT 表示标题与知识点名完全对应，STRONG 表示标题里含该知识点名或"
+    "其前半段，TASK 表示同属一个任务（只是范围，不代表一定相关）。\n"
+    "   - 请逐条比对 node_candidates 的名称与本块正文：名称与正文讲的是同一件事"
+    "就必须选它，不要因为正文措辞不同就弃用标题已经指明的关系。\n"
+    "   - node_candidates 不足以覆盖时，再从 node_hints 里挑。\n"
+    "5. suggested_node_ids 只能填 node_candidates 与 node_hints 里出现过的 node_id；"
+    "候选名称都与本块内容无关时才返回空数组，并在 warnings 写明「候选均不匹配」，"
+    "不要猜列表外的 id，也不要为了凑数选一个明显无关的点。\n"
+    "6. 一条内容对应多个知识点时全部列出（同一任务内的上下游概念常常一起出现）。\n"
+    "7. content 用简明、可直接作为教学依据的中文陈述，不要保留 Markdown 标题符号。\n"
+    "8. source_ref 填能追溯回原文的定位（如「文档名 第 N 节」）。\n"
 )
 
 #: 输出 Schema。
@@ -534,6 +549,68 @@ def _resolve_node_hints(
 
 
 # ══════════════════════════════════════════════════════════════
+#  候选知识点池（标题匹配的输入）
+# ══════════════════════════════════════════════════════════════
+
+
+def _resolve_node_pool(
+    org_id: int, hints: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """把「老师挂的 1 个点」扩成「它所在课程的整棵树」。
+
+    ★★ 为什么必须扩：只给 1 个知识点时，其余块的标题再清楚也没有**选项**，
+      模型只能返回空数组。真实反馈「14 块只有前 2 条带知识点」就是这么来的：
+      入口只给了一个点，不是模型不会匹配。
+
+    ★ 只扩到**同一课程**：跨课程的节点名可能相同（「公差」在机械基础与
+      零件测量都有），扩到全库会把内容挂到别的课上。
+
+    ★ 没有课程归属（老数据 / 手工建的节点）时退回 `hints` 本身——
+      宁可候选少，也不能凭空给一整棵树。
+    """
+    if not hints:
+        return [], {"courses": [], "nodes": 0, "truncated": False}
+
+    node_ids = [h["node_id"] for h in hints]
+    course_ids = [
+        cid
+        for cid in dict.fromkeys(
+            KnowledgeNode.objects.for_org(org_id)
+            .filter(id__in=node_ids, deleted_at__isnull=True)
+            .values_list("course_id", flat=True)
+        )
+        if cid
+    ]
+    if not course_ids:
+        return (
+            [{**h, "task_id": None, "task_name": ""} for h in hints],
+            {"courses": [], "nodes": len(hints), "truncated": False},
+        )
+
+    rows = list(
+        KnowledgeNode.objects.for_org(org_id)
+        .filter(course_id__in=course_ids, deleted_at__isnull=True)
+        .select_related("task")
+        .order_by("id")[:MAX_NODE_POOL]
+    )
+    pool = [
+        {
+            "node_id": n.id,
+            "node_code": n.code or "",
+            "node_name": n.name or "",
+            "task_id": n.task_id,
+            "task_name": (n.task.name if n.task else ""),
+        }
+        for n in rows
+    ]
+    return pool, {
+        "courses": course_ids,
+        "nodes": len(pool),
+        "truncated": len(pool) >= MAX_NODE_POOL,
+    }
+
+
+# ══════════════════════════════════════════════════════════════
 #  候选归一化
 # ══════════════════════════════════════════════════════════════
 
@@ -544,6 +621,7 @@ def _normalize_candidate(
     section: Section,
     filename: str,
     valid_node_ids: set[int],
+    fallback_nodes: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """把模型给的一条候选洗成「可以直接展示给老师」的形态。
 
@@ -580,17 +658,40 @@ def _normalize_candidate(
             f"已回落 {entry_type}"
         )
 
-    # ── suggested_node_ids：**过滤**掉不存在 / 跨机构的 id ──
+    # ── suggested_node_ids：**过滤**掉不在本块候选里的 id ──
+    #
+    # ★ 可接受范围 = 老师挂的点 ∪ 本块按标题预筛出的点。
+    #   不放开到「整门课任意节点」：模型给一个课程里真实存在、但与本块无关的
+    #   id 时，界面上看起来完全合法，入库后极难发现。
     suggested = _as_int_list(raw.get("suggested_node_ids"))
     kept = [i for i in suggested if i in valid_node_ids]
     bad = [i for i in suggested if i not in valid_node_ids]
     if bad:
         warnings.append(
-            "以下知识点 id 不存在或不属于本机构，已过滤："
+            "以下知识点 id 不在本块的候选范围内，已过滤："
             + "、".join(str(i) for i in bad)
         )
+
+    match_source = "MODEL"
     if not kept:
-        warnings.append("模型未给出可用的知识点建议，入库前请老师补选")
+        # ★★ 标题兜底：模型没给建议时，用确定性匹配的结果补上。
+        #   只在 EXACT / STRONG（标题与知识点名对得上）时补，
+        #   并且把「这是按标题推的」写进候选与 warnings ——
+        #   老师看到的是「已按标题自动匹配，请核对」，不是伪装成模型判断。
+        auto = [
+            c for c in (fallback_nodes or [])
+            if c.get("node_id") not in kept
+        ][:2]
+        if auto:
+            kept = [int(c["node_id"]) for c in auto]
+            names = "、".join(str(c.get("node_name") or "") for c in auto)
+            warnings.append(
+                f"模型未给出知识点，已按标题自动匹配「{names}」，请核对"
+            )
+            match_source = "HEADING"
+        else:
+            warnings.append("模型未给出可用的知识点建议，入库前请老师补选")
+            match_source = "NONE"
 
     try:
         confidence = round(float(raw.get("confidence")), 4)
@@ -608,6 +709,9 @@ def _normalize_candidate(
         "entry_type": entry_type,
         "source_ref": source_ref,
         "suggested_node_ids": kept,
+        # ★ 知识点来源：MODEL（模型选的）/ HEADING（按标题兜底补的）/ NONE。
+        #   前端据此显示「标题匹配」标签——老师要能一眼看出哪条不是模型判断的。
+        "node_match_source": match_source,
         "confidence": confidence,
         "warnings": warnings,
         "section_no": section.index,
@@ -728,15 +832,37 @@ def parse_document(
         subject=meta["subject"],
         grade_band=meta["grade_band"],
     )
-    valid_node_ids = {h["node_id"] for h in hints}
+    # ★★ 候选池 = 老师挂的点所在**整门课程**的知识点。
+    #   只给挂的那几个点时，其余块的标题再清楚也没有选项——
+    #   真实反馈「14 块只有 2 条带知识点」的根因就在这一行。
+    node_pool, pool_meta = _resolve_node_pool(org_id, hints)
+    fallback_node_ids = {h["node_id"] for h in hints}
 
     candidates: list[dict[str, Any]] = []
     dropped: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     calls: list[dict[str, Any]] = []
     warnings: list[str] = []
+    guessed_by_heading = 0
+    heading_matched_candidates = 0
 
     for section in sections:
+        # ── 标题 → 候选知识点（确定性，先于模型）──
+        #
+        # ★ 只把**这一块**最可能的 6 个放进 payload：整门课 200+ 个点全塞进去，
+        #   标题最强的那个会被淹没，模型反而更容易挑错。
+        # ★ `valid_node_ids` = 挂的点 ∪ 本块候选：既挡住「猜课程里别的点」，
+        #   又不会把标题匹配出来的候选误过滤。
+        block_nodes = match_block_nodes(
+            heading_path=section.heading_path,
+            text=section.text,
+            pool=node_pool,
+        )
+        block_fallbacks = auto_fill_nodes(block_nodes)
+        valid_node_ids = fallback_node_ids | {c["node_id"] for c in block_nodes}
+        if block_nodes:
+            heading_matched_candidates += 1
+
         # ── 脱敏（第一重强制；`persist_mapping=False`：映射只留在内存）──
         #
         # ★★ 键名不是随便起的，三条约束都在脱敏层里（apps/ai/masking）：
@@ -758,6 +884,16 @@ def parse_document(
                 "content_text": section.text,
                 "entry_type_options": list(VALID_ENTRY_TYPES),
                 "node_hints": hints,
+                # 按标题预筛的本块候选（含 match 标签，模型据此优先选）
+                "node_candidates": [
+                    {
+                        "node_id": c["node_id"],
+                        "node_code": c["node_code"],
+                        "node_name": c["node_name"],
+                        "match": c["match"],
+                    }
+                    for c in block_nodes
+                ],
             },
             subject=meta["subject"] or None,
             org_id=org_id,
@@ -849,6 +985,7 @@ def parse_document(
                 section=section,
                 filename=filename,
                 valid_node_ids=valid_node_ids,
+                fallback_nodes=block_fallbacks,
             )
             if cand is None:
                 dropped.append({
@@ -858,6 +995,8 @@ def parse_document(
                     if isinstance(raw, dict) else "",
                 })
                 continue
+            if cand.get("node_match_source") == "HEADING":
+                guessed_by_heading += 1
             candidates.append(cand)
 
         # ★ 每块结束回调一次（P4.5 异步解析的进度源）。
@@ -901,6 +1040,16 @@ def parse_document(
             "cost_yuan_total": round(
                 sum(c["cost_yuan"] for c in calls), 6),
             "all_ok": bool(calls) and not errors,
+        },
+        # ★ 知识点匹配的可观测口径：老师与排障都要能看出
+        #   「候选池有多大 / 多少块的标题匹配上了 / 多少条是自动补挂的」。
+        #   没有这三个数，「只有两条带知识点」只能靠翻 14 条候选自己数。
+        "node_match": {
+            "pool_nodes": pool_meta["nodes"],
+            "pool_courses": pool_meta["courses"],
+            "pool_truncated": pool_meta["truncated"],
+            "blocks_with_heading_match": heading_matched_candidates,
+            "candidates_filled_by_heading": guessed_by_heading,
         },
         "warnings": warnings,
         # ★★ 显式写出来：这是契约的一部分（AI 解析预览零副作用）。
