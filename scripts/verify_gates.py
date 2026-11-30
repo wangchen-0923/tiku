@@ -155,6 +155,7 @@ def main() -> int:
                 else stem,  # 占位，真实实现见 services
                 status=status,
                 difficulty_effective=3.0, difficulty_band="MEDIUM",
+                created_by=user,
             )
 
         q_draft = mk("草稿题：AI 生成的题干", QuestionStatus.DRAFT)
@@ -236,8 +237,14 @@ def main() -> int:
         # ── 测试 6：机构隔离 ──
         print("\n【测试 6】机构隔离")
         org2 = Org.objects.create(name="另一所学校", short_name="他校")
-        other = Question.objects.for_org(org2.id).count()
-        check("他校查不到本校题目", other == 0)
+        # ★★ 判据要按「私有题」收窄（2026-11-23，批次 E 验收时改）。
+        #   `Question.for_org()` = 本校题 ∪ **公共库已审题** —— 后一半是
+        #   双轨可见性的本意（公共题跨机构可见）。原来断言
+        #   「他校 count == 0」在公共库有题之后必然为假，红的是判据不是代码。
+        #   要证的隔离是：**本校的题**不能被他校看到。
+        other = Question.objects.for_org(org2.id).filter(org_id=org.id).count()
+        check("他校查不到本校（私有）题目", other == 0,
+              f"他校看到了本校 {other} 道题")
         check("本校能查到自己的题目",
               Question.objects.for_org(org.id).count() >= 6)
     finally:

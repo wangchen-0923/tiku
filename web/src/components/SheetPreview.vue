@@ -348,9 +348,11 @@ function essayCells(e: {
         <div
           v-for="(b, bi) in ln.blanks"
           :key="`fb-${f.seq}-${li}-${bi}`"
-          class="underline"
-          :style="{ left: px(b.x1_mm), top: px(b.y_mm),
-                    width: px(b.x2_mm - b.x1_mm) }"
+          :class="b.box ? 'blank-box' : 'underline'"
+          :style="b.box
+            ? box(b.box.x_mm, b.box.y_mm, b.box.w_mm, b.box.h_mm)
+            : { left: px(b.x1_mm), top: px(b.y_mm),
+                width: px(b.x2_mm - b.x1_mm) }"
         />
       </template>
     </template>
@@ -477,6 +479,12 @@ function essayCells(e: {
   position: absolute;
   border-bottom: 1px solid #333;
   height: 0;
+}
+/* P0.5：有 box 时画封闭虚线框；与 PDF 同一份 layout 坐标 */
+.blank-box {
+  position: absolute;
+  border: 1px dashed #333;
+  box-sizing: border-box;
 }
 .hline {
   position: absolute;

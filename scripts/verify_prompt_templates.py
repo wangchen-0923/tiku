@@ -92,7 +92,35 @@ def check(label: str, cond: bool, detail: str = "") -> None:
 #:   挂着术语表的校对会开始「统一用词」，而老师录的是**别人出的卷子**，
 #:   用词不统一是那份卷子的原貌，不是错误。给它挂术语表，
 #:   等于把「校对」变成了「按我的习惯改写」。
-GLOSSARY_EXEMPT_TASKS: frozenset[str] = frozenset({"proofread_ocr"})
+#:
+#:   `polish_stem_style`（A3）同源理由：它的输入是**真题样本**，
+#:   样本的价值就是它自己的原话。挂术语表会让模型一边学句式一边
+#:   顺手把样本用词也「纠正」过去，改出来的题干反而离真题更远。
+#:
+#:   `optimize_explanation`（A4）的依据是 `kb_entries`（知识库条目），
+#:   不是术语表。挂上会让解析去规范**引用原文**里的术语 ——
+#:   而引用必须逐字照抄，改了就不是引用了。
+#:
+#:   `resegment_question`（第六轮第 7 项）的输入是**老师框住的那几行原文**，
+#:   任务是「这些字分别属于哪个字段」，一个字都不许改。挂术语表会让它
+#:   一边判归属一边顺手把「屈服极限」规范成「屈服强度」——而老师框的是
+#:   原卷，改过的字就不是那份卷子了。与 `proofread_ocr` 同源理由。
+#:   `resegment_vision`（2026-11-10 需求 4）是 `resegment_question` 的
+#:   **视觉版**：同一件事（这块字分别属于哪个字段），只是多了看图。
+#:   豁免理由逐字相同 —— 挂术语表它就会顺手把原卷用词改掉。
+#:
+#:   `format_fields`（2026-11-10 需求 2）只规范**写法**（标点 / 空格 /
+#:   单位 / 公式 TeX），一个字都不许改写。术语表在这里反而危险：
+#:   模型会拿「标准术语」去替换选项里老师的原话，而那正是它被要求
+#:   「绝对不许做的事」。
+GLOSSARY_EXEMPT_TASKS: frozenset[str] = frozenset({
+    "proofread_ocr",
+    "polish_stem_style",
+    "optimize_explanation",
+    "resegment_question",
+    "resegment_vision",
+    "format_fields",
+})
 
 #: 每个场景的**典型 payload 键**。
 #:
@@ -117,6 +145,39 @@ SAMPLE_PAYLOAD: dict[str, dict] = {
         "payload": {"stem": "咱把这个件..."},
         "kb_entries": [{"id": 3, "content": "屈服强度：..."}],
     },
+    # ★ A3：样例必须带 `style_samples` 与 `style_source` ——
+    #   模板正文直接讲这两个键的语义（`GENERAL` 时要更保守）。
+    #   样例只给空数组＋GENERAL，等于没证明「真题样本能进提示词」。
+    "polish_stem_style": {
+        "subject": "机械基础",
+        "payload": {
+            "stem_text": "45 钢中的 45 表示什么？",
+            "question_type": "SINGLE_CHOICE",
+            "options": [{"label": "A", "content_text": "含碳量 0.45%"},
+                        {"label": "B", "content_text": "抗拉强度 450MPa"}],
+            "style_samples": [
+                "【2020 年市统考·第 3 题】下列关于 45 钢的说法，正确的是（  ）",
+            ],
+            "style_source": "EXAM",
+        },
+    },
+    # ★ A4：两种 mode 都要能喂进去 —— 模板正文按 `mode` 分叉行为，
+    #   样例给 OPTIMIZE（已有解析），因为那是更容易出错的一支（要保留原结论）。
+    "optimize_explanation": {
+        "subject": "机械基础",
+        "payload": {
+            "mode": "OPTIMIZE",
+            "question_type": "SINGLE_CHOICE",
+            "stem_text": "45 钢中的 45 表示什么？",
+            "options": [{"label": "A", "content_text": "含碳量 0.45%"}],
+            "answer_text": "A",
+            "existing_explanation": "牌号数字表示平均含碳量。",
+            "kb_entries": [
+                {"entry_id": 7, "title": "钢的牌号", "content": "数字为含碳量万分之几"},
+            ],
+            "web_search": False,
+        },
+    },
     # ★ P1-1：校对场景的样例必须**带一个真的字形错**（末→未），
     #   否则「渲染后缺变量为 0」这条判据虽然绿，但它证明的是一个
     #   空壳场景能从表里取到模板 —— 那和「校对能力接上了」不是一回事。
@@ -133,12 +194,59 @@ SAMPLE_PAYLOAD: dict[str, dict] = {
             "truncated": False,
         },
     },
+    # ★ 第六轮第 7 项：单题重切。输入是**老师框住的那一段行表**，
+    #   不是整卷 —— 所以样例只需要「几行字」，不需要页信息。
+    #   `course_name` 同样必须给：模板里写的是 `{{course_name}}`。
+    "resegment_question": {
+        "subject": "机械制图",
+        "course_name": "机械制图",
+        "payload": {
+            "page": 3,
+            "rect": [120.0, 340.0, 980.0, 520.0],
+            "lines": [
+                {"line_no": 1, "text": "41. 完成全剖左视图。（12 分）"},
+                {"line_no": 2, "text": "A. 主视图  B. 俯视图"},
+                {"line_no": 3, "text": "C. 左视图  D. 剖视图"},
+            ],
+            "truncated": False,
+        },
+    },
+    # ★ 2026-11-10 需求 4：视觉版比文本版多用了 `{{page}}` / `{{rect}}`
+    #   （提示词要告诉模型「你看的是卷面第几页的哪一块」）。
+    #   `resegment.preview()` 传进来的 payload 本来就是**平铺**的
+    #   （`course_name/page/rect/lines/truncated` 都在顶层），所以样例
+    #   也必须平铺 —— 包一层 `"payload": {...}` 会让 `{{page}}` 判成缺失，
+    #   而线上明明是有的（这张表的作用就是当契约文档用，包错了等于文档写错）。
+    #   渲染出来的 PNG 走 `SanitizedPayload.images`，不进 payload 字典。
+    "resegment_vision": {
+        "subject": "机械制图",
+        "course_name": "机械制图",
+        "page": 3,
+        "rect": [120.0, 340.0, 980.0, 520.0],
+        "lines": [
+            {"line_no": 1, "text": "41. 完成全剖左视图。（12 分）"},
+            {"line_no": 2, "text": "A. 主视图  B. 俯视图"},
+        ],
+        "truncated": False,
+    },
+    # ★ 2026-11-10 需求 2：格式规范只吃「选项 + 答案」，没有题干、
+    #   没有知识库条目 —— 样例必须体现这一点，否则模板里写 `{{stem}}`
+    #   也没人发现。键名与 `format_fields()` 实际传的 payload 一致（平铺）。
+    "format_fields": {
+        "subject": "机械基础",
+        "course_name": "机械基础",
+        "qtype": "SINGLE_CHOICE",
+        "options": [
+            {"label": "A", "text": "轴的直径为 80mm"},
+            {"label": "B", "text": "轴的直径为 80 mm"},
+        ],
+        "answer": "a",
+    },
     "calibrate_difficulty": {
         "subject": "机械基础",
         "payload": {"stem": "..."},
         "kb_entries": [{"id": 4, "content": "易混：屈服强度 vs 屈服极限"}],
-    },
-    "design_distractors": {
+    },    "design_distractors": {
         "subject": "机械基础",
         "stem": "屈服强度的符号是？",
         "answer": "ReL",
@@ -168,6 +276,33 @@ SAMPLE_PAYLOAD: dict[str, dict] = {
         "answer": "σ = F/A ≈ 152.8 MPa",
         "student_answer": "σ = 12/(π×5²) = 0.153 MPa",
         "analysis": "先换算单位再代入 σ=F/A。",
+    },
+    # ★ P0-1：填空判等读「标准答案多种写法 + 学生答案」
+    "fill_blank_equiv": {
+        "course_code": "JXJC",
+        "question_type": "FILL_BLANK",
+        "stem": "写出 0.5 的分数表示。",
+        "standard_answers": ["1/2", "二分之一"],
+        "student_answer": "二分之一",
+    },
+    "grading_crop_transcribe": {
+        "course_code": "JXJC",
+        "question_type": "FILL_BLANK",
+        "stem": "碳素结构钢约占钢总产量的百分比。",
+        "standard_answers": ["70~80"],
+    },
+    "subjective_score_suggest": {
+        "course_code": "JXJC",
+        "question_type": "ANALYSIS",
+        "stem": "分析带传动中打滑与疲劳失效的区别。",
+        "max_score": "10",
+        "score_points": [
+            {"no": 1, "qtype": "SHORT_ANSWER", "max": "4",
+             "answer": "打滑是过载引起的相对滑动，可恢复"},
+            {"no": 2, "qtype": "SHORT_ANSWER", "max": "6",
+             "answer": "疲劳失效是反复应力导致带体断裂，不可恢复"},
+        ],
+        "student_answer": "(1) 打滑就是皮带在带轮上滑动\n(2) 疲劳是带子断了",
     },
     "generate_question": {
         "subject": "机械基础",

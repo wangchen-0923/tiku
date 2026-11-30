@@ -96,6 +96,33 @@ class LoginSerializer(serializers.Serializer):
                                                             "password"})
 
 
+class StudentLoginSerializer(serializers.Serializer):
+    """学生端账号密码登录。
+
+    `account` 允许两种写法：
+      · 完整身份账号 `stu-{org_id}-{学号}`（设置密码后返回，推荐记住）；
+      · 只填学号——跨机构重名时后端会要求补 `entry_code`，不靠猜。
+    """
+
+    account = serializers.CharField(max_length=150)
+    password = serializers.CharField(max_length=200, style={"input_type":
+                                                            "password"})
+    entry_code = serializers.CharField(
+        required=False, allow_blank=True, default="", max_length=2000)
+
+
+class StudentPasswordSerializer(serializers.Serializer):
+    """学生端首次设密 / 改密。
+
+    ★ `old_password` 只在**已设密**时必填，由服务层判定——
+      序列化器不 guess 用户状态，避免把「未设密」误挡在门外。
+    """
+
+    new_password = serializers.CharField(max_length=200)
+    old_password = serializers.CharField(
+        required=False, allow_blank=True, default="", max_length=200)
+
+
 class RefreshSerializer(serializers.Serializer):
     """刷新令牌输入。"""
 

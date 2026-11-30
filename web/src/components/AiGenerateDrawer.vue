@@ -96,6 +96,8 @@ const inlineResult = ref<Ai.GenerateResult | null>(null)
 const task = ref<TaskRunDetail | null>(null)
 /** 闸门拒绝 / 不可用（业务分支，不是错误） */
 const gate = ref<GateRejectedData | null>(null)
+/** D7：数量门禁取消后的质量软提示（不拦截生成）。 */
+const kbWarning = computed(() => inlineResult.value?.kb_warning || '')
 const errorMsg = ref('')
 const timedOut = ref(false)
 
@@ -646,23 +648,33 @@ function costText(cost: number): string {
       style="margin-bottom: 12px"
     />
 
-    <!-- ══════ 闸门拒绝（业务分支，不是错误）══════ -->
+    <!-- ══════ D7 质量软提示（已放行，不是拒绝）══════ -->
+    <el-alert
+      v-if="kbWarning"
+      type="warning"
+      :closable="false"
+      show-icon
+      title="知识库依据不足，已继续生成"
+      :description="`${kbWarning}。本次仍会生成草稿，请重点复核题目质量。`"
+      style="margin-bottom: 12px"
+    />
+
+    <!-- ══════ 可用性等业务分支（不是错误）══════ -->
     <el-alert
       v-if="gate"
       type="warning"
       :closable="false"
       show-icon
-      :title="gate.message || '知识库依据不足，未生成'"
+      :title="gate.message || '当前配置暂不允许生成'"
       style="margin-bottom: 12px"
     >
       <div class="ai-hint">
         <div v-if="gate.kb_min_entries !== undefined">
-          当前命中 <b>{{ gate.kb_hit_count ?? 0 }}</b> 条知识库依据，
-          至少需要 <b>{{ gate.kb_min_entries }}</b> 条。
+          当前命中 <b>{{ gate.kb_hit_count ?? 0 }}</b> 条知识库依据
+          （历史阈值 <b>{{ gate.kb_min_entries }}</b> 条，仅作展示）。
         </div>
         <div>
-          ★ 这不是失败：没有依据生成的题一定是编的。
-          给这个知识点补两条教材内容（定义、定理、公式），再回来点生成即可。
+          ★ 这不是失败：按页面提示补内容或调整配置后，再回来点生成即可。
         </div>
         <div class="ai-acts">
           <el-button size="small" type="primary" plain @click="goKnowledge">
@@ -723,7 +735,15 @@ function costText(cost: number): string {
           />
         </el-select>
         <div
-          v-if="!Q.isAutoGradable(form.questionType)"
+          v-if="Q.canHostSubQuestions(form.questionType)"
+          class="ai-hint ai-hint--tight"
+        >
+          ★ 该题型按<b>整题</b>生成：AI 会把材料写进题干，把要问的拆成若干小问
+          （各自带题型与配分）。生成后在详情里逐问核对 ——
+          小问的答案错得比整段答案更隐蔽。
+        </div>
+        <div
+          v-else-if="!Q.isAutoGradable(form.questionType)"
           class="ai-hint ai-hint--tight"
         >
           ★ 该题型不能自动批改，生成后需要人工判分。
@@ -767,14 +787,6 @@ function costText(cost: number): string {
           placeholder="可选。例如：结合车床加工的实际场景，考螺纹自锁条件"
         />
       </el-form-item>
-
-      <el-alert
-        type="info"
-        :closable="false"
-        show-icon
-        title="生成的是草稿，需审核后才能组卷"
-        style="margin-bottom: 12px"
-      />
 
       <el-alert
         v-if="errorMsg"
@@ -842,6 +854,11 @@ function costText(cost: number): string {
             />
           </span>
           <el-tag size="small" type="info">草稿</el-tag>
+          <!-- ★ 整题（一题多问）：一条 3 问的分析题与一条单问主观题
+               在结果列表里必须能分开，否则老师要逐条点开数。 -->
+          <el-tag v-if="c.sub_count" size="small" type="primary" effect="plain">
+            整题 · {{ c.sub_count }} 问
+          </el-tag>
           <el-tag v-if="c.has_explanation" size="small" type="success">
             有解析
           </el-tag>

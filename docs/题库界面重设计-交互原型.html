@@ -1,0 +1,654 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>知否题库 · 界面重设计交互原型</title>
+<style>
+  :root {
+    --blue: #185FA5;
+    --blue-50: #E6F1FB;
+    --blue-border: #B5D4F4;
+    --ink: #1C1C1A;
+    --ink-2: #6B6B66;
+    --ink-3: #9C9C96;
+    --page: #F6F6F4;
+    --card: #FFFFFF;
+    --line: rgba(28, 28, 26, 0.14);
+    --line-soft: rgba(28, 28, 26, 0.08);
+    --easy-bg: #EAF3DE;  --easy-fg: #3B6D11;
+    --mid-bg: #FAEEDA;   --mid-fg: #854F0B;
+    --hard-bg: #FCEBEB;  --hard-fg: #A32D2D;
+    --none-bg: #F1EFE8;  --none-fg: #5F5E5A;
+    --pub-bg: #E1F5EE;   --pub-fg: #0F6E56;
+    --r-md: 8px;
+    --r-lg: 12px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    background: var(--page);
+    color: var(--ink);
+    font-size: 14px;
+    line-height: 1.6;
+  }
+  .page { max-width: 1200px; margin: 0 auto; padding: 28px 24px 120px; }
+
+  /* 页头 */
+  .head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; margin-bottom: 18px; }
+  .head h1 { font-size: 22px; font-weight: 600; }
+  .head .acts { display: flex; gap: 8px; flex-wrap: wrap; }
+  .btn {
+    padding: 7px 14px; border-radius: var(--r-md); font-size: 13px;
+    background: var(--card); border: 1px solid var(--line); color: var(--ink);
+    cursor: pointer; transition: background 120ms, border-color 120ms;
+  }
+  .btn:hover { border-color: var(--blue); color: var(--blue); }
+  .btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .btn.primary:hover { background: #12497F; color: #fff; }
+  .btn.ai { background: var(--pub-bg); border-color: rgba(15,110,86,.35); color: var(--pub-fg); }
+  .btn.ai:hover { border-color: var(--pub-fg); color: var(--pub-fg); background: #D3EFE2; }
+
+  /* Tab */
+  .tabs { display: flex; gap: 26px; border-bottom: 1px solid var(--line-soft); margin-bottom: 18px; }
+  .tab { padding: 9px 2px; font-size: 14px; color: var(--ink-2); cursor: pointer; border-bottom: 2px solid transparent; user-select: none; }
+  .tab.on { color: var(--blue); border-bottom-color: var(--blue); font-weight: 600; }
+
+  /* 概览卡 */
+  .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .metric { background: var(--card); border: 1px solid var(--line-soft); border-radius: var(--r-md); padding: 12px 16px; }
+  .metric .k { font-size: 12px; color: var(--ink-2); }
+  .metric .v { font-size: 22px; font-weight: 600; margin-top: 2px; }
+  .metric .go { font-size: 12px; color: var(--blue); margin-top: 2px; cursor: pointer; display: inline-block; }
+  .metric .go:hover { text-decoration: underline; }
+
+  /* 筛选栏 */
+  .filterbar {
+    background: var(--card); border: 1px solid var(--line-soft); border-radius: var(--r-lg);
+    padding: 12px 16px; margin-bottom: 10px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  }
+  .search { flex: 1; min-width: 200px; max-width: 300px; position: relative; }
+  .search input {
+    width: 100%; padding: 7px 12px 7px 30px; border-radius: var(--r-md);
+    border: 1px solid var(--line); font-size: 13px; background: var(--card); color: var(--ink); outline: none;
+  }
+  .search input:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(24,95,165,.12); }
+  .search::before {
+    content: ""; position: absolute; left: 10px; top: 50%; transform: translateY(-50%);
+    width: 12px; height: 12px; border: 1.5px solid var(--ink-3); border-radius: 50%;
+  }
+  .search::after {
+    content: ""; position: absolute; left: 19px; top: calc(50% + 4px);
+    width: 7px; height: 1.5px; background: var(--ink-3); transform: rotate(45deg);
+  }
+  .dd { position: relative; }
+  .dd-btn {
+    padding: 6px 12px; border-radius: var(--r-md); font-size: 13px;
+    background: var(--card); border: 1px solid var(--line); color: var(--ink); cursor: pointer;
+  }
+  .dd-btn:hover { border-color: var(--blue); color: var(--blue); }
+  .dd-btn.active { background: var(--blue-50); border-color: var(--blue-border); color: var(--blue); }
+  .dd-menu {
+    display: none; position: absolute; top: calc(100% + 4px); left: 0; z-index: 30;
+    background: var(--card); border: 1px solid var(--line); border-radius: var(--r-md);
+    min-width: 160px; padding: 6px; box-shadow: 0 4px 16px rgba(28,28,26,.10);
+  }
+  .dd-menu.open { display: block; }
+  .dd-menu .opt { padding: 7px 12px; border-radius: 6px; font-size: 13px; cursor: pointer; }
+  .dd-menu .opt:hover { background: var(--blue-50); }
+  .dd-menu .opt.sel { color: var(--blue); font-weight: 600; }
+  .chips { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; min-height: 0; }
+  .chips:empty { display: none; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; padding: 4px 10px; border-radius: 999px;
+    background: var(--blue-50); border: 1px solid var(--blue-border); color: var(--blue); cursor: pointer;
+  }
+  .chip:hover { background: #D8E8F7; }
+  .chip.clear { background: transparent; border-style: dashed; border-color: var(--line); color: var(--ink-2); }
+
+  /* 视图切换 */
+  .viewseg { display: flex; border: 1px solid var(--line); border-radius: var(--r-md); overflow: hidden; margin-left: auto; }
+  .viewseg button {
+    padding: 6px 12px; font-size: 13px; background: var(--card); border: none; cursor: pointer; color: var(--ink-2);
+  }
+  .viewseg button.on { background: var(--blue-50); color: var(--blue); font-weight: 600; }
+  .viewseg button + button { border-left: 1px solid var(--line-soft); }
+
+  /* 表格 */
+  .listbox { background: var(--card); border: 1px solid var(--line-soft); border-radius: var(--r-lg); overflow: hidden; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; table-layout: fixed; }
+  thead th { text-align: left; color: var(--ink-2); font-size: 12px; font-weight: 400; padding: 10px 8px; }
+  thead th:first-child, tbody td:first-child { padding-left: 16px; }
+  thead th:last-child, tbody td:last-child { padding-right: 16px; }
+  tbody tr { border-top: 1px solid var(--line-soft); cursor: pointer; }
+  tbody tr:hover { background: #FAFAF8; }
+  tbody tr.row-sel { background: var(--blue-50); }
+  .stem { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .stemrow { display: flex; gap: 10px; align-items: center; }
+  .thumb {
+    width: 44px; height: 32px; border-radius: 6px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center; font-size: 12px;
+    background: var(--pub-bg); color: var(--pub-fg); border: 1px solid var(--line-soft);
+  }
+  .thumb.warn { background: var(--mid-bg); color: var(--mid-fg); border: 1px dashed rgba(133,79,11,.5); }
+  .tagrow { display: flex; gap: 6px; margin-bottom: 4px; }
+  .tag { font-size: 12px; padding: 1px 8px; border-radius: 4px; background: var(--blue-50); color: var(--blue); }
+  .tag.dim { background: var(--none-bg); color: var(--none-fg); }
+  .tag.warn { background: var(--mid-bg); color: var(--mid-fg); }
+  .pill { display: inline-block; font-size: 12px; padding: 2px 10px; border-radius: 999px; }
+  .pill.easy { background: var(--easy-bg); color: var(--easy-fg); }
+  .pill.mid { background: var(--mid-bg); color: var(--mid-fg); }
+  .pill.hard { background: var(--hard-bg); color: var(--hard-fg); }
+  .pill.none { background: var(--none-bg); color: var(--none-fg); }
+  .pill.pub { background: var(--pub-bg); color: var(--pub-fg); }
+  .pill.draft { background: var(--none-bg); color: var(--none-fg); }
+  .pill.pend { background: var(--mid-bg); color: var(--mid-fg); }
+  .lnk { color: var(--blue); cursor: pointer; }
+  .dimlnk { color: var(--ink-2); cursor: pointer; }
+  .dimlnk:hover, .lnk:hover { text-decoration: underline; }
+  .pager { display: flex; justify-content: space-between; align-items: center; padding: 10px 16px; border-top: 1px solid var(--line-soft); font-size: 12px; color: var(--ink-2); }
+  .pager .nums { display: flex; gap: 4px; align-items: center; }
+  .pager .pg { padding: 3px 9px; border-radius: 6px; cursor: pointer; }
+  .pager .pg.on { border: 1px solid var(--line); color: var(--blue); font-weight: 600; }
+
+  /* 卡片视图 */
+  .cards { display: none; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; }
+  .qcard {
+    background: var(--card); border: 1px solid var(--line-soft); border-radius: var(--r-lg);
+    padding: 16px; cursor: pointer; transition: border-color 120ms;
+  }
+  .qcard:hover { border-color: var(--blue-border); }
+  .qcard.sel { border-color: var(--blue); background: #FBFDFF; }
+  .qcard .chead { display: flex; gap: 6px; align-items: center; margin-bottom: 10px; }
+  .qcard .chead .sp { margin-left: auto; }
+  .qcard .cstem { font-size: 13px; line-height: 1.6; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .qcard .cfig { width: 100%; height: 72px; border-radius: var(--r-md); margin-top: 12px; display: flex; align-items: center; justify-content: center; font-size: 12px; background: var(--pub-bg); color: var(--pub-fg); border: 1px solid var(--line-soft); }
+  .qcard .cfig.warn { background: var(--mid-bg); color: var(--mid-fg); border: 1px dashed rgba(133,79,11,.5); }
+  .qcard .cfoot { display: flex; justify-content: space-between; align-items: center; margin-top: 12px; font-size: 12px; color: var(--ink-2); }
+
+  /* 空状态 */
+  .empty { display: none; text-align: center; padding: 56px 0; color: var(--ink-2); }
+  .empty .big { font-size: 15px; color: var(--ink); margin-bottom: 6px; }
+  .empty button { margin-top: 14px; }
+
+  /* 批量浮条 */
+  .batchbar {
+    display: none; position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
+    background: var(--blue-50); border: 1px solid var(--blue-border); border-radius: var(--r-lg);
+    padding: 12px 18px; display: flex; align-items: center; gap: 14px; z-index: 40;
+    box-shadow: 0 6px 20px rgba(24,95,165,.15); min-width: 480px;
+  }
+  .batchbar.show { display: flex; }
+  .batchbar .cnt { font-size: 13px; color: var(--blue); font-weight: 600; white-space: nowrap; }
+
+  /* 抽屉 */
+  .mask { display: none; position: fixed; inset: 0; background: rgba(28,28,26,.35); z-index: 50; }
+  .mask.show { display: block; }
+  .drawer {
+    position: fixed; top: 0; right: -520px; width: 520px; max-width: 92vw; height: 100vh;
+    background: var(--card); z-index: 51; transition: right 220ms ease;
+    display: flex; flex-direction: column; box-shadow: -4px 0 24px rgba(28,28,26,.12);
+  }
+  .drawer.show { right: 0; }
+  .drawer .dhead { padding: 18px 24px; border-bottom: 1px solid var(--line-soft); display: flex; align-items: center; }
+  .drawer .dhead .t { font-size: 16px; font-weight: 600; }
+  .drawer .dhead .x { margin-left: auto; cursor: pointer; color: var(--ink-2); font-size: 20px; line-height: 1; }
+  .drawer .dbody { flex: 1; overflow-y: auto; padding: 20px 24px; }
+  .drawer .dfoot { padding: 14px 24px; border-top: 1px solid var(--line-soft); display: flex; gap: 10px; }
+  .dfield { margin-bottom: 16px; }
+  .dfield .lb { font-size: 12px; color: var(--ink-2); margin-bottom: 4px; }
+  .dfield .val { font-size: 14px; }
+  .opt-item { padding: 8px 12px; border: 1px solid var(--line-soft); border-radius: var(--r-md); margin-bottom: 8px; font-size: 13px; display: flex; gap: 8px; }
+  .opt-item.right { border-color: var(--pub-fg); background: var(--pub-bg); color: var(--pub-fg); font-weight: 600; }
+  .subq { background: var(--page); border-radius: var(--r-md); padding: 12px 14px; margin-bottom: 10px; font-size: 13px; }
+
+  /* toast */
+  .toast {
+    position: fixed; top: 24px; left: 50%; transform: translateX(-50%);
+    background: var(--ink); color: #fff; font-size: 13px; padding: 9px 18px;
+    border-radius: var(--r-md); z-index: 60; opacity: 0; pointer-events: none; transition: opacity 200ms;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <div class="head">
+    <div>
+      <h1>题库</h1>
+    </div>
+    <div class="acts" id="headActs">
+      <button class="btn" onclick="toast('演示：跳转图库')">图库</button>
+      <button class="btn" onclick="toast('演示：跳转导入')">导入题目</button>
+      <button class="btn" onclick="toast('演示：跳转难度打标')">难度打标</button>
+      <button class="btn ai" onclick="toast('演示：打开 AI 生题抽屉')">AI 生题</button>
+      <button class="btn primary" onclick="toast('演示：打开新建题目抽屉')">＋ 新建题目</button>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <div class="tab on" id="tabPrivate" onclick="switchBank('private')">我的题库</div>
+    <div class="tab" id="tabPublic" onclick="switchBank('public')">公共题库</div>
+  </div>
+
+  <div id="metricZone"></div>
+
+  <div class="filterbar">
+    <div class="search"><input id="q" placeholder="搜索题干、ID、知识点" oninput="onSearch()"></div>
+    <div class="dd" data-f="type">
+      <button class="dd-btn" onclick="toggleDD(this)">题型 ▾</button>
+      <div class="dd-menu" data-f="type"></div>
+    </div>
+    <div class="dd" data-f="diff">
+      <button class="dd-btn" onclick="toggleDD(this)">难度 ▾</button>
+      <div class="dd-menu" data-f="diff"></div>
+    </div>
+    <div class="dd" data-f="cognitive">
+      <button class="dd-btn" onclick="toggleDD(this)">认知层级 ▾</button>
+      <div class="dd-menu" data-f="cognitive"></div>
+    </div>
+    <div class="dd" data-f="figure">
+      <button class="dd-btn" onclick="toggleDD(this)">配图 ▾</button>
+      <div class="dd-menu" data-f="figure"></div>
+    </div>
+    <div class="dd" data-f="status">
+      <button class="dd-btn" onclick="toggleDD(this)">更多筛选 ▾</button>
+      <div class="dd-menu" data-f="status"></div>
+    </div>
+    <div class="chips" id="chips" style="margin:0;flex-basis:100%"></div>
+    <div class="viewseg">
+      <button id="vList" class="on" onclick="setView('list')">列表</button>
+      <button id="vCard" onclick="setView('card')">卡片</button>
+    </div>
+  </div>
+
+  <div class="chips" id="chipRow"></div>
+
+  <div class="listbox" id="listBox">
+    <table>
+      <thead>
+        <tr>
+          <th id="selAllTh" style="width:36px"><input type="checkbox" id="selAll" onchange="toggleAll(this)"></th>
+          <th>题目</th>
+          <th style="width:130px">知识点</th>
+          <th style="width:76px">难度</th>
+          <th style="width:84px">状态</th>
+          <th style="width:110px" id="actTh">操作</th>
+        </tr>
+      </thead>
+      <tbody id="tbody"></tbody>
+    </table>
+    <div class="pager">
+      <div id="pagerInfo"></div>
+      <div class="nums"><span class="pg on">1</span><span class="pg">2</span><span class="pg">3</span><span>…</span><span class="pg">下一页 ›</span></div>
+    </div>
+  </div>
+
+  <div class="cards" id="cardBox"></div>
+
+  <div class="empty" id="emptyBox">
+    <div class="big">没有符合条件的题目</div>
+    <button class="btn" onclick="clearFilters()">清空筛选</button>
+  </div>
+
+</div>
+
+<div class="batchbar" id="batchBar">
+  <div class="cnt" id="batchCnt"></div>
+  <button class="btn primary" onclick="batchSet('PUBLISHED')">批量通过</button>
+  <button class="btn" onclick="batchSet('DRAFT')">移入草稿</button>
+  <div style="flex:1"></div>
+  <span class="dimlnk" onclick="clearSelection()">取消选择</span>
+</div>
+
+<div class="mask" id="mask" onclick="closeDrawer()"></div>
+<div class="drawer" id="drawer">
+  <div class="dhead">
+    <div class="t">题目详情</div>
+    <div class="x" onclick="closeDrawer()">×</div>
+  </div>
+  <div class="dbody" id="dbody"></div>
+  <div class="dfoot" id="dfoot"></div>
+</div>
+
+<div class="toast" id="toastEl"></div>
+
+<script>
+const TYPE_LABEL = { SINGLE: "单选题", MULTI: "多选题", FILL: "填空题", JUDGE: "判断题", ANALYZE: "分析题" };
+const DIFF_LABEL = { EASY: "易", MEDIUM: "中", HARD: "难", UNRATED: "未标注" };
+const DIFF_CLS = { EASY: "easy", MEDIUM: "mid", HARD: "hard", UNRATED: "none" };
+const ST_LABEL = { DRAFT: "草稿", PENDING: "待审核", PUBLISHED: "已发布" };
+const ST_CLS = { DRAFT: "draft", PENDING: "pend", PUBLISHED: "pub" };
+const COG_LABEL = { REMEMBER: "记忆", UNDERSTAND: "理解", APPLY: "应用", ANALYZE: "分析" };
+const FIG_LABEL = { has: "含配图", none: "不含配图", pending: "配图待确认" };
+
+const PRIVATE_QS = [
+  { id: 1021, type: "SINGLE", diff: "EASY", status: "PUBLISHED", cognitive: "UNDERSTAND", figure: "has", node: "K03 带传动", school: "",
+    stem: "平带传动中，带的速度过快会导致以下哪种后果？",
+    options: ["A. 打滑加剧，传动能力下降", "B. 离心力增大，带与轮面压力减小", "C. 包角增大，传动更平稳", "D. 带的弹性滑动消失"],
+    answer: "B", analysis: "带速过高时离心力显著增大，减小带对轮面的正压力，摩擦传动力下降。", subs: [] },
+  { id: 1022, type: "ANALYZE", diff: "MEDIUM", status: "PUBLISHED", cognitive: "ANALYZE", figure: "none", node: "K21 齿轮传动", school: "",
+    stem: "某减速器采用斜齿轮-锥齿轮二级传动，试分析锥齿轮应布置在高速级还是低速级，并说明理由。",
+    options: [], answer: "锥齿轮布置在高速级。锥齿轮传动大直径受限制，高速级转矩小，可减小锥齿轮尺寸与加工难度。",
+    analysis: "考查传动布置顺序：锥齿轮放在高速级可降低其承受的转矩。", subs: ["(1) 说明布置位置；(2) 从转矩与尺寸角度给出理由；(3) 若布置在低速级会有什么问题。"] },
+  { id: 1023, type: "FILL", diff: "HARD", status: "DRAFT", cognitive: "REMEMBER", figure: "none", node: "K34 轴承", school: "",
+    stem: "滚动轴承的基本额定寿命是指一批相同轴承中 ______ 的轴承能达到的寿命。",
+    options: [], answer: "90%", analysis: "基本额定寿命按 90% 可靠度定义。", subs: [] },
+  { id: 1024, type: "JUDGE", diff: "UNRATED", status: "PENDING", cognitive: "UNDERSTAND", figure: "pending", node: "K41 轴系结构", school: "",
+    stem: "图中轴系结构采用的是一端固定、一端游动的支承方式。",
+    options: [], answer: "正确", analysis: "一端双向固定、另一端游动，适用于跨距较大且工作温度较高的轴。", subs: [] },
+  { id: 1025, type: "SINGLE", diff: "MEDIUM", status: "PUBLISHED", cognitive: "APPLY", figure: "has", node: "K03 带传动", school: "",
+    stem: "V 带传动中，小带轮包角一般不应小于多少度？",
+    options: ["A. 90°", "B. 120°", "C. 150°", "D. 180°"],
+    answer: "B", analysis: "小带轮包角一般不小于 120°，否则应加大中心距或增设张紧轮。", subs: [] },
+  { id: 1026, type: "MULTI", diff: "HARD", status: "PENDING", cognitive: "ANALYZE", figure: "none", node: "K27 蜗杆传动", school: "",
+    stem: "关于蜗杆传动的特点，下列说法正确的有哪些？",
+    options: ["A. 传动比大且结构紧凑", "B. 传动效率较高", "C. 具有自锁性", "D. 轮齿磨损较慢"],
+    answer: "AC", analysis: "蜗杆传动效率较低、齿面相对滑动大磨损较快，故 BD 错误。", subs: [] },
+  { id: 1027, type: "FILL", diff: "MEDIUM", status: "PUBLISHED", cognitive: "UNDERSTAND", figure: "has", node: "K15 铰链四杆机构", school: "",
+    stem: "铰链四杆机构中，最短杆与最长杆长度之和 ______ 其余两杆长度之和时，存在曲柄。",
+    options: [], answer: "小于或等于", analysis: "曲柄存在条件（格拉霍夫条件）。", subs: [] },
+  { id: 1028, type: "JUDGE", diff: "EASY", status: "DRAFT", cognitive: "REMEMBER", figure: "none", node: "K48 联轴器", school: "",
+    stem: "凸缘联轴器能补偿两轴的相对位移。",
+    options: [], answer: "错误", analysis: "凸缘联轴器属刚性联轴器，不能补偿相对位移； compensating 由挠性联轴器实现。", subs: [] },
+  { id: 1029, type: "SINGLE", diff: "UNRATED", status: "PENDING", cognitive: "APPLY", figure: "pending", node: "K09 螺纹连接", school: "",
+    stem: "受轴向载荷的紧螺栓连接中，螺栓所受总拉力如何计算？",
+    options: ["A. 仅等于工作载荷", "B. 仅等于预紧力", "C. 残余预紧力与工作载荷之和", "D. 预紧力与工作载荷之差"],
+    answer: "C", analysis: "紧螺栓连接总拉力 = 残余预紧力 + 工作载荷。", subs: [] },
+  { id: 1030, type: "ANALYZE", diff: "HARD", status: "PUBLISHED", cognitive: "ANALYZE", figure: "none", node: "K55 轴的强度计算", school: "",
+    stem: "转轴同时承受弯矩与扭矩，试用第三强度理论导出当量弯矩计算式并说明系数 α 的取值。",
+    options: [], answer: "Me = √(M² + (αT)²)；扭转切应力循环特性按静/脉动/对称循环分别取 α = 0.3 / 0.6 / 1。",
+    analysis: "考查弯扭合成校核。", subs: ["(1) 写出当量弯矩表达式；(2) 说明 α 的三种取值及适用循环特性。"] },
+];
+
+const PUBLIC_QS = [
+  { id: 9001, type: "SINGLE", diff: "EASY", status: "PUBLISHED", cognitive: "UNDERSTAND", figure: "has", node: "K03 带传动", school: "温州职教中心",
+    stem: "带传动中弹性滑动与打滑的区别是什么？", options: ["A. 弹性滑动可避免，打滑不可避免", "B. 弹性滑动不可避免，打滑可避免", "C. 两者均可避免", "D. 两者均不可避免"],
+    answer: "B", analysis: "弹性滑动由带的弹性变形引起，不可避免；打滑为过载失效，可避免。", subs: [] },
+  { id: 9002, type: "FILL", diff: "MEDIUM", status: "PUBLISHED", cognitive: "REMEMBER", figure: "none", node: "K21 齿轮传动", school: "乐清中职",
+    stem: "渐开线齿轮正确啮合的条件是两轮的 ______ 相等。", options: [], answer: "模数和压力角", analysis: "m 与 α 分别相等。", subs: [] },
+  { id: 9003, type: "JUDGE", diff: "EASY", status: "PUBLISHED", cognitive: "UNDERSTAND", figure: "none", node: "K34 轴承", school: "温州职教中心",
+    stem: "角接触球轴承只能承受径向载荷。", options: [], answer: "错误", analysis: "角接触球轴承可同时承受径向与轴向载荷。", subs: [] },
+  { id: 9004, type: "MULTI", diff: "HARD", status: "PUBLISHED", cognitive: "ANALYZE", figure: "none", node: "K55 轴的强度计算", school: "瑞安中专",
+    stem: "提高轴疲劳强度的措施有哪些？", options: ["A. 增大过渡圆角", "B. 采用喷丸处理", "C. 减小截面突变", "D. 提高表面粗糙度"],
+    answer: "ABC", analysis: "表面粗糙度增大反而降低疲劳强度。", subs: [] },
+  { id: 9005, type: "SINGLE", diff: "MEDIUM", status: "PUBLISHED", cognitive: "APPLY", figure: "has", node: "K41 轴系结构", school: "乐清中职",
+    stem: "轴上零件轴向固定的常用方法不包括以下哪项？", options: ["A. 轴肩", "B. 套筒", "C. 平键", "D. 轴端挡圈"],
+    answer: "C", analysis: "平键用于周向固定。", subs: [] },
+];
+
+const FILTER_DEFS = {
+  type: { label: "题型", opts: [["SINGLE", "单选题"], ["MULTI", "多选题"], ["FILL", "填空题"], ["JUDGE", "判断题"], ["ANALYZE", "分析题"]] },
+  diff: { label: "难度", opts: [["EASY", "易"], ["MEDIUM", "中"], ["HARD", "难"], ["UNRATED", "未标注"]] },
+  cognitive: { label: "认知层级", opts: [["REMEMBER", "记忆"], ["UNDERSTAND", "理解"], ["APPLY", "应用"], ["ANALYZE", "分析"]] },
+  figure: { label: "配图", opts: [["has", "含配图"], ["none", "不含配图"], ["pending", "配图待确认"]] },
+  status: { label: "状态", opts: [["DRAFT", "草稿"], ["PENDING", "待审核"], ["PUBLISHED", "已发布"]] },
+};
+
+let state = {
+  bank: "private",
+  view: "list",
+  search: "",
+  filters: { type: "", diff: "", cognitive: "", figure: "", status: "" },
+  selected: new Set(),
+  drawerId: null,
+};
+
+function allQs() { return state.bank === "private" ? PRIVATE_QS : PUBLIC_QS; }
+function qById(id) { return allQs().find(q => q.id === id); }
+
+function filtered() {
+  let rows = allQs();
+  const f = state.filters;
+  const kw = state.search.trim().toLowerCase();
+  if (kw) rows = rows.filter(q => q.stem.toLowerCase().includes(kw) || String(q.id).includes(kw) || q.node.toLowerCase().includes(kw));
+  if (f.type) rows = rows.filter(q => q.type === f.type);
+  if (f.diff) rows = rows.filter(q => q.diff === f.diff);
+  if (f.cognitive) rows = rows.filter(q => q.cognitive === f.cognitive);
+  if (f.figure) rows = rows.filter(q => q.figure === f.figure);
+  if (f.status) rows = rows.filter(q => q.status === f.status);
+  if (state.bank === "private" && onlyUsable.checked) rows = rows.filter(q => q.status === "PUBLISHED" && q.figure !== "pending");
+  return rows;
+}
+
+function metrics() {
+  const rows = PRIVATE_QS;
+  const usable = rows.filter(q => q.status === "PUBLISHED" && q.figure !== "pending").length;
+  return [
+    { k: "可组卷题量", v: usable, c: "var(--ink)" },
+    { k: "待审核草稿", v: rows.filter(q => q.status === "PENDING").length, c: "var(--mid-fg)", go: "筛待审核" },
+    { k: "配图待确认", v: rows.filter(q => q.figure === "pending").length, c: "var(--hard-fg)", go: "筛待确认" },
+    { k: "难度未标注", v: rows.filter(q => q.diff === "UNRATED").length, c: "var(--hard-fg)", go: "筛未标注" },
+  ];
+}
+
+function renderMetrics() {
+  const zone = document.getElementById("metricZone");
+  if (state.bank === "public") { zone.innerHTML = ""; return; }
+  zone.innerHTML = '<div class="metrics">' + metrics().map((m, i) =>
+    `<div class="metric"><div class="k">${m.k}</div><div class="v" style="color:${m.c}">${m.v}</div>` +
+    (m.go ? `<span class="go" onclick="quickFilter(${i})">${m.go} →</span>` : "") + "</div>"
+  ).join("") + "</div>";
+}
+
+function quickFilter(i) {
+  state.filters = { type: "", diff: "", cognitive: "", figure: "", status: "" };
+  if (i === 1) state.filters.status = "PENDING";
+  if (i === 2) state.filters.figure = "pending";
+  if (i === 3) state.filters.diff = "UNRATED";
+  render();
+}
+
+function renderChips() {
+  const chips = [];
+  for (const [key, def] of Object.entries(FILTER_DEFS)) {
+    const v = state.filters[key];
+    if (v) chips.push(`<span class="chip" onclick="setFilter('${key}','')">${def.label}：${def.opts.find(o => o[0] === v)[1]} ×</span>`);
+  }
+  if (state.search.trim()) chips.push(`<span class="chip" onclick="clearSearch()">搜索：${state.search.trim()} ×</span>`);
+  if (chips.length > 1) chips.push(`<span class="chip clear" onclick="clearFilters()">清空全部</span>`);
+  document.getElementById("chipRow").innerHTML = chips.join("");
+}
+
+function renderMenus() {
+  for (const [key, def] of Object.entries(FILTER_DEFS)) {
+    const menu = document.querySelector(`.dd-menu[data-f="${key}"]`);
+    const cur = state.filters[key];
+    menu.innerHTML = `<div class="opt ${cur === "" ? "sel" : ""}" onclick="setFilter('${key}','')">全部${def.label}</div>` +
+      def.opts.map(([v, l]) => `<div class="opt ${cur === v ? "sel" : ""}" onclick="setFilter('${key}','${v}')">${l}</div>`).join("");
+    const btn = menu.parentElement.querySelector(".dd-btn");
+    const active = cur !== "" || (key === "status" && false);
+    btn.classList.toggle("active", cur !== "");
+    if (cur !== "") btn.textContent = `${def.label}：${def.opts.find(o => o[0] === cur)[1]} ▾`;
+    else btn.textContent = (key === "status" ? "更多筛选" : def.label) + " ▾";
+  }
+}
+
+function stemCell(q) {
+  const tags = [`<span class="tag">${TYPE_LABEL[q.type]}</span>`];
+  if (q.subs.length) tags.push(`<span class="tag dim">整题 · ${q.subs.length} 问</span>`);
+  if (state.bank === "private" && q.figure === "pending") tags.push(`<span class="tag warn">配图待确认</span>`);
+  if (state.bank === "public") tags.push(`<span class="tag dim">来源：${q.school}</span>`);
+  let thumb = "";
+  if (q.figure === "has") thumb = `<div class="thumb">图</div>`;
+  if (q.figure === "pending") thumb = `<div class="thumb warn">?</div>`;
+  return `<div class="tagrow">${tags.join("")}</div><div class="stemrow"><div class="stem">${q.stem}</div>${thumb}</div>`;
+}
+
+function renderList() {
+  const rows = filtered();
+  const isPriv = state.bank === "private";
+  document.getElementById("selAllTh").style.display = isPriv ? "" : "none";
+  document.getElementById("actTh").textContent = isPriv ? "操作" : "";
+  document.getElementById("tbody").innerHTML = rows.map(q => {
+    const sel = state.selected.has(q.id);
+    const act = isPriv
+      ? `<span class="lnk" onclick="event.stopPropagation();openDrawer(${q.id})">详情</span> · <span class="dimlnk" onclick="event.stopPropagation();toast('演示：编辑题目 ${q.id}')">编辑</span>`
+      : `<button class="btn" style="padding:4px 12px;font-size:12px" onclick="event.stopPropagation();toast('演示：已下载为副本（草稿）')">下载到本校</button>`;
+    return `<tr class="${sel ? "row-sel" : ""}" onclick="openDrawer(${q.id})">
+      ${isPriv ? `<td onclick="event.stopPropagation()"><input type="checkbox" ${sel ? "checked" : ""} onchange="toggleSel(${q.id},this)"></td>` : ""}
+      <td>${stemCell(q)}</td>
+      <td style="color:var(--ink-2)">${q.node}</td>
+      <td><span class="pill ${DIFF_CLS[q.diff]}">${DIFF_LABEL[q.diff]}</span></td>
+      <td><span class="pill ${ST_CLS[q.status]}">${ST_LABEL[q.status]}</span></td>
+      <td>${act}</td>
+    </tr>`;
+  }).join("");
+  document.getElementById("pagerInfo").textContent = `共 ${rows.length} 题 · 每页 20`;
+  document.getElementById("selAll").checked = isPriv && rows.length > 0 && rows.every(q => state.selected.has(q.id));
+}
+
+function renderCards() {
+  const rows = filtered();
+  const isPriv = state.bank === "private";
+  document.getElementById("cardBox").innerHTML = rows.map(q => {
+    const sel = state.selected.has(q.id);
+    let fig = "";
+    if (q.figure === "has") fig = `<div class="cfig">配图预览</div>`;
+    if (q.figure === "pending") fig = `<div class="cfig warn">待确认配图</div>`;
+    const footAct = isPriv
+      ? `<span class="lnk">查看详情 →</span>`
+      : `<span class="lnk" onclick="event.stopPropagation();toast('演示：已下载为副本（草稿）')">下载到本校 →</span>`;
+    const tags = [`<span class="tag">${TYPE_LABEL[q.type]}</span>`];
+    if (q.subs.length) tags.push(`<span class="tag dim">${q.subs.length} 问</span>`);
+    if (state.bank === "private" && q.figure === "pending") tags.push(`<span class="tag warn">配图待确认</span>`);
+    return `<div class="qcard ${sel ? "sel" : ""}" onclick="openDrawer(${q.id})">
+      <div class="chead">
+        ${isPriv ? `<input type="checkbox" ${sel ? "checked" : ""} onclick="event.stopPropagation()" onchange="toggleSel(${q.id},this)">` : ""}
+        ${tags.join("")}
+        <span class="sp pill ${DIFF_CLS[q.diff]}">${DIFF_LABEL[q.diff]}</span>
+        <span class="pill ${ST_CLS[q.status]}">${ST_LABEL[q.status]}</span>
+      </div>
+      <div class="cstem">${q.stem}</div>
+      ${fig}
+      <div class="cfoot"><span>${q.node}</span>${footAct}</div>
+    </div>`;
+  }).join("");
+}
+
+function renderEmpty() {
+  const rows = filtered();
+  document.getElementById("emptyBox").style.display = rows.length ? "none" : "block";
+  document.getElementById("listBox").style.display = (rows.length || state.view !== "list") ? "" : "none";
+}
+
+function renderHeadActs() {
+  document.getElementById("headActs").style.display = state.bank === "private" ? "" : "none";
+}
+
+function renderBatch() {
+  const bar = document.getElementById("batchBar");
+  if (state.bank === "private" && state.selected.size > 0) {
+    bar.classList.add("show");
+    document.getElementById("batchCnt").textContent = `已选 ${state.selected.size} 题`;
+  } else {
+    bar.classList.remove("show");
+  }
+}
+
+function render() {
+  renderMetrics();
+  renderHeadActs();
+  renderMenus();
+  renderChips();
+  renderList();
+  renderCards();
+  renderEmpty();
+  renderBatch();
+  const isList = state.view === "list";
+  document.getElementById("listBox").style.display = isList ? "" : "none";
+  document.getElementById("cardBox").style.display = isList ? "none" : "grid";
+  document.getElementById("vList").classList.toggle("on", isList);
+  document.getElementById("vCard").classList.toggle("on", !isList);
+  document.getElementById("tabPrivate").classList.toggle("on", state.bank === "private");
+  document.getElementById("tabPublic").classList.toggle("on", state.bank === "public");
+}
+
+function setFilter(key, v) { state.filters[key] = v; closeDD(); render(); }
+function clearFilters() { state.filters = { type: "", diff: "", cognitive: "", figure: "", status: "" }; state.search = ""; document.getElementById("q").value = ""; render(); }
+function clearSearch() { state.search = ""; document.getElementById("q").value = ""; render(); }
+function onSearch() { state.search = document.getElementById("q").value; render(); }
+function setView(v) { state.view = v; render(); }
+function toggleSel(id, el) { el.checked ? state.selected.add(id) : state.selected.delete(id); render(); }
+function toggleAll(el) {
+  const rows = filtered();
+  if (el.checked) rows.forEach(q => state.selected.add(q.id)); else state.selected.clear();
+  render();
+}
+function clearSelection() { state.selected.clear(); render(); }
+function batchSet(st) {
+  state.selected.forEach(id => { const q = qById(id); if (q) q.status = st; });
+  toast(`演示：${state.selected.size} 题已置为「${ST_LABEL[st]}」`);
+  state.selected.clear();
+  render();
+}
+function switchBank(b) { state.bank = b; state.selected.clear(); render(); }
+
+function toggleDD(btn) {
+  const menu = btn.parentElement.querySelector(".dd-menu");
+  const open = menu.classList.contains("open");
+  closeDD();
+  if (!open) menu.classList.add("open");
+}
+function closeDD() { document.querySelectorAll(".dd-menu.open").forEach(m => m.classList.remove("open")); }
+document.addEventListener("click", e => { if (!e.target.closest(".dd")) closeDD(); });
+document.addEventListener("keydown", e => { if (e.key === "Escape") { closeDD(); closeDrawer(); } });
+
+function openDrawer(id) {
+  const q = qById(id);
+  state.drawerId = id;
+  const isPriv = state.bank === "private";
+  let html = `<div class="dfield"><div class="lb">题干预览 · ID ${q.id}</div><div class="val">${q.stem}</div></div>`;
+  if (q.subs.length) html += `<div class="dfield"><div class="lb">整题 · ${q.subs.length} 问</div>` + q.subs.map((s, i) => `<div class="subq">第 ${i + 1} 问　${s}</div>`).join("") + `</div>`;
+  if (q.options.length) html += `<div class="dfield"><div class="lb">选项</div>` + q.options.map(o =>
+    `<div class="opt-item ${o.startsWith(q.answer + ".") || o.startsWith(q.answer + " ") ? "right" : ""}">${o}</div>`).join("") + `</div>`;
+  if (q.type === "FILL" || q.type === "JUDGE" || q.type === "ANALYZE") html += `<div class="dfield"><div class="lb">参考答案</div><div class="val">${q.answer}</div></div>`;
+  if (q.figure === "has") html += `<div class="dfield"><div class="lb">配图</div><div style="height:140px;border-radius:8px;background:var(--pub-bg);border:1px solid var(--line-soft);display:flex;align-items:center;justify-content:center;color:var(--pub-fg);font-size:13px">配图预览</div></div>`;
+  if (q.figure === "pending" && isPriv) html += `<div class="dfield"><div class="lb">配图</div><div style="height:140px;border-radius:8px;background:var(--mid-bg);border:1px dashed rgba(133,79,11,.5);display:flex;align-items:center;justify-content:center;color:var(--mid-fg);font-size:13px">配图待确认</div></div>`;
+  html += `<div class="dfield"><div class="lb">解析</div><div class="val" style="color:var(--ink-2)">${q.analysis}</div></div>
+    <div style="display:flex;gap:24px;flex-wrap:wrap">
+      <div class="dfield" style="margin:0"><div class="lb">知识点</div><div class="val">${q.node}</div></div>
+      <div class="dfield" style="margin:0"><div class="lb">难度</div><div class="val"><span class="pill ${DIFF_CLS[q.diff]}">${DIFF_LABEL[q.diff]}</span></div></div>
+      <div class="dfield" style="margin:0"><div class="lb">状态</div><div class="val"><span class="pill ${ST_CLS[q.status]}">${ST_LABEL[q.status]}</span></div></div>
+      <div class="dfield" style="margin:0"><div class="lb">认知层级</div><div class="val">${COG_LABEL[q.cognitive]}</div></div>
+    </div>`;
+  document.getElementById("dbody").innerHTML = html;
+  const foot = document.getElementById("dfoot");
+  if (!isPriv) {
+    foot.innerHTML = `<button class="btn primary" onclick="toast('演示：已下载为副本（草稿）');closeDrawer()">下载到本校</button>`;
+  } else if (q.status === "PENDING") {
+    foot.innerHTML = `<button class="btn primary" onclick="audit(${q.id},'PUBLISHED')">通过审核</button>
+      <button class="btn" onclick="audit(${q.id},'DRAFT')">退回草稿</button>`;
+  } else {
+    foot.innerHTML = `<button class="btn" onclick="toast('演示：编辑题目 ${q.id}')">编辑</button>
+      <button class="btn" onclick="toast('演示：删除题目 ${q.id}（需二次确认）')">删除</button>`;
+  }
+  document.getElementById("mask").classList.add("show");
+  document.getElementById("drawer").classList.add("show");
+}
+function audit(id, st) {
+  qById(id).status = st;
+  toast(`演示：题目 ${id} 已${st === "PUBLISHED" ? "通过审核" : "退回草稿"}`);
+  closeDrawer();
+  render();
+}
+function closeDrawer() {
+  document.getElementById("mask").classList.remove("show");
+  document.getElementById("drawer").classList.remove("show");
+}
+
+let toastTimer = null;
+function toast(msg) {
+  const el = document.getElementById("toastEl");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 1800);
+}
+
+render();
+</script>
+</body>
+</html>

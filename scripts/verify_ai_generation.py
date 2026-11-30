@@ -349,26 +349,29 @@ try:
           run is not None and run.done == 3, run and (run.done, run.total))
 
     # ══════════════════════════════════════════════════════════
-    print("\n── E · L1 检索闸门（没依据不生成、不花钱）──")
+    print("\n── E · L1 检索预检（D7：0 条放行 + 软提示）──")
     # ══════════════════════════════════════════════════════════
 
     n_before = n_q()
-    p = arm([{"questions": [choice("不该被调用的题")]}])
+    # ★ 0 条注入时无从引证：显式给空 cited_entry_ids，验「不静默卡住」。
+    p = arm([{"questions": [choice(
+        "零依据仍应生成", cited_entry_ids=[], evidence_quote="")]}])
     # node2 上没有知识库条目
-    r = gen({"knowledge_node_ids": [node2.id]})
+    r = gen({"knowledge_node_ids": [node2.id], "count": 1})
     body = r.json()
     d = _data(r)
-    # ★ `branch()` 的形状是 `{code, message, data}` ——
-    #   `ok` 在 **data 里**，不在顶层。断言写成 `body["ok"]` 会永远拿不到值，
-    #   然后被误判成「接口没返回 ok」。
-    check("E1 闸门拒绝用 HTTP 200 + ok=false（业务分支，不是错误）",
-          r.status_code == 200 and d.get("ok") is False,
-          f"{r.status_code} / {body.get('code')}")
-    check("E2 错误码是 AI.KB_EMPTY", d.get("code") == "AI.KB_EMPTY", d.get("code"))
-    check("E3 给了「去补知识库」的建议", d.get("suggestion") == "kb_entry")
-    check("E4 provider 一次都没被调用（这就是省下的钱）", p.calls == [],
+    check("E1 0 条依据 → 202 受理（不再 200 业务拒绝）",
+          r.status_code == 202, f"{r.status_code} / {body.get('code')}")
+    check("E2 不再返回 AI.KB_EMPTY",
+          body.get("code") == "OK" and d.get("code") != "AI.KB_EMPTY",
+          f"{body.get('code')} / {d.get('code')}")
+    check("E3 响应带质量软提示",
+          "暂无知识库参考依据" in (d.get("kb_warning") or ""),
+          d.get("kb_warning"))
+    check("E4 provider 被调用（数量门禁不再静默省钱）", bool(p.calls),
           len(p.calls))
-    check("E5 题库没有新增", n_q() == n_before)
+    check("E5 题库确实新增 1 道（不是只有返回值好看）",
+          n_q() == n_before + 1, f"{n_before} → {n_q()}")
 
     # ══════════════════════════════════════════════════════════
     print("\n── F · 失败必须真的没有题 + 凭据不留幽灵 ──")

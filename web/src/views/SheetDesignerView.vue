@@ -367,6 +367,12 @@ function fillBulkOf(sec: S.TemplateSection): FillBulk {
   return init
 }
 
+/** P0.5：逐题切换「封闭小方框」。关掉时彻底删掉 box 键，存量行为不变。 */
+function setBlankBox(it: S.FillBlankItem, on: boolean): void {
+  if (on) it.box = { h_mm: 8 }
+  else delete it.box
+}
+
 function applyFillBulk(sec: S.TemplateSection): void {
   const items = fillItems(sec)
   if (!items.length) return
@@ -550,9 +556,6 @@ function removeHandwrite(i: number): void {
             {{ S.TEMPLATE_STATUS_LABEL[status] }}
           </el-tag>
         </h1>
-        <p class="zf-muted page-sub">
-          左侧参数 · 右侧实时预览（与打印同源）
-        </p>
       </div>
       <div class="zf-row">
         <el-button @click="router.push({ name: 'SheetList' })">返回列表</el-button>
@@ -969,6 +972,11 @@ function removeHandwrite(i: number): void {
                         />
                         <span>另起一行</span>
                         <el-checkbox v-model="it.new_line" />
+                        <span>封闭小方框</span>
+                        <el-switch
+                          :model-value="!!it.box"
+                          @change="(v: boolean) => setBlankBox(it, v)"
+                        />
                       </div>
                       <div class="zf-row" style="margin-top: 6px">
                         <span class="zf-dim">每空分值</span>
@@ -1146,7 +1154,6 @@ function removeHandwrite(i: number): void {
   font-weight: var(--zf-weight-semibold);
   display: flex; align-items: center; gap: var(--zf-space-2);
 }
-.page-sub { margin: var(--zf-space-1) 0 0; font-size: var(--zf-text-sm); }
 .workspace {
   display: grid; grid-template-columns: minmax(420px, 1fr) auto;
   gap: var(--zf-space-4); align-items: start;

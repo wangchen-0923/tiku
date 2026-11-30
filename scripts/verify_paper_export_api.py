@@ -253,7 +253,13 @@ check("★★ 越界数值夹区间", (j.get("data") or {}).get("config", {})
 section("E6 · PATCH 保存回显 / 无题阻断")
 # ══════════════════════════════════════════════════════════════
 
-_course_id = _all[0].get("course_id") if _all else None
+#: ★ 课程来源不能靠「列表第一份卷恰好有 course_id」——活跃库里卷的 course_id
+#:   可能为空（手工建的卷、导入的卷）。先在有课的卷里找，再退到课程接口。
+_course_id = next((p.get("course_id") for p in _all if p.get("course_id")), None)
+if not _course_id:
+    st, j, _ = call(f"{B}/knowledge/courses/?page_size=1", token=tok)
+    _cs = (j.get("data") or {}).get("items") or []
+    _course_id = _cs[0].get("id") if _cs else None
 if _course_id:
     st, j, _ = call(f"{B}/papers/", method="POST", token=tok,
                     body={"course_id": _course_id,
@@ -337,7 +343,9 @@ if _course_id:
         st, _, _ = call(f"{B}/papers/{tmp}/", token=tok)
         check("★ 临时卷已删除", st == 404, f"HTTP {st}")
 else:
-    check("★ 可建临时卷的课程", False, "无 course_id")
+    # ★ 显式跳过，不冒充通过、也不记失败：库里确实没有任何课程时，
+    #   「临时卷排版回显」这一组无从测起。
+    print("  ○ 跳过「PATCH 保存回显 / 无题阻断」整组 —— 库里没有可用课程")
 
 # ══════════════════════════════════════════════════════════════
 section("E7 · 配图字节端点")

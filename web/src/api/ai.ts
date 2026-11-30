@@ -15,19 +15,19 @@
  *   结果：
  *
  *     ① HTTP 202 + `code: "OK"` → 受理成功，看 `data`
- *     ② HTTP 200 + `code` 非 OK（`AI.KB_INSUFFICIENT` /
- *        `AI.GENERATE_DISABLED` …）→ **业务分支**，`http.ts` 抛
- *        `BusinessBranch`。这不是错误，是「该去补知识库」的引导。
+ *     ② HTTP 200 + `code` 非 OK（`AI.GENERATE_DISABLED` …）→ **业务分支**，
+ *        `http.ts` 抛 `BusinessBranch`。不是错误，是可用性引导。
  *     ③ HTTP 402 → 余额不足。`ApiError`，且 `data` 里带还差多少积分。
  *
- *   ★ 把 ② 当 ③ 处理（弹红框「生题失败」）会让老师去重试，
- *     而重试一百次也过不了闸门 —— 真正该做的是去知识库加两条内容。
+ *   ★ D7 起知识库数量门禁取消：0 条也返回 202，`data.kb_warning`
+ *     带黄条提示。不要再把「没补条目」当成会被拒绝的硬失败。
  *
  * ★★ 硬保证（三条，前端不要试图绕过）：
  *
  *   1. 落库恒 `DRAFT` + `AI_GENERATED` —— 请求体里**没有** `status` 字段，
  *      后端也不接受。AI 生成的题必须老师审核才能进试卷。
- *   2. 必须在知识库有依据时才会生成 —— 闸门不通过时**拒绝生成是正确行为**。
+ *   2. 有条目时走引证契约；0 条时以 `kb_warning` 明示风险，
+ *      不允许前端自己把空依据转成「静默拒绝」。
  *   3. 查重开着：AI 极容易重复题库已有的题，命中会作为**失败项**返回并
  *      带 `duplicate_id`，不是整批失败。
  */
@@ -119,6 +119,14 @@ export interface GeneratedQuestion {
   /** 模型自评置信度（0–1，可能为 null） */
   confidence: number | null
   has_explanation: boolean
+  /**
+   * 这道题落库时带了几个小问（0 / 缺键 = 独立题）。
+   *
+   * ★ 分析/计算/识图题会按整题生成：材料在题干，问什么拆成小问。
+   *   结果列表要靠它把「3 问的整题」与「单问主观题」分开 ——
+   *   两者的题干摘要可能一模一样。
+   */
+  sub_count?: number
   /**
    * 这道题需不需要配图（B5）。
    * ★ 不需要图的题**没有这个键**，不是带一个空对象。
@@ -241,6 +249,8 @@ export interface GenerateResult {
   kb_entry_ids: number[]
   kb_hit_count: number
   kb_min_entries: number
+  /** D7 数量门禁取消后的软提示（空串 = 无需提示）。 */
+  kb_warning?: string
   availability_mode: GenerateMode
   prompt_template_key: string
   /** 恒 `DRAFT` —— 显示成「草稿」而不是「已完成」 */

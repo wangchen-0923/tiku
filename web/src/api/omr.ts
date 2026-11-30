@@ -71,12 +71,30 @@ export interface BatchProgress {
   void: number
   pending: number
   progress: number
+  /**
+   * 落库后自动批改客观题的结果。
+   * `failed > 0` 表示有学生没批上——老师必须看得见，否则只会反复点
+   * 「批改全班」而不知道第一次为什么没成。
+   */
+  auto_grade?: {
+    at: string
+    students: number
+    graded: number
+    failed: number
+    failed_items: Array<{ student_id: number; error: string }>
+    ok: boolean
+  } | null
 }
 
-export async function createBatch(assignmentId: number): Promise<ScanBatch> {
+export async function createBatch(
+  assignmentId: number,
+  channel: 'UPLOAD' | 'PHONE_H5' = 'UPLOAD',
+): Promise<ScanBatch> {
+  // ★ 通道要按**真实来源**记：手机拍的批次记成 UPLOAD，事后就说不清
+  //   「这批卡到底是怎么进来的」，出了识别问题也没法按通道排查。
   return http.post<ScanBatch>('/api/v1/omr/batches/', {
     assignment_id: assignmentId,
-    capture_channel: 'UPLOAD',
+    capture_channel: channel,
   })
 }
 

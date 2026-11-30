@@ -60,6 +60,9 @@ from apps.sheet.constants import (
     ESSAY_GAP_MAX_MM,
     ESSAY_GAP_MIN_MM,
     ESSAY_MIN_CHARS_DEFAULT,
+    FILL_BOX_HEIGHT_DEFAULT_MM,
+    FILL_BOX_HEIGHT_MAX_MM,
+    FILL_BOX_HEIGHT_MIN_MM,
     OPTIONS_DEFAULT,
     OPTIONS_MAX,
     OPTIONS_MIN,
@@ -215,7 +218,36 @@ def _normalize_fill_item(raw: dict, *, seq: int, fallback_score: float) -> dict:
             scores.append(round(_num(s, fallback_score), 2))
     while len(scores) < blanks:
         scores.append(round(float(fallback_score), 2))
-    return {
+    # ★ 封闭小方框（P0.5）：可选项，缺省时**不写这个键**——存量 sections
+    #   的字段集合必须逐字节不变。给了就校验高度，绝不静默吞掉或夹紧。
+    box_raw = raw.get("box")
+    box: dict[str, float] | None = None
+    if box_raw is not None:
+        if not isinstance(box_raw, dict):
+            raise SectionValidationError([_issue(
+                "FILL_BOX_TYPE",
+                f"第 {seq} 题 box 必须是对象 {{\"h_mm\": 数字}}",
+                seq=seq,
+            )])
+        raw_h = box_raw.get("h_mm", FILL_BOX_HEIGHT_DEFAULT_MM)
+        # ★ 必须显式查类型：_num("abc", 默认) 会静默回落到默认，
+        #   那正是「用户配错却看不出」的静默降级。
+        if isinstance(raw_h, bool) or not isinstance(raw_h, (int, float)):
+            raise SectionValidationError([_issue(
+                "FILL_BOX_TYPE",
+                f"第 {seq} 题 box.h_mm 必须是数字，当前 {raw_h!r}",
+                seq=seq,
+            )])
+        h = float(raw_h)
+        if not (FILL_BOX_HEIGHT_MIN_MM <= h <= FILL_BOX_HEIGHT_MAX_MM):
+            raise SectionValidationError([_issue(
+                "FILL_BOX_HEIGHT",
+                f"第 {seq} 题 box.h_mm 必须在 "
+                f"{FILL_BOX_HEIGHT_MIN_MM}~{FILL_BOX_HEIGHT_MAX_MM}mm，当前 {h}",
+                seq=seq,
+            )])
+        box = {"h_mm": round(h, 2)}
+    out = {
         "seq": seq,
         "blanks": blanks,
         "chars": chars,
@@ -225,6 +257,9 @@ def _normalize_fill_item(raw: dict, *, seq: int, fallback_score: float) -> dict:
         "blank_scores": scores,
         "score": round(sum(scores), 2),
     }
+    if box is not None:
+        out["box"] = box
+    return out
 
 
 def _normalize_answer_item(raw: dict, *, seq: int, fallback_score: float) -> dict:

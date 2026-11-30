@@ -20,7 +20,7 @@
     | 情况 | 异常 | retryable |
     | --- | --- | --- |
     | 未配置 base_url / api_key | `ProviderUnavailable` | True（见下方说明：重试无用） |
-    | HTTP 401 / 403 | `ProviderUnavailable` | True |
+    | HTTP 401 / 403 | `ProviderAuthError` | False（Key 无效，重试无用） |
     | HTTP 402 | `ProviderQuotaExceeded` | False |
     | HTTP 404 | `ProviderBadResponse` | False（模型名/路径写错，重试无用） |
     | HTTP 429 | `ProviderRateLimited` | False（厂商限流，重试只会加剧） |
@@ -59,6 +59,7 @@ from typing import Any, Callable
 
 from apps.ai.providers import (
     AIProvider,
+    ProviderAuthError,
     ProviderBadResponse,
     ProviderError,
     ProviderQuotaExceeded,
@@ -202,7 +203,8 @@ class OpenAICompatProvider(AIProvider):
         )
 
     def with_credentials(
-        self, *, api_key: str, base_url: str = ""
+        self, *, api_key: str, base_url: str = "",
+        model: str = "", transport: Transport | None = None,
     ) -> "OpenAICompatProvider":
         """返回一个**带指定凭据的新实例**（U24 自定义 API Key）。
 
@@ -214,14 +216,19 @@ class OpenAICompatProvider(AIProvider):
           极难排查。
 
           代价是每次调用多构造一个轻对象，可忽略。
+
+        ★ `model`：自带 Key 场景下**实际要用的模型名**（Auto 已由调用方
+          解析成具体名字，到这里不再是空串）。空则沿用实例缺省。
+        ★ `transport=None` 表示**继承** `self._transport`（传哨兵 None 与
+          不传同义；probe 会传 SSRF 闸门版传输）。
         """
         return type(self)(
             base_url=(base_url or self.base_url),
             api_key=api_key,
-            transport=self._transport,
+            transport=self._transport if transport is None else transport,
             extra_headers=self.extra_headers,
             chat_path=self.chat_path,
-            default_model=self.default_model,
+            default_model=(model or self.default_model),
         )
 
     # ── URL ──────────────────────────────────────────────
@@ -237,8 +244,37 @@ class OpenAICompatProvider(AIProvider):
 
     # ── 主流程 ────────────────────────────────────────────
 
+    #: 温度上限（OpenAI 兼容实现普遍支持 0~2）
+    TEMPERATURE_MAX = 2.0
+
+    @classmethod
+    def _temperature(cls, raw: Any) -> float:
+        """解析并校验 temperature。
+
+        ★★ 以前这里是硬编码 `0`，业务层传 `options={"temperature": 0.1}`
+          完全无效 —— 典型的静默降级：调用方以为设了 0.1，实际收到 0，
+          日志里看不出任何异常。P1 的「双评」与「重复运行一致性检测」
+          都依赖这个参数真的生效。
+
+        ★ 非法值**显式报错**，不做 clamp：
+          `temperature=3` 是配置错误，悄悄压成 2 会让人以为配置生效了。
+        """
+        if raw is None:
+            return 0.0
+        if isinstance(raw, bool):
+            raise ProviderError(f"temperature 不能是布尔值，收到 {raw!r}")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ProviderError(
+                f"temperature 必须是数字，收到 {raw!r}") from exc
+        if not 0.0 <= val <= cls.TEMPERATURE_MAX:
+            raise ProviderError(
+                f"temperature 必须在 0~{cls.TEMPERATURE_MAX} 之间，收到 {val}")
+        return val
+
     def _invoke(self, *, model, system_prompt, user_prompt, images,
-                output_schema, timeout, **kw) -> ProviderResponse:
+                output_schema, timeout, temperature=None, **kw) -> ProviderResponse:
         # ① 配置检查：消息必须**可照做**
         #    ★ 实践中只有 api_key 会缺——`from_env()` 已给 base_url 缺省值，
         #      这条分支是为「直接构造后忘了传 base_url」兜底
@@ -281,7 +317,7 @@ class OpenAICompatProvider(AIProvider):
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "temperature": 0,
+            "temperature": self._temperature(temperature),
         }
         if output_schema:
             payload["response_format"] = {"type": "json_object"}
@@ -352,7 +388,10 @@ class OpenAICompatProvider(AIProvider):
             detail = _redact(f"{msg}（URL {url}，响应 {body[:400]}）",
                              self._redactions())
             if status in (401, 403):
-                return ProviderUnavailable(
+                # ★ Key 无效/过期不是「网络问题」：单独分类、不重试
+                #   （归进 ProviderUnavailable 会让编排层白退避三次，
+                #   且错误归因把人往网络方向带偏）
+                return ProviderAuthError(
                     f"厂商拒绝认证（HTTP {status}）：{detail}。"
                     f"请检查 {ENV_API_KEY} 是否有效/是否属于该 {ENV_BASE_URL}。"
                 )

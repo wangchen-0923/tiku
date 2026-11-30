@@ -79,6 +79,24 @@ FAIL = 0
 FAILED: list[str] = []
 
 
+def _owner_id(org_id: int) -> int:
+    """该机构的题目归属人（`question.created_by_id` 为 NOT NULL，V-189）。
+
+    ★ 本脚本的 E2 造数在**模块顶层**执行，而 `u` 是后面才定义的局部名，
+      直接引用会 NameError。所以这里从机构取人，与执行顺序无关。
+    """
+    from django.contrib.auth import get_user_model
+
+    user = (
+        get_user_model().objects
+        .filter(org_id=org_id, deleted_at__isnull=True)
+        .exclude(role="STUDENT").order_by("id").first()
+    )
+    if user is None:
+        raise SystemExit(f"✗ 机构 #{org_id} 没有任何可用账户，无法造题")
+    return user.pk
+
+
 def check(label: str, cond: bool, detail: str = "") -> None:
     global PASS, FAIL
     if cond:
@@ -155,6 +173,7 @@ try:
         ],
         explanation="",
         check_duplicate=False,
+        created_by_id=_owner_id(ORG),
     )
     qid = q.id
     check("前置：建题成功且解析为空", qid is not None,

@@ -215,11 +215,9 @@ function sheetText(row: A.AssignmentBrief): string {
 
 <template>
   <div class="zf-stack">
-    <div class="zf-row" style="justify-content: space-between">
-      <div>
-        <h1 class="page-title">作业</h1>
-        <p class="zf-muted page-sub">共 {{ total }} 次</p>
-      </div>
+    <div class="zf-row al-head">
+      <h1 class="page-title">作业</h1>
+      <div class="sp"></div>
       <el-button type="primary" @click="openCreate">新建任务</el-button>
     </div>
 
@@ -233,13 +231,16 @@ function sheetText(row: A.AssignmentBrief): string {
     />
 
     <section class="zf-card">
-      <div class="zf-card__body zf-row">
+      <div class="list-head">
+        <span class="list-head__t">全部作业</span>
+        <span class="zf-dim">共 {{ total }} 次</span>
+        <div class="sp"></div>
         <el-select
           v-model="filters.status"
           clearable
           placeholder="全部状态"
           size="small"
-          style="width: 150px"
+          style="width: 140px"
           @change="reload"
         >
           <el-option
@@ -251,9 +252,6 @@ function sheetText(row: A.AssignmentBrief): string {
         </el-select>
         <el-button size="small" @click="load">刷新</el-button>
       </div>
-    </section>
-
-    <section class="zf-card">
       <el-table v-loading="loading" :data="rows" row-key="id" class="list-table">
         <!-- ★ 不显示 ID 列：它对老师没有意义，64px 却是压不进一屏的主因之一。
              要 ID 时在详情页 URL 上就能看到。 -->
@@ -316,13 +314,13 @@ function sheetText(row: A.AssignmentBrief): string {
             </el-tooltip>
           </template>
         </el-table-column>
-        <el-table-column label="乱序" width="84">
+        <el-table-column label="乱序" width="92">
           <template #default="{ row }">
             <el-tag v-if="row.shuffle_questions" size="small" type="info" class="shuffle-tag">
-              题
+              题序
             </el-tag>
             <el-tag v-if="row.shuffle_options" size="small" type="info" class="shuffle-tag">
-              选
+              选项
             </el-tag>
             <span
               v-if="!row.shuffle_questions && !row.shuffle_options"
@@ -332,7 +330,9 @@ function sheetText(row: A.AssignmentBrief): string {
             </span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="70">
+        <!-- ★ 列表直接给三条主链路，而不是只留「详情」再让老师多点两次：
+             作业列表最常见的下一步就是看批改进度或看学情。 -->
+        <el-table-column label="操作" width="200">
           <template #default="{ row }">
             <el-button
               size="small"
@@ -341,6 +341,20 @@ function sheetText(row: A.AssignmentBrief): string {
               @click="router.push({ name: 'AssignmentDetail', params: { id: row.id } })"
             >
               详情
+            </el-button>
+            <el-button
+              size="small"
+              text
+              @click="router.push({ name: 'GradingWorkbench', params: { id: row.id } })"
+            >
+              批改
+            </el-button>
+            <el-button
+              size="small"
+              text
+              @click="router.push({ name: 'AssignmentAnalytics', params: { id: row.id } })"
+            >
+              学情
             </el-button>
           </template>
         </el-table-column>
@@ -474,15 +488,31 @@ function sheetText(row: A.AssignmentBrief): string {
 </template>
 
 <style scoped>
+.al-head {
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--zf-space-3);
+}
+.sp {
+  flex: 1;
+}
+.list-head {
+  display: flex;
+  align-items: center;
+  gap: var(--zf-space-2);
+  flex-wrap: wrap;
+  padding: 10px var(--zf-space-5);
+  border-bottom: 1px solid var(--zf-border-subtle);
+}
+.list-head__t {
+  font-size: var(--zf-text-sm);
+  font-weight: var(--zf-weight-semibold);
+}
 .page-title {
   margin: 0;
   font-size: var(--zf-text-2xl);
   font-weight: var(--zf-weight-semibold);
   color: var(--zf-text-primary);
-}
-.page-sub {
-  margin: var(--zf-space-1) 0 0;
-  font-size: var(--zf-text-sm);
 }
 .pager {
   display: flex;

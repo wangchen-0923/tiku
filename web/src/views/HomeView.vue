@@ -22,7 +22,6 @@ import { useRouter } from 'vue-router'
 
 import { http } from '@/api/http'
 import { countQuestions } from '@/api/questionbank'
-import { useAuthStore } from '@/stores/auth'
 
 interface WorkbenchCard {
   key: string
@@ -35,14 +34,12 @@ interface WorkbenchCard {
   source: { api: string; query: Record<string, unknown>; kind: string }
 }
 
-const auth = useAuthStore()
 const router = useRouter()
 
 const loading = ref(true)
 const errorMsg = ref('')
 const cards = ref<WorkbenchCard[]>([])
 const note = ref('')
-const generatedAt = ref('')
 
 /** 题库规模（次要信息，放页脚一行，不占卡片位置） */
 const total = ref<number | null>(null)
@@ -88,7 +85,6 @@ async function load(): Promise<void> {
   if (wb.status === 'fulfilled') {
     cards.value = wb.value.cards ?? []
     note.value = wb.value.note ?? ''
-    generatedAt.value = wb.value.generated_at ?? ''
   } else {
     errorMsg.value = String(wb.reason?.message ?? wb.reason)
   }
@@ -104,13 +100,7 @@ onMounted(load)
 <template>
   <div class="zf-stack">
     <div class="wb__head">
-      <div>
-        <h1 class="page-title">待办</h1>
-        <p class="zf-muted page-sub">
-          欢迎回来，{{ auth.user?.real_name || auth.user?.username }}
-          <span class="zf-dim">（{{ auth.roleLabel }}）</span>
-        </p>
-      </div>
+      <h1 class="page-title">待办</h1>
       <div class="wb__summary">
         <span v-if="loading" class="zf-dim">统计中…</span>
         <template v-else-if="cards.length">
@@ -169,9 +159,11 @@ onMounted(load)
           </template>
         </div>
 
-        <p class="wb__hint">{{ c.hint }}</p>
+        <!-- ★ 空卡只留「已清空」：说明与入口在 0 时是死路，
+             点进去也没有可处理的东西。 -->
+        <p v-if="c.count" class="wb__hint">{{ c.hint }}</p>
 
-        <span class="wb__action">
+        <span v-if="c.count" class="wb__action">
           {{ c.action.label }}
           <span aria-hidden="true">→</span>
         </span>
@@ -186,17 +178,9 @@ onMounted(load)
     <section class="zf-card wb__foot">
       <div class="zf-card__body wb__footbody">
         <span class="zf-muted">
-          题库
-          <strong>{{ total ?? '—' }}</strong> 题，其中
-          <strong>{{ usable ?? '—' }}</strong> 题可用于组卷
+          题库 <strong>{{ total ?? '—' }}</strong> 题
+          · 可组卷 <strong>{{ usable ?? '—' }}</strong> 题
           <span v-if="usableRatio" class="zf-dim">（{{ usableRatio }}）</span>
-        </span>
-        <span class="zf-dim wb__footnote">
-          ★「可用于组卷」排除草稿题与配图未确认的题 ——
-          判据在后端 <span class="zf-mono">usable_for_paper()</span>。
-          <span v-if="generatedAt" class="wb__ts">
-            统计时间 {{ new Date(generatedAt).toLocaleString() }}
-          </span>
         </span>
       </div>
     </section>

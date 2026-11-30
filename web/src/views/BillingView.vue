@@ -25,7 +25,7 @@
  *      前端不留明文、不回填、不做「显示密码」的眼睛按钮 ——
  *      一旦能显示，它就会出现在投屏上。
  */
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import * as B from '@/api/billing'
@@ -133,7 +133,7 @@ function resetFilters(): void {
 }
 
 // ══════════════════════════════════════════════════════════════
-//  自定义 Key
+//  自定义 Key（添加模型形态：先测后存）
 // ══════════════════════════════════════════════════════════════
 
 const keys = ref<B.ApiKeyRow[]>([])
@@ -141,14 +141,101 @@ const kekSource = ref<'env' | 'derived'>('derived')
 const loadingKeys = ref(false)
 const testingId = ref<number | null>(null)
 
+/** 供应商目录（后端唯一数据源，前端不硬编码第二份）。 */
+const providers = ref<B.ProviderItem[]>([])
+
 const keyDialog = ref(false)
 const savingKey = ref(false)
 const keyForm = reactive({
   scope: 'PERSONAL' as B.CredentialScope,
-  provider: 'openai_compat',
+  vendor: '',
   api_key: '',
   base_url: '',
+  model: '',
 })
+
+/** 当前选中的供应商目录项（vendor 变了它就变）。 */
+const currentVendor = computed<B.ProviderItem | null>(() =>
+  providers.value.find((p) => p.vendor === keyForm.vendor) ?? null,
+)
+
+/** 模型下拉候选：自建无预置候选（老师自填），其余首位恒为 Auto。 */
+const modelOptions = computed<string[]>(() => {
+  if (!currentVendor.value) return []
+  return currentVendor.value.allow_custom_base_url
+    ? []
+    : currentVendor.value.models
+})
+
+/**
+ * ★ 下拉里 Auto 要显示成「已选值」，而落库语义是空串（= 用该供应商推荐模型）。
+ *   直接把 '' 绑给 el-select 时，Element Plus 当空值处理、显示成「请选择」——
+ *   老师会以为模型必填，于是多出一次「先选模型 → 再测试」的绕路（V-90 同源）。
+ */
+const AUTO_MODEL = '__auto__'
+const modelUi = computed({
+  get: () => (keyForm.model === '' ? AUTO_MODEL : keyForm.model),
+  set: (v: string) => {
+    keyForm.model = v === AUTO_MODEL ? '' : v
+  },
+})
+
+/**
+ * 测试结果就地显示（不弹 ElMessage —— 弹窗会消失，
+ * 老师回头就不知道「为什么保存按钮是灰的」）。
+ */
+const probeResult = ref<B.ProbeResult | null>(null)
+const probing = ref(false)
+/**
+ * ★ 测试结论已被字段修改**作废**（可见态）。
+ *   静默清空的话，老师看到的就是「明明测过了、保存却是灰的、
+ *   没有任何解释」——作废是一个真实状态，必须看得见。
+ */
+const probeStale = ref(false)
+
+/** 保存按钮的禁用条件：测试没通过 / 必填缺失 / 正在测试 / 正在保存。 */
+const canSaveKey = computed(
+  () =>
+    probeResult.value?.ok === true &&
+    !probing.value &&
+    !savingKey.value &&
+    keyForm.vendor !== '' &&
+    keyForm.api_key.trim() !== '' &&
+    // 自建：地址与模型都必须显式给
+    (!currentVendor.value?.allow_custom_base_url ||
+      (keyForm.base_url.trim() !== '' && keyForm.model.trim() !== '')),
+)
+
+/** 必填齐了才允许发起测试（省一次必然 400 的请求）。 */
+const canProbe = computed(
+  () =>
+    keyForm.vendor !== '' &&
+    keyForm.api_key.trim() !== '' &&
+    (!currentVendor.value?.allow_custom_base_url ||
+      (keyForm.base_url.trim() !== '' && keyForm.model.trim() !== '')),
+)
+
+/**
+ * ★ 供应商 / Key / 地址 / 模型任一变动 → 测试结论立刻作废。
+ *   「测过的是上一把 Key」是最阴的一种假绿。
+ *   作废**不静默**：留一条可见提示，否则老师不知道保存为什么是灰的。
+ */
+watch(
+  () => [keyForm.vendor, keyForm.api_key, keyForm.base_url, keyForm.model],
+  () => {
+    probeStale.value = probeResult.value !== null
+    probeResult.value = null
+  },
+)
+
+async function loadProviders(): Promise<void> {
+  try {
+    const res = await B.getProviders()
+    providers.value = res.items
+  } catch (e) {
+    ElMessage.error(errText(e))
+  }
+}
 
 async function loadKeys(): Promise<void> {
   loadingKeys.value = true
@@ -165,24 +252,59 @@ async function loadKeys(): Promise<void> {
 
 function openKeyDialog(): void {
   keyForm.scope = 'PERSONAL'
-  keyForm.provider = 'openai_compat'
+  keyForm.vendor = providers.value[0]?.vendor ?? ''
   keyForm.api_key = ''
   keyForm.base_url = ''
+  keyForm.model = ''
+  probeResult.value = null
+  probeStale.value = false
   keyDialog.value = true
 }
 
-async function saveKey(): Promise<void> {
-  if (!keyForm.api_key.trim()) {
-    ElMessage.warning('请填写 API Key')
-    return
+/** 换供应商时模型回落到 Auto（自建清空待填）。 */
+function onVendorChange(): void {
+  keyForm.model = ''
+  keyForm.base_url = ''
+}
+
+async function runProbe(): Promise<void> {
+  if (!canProbe.value) return
+  probing.value = true
+  probeResult.value = null
+  probeStale.value = false
+  try {
+    probeResult.value = await B.probeKey({
+      vendor: keyForm.vendor,
+      api_key: keyForm.api_key.trim(),
+      base_url: keyForm.base_url.trim(),
+      model: keyForm.model.trim(),
+    })
+  } catch (e) {
+    // 400/429 的后端消息已是人话，就地显示而不是弹走
+    probeResult.value = {
+      ok: false,
+      reason: 'ERROR',
+      message: errText(e),
+      model: '',
+      latency_ms: 0,
+      detail: '',
+    }
+  } finally {
+    probing.value = false
   }
+}
+
+async function saveKey(): Promise<void> {
+  // ★ 双保险：按钮禁用已挡，这里再拦一次（防止键盘提交绕过禁用态）
+  if (!canSaveKey.value) return
   savingKey.value = true
   try {
     await B.createKey({
       scope: keyForm.scope,
-      provider: keyForm.provider,
+      vendor: keyForm.vendor,
       api_key: keyForm.api_key.trim(),
       base_url: keyForm.base_url.trim(),
+      model: keyForm.model.trim(),
     })
     // ★ 立刻清空明文：它已经落库加密，前端没有理由再留一份
     keyForm.api_key = ''
@@ -230,7 +352,9 @@ async function runKeyTest(row: B.ApiKeyRow): Promise<void> {
   testingId.value = row.id
   try {
     const res = await B.testKey(row.id)
-    if (res.ok) ElMessage.success(`连通正常（${res.message}）`)
+    // ★ 后端消息已是人话（「连接正常 · 模型名」/ 分档原因），
+    //   这里不再包一层「连通正常（…）」——两套说法必然漂移
+    if (res.ok) ElMessage.success(res.message)
     else ElMessage.error(res.message || '连通测试失败')
     await loadKeys()
   } catch (e) {
@@ -408,7 +532,7 @@ function directionTagType(
 }
 
 onMounted(async () => {
-  await Promise.all([loadSnapshot(), loadLedger(1), loadKeys()])
+  await Promise.all([loadSnapshot(), loadLedger(1), loadKeys(), loadProviders()])
   if (canManage.value) {
     await Promise.all([loadSettings(), loadAccounts(), loadReconcile()])
   }
@@ -420,10 +544,6 @@ onMounted(async () => {
     <header class="zf-page-head">
       <div>
         <h1 class="zf-page-title">积分与凭证</h1>
-        <p class="zf-page-desc">
-          余额、逐笔流水与自定义 API Key。积分由学校平台账户按月发放，
-          <b>不结转、不可自助充值</b>。
-        </p>
       </div>
       <div class="bl__acts">
         <el-button
@@ -492,9 +612,6 @@ onMounted(async () => {
         <section class="zf-card">
           <div class="zf-card__head">
             <h2 class="zf-card__title">流水明细</h2>
-            <span class="zf-dim">
-              「变动后余额」可逐笔核对，无需自己累加
-            </span>
           </div>
           <div class="zf-card__body">
             <div class="bl__filters">
@@ -598,15 +715,10 @@ onMounted(async () => {
           <div class="zf-card__head">
             <h2 class="zf-card__title">我的 API Key</h2>
             <el-button type="primary" size="small" @click="openKeyDialog">
-              新增 Key
+              添加模型
             </el-button>
           </div>
           <div class="zf-card__body">
-            <p class="bl__hint">
-              用自己的 Key 调用 AI <b>不扣积分</b>。优先级：个人 Key → 机构 Key → 平台默认。
-              明文只在提交那一刻存在，保存后只回末四位。
-            </p>
-
             <el-table
               v-loading="loadingKeys"
               :data="keys"
@@ -614,15 +726,26 @@ onMounted(async () => {
               empty-text="还没有自定义 Key —— 不配也能用，只是走学校/平台的额度"
               style="width: 100%"
             >
-              <el-table-column label="作用域" width="110">
+              <el-table-column label="作用域" width="100">
                 <template #default="{ row }">
                   <el-tag size="small" effect="plain">
                     {{ scopeLabel(row.scope) }}
                   </el-tag>
                 </template>
               </el-table-column>
-              <el-table-column prop="provider" label="厂商" width="140" />
-              <el-table-column label="Key" width="130">
+              <el-table-column label="供应商" width="190">
+                <template #default="{ row }">
+                  <span :class="{ 'bl__invalid': !row.vendor }">
+                    {{ row.vendor_display }}
+                  </span>
+                </template>
+              </el-table-column>
+              <el-table-column label="模型" width="140">
+                <template #default="{ row }">
+                  <span class="bl__num">{{ row.model || 'Auto' }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="Key" width="120">
                 <template #default="{ row }">
                   <span class="bl__num">{{ row.key_masked }}</span>
                 </template>
@@ -827,17 +950,41 @@ onMounted(async () => {
       </el-tab-pane>
     </el-tabs>
 
-    <!-- ── 新增 Key ── -->
-    <el-dialog v-model="keyDialog" title="新增 API Key" width="480px">
-      <el-form label-width="96px">
+    <!-- ── 添加模型（先测后存）── -->
+    <el-dialog v-model="keyDialog" title="添加模型" width="520px">
+      <el-form label-position="top" @submit.prevent="saveKey">
         <el-form-item label="作用域">
           <el-radio-group v-model="keyForm.scope">
             <el-radio value="PERSONAL">仅自己</el-radio>
             <el-radio v-if="canManage" value="ORG">机构共用</el-radio>
           </el-radio-group>
         </el-form-item>
-        <el-form-item label="厂商">
-          <el-input v-model="keyForm.provider" placeholder="openai_compat" />
+        <el-form-item>
+          <template #label>
+            <span class="bl__vlabel">
+              供应商（仅支持 OpenAI 兼容协议 API）
+              <a
+                v-if="currentVendor?.doc_url"
+                :href="currentVendor.doc_url"
+                target="_blank"
+                rel="noopener"
+                class="bl__doclink"
+              >查看文档 ↗</a>
+            </span>
+          </template>
+          <el-select
+            v-model="keyForm.vendor"
+            placeholder="选择供应商"
+            style="width: 100%"
+            @change="onVendorChange"
+          >
+            <el-option
+              v-for="p in providers"
+              :key="p.vendor"
+              :label="p.display_name"
+              :value="p.vendor"
+            />
+          </el-select>
         </el-form-item>
         <el-form-item label="API Key">
           <el-input
@@ -845,19 +992,58 @@ onMounted(async () => {
             type="password"
             show-password
             autocomplete="off"
-            placeholder="sk-..."
+            style="width: 100%"
           />
-          <div class="bl__hint">
-            保存即加密，之后只能看到末四位。同一作用域+厂商视为覆盖。
-          </div>
+          <div class="bl__hint">保存后只显示末四位</div>
         </el-form-item>
-        <el-form-item label="Base URL">
-          <el-input v-model="keyForm.base_url" placeholder="留空用厂商默认地址" />
+        <el-form-item v-if="currentVendor?.allow_custom_base_url" label="Base URL">
+          <el-input v-model="keyForm.base_url" placeholder="https://…" />
+        </el-form-item>
+        <el-form-item label="模型名称">
+          <el-select
+            v-if="!currentVendor?.allow_custom_base_url"
+            v-model="modelUi"
+            style="width: 100%"
+          >
+            <el-option label="Auto（推荐模型）" :value="AUTO_MODEL" />
+            <el-option v-for="m in modelOptions" :key="m" :label="m" :value="m" />
+          </el-select>
+          <el-input v-else v-model="keyForm.model" placeholder="填模型名" />
+        </el-form-item>
+        <!-- ★ 测试连接放在全部字段之后：「要测的东西」必须先填完。
+             放 Key 旁边会诱导「先点测试 → 再选模型」，那次测试当场作废，
+             表现就是「测过了、保存却是灰的」（V-90）。
+             结果就地显示：弹走的话老师回头就不知道
+             「为什么保存按钮是灰的」；作废同理——不许静默消失 -->
+        <el-form-item label="连接测试">
+          <div class="bl__testrow">
+            <el-button :loading="probing" :disabled="!canProbe" @click="runProbe">
+              测试连接
+            </el-button>
+            <div
+              v-if="probeResult"
+              class="bl__probe"
+              :class="probeResult.ok ? 'bl__probe--ok' : 'bl__probe--fail'"
+            >
+              {{ probeResult.message }}
+            </div>
+            <div v-else-if="probeStale" class="bl__probe bl__probe--stale">
+              内容已修改，测试结果已作废，请重新测试
+            </div>
+            <div v-else class="bl__probe bl__probe--idle">测试通过后才能保存</div>
+          </div>
         </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="keyDialog = false">取消</el-button>
-        <el-button type="primary" :loading="savingKey" @click="saveKey">保存</el-button>
+        <el-button
+          type="primary"
+          :disabled="!canSaveKey"
+          :loading="savingKey"
+          @click="saveKey"
+        >
+          保存
+        </el-button>
       </template>
     </el-dialog>
 
@@ -966,5 +1152,49 @@ onMounted(async () => {
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
+}
+/* ── 添加模型（先测后存）── */
+.bl__vlabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.bl__doclink {
+  font-size: 12px;
+  color: var(--zf-info, #185FA5);
+  text-decoration: none;
+}
+.bl__doclink:hover {
+  text-decoration: underline;
+}
+/* 测试行：按钮 + 就地结论同排；换行也是整块折下去，不会被压成窄条 */
+.bl__testrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+}
+/* ★ 测试结果就地显示：绿=连接正常，红=具体原因（不弹走） */
+.bl__probe {
+  font-size: 13px;
+  line-height: 1.5;
+}
+.bl__probe--ok {
+  color: var(--zf-success);
+}
+.bl__probe--fail {
+  color: var(--zf-danger);
+}
+.bl__probe--stale {
+  color: var(--zf-warning);
+}
+/* 还没测过：说清「保存为什么是灰的」，别让人猜 */
+.bl__probe--idle {
+  color: var(--zf-text-tertiary);
+}
+/* 存量未回填（vendor 为空）的行：显式标失效，不装作一家厂商 */
+.bl__invalid {
+  color: var(--zf-danger);
 }
 </style>

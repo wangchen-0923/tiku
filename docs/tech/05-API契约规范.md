@@ -309,7 +309,8 @@
 | 方法 | 路径 | 权限 | 说明 | 异步 |
 | --- | --- | --- | --- | --- |
 | POST | `/ingest/batches/` | TEACHER_WRITE | 上传文件创建批次（§4.3） | `202 ingest.parse` |
-| GET | `/ingest/batches/{id}/` | TEACHER | 进度（含 `pending_figure_count`） | — |
+| GET | `/ingest/batches/{id}/` | TEACHER | 进度（含 `pending_figure_count`、`course_ids` 科目范围） | — |
+| PATCH | `/ingest/batches/{id}/` | TEACHER_WRITE | **改科目范围**：`{course_ids, clear_out_of_scope}`。越界知识点默认 400（`data.out_of_scope` 列题号），显式授权才清并回执 `cleared_count`；切题中/已完成拒绝；回执恒 `ai_rerun=false`（不重算 AI 建议，见 V-158） | — |
 | POST | `/ingest/batches/{id}/finish/` | TEACHER_WRITE | 批次完成（**有 `PENDING` 配图时 409**，见 G-17） | — |
 | GET | `/ingest/batches/{id}/items/` | TEACHER | 待校对题目 | — |
 | PATCH | `/ingest/items/{id}/` | TEACHER_WRITE | 校对单题 | — |

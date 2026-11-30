@@ -19,7 +19,20 @@ import { computed, onMounted, reactive, ref } from 'vue'
 
 import * as Q from '@/api/questionbank'
 import MathText from '@/components/MathText.vue'
+import { LEVEL } from '@/constants/permissions'
+import { useAuthStore } from '@/stores/auth'
 import type { PublicReviewItem, PublicReviewQueue, QuestionDetail } from '@/api/questionbank'
+
+const auth = useAuthStore()
+
+/**
+ * 系统管理员 vs 学校平台账户。
+ *
+ * ★ 两者的**列表范围不同**（前者全平台、后者本校）——
+ *   这不是前端算的，是后端按身份收窄的；前端只用它决定
+ *   哪些列有意义（本校视角下「来源机构」全是自己，纯占地方）。
+ */
+const isSystemAdmin = computed(() => auth.level >= LEVEL.SYSTEM)
 
 /** 超过这个小时数标红：72 小时 = 三个工作日，老师该有答复了 */
 const SLA_HOURS = 72
@@ -78,11 +91,20 @@ async function load(): Promise<void> {
 const detailOpen = ref(false)
 const detailLoading = ref(false)
 const detail = ref<QuestionDetail | null>(null)
+/**
+ * 抽屉对应的队列行。
+ *
+ * ★ 提交校 / 提交备注 / 知识点数 / 配图数**只在列表行上有**，
+ *   详情端点（`QuestionDetailSerializer`）不返回它们。
+ *   不把 row 带进来，抽屉里就只能看到题干，审核员得关掉抽屉回去看一遍。
+ */
+const detailRow = ref<PublicReviewItem | null>(null)
 
 async function openDetail(row: PublicReviewItem): Promise<void> {
   detailOpen.value = true
   detailLoading.value = true
   detail.value = null
+  detailRow.value = row
   try {
     detail.value = await Q.getPublicQuestion(row.id)
   } catch (e) {
@@ -93,10 +115,14 @@ async function openDetail(row: PublicReviewItem): Promise<void> {
   }
 }
 
-async function approveOne(row: PublicReviewItem): Promise<void> {
+/** 抽屉里点「通过 / 驳回」时传的是 `QuestionDetail`，两者都有 `id`。 */
+type ReviewTarget = { id: number }
+
+async function approveOne(row: ReviewTarget): Promise<void> {
   try {
     await Q.reviewPublicQuestion(row.id, { action: 'APPROVE' })
     ElMessage.success('已通过')
+    detailOpen.value = false
     void load()
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '操作失败')
@@ -110,7 +136,7 @@ async function approveOne(row: PublicReviewItem): Promise<void> {
  *   与后端的 `QUESTION_BANK.REASON_REQUIRED` 同一条规则。
  *   前端拦是为了少一次往返，**不是**为了替代后端校验。
  */
-async function rejectOne(row: PublicReviewItem): Promise<void> {
+async function rejectOne(row: ReviewTarget): Promise<void> {
   try {
     const { value } = await ElMessageBox.prompt(
       '请写明需要修改什么（老师只能看到这段话）',
@@ -126,6 +152,7 @@ async function rejectOne(row: PublicReviewItem): Promise<void> {
     )
     await Q.reviewPublicQuestion(row.id, { action: 'REJECT', reason: value })
     ElMessage.success('已驳回')
+    detailOpen.value = false
     void load()
   } catch (e) {
     // 取消 prompt 会抛 'cancel'，不是错误
@@ -242,13 +269,7 @@ onMounted(() => void load())
 <template>
   <div class="zf-stack">
     <div class="zf-row" style="justify-content: space-between">
-      <div>
-        <h1 class="page-title">公共题审核</h1>
-        <p class="zf-muted page-sub">
-          教师提交的公共题库题目在这里审核。通过后全平台可见；
-          驳回必须填理由（那是老师唯一的反馈）。
-        </p>
-      </div>
+      <h1 class="page-title">公共题审核</h1>
       <el-button @click="load">刷新</el-button>
     </div>
 
@@ -260,7 +281,12 @@ onMounted(() => void load())
       </div>
       <div class="stat-card stat-card--wide">
         <div class="stat-card__num">{{ queue.stats.total }}</div>
-        <div class="stat-card__label">公共库总题数</div>
+        <!-- ★ 数字一样、口径不同：系统管理员看到的是全平台，
+             学校平台账户看到的是本校。标签必须跟着变 ——
+             否则 admin 会把「本校 12 道」读成「全平台才 12 道」。 -->
+        <div class="stat-card__label">
+          {{ isSystemAdmin ? '公共库总题数' : '本校提交总数' }}
+        </div>
       </div>
     </section>
 
@@ -328,12 +354,21 @@ onMounted(() => void load())
             </a>
           </template>
         </el-table-column>
-        <el-table-column label="来源" width="150">
+        <!-- ★ 只有系统管理员需要这一列：学校平台账户看到的都是本校提交，
+             一列重复的校名纯占地方（而且会让人以为自己在看别校的题）。 -->
+        <el-table-column v-if="isSystemAdmin" label="来源" width="150">
           <template #default="{ row }">
             <div>{{ row.submitted_from_org_name || '—' }}</div>
             <div class="zf-dim sub-note">
               {{ row.course_name || '—' }}
             </div>
+          </template>
+        </el-table-column>
+        <!-- 本校视角下把课程名挪到这里：它仍然是审核时要看的信息 -->
+        <el-table-column v-else label="课程" width="150">
+          <template #default="{ row }">
+            <div>{{ row.course_name || '—' }}</div>
+            <div class="zf-dim sub-note">{{ row.task_name || '' }}</div>
           </template>
         </el-table-column>
         <el-table-column label="知识点" width="110">
@@ -412,7 +447,27 @@ onMounted(() => void load())
         <template v-if="detail">
           <div class="zf-muted detail-sub">
             #{{ detail.id }} · {{ TYPE_LABEL[detail.type] ?? detail.type }} ·
-            状态 {{ detail.status }}
+            <!-- ★ 不能直接渲染 `detail.status`：那是枚举码 `PENDING_REVIEW`，
+                 审核员看到的是「PENDING_REVIEW」而不是「待审」 -->
+            状态 {{ Q.QUESTION_STATUS_LABEL[detail.status] ?? detail.status }}
+          </div>
+          <!-- ★ 审核员要在同一屏里看到「谁交的、说了什么、带几张图」——
+               这些原本只在列表行上，点进详情就看不到了，于是要么凭记忆审、
+               要么关掉抽屉回去再看一遍。 -->
+          <div v-if="detailRow" class="detail-origin">
+            <span v-if="isSystemAdmin">
+              来源：<b>{{ detailRow.submitted_from_org_name || '—' }}</b>
+            </span>
+            <span v-if="detailRow.submit_note">
+              提交备注：<b>{{ detailRow.submit_note }}</b>
+            </span>
+            <span>
+              知识点 {{ detailRow.node_codes.length }} 个 ·
+              配图 {{ detailRow.shared_figures }} 张
+              <template v-if="detailRow.dropped_figures">
+                （另有 {{ detailRow.dropped_figures }} 张未共享）
+              </template>
+            </span>
           </div>
           <MathText tag="div" class="detail-stem" :source="detail.stem_text" />
           <div v-if="detail.options?.length" class="detail-opts">
@@ -431,6 +486,14 @@ onMounted(() => void load())
           </div>
           <div v-if="detail.explanation_text" class="detail-line">
             <span class="zf-dim">解析：</span><MathText :source="detail.explanation_text" />
+          </div>
+
+          <!-- ★ 审核动作放进抽屉：不这样做的话，审核员看完全文要关抽屉、
+               回列表、再找到那一行点按钮 —— 三步里有一步是「重新找」。
+               只有待审的题才给按钮（已审完的再点会撞状态机）。 -->
+          <div v-if="detail.status === 'PENDING_REVIEW'" class="detail-acts">
+            <el-button type="success" @click="approveOne(detail)">通过</el-button>
+            <el-button type="danger" plain @click="rejectOne(detail)">驳回</el-button>
           </div>
         </template>
       </div>
@@ -532,5 +595,25 @@ onMounted(() => void load())
   margin-top: var(--zf-space-2);
   font-size: var(--zf-text-sm);
   line-height: var(--zf-leading-loose);
+}
+/* 提交信息（来源校 / 备注 / 知识点 / 配图） */
+.detail-origin {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--zf-space-3);
+  margin-bottom: var(--zf-space-3);
+  padding: var(--zf-space-2) var(--zf-space-3);
+  background: var(--zf-bg-subtle);
+  border-radius: var(--zf-radius-sm);
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-secondary);
+}
+/* 抽屉底部的审核动作 */
+.detail-acts {
+  display: flex;
+  gap: var(--zf-space-2);
+  margin-top: var(--zf-space-5);
+  padding-top: var(--zf-space-3);
+  border-top: 1px solid var(--zf-border-subtle);
 }
 </style>

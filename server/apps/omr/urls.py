@@ -8,6 +8,12 @@ from __future__ import annotations
 from django.urls import path
 
 from apps.omr.views import (
+    CollectAssignView,
+    CollectCardView,
+    CollectRosterView,
+    CollectSessionInfoView,
+    CollectSessionView,
+    CollectUploadView,
     ScanBatchCompleteView,
     ScanBatchDetailView,
     ScanBatchListCreateView,
@@ -34,6 +40,20 @@ urlpatterns: list = [
     path("cards/", ScanCardListView.as_view(), name="cards"),
     path("review-queue/", ScanReviewQueueView.as_view(),
          name="review-queue"),
+    # ── 手机扫码采集（2026-11-21）──
+    #: `collect/` 下的路径全部是**静态段**，与 `cards/<int:pk>/` 不冲突。
+    path("collect/session/", CollectSessionView.as_view(),
+         name="collect-session"),
+    path("collect/session/info/", CollectSessionInfoView.as_view(),
+         name="collect-session-info"),
+    path("collect/cards/", CollectUploadView.as_view(),
+         name="collect-upload"),
+    path("collect/cards/<int:card_id>/", CollectCardView.as_view(),
+         name="collect-card"),
+    path("collect/cards/<int:card_id>/student/", CollectAssignView.as_view(),
+         name="collect-assign"),
+    path("collect/roster/", CollectRosterView.as_view(),
+         name="collect-roster"),
     # ── 批次 ──
     path("batches/", ScanBatchListCreateView.as_view(), name="batches"),
     path("batches/<int:pk>/", ScanBatchDetailView.as_view(),

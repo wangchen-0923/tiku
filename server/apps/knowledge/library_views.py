@@ -1,0 +1,523 @@
+"""独立知识库 · 资料域端点（P1 HTTP 闭环，v6.1a 冻结基线）。
+
+═══════════════════════════════════════════════════════════════════
+ 纯加法新建文件：在 urls.py 挂载即可生效，不碰既有 views.py 一行。
+═══════════════════════════════════════════════════════════════════
+
+ 端点契约见设计方案第七节；权限见第六节：
+  · 资料管理列表/详情  → scope_assets（教师只看自己，管理员 ?owner_id=）
+  · 资料写操作          → can_write_content（管理员也只认创建者）
+  · 知识点反向导航      → 按 document.visibility（PERSONAL 不入他人视图）
+  · 证据 trace          → can_read_content 绑题目
+  · 导入端点            → IsTeacherAccount
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from django.db.models import QuerySet
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.request import Request
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from apps.common.constants import AssetKind
+from apps.common.exceptions import ErrorCode, ValidationFailed, ZfError
+from apps.common.pagination import StandardPagination
+from apps.common.permissions import IsSchoolAdmin, IsTeacherAccount
+from apps.common.responses import created, ok
+from apps.common.scoping import (
+    can_write_content,
+    scope_assets,
+    scope_of,
+    Scope,
+)
+from apps.knowledge.library_service import (
+    KnowledgeLibraryService,
+    block_dict,
+    document_dict,
+    flags_for_current_equivalent,
+)
+from apps.knowledge.models import (
+    KnowledgeDocument,
+    KnowledgeEntryBlockRef,
+    KnowledgeSourceBlock,
+    QuestionEvidenceRef,
+)
+from apps.knowledge.serializers import (
+    KnowledgeDocumentCreateSerializer,
+    KnowledgeDocumentExtractSerializer,
+    KnowledgeDocumentNodesSerializer,
+    KnowledgeDocumentVisibilitySerializer,
+    KnowledgeEvidenceTraceSerializer,
+    KnowledgeSegmentErrorSerializer,
+)
+
+
+def _org_id(request: Request) -> int:
+    org_id = getattr(request.user, "org_id", None)
+    if not org_id:
+        raise ZfError(ErrorCode.AUTH_FORBIDDEN, detail="当前账号未绑定机构")
+    return int(org_id)
+
+
+def _get_document(org_id: int, pk: int) -> KnowledgeDocument:
+    doc = KnowledgeDocument.objects.filter(
+        pk=pk, org_id=org_id, deleted_at__isnull=True,
+    ).first()
+    if doc is None:
+        raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资料不存在")
+    return doc
+
+
+def _assert_writable(request: Request, doc: KnowledgeDocument) -> None:
+    # ★ 平台管理员不碰教学明细；写操作统一走 can_write_content。
+    if scope_of(request.user) == Scope.PLATFORM.value:
+        raise ZfError(ErrorCode.AUTH_FORBIDDEN, detail="系统管理员不能修改知识库资料")
+    if not can_write_content(request.user, doc):
+        raise ZfError(ErrorCode.AUTH_FORBIDDEN, detail="你不是这份资料的创建者，只能修改自己上传的")
+
+
+def _max_upload_bytes() -> int:
+    from apps.knowledge.views import _import_max_bytes
+    return _import_max_bytes()
+
+
+# ══════════════════════════════════════════════════════════════
+#  资料 列表 / 上传
+# ══════════════════════════════════════════════════════════════
+
+
+class KnowledgeDocumentListCreateView(APIView):
+    """`POST/GET /api/v1/knowledge/documents/`
+
+    GET：资料管理列表 → `scope_assets`（教师只看自己，管理员 `?owner_id=`）。
+    POST：上传文件 → 落 Asset + 建资料（初始 PENDING，抽取另调 /extract/）。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request) -> Response:
+        org_id = _org_id(request)
+        owner_id = request.query_params.get("owner_id") or None
+        qs: QuerySet[KnowledgeDocument] = scope_assets(
+            KnowledgeDocument.objects.filter(org_id=org_id),
+            request.user, owner_id=owner_id,
+        )
+        status = request.query_params.get("parse_status")
+        if status:
+            qs = qs.filter(parse_status=status)
+        qs = qs.order_by("-created_at")
+        paginator = StandardPagination()
+        page = paginator.paginate_queryset(qs, request, view=self)
+        return paginator.get_paginated_response(
+            [document_dict(d) for d in page]
+        )
+
+    def post(self, request: Request) -> Response:
+        from apps.knowledge.extract import extract_document
+        from apps.media.services import MediaService
+
+        org_id = _org_id(request)
+        s = KnowledgeDocumentCreateSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        v = s.validated_data
+        upload = v["file"]
+        content = upload.read()
+
+        # 抽取层是「后缀+魔数+大小」唯一真源——先抽取验证，再落 Asset。
+        doc_extract = extract_document(
+            upload.name or "", content, max_bytes=_max_upload_bytes(),
+        )
+        asset = MediaService.upload_directly(
+            org_id=org_id,
+            kind=AssetKind.KNOWLEDGE_ATTACH.value,
+            filename=upload.name or "未命名资料",
+            data=content,
+            mime=getattr(upload, "content_type", "") or "",
+            created_by_id=request.user.id,
+        )
+        visibility = v.get("visibility") or "ORG"
+        if visibility == "PERSONAL" and scope_of(request.user) == Scope.PLATFORM.value:
+            raise ZfError(ErrorCode.AUTH_FORBIDDEN, detail="系统管理员不能上传教学资料")
+
+        kdoc = KnowledgeLibraryService.create_document(
+            org_id=org_id, asset=asset,
+            title=v.get("title") or (upload.name or "未命名资料"),
+            source_filename=upload.name or "",
+            created_by_id=request.user.id, visibility=visibility,
+        )
+        # ★ 上传即抽取+切块（R60：首次 extract 的 EXTRACTED 时写 full_text_sha256）。
+        result = KnowledgeLibraryService.extract_and_chunk(
+            org_id=org_id, document_id=kdoc.pk,
+            full_text=doc_extract.text,
+            page_char_counts=doc_extract.page_char_counts or None,
+            needs_ocr=bool(getattr(doc_extract, "warnings", None)
+                           and any("扫描" in w for w in doc_extract.warnings)),
+        )
+        # ★ extract_and_chunk 内部重新查了 doc 实例并写库，本视图的 kdoc
+        #   还是创建时的 PENDING 快照——不刷新会把陈旧状态回给前端（实测抓到）。
+        kdoc.refresh_from_db()
+        data = document_dict(kdoc)
+        data["extract"] = result
+        data["warnings"] = doc_extract.warnings
+        return created(data, message="资料已上传并完成抽取切块")
+
+
+# ══════════════════════════════════════════════════════════════
+#  资料 详情 / 软删
+# ══════════════════════════════════════════════════════════════
+
+
+class KnowledgeDocumentDetailView(APIView):
+    """`GET/DELETE /api/v1/knowledge/documents/{id}/`"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        # ★ 资料「管理详情」与列表同一收窄口径（方案第六节 / R61）：
+        #   教师只看自己创建；管理员显式 ?owner_id= 才看他人。
+        #   旧实现只按 org 取，猜到 id 就能读他人原文块 —— 越权，已堵。
+        owner_id = request.query_params.get("owner_id") or None
+        doc = scope_assets(
+            KnowledgeDocument.objects.filter(
+                pk=pk, org_id=org_id, deleted_at__isnull=True,
+            ),
+            request.user, owner_id=owner_id,
+        ).first()
+        if doc is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资料不存在")
+        data = document_dict(doc)
+        blocks = KnowledgeSourceBlock.objects.filter(
+            document=doc, deleted_at__isnull=True,
+            revision=doc.current_revision,
+        ).order_by("seq")
+        # ★ 检查修复：前端列表逐块渲染 `historical_flags`，这里必须返回，
+        #   否则 P3「旧 revision 等价块标记带出」在资料页恒空（接口却 200）。
+        data["blocks"] = [
+            {
+                **block_dict(b),
+                "historical_flags": flags_for_current_equivalent(
+                    org_id=org_id, block=b,
+                ),
+            }
+            for b in blocks
+        ]
+        nodes = doc.document_nodes.select_related("node").order_by("id")
+        data["nodes"] = [
+            {"id": n.node_id, "name": n.node.name, "source": n.source}
+            for n in nodes
+        ]
+        return ok(data)
+
+    def delete(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        doc = _get_document(org_id, pk)
+        _assert_writable(request, doc)
+        result = KnowledgeLibraryService.soft_delete_document(
+            org_id=org_id, document_id=pk,
+        )
+        return ok(result, message="资料已软删，历史引用仍可追溯")
+
+
+# ══════════════════════════════════════════════════════════════
+#  资料 子操作：extract / nodes / visibility / reextract
+# ══════════════════════════════════════════════════════════════
+
+
+class KnowledgeDocumentExtractView(APIView):
+    """`POST /documents/{id}/extract/` 重新抽取+切块（同步，可重试）。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        from apps.knowledge.extract import extract_document
+        from apps.media.services import MediaService
+
+        org_id = _org_id(request)
+        doc = _get_document(org_id, pk)
+        _assert_writable(request, doc)
+        s = KnowledgeDocumentExtractSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        v = s.validated_data
+
+        if v.get("file"):
+            upload = v["file"]
+            content = upload.read()
+            extracted = extract_document(
+                upload.name or "", content, max_bytes=_max_upload_bytes(),
+            )
+            full_text = extracted.text
+            page_counts = extracted.page_char_counts or None
+        else:
+            full_text = v.get("text") or doc.full_text
+            page_counts = None
+            if not (full_text or "").strip():
+                raise ValidationFailed(detail="必须提供 file 或 text 才能抽取")
+
+        result = KnowledgeLibraryService.extract_and_chunk(
+            org_id=org_id, document_id=pk, full_text=full_text,
+            page_char_counts=page_counts,
+        )
+        return ok(result, message="抽取切块完成")
+
+
+class KnowledgeDocumentNodesView(APIView):
+    """`PUT /documents/{id}/nodes/` 维护资料↔知识点。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def put(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        doc = _get_document(org_id, pk)
+        _assert_writable(request, doc)
+        s = KnowledgeDocumentNodesSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        result = KnowledgeLibraryService.set_nodes(
+            org_id=org_id, document_id=pk,
+            node_ids=s.validated_data["node_ids"],
+        )
+        return ok(result, message="资料知识点关联已更新")
+
+
+class KnowledgeDocumentVisibilityView(APIView):
+    """`PUT /documents/{id}/visibility/` 共享切换 + 同事务级联（R37/R45）。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def put(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        doc = _get_document(org_id, pk)
+        _assert_writable(request, doc)
+        s = KnowledgeDocumentVisibilitySerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        result = KnowledgeLibraryService.set_visibility(
+            org_id=org_id, document_id=pk,
+            visibility=s.validated_data["visibility"],
+        )
+        return ok(result, message="共享范围已更新，DERIVED 知识卡已级联重算")
+
+
+class KnowledgeDocumentReextractView(APIView):
+    """`POST /documents/{id}/reextract/` 整份重建：revision+1、旧块软删。
+
+    ★ R43/R46：回退提示按 full_text_sha256 区分内容变更 / 切块边界调整。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        doc = _get_document(org_id, pk)
+        _assert_writable(request, doc)
+        s = KnowledgeDocumentExtractSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        v = s.validated_data
+        full_text = v.get("text") or doc.full_text
+        # ★ 整段编排（软删旧块 + 新 revision 切块 + 推进 revision）收口到
+        #   service 的同一事务，切块失败时旧块回滚、不丢资料内容（R43/R46）。
+        result = KnowledgeLibraryService.reextract_document(
+            org_id=org_id, document_id=pk, full_text=full_text,
+        )
+        return ok(result, message=f"已重建到第 {result['revision']} 版")
+
+
+# ══════════════════════════════════════════════════════════════
+#  原文块 详情 / 标记
+# ══════════════════════════════════════════════════════════════
+
+
+class KnowledgeBlockDetailView(APIView):
+    """`GET /api/v1/knowledge/blocks/{id}/` 含上下文与标记历史。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        block = KnowledgeSourceBlock.objects.filter(
+            pk=pk, org_id=org_id,
+        ).first()
+        if block is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="原文块不存在")
+        # 可见性：PERSONAL 资料只有创建者能读。
+        if block.document.visibility == "PERSONAL" and \
+                block.document.created_by_id != request.user.id:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="原文块不存在")
+        data = block_dict(block, context=True)
+        data["historical_flags"] = flags_for_current_equivalent(
+            org_id=org_id, block=block,
+        )
+        return ok(data)
+
+
+class KnowledgeSegmentErrorView(APIView):
+    """`POST /blocks/{id}/mark-segment-error/` 标记切块错误。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        # ★ 标记错误会改 block.lifecycle / 插 flag，属于写操作（方案第六节
+        #   「资料写操作 → can_write_content」）。旧实现只验「同机构 + 是教师」，
+        #   任何教师都能篡改他人资料的块状态 —— 越权，补写权限校验。
+        block = KnowledgeSourceBlock.objects.filter(
+            pk=pk, org_id=org_id, deleted_at__isnull=True,
+        ).select_related("document").first()
+        if block is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="原文块不存在")
+        _assert_writable(request, block.document)
+        s = KnowledgeSegmentErrorSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        result = KnowledgeLibraryService.mark_segment_error(
+            org_id=org_id, block_id=pk,
+            reason=s.validated_data.get("reason") or "",
+            user_id=request.user.id,
+        )
+        return ok(result, message="已标记切块错误，等待复核")
+
+
+# ══════════════════════════════════════════════════════════════
+#  反向导航 / 证据追溯
+# ══════════════════════════════════════════════════════════════
+
+
+class KnowledgeNodeDocumentsView(APIView):
+    """`GET /nodes/{id}/documents/` 知识点下资料（按 visibility 过滤）。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        # 私有资料：仅当请求者是该资料的创建者才额外并入。
+        docs = KnowledgeLibraryService.node_documents(
+            org_id=org_id, node_id=pk, visibility="ORG",
+        )
+        mine = KnowledgeLibraryService.node_documents(
+            org_id=org_id, node_id=pk, visibility="PERSONAL",
+        )
+        mine = [d for d in mine if d["created_by_id"] == request.user.id]
+        return ok({"items": docs + mine, "total": len(docs) + len(mine)})
+
+
+class KnowledgeEvidenceTraceView(APIView):
+    """`GET /evidence/{ref_id}/trace/` 历史证据追溯（绑题目读权限，R29）。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        from apps.common.scoping import can_read_question
+        from apps.knowledge.services import EvidenceService
+
+        org_id = _org_id(request)
+        ref = QuestionEvidenceRef.objects.filter(
+            pk=pk, org_id=org_id,
+        ).select_related("question_ref__question").first()
+        if ref is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="证据引用不存在")
+        question = ref.question_ref.question
+        if not can_read_question(request.user, question):
+            raise ZfError(ErrorCode.AUTH_FORBIDDEN, detail="无权查看该题的证据")
+        items = EvidenceService.trace(
+            type("Ctx", (), {"user": request.user, "can_read": True})(),
+            question_ref_id=ref.question_ref_id,
+        )
+        return ok({"question_id": question.pk, "ref_id": ref.pk, "items": items})
+
+
+# ══════════════════════════════════════════════════════════════
+#  证据取数（生成链路 collect 的诊断端点）
+# ══════════════════════════════════════════════════════════════
+
+
+class KnowledgeQuestionEvidencesView(APIView):
+    """`GET /questions/{question_id}/evidences/` 题目「依据」区逐条证据（P3）。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, question_id: int) -> Response:
+        from apps.common.scoping import can_read_question
+        from apps.knowledge.library_service import question_evidences
+        from apps.questionbank.models import Question
+
+        org_id = _org_id(request)
+        # ★ 统一走 for_org（verify_question_bank 静态判据：apps 下不许
+        #   绕过 for_org 直查 Question）；deleted_at 由 for_org 已过滤，
+        #   这里再显式写一次是为了让「软删题仍可追溯」的口径可见。
+        question = Question.objects.for_org(org_id).filter(
+            pk=question_id, deleted_at__isnull=True,
+        ).first()
+        if question is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="题目不存在")
+        # ★ 与历史 trace 同一读判据：管理员本校可读，其它人只看自己。
+        if not can_read_question(request.user, question):
+            raise ZfError(ErrorCode.AUTH_FORBIDDEN, detail="无权查看该题的依据")
+        return ok(question_evidences(org_id=org_id, question=question))
+
+
+class KnowledgeBlockQuestionsView(APIView):
+    """`GET /blocks/{id}/questions/` 原文块 → 反向题目导航（P3）。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        from apps.common.scoping import can_read_question
+
+        org_id = _org_id(request)
+        block = KnowledgeSourceBlock.objects.filter(
+            pk=pk, org_id=org_id,
+        ).select_related("document").first()
+        if block is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="原文块不存在")
+        if block.document.visibility == "PERSONAL" and \
+                block.document.created_by_id != request.user.id:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="原文块不存在")
+        questions: dict[int, dict[str, Any]] = {}
+        refs = QuestionEvidenceRef.objects.filter(
+            org_id=org_id, block_id=pk,
+        ).select_related(
+            "question_ref__question", "question_ref__entry_version",
+        ).order_by("question_ref__question_id", "pk")
+        for ref in refs:
+            question = ref.question_ref.question
+            if question.pk in questions or not can_read_question(request.user, question):
+                continue
+            questions[question.pk] = {
+                "id": question.pk,
+                "stem_text": (question.stem_text or "")[:200],
+                "status": question.status,
+                "question_ref_id": ref.question_ref_id,
+                "verify_state": ref.verify_state,
+                "entry_title": (
+                    ref.question_ref.entry_version.title
+                    if ref.question_ref.entry_version_id else ""
+                ),
+            }
+        items = sorted(questions.values(), key=lambda q: q["id"])
+        return ok({"block_id": pk, "items": items, "total": len(items)})
+
+
+class KnowledgeEvidenceCollectView(APIView):
+    """`GET /evidence/collect/?node_ids=1,2` 诊断证据池（R29 collect 路径）。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request) -> Response:
+        from apps.knowledge.services import EvidenceService
+
+        org_id = _org_id(request)
+        raw = request.query_params.get("node_ids") or ""
+        try:
+            node_ids = [int(x) for x in raw.split(",") if x.strip().isdigit()]
+        except ValueError:
+            raise ValidationFailed(detail="node_ids 必须是逗号分隔的整数")
+        if not node_ids:
+            raise ValidationFailed(detail="缺少 node_ids")
+        # ★ R21：显式传 org_id，让 collect 按租户收窄。node_id 是全局主键，
+        #   不收窄则教师可传他校 node_id 探测他校 ORG 资料全文（跨校泄露）。
+        ctx = type("Ctx", (), {
+            "user": request.user, "can_read": True, "org_id": org_id,
+        })()
+        items = EvidenceService.collect(ctx, node_ids)
+        return ok({"items": items, "total": len(items)})

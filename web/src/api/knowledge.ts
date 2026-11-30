@@ -15,6 +15,9 @@
 import { http } from './http'
 import type { Paged } from './paper'
 
+/** 课程状态：`ACTIVE` 启用 / `ARCHIVED` 归档（可逆下线，不是删除）。 */
+export type CourseStatus = 'ACTIVE' | 'ARCHIVED'
+
 export interface Course {
   id: number
   name: string
@@ -24,12 +27,39 @@ export interface Course {
   total_hours?: number | null
   /** 展示排序（管理页可改） */
   sort_order?: number
-  /** `ACTIVE` / `ARCHIVED`（归档 = 可逆下线，不是删除） */
-  status?: string
+  /** 建课程时**恒为** `ACTIVE`；只有 `PATCH` 能改成 `ARCHIVED` */
+  status?: CourseStatus
   chapter_count?: number
   task_count?: number
   node_count?: number
   entry_count?: number
+
+  // ── 归属与共享（2026-11-22 批次 B）──
+  /** 创建人 id。★ 教师的课只归他自己，看别人的走资产管理页 */
+  created_by?: number | null
+  creator_name?: string
+  /** `PERSONAL` 我的课 / `PUBLIC` 公共课程库（只读，可挂载） */
+  kind?: 'PERSONAL' | 'PUBLIC'
+  /** 提交共享的状态；`NONE` 表示从没提交过 */
+  review_status?: 'NONE' | 'PENDING' | 'APPROVED' | 'REJECTED'
+  /** 从公共库挂载而来时的源课程 id（判重与「检查更新」用） */
+  source_id?: number | null
+  source_name?: string
+  review_note?: string
+  /**
+   * ★ 能不能改这门课（含增删章/任务/知识点）。
+   *   **必须用后端给的这一位**，不要在前端按 `kind` 自己算：
+   *   「我建的公共课」与「别人建的公共课」`kind` 一样、`can_edit` 不同。
+   */
+  can_edit?: boolean
+
+  // ── 只有「公共课程库 / 待审核队列」两个接口会带的**树形计数** ──
+  //   ★ 它们是 `_course_counts()` 现算的，字段名就是 `chapters/tasks/nodes`，
+  //     **不是** `chapter_count`（那是另一个选择器的字段）。
+  //     名字写错不会有任何报错：界面上就是「项目 0 · 任务 0 · 知识点 0」。
+  chapters?: number
+  tasks?: number
+  nodes?: number
 }
 
 export interface TreeNode {
@@ -45,6 +75,8 @@ export interface TreeNode {
   exam_weight?: number
   question_count?: number
   entry_count?: number
+  /** 当前用户给这颗知识点打的个性标签（批次 C） */
+  tags?: KnowledgeTag[]
   children?: TreeNode[]
 }
 
@@ -66,8 +98,111 @@ export interface CourseTree {
   node_count: number
 }
 
-export async function listCourses(): Promise<Paged<Course>> {
-  return http.get<Paged<Course>>('/api/v1/knowledge/courses/')
+export async function listCourses(params?: {
+  /** ★ 只有平台管理员能传；不传就是看自己的（含管理员自己的视图） */
+  owner_id?: number
+  major_id?: number
+}): Promise<Paged<Course>> {
+  // ★ `http.get` 的第二个参数是**扁平的 query 表**，不是 axios 的
+  //   `{ params: {...} }`。传成后者会被整个丢掉（`URLSearchParams`
+  //   拿到一个对象值，拼出来的串是 `[object Object]`）——
+  //   表现为「筛选条件永远不生效」，而且不报错。
+  return http.get<Paged<Course>>('/api/v1/knowledge/courses/', {
+    owner_id: params?.owner_id,
+    major_id: params?.major_id,
+  })
+}
+
+/** 公共课程库（`kind=PUBLIC` 且已审核通过）。 */
+export async function listPublicCourses(): Promise<{
+  count: number
+  items: Course[]
+}> {
+  return http.get<{ count: number; items: Course[] }>(
+    '/api/v1/knowledge/public-courses/')
+}
+
+/** 公共课程的树（挂载弹窗的勾选框数据源）。 */
+export async function getPublicCourseTree(courseId: number): Promise<{
+  course_id: number
+  course_name: string
+  course_code: string
+  chapters: Array<{
+    id: number
+    name: string
+    code: string
+    seq: number
+    level: string
+    tasks: Array<{
+      id: number
+      name: string
+      code: string
+      seq: number
+      level: string
+      nodes: Array<{
+        id: number
+        name: string
+        code: string
+        level: string
+        entry_count: number
+      }>
+    }>
+  }>
+}> {
+  return http.get(`/api/v1/knowledge/public-courses/${courseId}/tree/`)
+}
+
+export interface MountBody {
+  /** `NEW` = 新建一门课挂载；数字 = 挂到自己已有的课程 */
+  target: 'NEW' | number
+  new_course?: { name?: string; code?: string }
+  /** 三样都不给 = 整门课。给了就按选择复制（层级闭包由后端补齐） */
+  chapter_ids?: number[]
+  task_ids?: number[]
+  node_ids?: number[]
+}
+
+export interface MountResult {
+  course_id: number
+  course_name: string
+  already_mounted: boolean
+  chapters: number
+  tasks: number
+  nodes: number
+  entries: number
+  skipped_chapters: string[]
+}
+
+/** 把公共课程（可只选部分层级）复制到自己的课程下。 */
+export async function mountPublicCourse(
+  courseId: number, body: MountBody,
+): Promise<MountResult> {
+  return http.post<MountResult>(
+    `/api/v1/knowledge/public-courses/${courseId}/mount/`, body)
+}
+
+/** 把自己的课程提交到公共库审核。 */
+export async function submitCourseToPublic(courseId: number): Promise<{
+  course_id: number
+  review_status: string
+}> {
+  return http.post(`/api/v1/knowledge/courses/${courseId}/submit-to-public/`)
+}
+
+/** 待审核队列（平台管理员看本校，系统管理员看全部）。 */
+export async function listPublicReviewQueue(): Promise<{
+  count: number
+  items: Course[]
+}> {
+  return http.get<{ count: number; items: Course[] }>(
+    '/api/v1/knowledge/public-review/')
+}
+
+/** 审核：`approve=false` 时 `note` 是驳回理由（会显示给提交人）。 */
+export async function reviewPublicCourse(
+  courseId: number, body: { approve: boolean; note?: string },
+): Promise<Record<string, unknown>> {
+  return http.post(`/api/v1/knowledge/public-review/${courseId}/`, body)
 }
 
 export async function getCourseTree(courseId: number): Promise<CourseTree> {
@@ -134,6 +269,8 @@ export interface KnowledgeNodeRow {
   entry_count: number
   /** ★ 知识库是否达到 AI 生成的最低条数 */
   kb_sufficient: boolean
+  /** 当前用户给这颗知识点打的个性标签（批次 C） */
+  tags?: KnowledgeTag[]
 }
 
 export async function listCourseNodes(
@@ -163,6 +300,8 @@ export interface KnowledgeNodeDetail {
   entry_count: number
   kb_sufficient: boolean
   question_count: number
+  /** 当前用户给这颗知识点打的个性标签（批次 C） */
+  tags?: KnowledgeTag[]
   created_at: string
   updated_at: string
   prerequisites: Array<{
@@ -176,6 +315,192 @@ export interface KnowledgeNodeDetail {
 
 export async function getNode(id: number): Promise<KnowledgeNodeDetail> {
   return http.get<KnowledgeNodeDetail>(`/api/v1/knowledge/nodes/${id}/`)
+}
+
+// ══════════════════════════════════════════════════
+//  知识点个性标签（批次 C · 方案第 4 条）
+// ══════════════════════════════════════════════════
+//
+//  ★★ 三条业务边界，界面上也要写出来，别让它变成「看起来全能」：
+//
+//    1. 标签是**我自己的**：别人打的标我看不见，我打的别人也看不见；
+//    2. 只能挂**我有写权限的**知识点：公共课程库里的节点要先挂载出副本；
+//    3. 公共题库的题挂在来源机构的树上，**我的标签对它无效** ——
+//       所以「按标签出题」只覆盖「自己建的题 + 自己下载的题」。
+
+/** 标签色板。★ 与后端 `tags.py` 的 `PRESET_COLORS` 必须一致。 */
+export const TAG_COLORS = [
+  '#C0392B', '#D68910', '#1E8449',
+  '#1F618D', '#6C3483', '#117A65',
+] as const
+
+export interface KnowledgeTag {
+  id: number
+  name: string
+  /** `#RRGGBB`；空串 = 用界面默认色 */
+  color: string
+  sort_order?: number
+  /** 挂了多少个知识点（列表接口返回） */
+  node_count?: number
+  /** 标签来源：`PERSONAL` 手打 / `SYLLABUS_PUBLIC` 考纲预置 / `SYLLABUS_COPY` 考纲副本 */
+  origin?: 'PERSONAL' | 'SYLLABUS_PUBLIC' | 'SYLLABUS_COPY'
+  is_preset?: boolean
+  copy_from_id?: number | null
+}
+
+/** 组卷下拉的三组标签（预置考纲 / 我的副本 / 个人标签）。 */
+export interface SelectableTagGroups {
+  presets: KnowledgeTag[]
+  copies: KnowledgeTag[]
+  personal: KnowledgeTag[]
+}
+
+/** 考纲（一个考纲 = 一个标签）。 */
+export interface ExamSyllabus {
+  id: number
+  name: string
+  code: string | null
+  description: string
+  kind: 'PUBLIC_PRESET' | 'PERSONAL_COPY'
+  status: 'DRAFT' | 'PUBLISHED'
+  color: string
+  tag_id: number
+  node_count: number
+  source_id: number | null
+  source_name: string | null
+  /** 平台预置只读，只能复制后配置 */
+  readonly: boolean
+}
+
+export interface SyllabusGroups {
+  presets: ExamSyllabus[]
+  copies: ExamSyllabus[]
+}
+
+export async function listTags(): Promise<KnowledgeTag[]> {
+  const d = await http.get<{ items?: KnowledgeTag[] }>('/api/v1/knowledge/tags/')
+  return d.items ?? []
+}
+
+export async function createTag(body: {
+  name: string
+  color?: string
+}): Promise<KnowledgeTag> {
+  return http.post<KnowledgeTag>('/api/v1/knowledge/tags/', body)
+}
+
+export async function updateTag(
+  id: number,
+  body: { name?: string; color?: string; sort_order?: number },
+): Promise<KnowledgeTag> {
+  return http.patch<KnowledgeTag>(`/api/v1/knowledge/tags/${id}/`, body)
+}
+
+export async function deleteTag(
+  id: number,
+): Promise<{ id: number; removed_links: number }> {
+  return http.del<{ id: number; removed_links: number }>(
+    `/api/v1/knowledge/tags/${id}/`,
+  )
+}
+
+/** 某知识点上的标签（我自己的）。 */
+export async function getNodeTags(nodeId: number): Promise<KnowledgeTag[]> {
+  const d = await http.get<{ tags?: KnowledgeTag[] }>(
+    `/api/v1/knowledge/nodes/${nodeId}/tags/`,
+  )
+  return d.tags ?? []
+}
+
+/** **覆盖式**设置：提交的数组就是最终结果（空数组 = 清空）。 */
+export async function setNodeTags(
+  nodeId: number,
+  tagIds: number[],
+): Promise<KnowledgeTag[]> {
+  const d = await http.put<{ tags?: KnowledgeTag[] }>(
+    `/api/v1/knowledge/nodes/${nodeId}/tags/`,
+    { tag_ids: tagIds },
+  )
+  return d.tags ?? []
+}
+
+// ── 组卷下拉：三组标签 ──
+export async function listSelectableTags(): Promise<SelectableTagGroups> {
+  return http.get<SelectableTagGroups>('/api/v1/knowledge/tags/selectable/')
+}
+
+// ── 批量打标（增量，不覆盖未提及的标签）──
+export interface BulkTagResult {
+  affected: number
+  added_links: number
+  removed_links: number
+  skipped_full: number[]
+  skipped_no_permission: number[]
+  skipped_missing: number[]
+}
+
+export async function bulkApplyTags(body: {
+  node_ids: number[]
+  add_tag_ids?: number[]
+  remove_tag_ids?: number[]
+  scope?: { chapter_id?: number; task_id?: number }
+}): Promise<BulkTagResult> {
+  return http.post<BulkTagResult>('/api/v1/knowledge/nodes/tags/bulk/', body)
+}
+
+// ── 考纲设置 ──
+export async function listSyllabi(): Promise<SyllabusGroups> {
+  return http.get<SyllabusGroups>('/api/v1/knowledge/syllabus/')
+}
+
+export async function copySyllabus(
+  id: number,
+  name?: string,
+): Promise<{ id: number; tag_id: number; name: string; idempotent: boolean }> {
+  return http.post(`/api/v1/knowledge/syllabus/${id}/copy/`, { name: name ?? '' })
+}
+
+export async function getSyllabusMembers(id: number): Promise<{
+  id: number; name: string; tag_id: number
+  readonly: boolean; node_ids: number[]
+}> {
+  return http.get(`/api/v1/knowledge/syllabus/${id}/`)
+}
+
+export async function saveSyllabusMembers(
+  id: number,
+  nodeIds: number[],
+): Promise<{ id: number; saved: number; added: number; removed: number;
+  skipped_no_permission: number[]; node_count: number }> {
+  return http.put(`/api/v1/knowledge/syllabus/${id}/members/`, { node_ids: nodeIds })
+}
+
+export async function updateSyllabus(
+  id: number,
+  body: { name?: string; description?: string; color?: string; status?: string },
+): Promise<{ id: number; name: string; status: string }> {
+  return http.patch(`/api/v1/knowledge/syllabus/${id}/`, body)
+}
+
+export async function deleteSyllabus(
+  id: number,
+): Promise<{ id: number; removed_links: number }> {
+  return http.del(`/api/v1/knowledge/syllabus/${id}/`)
+}
+
+// ── 章/任务改名（按 id，只动 name）──
+export async function renameChapter(
+  id: number, name: string,
+): Promise<{ id: number; name: string }> {
+  return http.patch(`/api/v1/knowledge/chapters/${id}/`, { name })
+}
+
+export async function renameTask(
+  id: number, name: string, objectives?: string[],
+): Promise<{ id: number; name: string }> {
+  return http.patch(`/api/v1/knowledge/tasks/${id}/`, {
+    name, ...(objectives ? { objectives } : {}),
+  })
 }
 
 // ══════════════════════════════════════════════════
@@ -225,6 +550,49 @@ export interface KnowledgeEntry {
   editable: boolean
   /** 不能改的原因（有题的知识点）。空数组 = 没被 Q7 拦住 */
   blocking_nodes: EntryBlockingNode[]
+  /** 六段结构（存量保留；P3 编辑器以单段 content 为准） */
+  structure?: EntryStructure
+  current_version_no?: number
+  /** ★ P3 多块对照：知识卡绑定的原文块（含页码、正文、标记态） */
+  block_refs?: Array<{
+    id: number
+    block_id: number
+    document_id: number
+    document_title: string
+    seq: number
+    weight: string
+    info_points: Array<{ text: string; start: number; end: number }>
+    page_no: number | null
+    heading_path: string
+    text: string
+    start_offset: number | null
+    end_offset: number | null
+    revision: number
+    lifecycle: 'ACTIVE' | 'FLAGGED' | 'DEPRECATED'
+    error_msg?: string
+    sha256: string
+  }>
+}
+
+/** 条目六段结构。每段独立、可空；细节要点是列表。 */
+export interface EntryStructure {
+  definition: string
+  classification: string
+  principle: string
+  explanation: string
+  application: string
+  key_points: string[]
+}
+
+export const EMPTY_STRUCTURE: EntryStructure = {
+  definition: '', classification: '', principle: '',
+  explanation: '', application: '', key_points: [],
+}
+
+/** 六段的展示名与后端 `EntryRefSection` 对应。 */
+export const STRUCTURE_LABEL: Record<string, string> = {
+  definition: '定义', classification: '分类', principle: '原理',
+  explanation: '解释', application: '应用', key_points: '细节要点',
 }
 
 /** 写条目的白名单。
@@ -240,6 +608,52 @@ export interface EntryWriteBody {
   source_ref?: string
   /** 传了就**整体替换**关联；替换后为空会被后端拒绝 */
   node_ids?: number[]
+  /** 六段结构（存量兼容；P3 编辑器只传 content，不再六段） */
+  structure?: EntryStructure
+  /** ★ P3 多块对照：整体替换绑定块；`[]` = 清空 */
+  block_ids?: number[]
+  /** 本次改了什么（必填，版本留痕） */
+  change_note?: string
+}
+
+// ── 条目版本与引用追溯 ──
+export interface EntryVersion {
+  id: number
+  version_no: number
+  title: string
+  structure: EntryStructure
+  change_note: string
+  created_at: string | null
+  created_by: string | null
+  ref_count: number
+}
+
+export interface EntryReference {
+  id: number
+  question_id: number
+  question_title: string
+  version_no: number
+  section: string
+  section_index: number
+  source: string
+}
+
+export async function listEntryVersions(
+  entryId: number,
+): Promise<EntryVersion[]> {
+  const d = await http.get<{ items?: EntryVersion[] }>(
+    `/api/v1/knowledge/entries/${entryId}/versions/`,
+  )
+  return d.items ?? []
+}
+
+export async function listEntryReferences(
+  entryId: number,
+): Promise<EntryReference[]> {
+  const d = await http.get<{ items?: EntryReference[] }>(
+    `/api/v1/knowledge/entries/${entryId}/references/`,
+  )
+  return d.items ?? []
 }
 
 export async function listEntries(q: {
@@ -263,7 +677,9 @@ export async function getEntry(id: number): Promise<KnowledgeEntry> {
 }
 
 export async function createEntry(
-  body: EntryWriteBody & { title: string; content: string; node_ids: number[] },
+  // ★ `content` 与 `structure` 二选一：结构化录入只传 structure，
+  //   后端 `create_entry` 会把六段结构归一化并生成纯文本快照。
+  body: EntryWriteBody & { title: string; node_ids: number[]; content?: string },
 ): Promise<KnowledgeEntry> {
   return http.post<KnowledgeEntry>('/api/v1/knowledge/entries/', body)
 }
@@ -486,11 +902,13 @@ export interface TagReviewRow {
 
 export async function listTagReviewQueue(q: {
   state?: 'PENDING' | 'CONFIRMED' | 'REJECTED'
+  courseId?: number
   limit?: number
 } = {}): Promise<{ total: number; count: number; items: TagReviewRow[] }> {
   return http.get('/api/v1/knowledge/tag-review/', {
     state: q.state ?? 'PENDING',
     limit: q.limit ?? 100,
+    course_id: q.courseId,
   })
 }
 
@@ -567,28 +985,61 @@ export interface CourseDetail extends Course {
   references?: EntityReference[]
 }
 
-export interface CourseWriteBody {
+/**
+ * 建课程的请求体。
+ *
+ * ★★ **没有 `status`，这不是遗漏。**
+ *
+ *   后端 `create_course()` 把新课程恒建为 `ACTIVE`
+ *   （`payload["status"] = CourseStatus.ACTIVE` 写死在服务层），
+ *   `CourseCreateSerializer` 的白名单里也就没有 `status`。
+ *   所以建课程时带 `status` 会被判成「未声明字段」→ 400，
+ *   而老师看到的是一句「不支持修改这些字段：status」——
+ *   在「新建」这个动作上说「修改」，谁都读不懂。
+ *
+ *   要改状态：建完之后走 `PATCH`（`CourseUpdateBody.status`）。
+ *
+ * ★ 这个类型与 `CourseUpdateBody` **分开**是有意的：
+ *   合成一个可选字段全开的口袋，编译器就不拦了，
+ *   错误只能等到运行时 400 才暴露。
+ */
+export interface CourseCreateBody {
+  name: string
+  code: string
+  major_id?: number | null
+  grade_band?: string
+  level?: string
+  textbook?: Record<string, unknown>
+  total_hours?: number | null
+  style_config?: Record<string, unknown>
+  sort_order?: number
+}
+
+/** 改课程的请求体（`partial` 语义，全部可选，含只有改才能动的 `status`）。 */
+export interface CourseUpdateBody {
   name?: string
   code?: string
   major_id?: number | null
   grade_band?: string
   level?: string
+  textbook?: Record<string, unknown>
   total_hours?: number | null
+  style_config?: Record<string, unknown>
   sort_order?: number
-  status?: string
+  status?: CourseStatus
 }
 
 export async function getCourse(id: number): Promise<CourseDetail> {
   return http.get<CourseDetail>(`/api/v1/knowledge/courses/${id}/`)
 }
 
-export async function createCourse(body: CourseWriteBody): Promise<Course> {
+export async function createCourse(body: CourseCreateBody): Promise<Course> {
   return http.post<Course>('/api/v1/knowledge/courses/', body)
 }
 
 export async function updateCourse(
   id: number,
-  body: CourseWriteBody,
+  body: CourseUpdateBody,
 ): Promise<Course> {
   return http.patch<Course>(`/api/v1/knowledge/courses/${id}/`, body)
 }
@@ -697,4 +1148,233 @@ export async function getNodeWithRefs(
 ): Promise<KnowledgeNodeDetailWithRefs> {
   return http.get<KnowledgeNodeDetailWithRefs>(
     `/api/v1/knowledge/nodes/${id}/`)
+}
+
+// ══════════════════════════════════════════════════════════════
+//  独立知识库 · 资料域 API（P1 HTTP 闭环）
+//  ★ 纯追加：不影响上面知识体系 API 的任何导出。
+// ══════════════════════════════════════════════════════════════
+
+/** 资料可见范围：ORG 机构可见 / PERSONAL 仅创建人可见。 */
+export type KnowledgeVisibility = 'ORG' | 'PERSONAL'
+/** 资料解析状态（R58：进行态与失败态分开）。 */
+export type DocumentParseStatus =
+  | 'PENDING' | 'EXTRACTING' | 'EXTRACTED' | 'PARSING' | 'PARSED'
+  | 'EXTRACT_FAILED' | 'PARSE_FAILED' | 'RETRYING' | 'CANCELED'
+
+export interface KnowledgeDocumentItem {
+  id: number
+  title: string
+  source_filename: string
+  parse_status: DocumentParseStatus
+  visibility: KnowledgeVisibility
+  page_count: number
+  char_count: number
+  full_text_sha256: string
+  current_revision: number
+  commit_batch_count: number
+  commit_entry_count: number
+  block_count?: number
+  node_count?: number
+  /** 不显示裸 PARSED：由后端按 status + commit_entry_count 判定。 */
+  is_complete: boolean
+  created_by_id: number | null
+  created_at: string | null
+}
+
+export interface KnowledgeBlockFlagItem {
+  id: number
+  reason: string
+  flagged_at: string | null
+  flagged_by_id: number | null
+  resolved_by_revision: number | null
+  /** 来自旧 revision 的等价块标记（P1-22）：文案须标注 revision。 */
+  historical?: boolean
+  from_revision?: number
+  label?: string
+}
+
+export interface KnowledgeSourceBlockItem {
+  id: number
+  seq: number
+  revision: number
+  document_id?: number
+  occurrence?: number
+  page_no: number | null
+  heading_path: string
+  text: string
+  char_count?: number
+  sha256: string
+  start_offset?: number | null
+  end_offset?: number | null
+  lifecycle: 'ACTIVE' | 'FLAGGED' | 'DEPRECATED'
+  error_msg?: string
+  prev_text?: string
+  next_text?: string
+  flags?: KnowledgeBlockFlagItem[]
+  historical_flags?: KnowledgeBlockFlagItem[]
+}
+
+/** 题目「依据」区逐条证据（P3：`GET /questions/{id}/evidences/`）。 */
+export interface QuestionEvidenceItem extends KnowledgeSourceBlockItem {
+  /** 与 EvidenceService.trace 同口径的别名（block_dict 用 id/text）。 */
+  block_id: number
+  block_text: string
+  evidence_id: number
+  question_ref_id: number
+  entry_id: number | null
+  entry_title: string
+  entry_version_no: number | null
+  is_current: boolean
+  section: string
+  section_index: number
+  node_id: number | null
+  evidence_quote: string
+  verify_state: 'QUOTE_FOUND' | 'QUOTE_NOT_FOUND' | 'UNVERIFIED'
+  verified_at: string | null
+  verify_method: string
+}
+
+export interface QuestionEvidencesResult {
+  question_id: number
+  items: QuestionEvidenceItem[]
+  total: number
+  documents: Array<{
+    id: number; title: string; visibility: KnowledgeVisibility
+    current_revision: number
+  }>
+}
+
+/** 资料列表（scope_assets：教师只看自己，管理员 ?owner_id= 看他人）。 */
+export async function listKnowledgeDocuments(params?: {
+  parse_status?: string
+  owner_id?: number
+  page?: number
+  page_size?: number
+}): Promise<Paged<KnowledgeDocumentItem>> {
+  return http.get<Paged<KnowledgeDocumentItem>>(
+    '/api/v1/knowledge/documents/', params)
+}
+
+/** 上传资料：multipart，上传即抽取切块。 */
+export async function uploadKnowledgeDocument(
+  file: File, title: string, visibility: KnowledgeVisibility,
+): Promise<KnowledgeDocumentItem & {
+  warnings: string[]
+  extract: { document_id: number; block_count: number; created_blocks: number; full_text_sha256: string; parse_status: string }
+}> {
+  const fd = new FormData()
+  fd.append('file', file)
+  if (title) fd.append('title', title)
+  fd.append('visibility', visibility)
+  return http.upload('/api/v1/knowledge/documents/', fd)
+}
+
+/** 资料详情（含原文块、关联知识点）。 */
+export async function getKnowledgeDocument(
+  id: number,
+): Promise<KnowledgeDocumentItem & { blocks: KnowledgeSourceBlockItem[]; nodes: Array<{ id: number; name: string; source: string }> }> {
+  return http.get(`/api/v1/knowledge/documents/${id}/`)
+}
+
+/** 软删资料（历史引用仍可追溯）。 */
+export async function deleteKnowledgeDocument(id: number): Promise<void> {
+  await http.del(`/api/v1/knowledge/documents/${id}/`)
+}
+
+/** 切换共享范围（同事务级联重算 DERIVED 知识卡）。 */
+export async function setDocumentVisibility(
+  id: number, visibility: KnowledgeVisibility,
+): Promise<{ document_id: number; visibility: string; recomputed_entries: number; changed_entries: number }> {
+  return http.put(`/api/v1/knowledge/documents/${id}/visibility/`, { visibility })
+}
+
+/** 维护资料↔知识点（覆盖式，空数组清空）。 */
+export async function setDocumentNodes(
+  id: number, nodeIds: number[],
+): Promise<{ document_id: number; node_ids: number[]; created: number }> {
+  return http.put(`/api/v1/knowledge/documents/${id}/nodes/`, { node_ids: nodeIds })
+}
+
+/** 原文块详情（含前后上下文与标记历史）。 */
+export async function getKnowledgeBlock(id: number): Promise<KnowledgeSourceBlockItem> {
+  return http.get(`/api/v1/knowledge/blocks/${id}/`)
+}
+
+/** 标记切块错误。返回完整块形态（含新旗标），界面一次刷新到位。 */
+export async function markSegmentError(
+  blockId: number, reason: string,
+): Promise<{
+  block_id: number; lifecycle: string; flag_count: number
+  block: KnowledgeSourceBlockItem
+  historical_flags: KnowledgeBlockFlagItem[]
+}> {
+  return http.post(`/api/v1/knowledge/blocks/${blockId}/mark-segment-error/`, { reason })
+}
+
+/** 证据追溯（题目读权限，软删资料仍可读）。 */
+export async function traceEvidence(refId: number): Promise<{
+  question_id: number; ref_id: number
+  items: Array<{
+    evidence_id: number; block_id: number; block_text: string
+    evidence_quote: string; verify_state: string
+    verified_at: string | null; verify_method: string
+  }>
+}> {
+  return http.get(`/api/v1/knowledge/evidence/${refId}/trace/`)
+}
+
+/** 知识点下资料（按 visibility 过滤；该端点只返回 items/total，无分页游标）。 */
+export async function listNodeDocuments(nodeId: number): Promise<{
+  items: KnowledgeDocumentItem[]; total: number
+}> {
+  return http.get(`/api/v1/knowledge/nodes/${nodeId}/documents/`)
+}
+
+/** P3 · 整份重新切块（旧块转 DEPRECATED，保留历史引用可追溯）。 */
+export async function reextractDocument(
+  id: number, fullText: string,
+): Promise<{
+  document_id: number
+  revision: number
+  block_count: number
+  created_blocks: number
+  full_text_sha256: string
+  parse_status: string
+  rollback_hint: string
+  previous_sha256: string | null
+}> {
+  return http.post(`/api/v1/knowledge/documents/${id}/reextract/`, { text: fullText })
+}
+
+/** P3 · 题目「依据」区逐条证据（含原文块定位、上下文、当前+历史标记）。 */
+export async function listQuestionEvidences(
+  questionId: number,
+): Promise<QuestionEvidencesResult> {
+  return http.get(`/api/v1/knowledge/questions/${questionId}/evidences/`)
+}
+
+/** P3 · 原文块 → 反向题目导航。 */
+export async function listBlockQuestions(blockId: number): Promise<{
+  block_id: number
+  items: Array<{
+    id: number; stem_text: string; status: string
+    question_ref_id: number; verify_state: string; entry_title: string
+  }>
+  total: number
+}> {
+  return http.get(`/api/v1/knowledge/blocks/${blockId}/questions/`)
+}
+
+/** P3 · 证据池诊断（按知识点取原文块）。 */
+export async function collectEvidence(nodeIds: number[]): Promise<{
+  items: Array<{
+    block_id: number; text: string; page_no: number | null
+    sha256: string; entry_id: number; weight: string
+  }>
+  total: number
+}> {
+  return http.get('/api/v1/knowledge/evidence/collect/', {
+    node_ids: nodeIds.join(','),
+  })
 }

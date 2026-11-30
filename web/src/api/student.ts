@@ -82,6 +82,36 @@ export interface StudentQuestion {
   stem_text: string
   options: StudentOption[]
   figures: Array<Record<string, unknown>>
+  /**
+   * ★★ 整题的小问（独立题为空数组）。
+   *
+   *   一道「材料 + (1)(2)(3)」的题在卷面上是**一道题**。没有这个字段，
+   *   学生端只能给一个大文本框，交上来的作答里没有逐问内容，
+   *   判分侧就会整题交人工 —— 「整题自动判分」在真实链路上永远不会发生。
+   *
+   *   ★ 后端**不下发** `answer` / `answer_text`（那是答案）。
+   */
+  sub_questions: StudentSubQuestion[]
+  /** ★ 断点续答：后端回填的草稿（无草稿时不存在） */
+  draft?: {
+    labels?: string[]
+    blanks?: string[]
+    subs?: Record<string, SubAnswer>
+    elapsed_ms?: number
+    version?: number
+    saved_at?: string
+  }
+}
+
+/** 学生端的一个小问。 */
+export interface StudentSubQuestion {
+  no: number
+  type: string
+  /** 该问配分（Decimal 字符串） */
+  score: string
+  stem_html: string
+  stem_text: string
+  options: StudentOption[]
 }
 
 export interface StudentPaper {
@@ -100,13 +130,41 @@ export interface SubmitResult {
   failed: number
   errors: Array<{ sheet_seq: number | null; error: string }>
   submitted: boolean
+  /** 草稿保存时间（submitted=false 时有值） */
+  draft_saved_at?: string | null
 }
 
-/** 单题作答：选项题给 `labels`，填空题给 `blanks`。 */
+/**
+ * 一个小问的作答。
+ *
+ * ★ 键名是**后端判分侧认识的三选一**（`{"value"}` / `{"blanks"}` / `{"text"}`）：
+ *   传错键名不会报错，只会被判成「未作答 0 分」（判分侧取不到值）。
+ *   现在后端会按小问题型校验并归一，键名对不上直接 400 —— 但前端仍应对齐。
+ */
+export interface SubAnswer {
+  /** 选择/判断：`"A"` / `"AC"`（多选按字母序拼）/ `true` / `false` */
+  value?: string | boolean
+  /** 填空：按空顺序 */
+  blanks?: string[]
+  /** 主观（简答/计算/作图/分析）：原文 */
+  text?: string
+}
+
+/** 单题作答：选项题给 `labels`，填空题给 `blanks`，整题给 `subs`。 */
 export interface AnswerPayload {
   sheet_seq: number
   labels?: string[]
   blanks?: string[]
+  /**
+   * ★ 整题逐问作答：键是**小问序号**（`{"1": {...}}`）。
+   *
+   *   序号必须与卷面/题库存的一致 —— 后端按序号对位判分，
+   *   前端按界面顺序重排过的话，第 (2) 问的答案会写到第 (3) 问上，
+   *   而且两边都不报错。
+   */
+  subs?: Record<string, SubAnswer>
+  /** 本题累计作答用时（毫秒）；仅交卷时落正式作答 */
+  elapsed_ms?: number
 }
 
 // ══════════════════════════════════════════════════
@@ -177,6 +235,11 @@ export async function submit(
 
 export const STUDENT_TYPE_LABEL: Record<string, string> = {
   SINGLE_CHOICE: '单项选择题',
+  // ★★ 后端只有 `MULTIPLE_CHOICE`（`apps/common/constants.py`），
+  //    这里原来写的是 `MULTI_CHOICE` —— 键永远对不上，多选题在
+  //    学生端既显示原始码、又被 `isOptionType()` 判成填空题。
+  MULTIPLE_CHOICE: '多项选择题',
+  // 老数据的兼容别名（不改后端常量，只让历史码也能显示中文）
   MULTI_CHOICE: '多项选择题',
   TRUE_FALSE: '判断题',
   FILL_BLANK: '填空题',
@@ -188,7 +251,7 @@ export const STUDENT_TYPE_LABEL: Record<string, string> = {
 
 /** 有选项的题型（学生点选）；其余按填空题处理（学生打字）。 */
 const OPTION_TYPES = new Set([
-  'SINGLE_CHOICE', 'MULTI_CHOICE', 'TRUE_FALSE',
+  'SINGLE_CHOICE', 'MULTIPLE_CHOICE', 'MULTI_CHOICE', 'TRUE_FALSE',
 ])
 
 export function isOptionType(type: string): boolean {
@@ -196,7 +259,8 @@ export function isOptionType(type: string): boolean {
 }
 
 export function isMultiSelect(type: string): boolean {
-  return type === 'MULTI_CHOICE'
+  // ★ 两个码都认：后端是 `MULTIPLE_CHOICE`，历史数据里可能出现 `MULTI_CHOICE`
+  return type === 'MULTIPLE_CHOICE' || type === 'MULTI_CHOICE'
 }
 
 /**

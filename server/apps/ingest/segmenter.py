@@ -31,6 +31,7 @@ from apps.ingest.patterns import (
     match_explanation,
     match_group_title,
     match_option,
+    match_option_label_only,
     match_question_number,
     normalize_text,
 )
@@ -44,10 +45,50 @@ from apps.ingest.quality import (
 
 logger = logging.getLogger(__name__)
 
+#: 允许挂选项的题型（切题阶段用；与 `_infer_qtype` 的口径保持一致）。
+#: ★ 含 `""`：大题标题没识别出来时题型还是空的，此时也要能收选项。
+_OPTION_HOST_TYPES = frozenset({
+    "SINGLE_CHOICE", "MULTIPLE_CHOICE", "TRUE_FALSE",
+    "ANALYSIS", "CALCULATION", "SHORT_ANSWER", "DRAWING", "ESSAY", "",
+})
+
 #: 切题策略
 S_TEXT_LAYER = "TEXT_LAYER"
 S_VISION = "VISION"
 S_HYBRID = "HYBRID"
+
+#: 选项字母标记行里允许出现的字母（与 `QuestionImage.OPTION_A~D` 对齐）
+_LETTER_MARK_ALPHABET = "ABCDEF"
+
+
+def _is_letter_marks_row(line: str) -> bool:
+    """整行是否只有「2~6 个互不重复的单字母」——即选项图上方那排 A B C D。
+
+    ★ 为什么要有这条：四图并排的题，卷面把字母横排标在图片上方，写成
+      `A            B            C            D`（没有 `A.` 这种分隔符）。
+      切题器认不出，就把它当正文并进题干 —— 题干末尾多一行字母，
+      而题干是命题规范的 ground truth，多一行就是脏数据。
+
+    ★ 判据必须这么紧（整行都是单字母、且互不重复、2~6 个）：
+      `A、B 两组数据比较` 有标点与汉字 → 不命中；
+      `ABC 分析法` 是连写 → 不命中；
+      `A A A` 重复 → 不命中（那多半是答题卡或竖排标号）。
+    """
+    # ★ 先把连续空白压成一个空格再判长度：卷面为了对齐，字母之间常有
+    #   十几个空格（`A            B            C            D`），
+    #   按原始长度判会直接超过上限、整条判据变成摆设（实测漏判）。
+    s = " ".join((line or "").split())
+    if not s or len(s) > 11:      # "A B C D E F" 最长 11 个字符
+        return False
+    toks = s.split(" ")
+    if not (2 <= len(toks) <= 6):
+        return False
+    if any(len(t) != 1 for t in toks):
+        return False
+    letters = [t.upper() for t in toks]
+    if any(c not in _LETTER_MARK_ALPHABET for c in letters):
+        return False
+    return len(set(letters)) == len(letters)
 
 #: 视觉兜底标记（必须挂在题上，供校对界面高亮）
 W_VISION = "SEGMENT_BY_VISION"
@@ -138,7 +179,41 @@ def segment_by_patterns(lines: list[str]) -> list[SegmentItem]:
             # 题号之前的内容（封面、说明）→ 丢弃
             continue
 
+        # ★★ 选项字母标记行（`A    B    C    D`）不是选项、也不是题干。
+        #   四图并排的题目，卷面常把字母横排标在图片上方。原先它会被
+        #   `match_option` 吃成「选项 A，内容是 `B   C   D`」，随后真正的
+        #   `A. A 类零件` 因为字母重复被跳过、掉进题干 —— 一道四选一
+        #   变成「A 的选项是 B C D、题干尾部多一行 A. A 类零件」。
+        #   ★ 必须放在 `match_option` **之前**，晚一步就被它先吃掉了。
+        #   ★ 判据够紧（整行只有 2~6 个互不重复的单字母），不会抢走
+        #     `A. xxx`（带分隔符）、`A、B 两组`（带标点与汉字）、
+        #     `ABC 分析法`（连写）这几种真实写法。
+        if _is_letter_marks_row(line):
+            cur.line_end = line_idx
+            continue
+
         opt = match_option(line)
+        # ★★ C2（2026-11-01）：只有字母、内容待补的选项行**不许丢**。
+        #
+        #   为什么必须在这里拦：`match_option` 拿不到内容就返回 None，
+        #   于是这一行会掉进下面的「拼进题干」分支 —— 题干尾部多出一个 `B`，
+        #   而选项只剩三个，题型顺势被判成填空（`_infer_qtype` 旧逻辑）。
+        #   老师看到的是「题型错了」，真因却是「一个字母被吞了」。
+        #
+        #   判据收紧到「必须是下一个期望字母」：否则分析题题干里单独一行
+        #   的 `A`（零件标号、视图编号）会被误收成选项。
+        if opt is None and cur is not None:
+            bare = match_option_label_only(line)
+            if bare and cur.qtype in _OPTION_HOST_TYPES:
+                got = [o["label"] for o in cur.options]
+                expected = (chr(ord(got[-1]) + 1)
+                            if got and len(got[-1]) == 1 else "A")
+                if bare == expected or (not got and bare == "A"):
+                    cur.options.append({"label": bare, "content": ""})
+                    if f"OPTION_CONTENT_MISSING_{bare}" not in cur.warnings:
+                        cur.warnings.append(f"OPTION_CONTENT_MISSING_{bare}")
+                    cur.line_end = line_idx
+                    continue
         if opt and cur.qtype in (
             "SINGLE_CHOICE", "MULTIPLE_CHOICE", "TRUE_FALSE",
             "ANALYSIS", "CALCULATION", "SHORT_ANSWER", "DRAWING",
@@ -288,7 +363,7 @@ def segment_by_vision(
     """Level 3：把整页交给视觉模型，要求返回题目边界。
 
     `vision_fn(prompt_payload) -> [{"seq","stem","type","options","answer",
-                                    "bbox","page"}, ...]`
+                                    "bbox","page","group_title","line_start"}, ...]`
 
     ★ 由调用方注入 `vision_fn`：本模块**不直接调 AI**，
       这样切题逻辑可以脱离 AI 测试，且「AI 返回格式变了」
@@ -296,6 +371,13 @@ def segment_by_vision(
 
     ★ 返回**必须经 Schema 校验**（07 文档 3.1）：字段缺失即整批转人工。
       不做「尽力猜」——视觉模型的输出若不可信，猜出来的边界更不可信。
+
+    ★★ 2026-11-02（G1）：`line_start` / `group_title` 是本轮补的两个字段。
+      没有它们，视觉切题的题在后续全链路里是「盲的」：
+        · `source_line=-1` → 配图绑定拿不到 y、大题标题回填没有锚点；
+        · `group_title` 空 → 题型只能靠选项数猜，判断题整段变单选。
+      两个字段都是**模型能直接看到的东西**（prompt 里每行都有 line_no），
+      拿它们比让后端反推可靠得多。
     """
     raw = vision_fn(prompt_payload) or []
     items: list[SegmentItem] = []
@@ -314,6 +396,13 @@ def segment_by_vision(
                 })
         bbox = r.get("bbox")
         seq = int(r.get("seq") or i)
+        # ★ `line_start` 是 1-based 的 line_no（prompt 里就这么编号的），
+        #   这里换成 0-based 的行索引，与 `segment_by_patterns` 同一套口径。
+        line_start = r.get("line_start")
+        try:
+            src = int(line_start) - 1 if line_start is not None else -1
+        except (TypeError, ValueError):
+            src = -1
         items.append(SegmentItem(
             seq=seq,
             stem_text=stem,
@@ -322,18 +411,152 @@ def segment_by_vision(
             answer=str(r.get("answer") or ""),
             page=int(r.get("page") or 1),
             printed_seq=seq,
+            group_title=str(r.get("group_title") or "").strip(),
+            section_title=str(r.get("group_title") or "").strip(),
             text_bbox=(
                 tuple(float(x) for x in bbox) if isinstance(bbox, (list, tuple))
                 and len(bbox) == 4 else None
             ),
+            source_line=src,
             warnings=[W_VISION],
         ))
     return items
 
 
 # ══════════════════════════════════════════════════════════════
+#  大题标题回填（Level 2 / Level 3 不产 group_title）
+# ══════════════════════════════════════════════════════════════
+
+
+def scan_group_spans(
+    lines: list[str],
+    *,
+    page_of: list[int] | None = None,
+    lines_y: list[float] | None = None,
+) -> list[dict[str, Any]]:
+    """扫出所有大题标题行，返回 `[{"idx","page","y","title"}]`（按出现顺序）。
+
+    ★★ 为什么需要单独扫（2026-11-02 · G1 实测 #1882）：
+      只有 Level 1（`segment_by_patterns`）在切题时顺手记 `group_title`。
+      Level 2（行距聚类）与 Level 3（视觉模型）**都不写它**。
+      而题型判据的第一顺位就是大题标题 —— 标题一丢，
+      「二、判断题」整段只能靠「答案是 对/错」救；那一轮视觉模型没给答案，
+      12 道判断题全部落成单选，而代码里找不到任何判错的分支。
+
+    ★ 用 `match_group_title` 而不是自己写正则：标题形态只有一张表，
+      两份会在下一次补形态时打架。
+    """
+    spans: list[dict[str, Any]] = []
+    for i, raw in enumerate(lines):
+        title = match_group_title(normalize_text(raw))
+        if not title:
+            continue
+        y: float | None = None
+        if lines_y is not None and i < len(lines_y):
+            try:
+                y = float(lines_y[i])
+            except (TypeError, ValueError):
+                y = None
+        spans.append({
+            "idx": i,
+            "page": (page_of[i] if page_of is not None and i < len(page_of)
+                     else None),
+            "y": y,
+            "title": title,
+        })
+    return spans
+
+
+def assign_group_titles(
+    items: list[SegmentItem],
+    spans: list[dict[str, Any]],
+    *,
+    by_position: bool = False,
+) -> int:
+    """给 `group_title` 为空的题回填所属大题标题，返回回填条数。
+
+    `by_position=True`（视觉切题）：按 `(page, bbox_y)` 找**上方最近**的标题；
+    否则按 `source_line` 行号。
+
+    ★ 只填空值，**不覆盖**已有标题 —— 视觉模型偶尔也会给 group_title，
+      它看得到版式，比按 bbox 反推更准。
+    ★ 找不到就留空，不按「上一题是什么题型」猜。空着由
+      `_infer_qtype` 走兜底 + 告警，老师看得见；猜错了看不见。
+    """
+    if not spans:
+        return 0
+    filled = 0
+    for it in items:
+        if (it.group_title or "").strip():
+            continue
+        hit: dict[str, Any] | None = None
+        idx = it.source_line
+        if idx is not None and idx >= 0:
+            # 行号最可靠：视觉模型回的 `line_start` 与切题层的行索引同一套
+            for sp in spans:
+                if sp["idx"] <= idx:
+                    hit = sp
+        elif by_position:
+            y: float | None = None
+            if it.text_bbox:
+                try:
+                    y = float(it.text_bbox[1])
+                except (TypeError, ValueError, IndexError):
+                    y = None
+            if y is None:
+                continue
+            for sp in spans:
+                # 页码对不上就跳过：bbox 的 y 是**页内**坐标，跨页不可比。
+                if sp["page"] is not None and sp["page"] != it.page:
+                    continue
+                if sp["y"] is None:
+                    continue
+                if sp["y"] <= y + 1.0:  # 允许 1pt 抖动（标题可能略低于首行）
+                    hit = sp
+        if hit:
+            it.group_title = hit["title"]
+            it.section_title = hit["title"]
+            filled += 1
+    return filled
+
+
+# ══════════════════════════════════════════════════════════════
 #  三级调度
 # ══════════════════════════════════════════════════════════════
+
+
+def _stamp_pages(
+    items: list[SegmentItem],
+    page_of: list[int] | None,
+) -> list[SegmentItem]:
+    """按 `source_line` 把「行号 → 页号」回填到每道题上。
+
+    ★★ 为什么必须在 `quality_gate` **之前**做（2026-11-02 · 批次 2451）：
+
+      `SegmentItem.page` 默认是 **1**，而三级切题函数只拿到 `lines`、
+      拿不到 `page_of` —— 于是切出来的 40+ 道题全记在第 1 页。
+      `quality_gate` 的「单页 0 题」判据看到第 2/3/4/5 页一道题都没有，
+      报 `ZERO_QUESTIONS_ON_PAGE_2..5` 并进 `blocking`：
+
+        · Level1 明明切对了（43 题）也被判不通过 → 逐级降级；
+        · 三级都「不通过」→ 整批打上 `SEGMENT_UNCERTAIN`、要求人工；
+        · 批次头挂「第 2 页一题都没切出来」。
+
+      而真实分布是 4→20 / 3→12 / 1→9 / 2→7 / 5→4，每页都有题。
+      **这种告警比不报更糟**：老师会去原件上找根本不存在的漏页。
+
+    ★ 只认 `source_line`：它是行流里的下标，与 `page_of` 同一套口径。
+      Level3 视觉模型自报的 `page` 不采信 —— 行号有效时以行流为准，
+      行号无效（`-1`）时才保留模型说的页。
+    """
+    if not page_of:
+        return items
+    total = len(page_of)
+    for it in items:
+        idx = it.source_line
+        if isinstance(idx, int) and 0 <= idx < total:
+            it.page = int(page_of[idx])
+    return items
 
 
 def segment_questions(
@@ -343,7 +566,10 @@ def segment_questions(
     page_count: int = 1,
     expected_count: int | None = None,
     vision_fn: Callable[[str], list[dict[str, Any]]] | None = None,
+    page_of: list[int] | None = None,
+    occupied_pages: set[int] | None = None,
     org=None,
+    stage_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """三级切题调度（07 文档 3.1）。
 
@@ -351,16 +577,36 @@ def segment_questions(
 
     ★ `attempts` 记录每一级的尝试与失败原因——老师问「为什么用了
       视觉模型」时要能答出来，运维排查切题质量时也要能看。
+
+    ★ `page_of` 是「行下标 → 页号」。**必须传**：不传时每道题都算在第 1 页，
+      质量门的「单页 0 题」判据会对每张多页卷子误报（见 `_stamp_pages`）。
+      保留默认 `None` 只为让纯文本用例（Word/Excel、单测）不必造页表。
+
+    ★ `occupied_pages` 是「已被题组块占用的页」。题组在切题**之前**就被
+      `_extract_group_blocks()` 摘走，`quality_gate` 看不到它们 —— 不传的话
+      「题干在第 4 页、小问续到第 5 页」的题会被报成「第 5 页零题」。
+      页号由调用方按题组块现算，不做猜测。
+
+    ★★ `stage_cb(name)`（F2 补）：只报**一个真事件** —— 视觉兜底开始。
+      为什么只报这一个：Level2 之后若还要降级，就是**一次**整卷的模型调用
+      （`build_vision_fn` 里单条 `_call`，最多 60 秒）。这段时间里没有任何
+      「已处理 N 页」可报 —— 编一个中间值是假进度，而停在「切题 0%」
+      又让人以为卡死。所以界面上换成一句「识别版面」，等模型的时候
+      标签是诚实的，百分比走不确定态（见 `pipeline.STAGE_LAYOUT`）。
+      ★ 不传就与改造前逐字一致（26 处直调 `segment_questions` 不受影响）。
     """
     min_matches = int(get_config("ingest.level1_min_matches", org=org))
     attempts: list[dict[str, Any]] = []
+    occupied = set(occupied_pages or ())
 
     # ── Level 1 ──
     items: list[SegmentItem] = []
     try:
         items = segment_by_patterns(lines)
+        _stamp_pages(items, page_of)
         q = quality_gate(items, page_count=page_count,
-                         expected_count=expected_count, org=org)
+                         expected_count=expected_count,
+                         extra_pages=occupied, org=org)
         attempts.append({
             "level": 1, "strategy": S_TEXT_LAYER,
             "count": len(items), "ok": q["ok"], "issues": q["issues"],
@@ -381,8 +627,10 @@ def segment_questions(
             items2 = segment_by_layout_clustering(lines, lines_y)
             if items2:
                 items2 = _renumber(items2)
+            _stamp_pages(items2, page_of)
             q2 = quality_gate(items2, page_count=page_count,
-                              expected_count=expected_count, org=org)
+                              expected_count=expected_count,
+                              extra_pages=occupied, org=org)
             attempts.append({
                 "level": 2, "strategy": S_HYBRID,
                 "count": len(items2), "ok": q2["ok"], "issues": q2["issues"],
@@ -408,10 +656,20 @@ def segment_questions(
     ):
         try:
             hint = attempts[-1] if attempts else None
+            # ★ 只报「开始」，不报「完成」：完成之后紧接着就是
+            #   `_bind_figures` 的逐页推进，界面会自然接上，不必多写一格。
+            if stage_cb is not None:
+                try:
+                    stage_cb("vision")
+                except Exception:  # noqa: BLE001
+                    # ★ 进度回调坏了不许影响切题（与 `_tick` 同一纪律）。
+                    logger.warning("切题阶段回调失败 stage=vision")
             items3 = segment_by_vision(vision_fn, hint=hint)
             items3 = _renumber(items3)
+            _stamp_pages(items3, page_of)
             q3 = quality_gate(items3, page_count=page_count,
-                              expected_count=expected_count, org=org)
+                              expected_count=expected_count,
+                              extra_pages=occupied, org=org)
             attempts.append({
                 "level": 3, "strategy": S_VISION,
                 "count": len(items3), "ok": q3["ok"], "issues": q3["issues"],
@@ -429,7 +687,8 @@ def segment_questions(
     # ── 三级都不通过 → 整批标记待人工 ──
     best = items or []
     q_final = quality_gate(best, page_count=page_count,
-                           expected_count=expected_count, org=org)
+                           expected_count=expected_count,
+                           extra_pages=occupied, org=org)
     for it in best:
         if W_UNCERTAIN not in it.warnings:
             it.warnings.append(W_UNCERTAIN)

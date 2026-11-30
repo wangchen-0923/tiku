@@ -46,6 +46,8 @@ def _setup(name: str) -> tuple[Org, Course]:
 
 
 def _create(org: Org, course: Course, stem: str, **kw) -> Question:
+    # ★ 归给测试教师（2026-11-22 起只有创建者能改；无主题谁都改不了）。
+    kw.setdefault("created_by_id", _teacher(org).pk)
     return QuestionService.create_question(
         org_id=org.id,
         course_id=course.id,
@@ -288,10 +290,15 @@ def test_filter_levels_and_unset_together():
 
 
 def _teacher(org: Org):
+    """取（或建）测试教师。★ 幂等：`_create` 与 `_api` 都要用它。"""
     from apps.accounts.models import Role, User
 
+    name = f"cog-{org.id}"
+    u = User.objects.filter(username=name).first()
+    if u is not None:
+        return u
     return User.objects.create_user(
-        username=f"cog-{org.id}", password="x", org=org,
+        username=name, password="x", org=org,
         real_name="认知层级测试教师", role=Role.TEACHER,
     )
 

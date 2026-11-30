@@ -120,7 +120,12 @@ def main() -> int:
 
 
 def _run(org_id: int) -> int:
-    course = Course.objects.for_org(org_id).get(code="JXJC")
+    # ★ 编码唯一性是 `(机构, 编码, 创建人)`（批次 B 一人一棵树之后）——
+    #   同一个机构里可能同时有平台账户的 JXJC 和教师挂载出来的 JXJC，
+    #   `get(code=)` 会抛 MultipleObjectsReturned。取 id 最小那门
+    #   （= 平台账户的公共课，即本脚本想要的种子课程）。
+    course = (Course.objects.for_org(org_id)
+              .filter(code="JXJC").order_by("id").first())
     cleanup(org_id)
 
     # ══════════════ R1 标签与索引转换 ══════════════
@@ -577,12 +582,31 @@ def _run(org_id: int) -> int:
     return 0
 
 
+def _owner_id(org_id: int) -> int:
+    """该机构的题目归属人（`question.created_by_id` 为 NOT NULL，V-189）。
+
+    ★ 造数 helper 是**模块级函数**，引用不到 `_run()` 里的局部变量
+      （`stu` / `u` / `s_extra`），那样会直接 NameError。
+    """
+    from django.contrib.auth import get_user_model
+
+    user = (
+        get_user_model().objects
+        .filter(org_id=org_id, deleted_at__isnull=True)
+        .exclude(role="STUDENT").order_by("id").first()
+    )
+    if user is None:
+        raise SystemExit(f"✗ 机构 #{org_id} 没有任何可用账户，无法造题")
+    return user.pk
+
+
 def _mk_choice(org_id, course, stem):
     q = QuestionService.create_question(
         org_id=org_id, course_id=course.id, question_type="SINGLE_CHOICE",
         stem_text=stem,
         options=[{"label": l, "content_text": f"选项{l}"} for l in "ABCD"],
         answer={"value": "A"}, source_type="TEST",
+        created_by_id=_owner_id(org_id),
     )
     QuestionService.approve_question(org_id=org_id, question_id=q.id)
     return Question.objects.for_org(org_id).get(pk=q.id)
@@ -595,6 +619,7 @@ def _mk_bool(org_id, course, stem):
         options=[{"label": "A", "content_text": "正确"},
                  {"label": "B", "content_text": "错误"}],
         answer={"value": True}, source_type="TEST",
+        created_by_id=_owner_id(org_id),
     )
     QuestionService.approve_question(org_id=org_id, question_id=q.id)
     return Question.objects.for_org(org_id).get(pk=q.id)

@@ -27,6 +27,7 @@ from apps.knowledge.selectors import (  # noqa: E402
     TaskSelector,
 )
 from apps.knowledge.services import (  # noqa: E402
+    CHAPTER_MAPPING_OVERRIDES,
     KnowledgeCodeService,
     KnowledgeEntryService,
     KnowledgeTreeService,
@@ -108,21 +109,49 @@ def _run(org_id: int) -> int:
     check("C01 < C02 < C10", sorted(codes) == codes, str(sorted(codes)))
 
     # ── 3. 章节号 override ──
-    print("\n【3】章节号特例映射")
+    #
+    # ★ 这一段的旧断言钉死在一条**已经失效**的映射上
+    #   （`4.3 → JXJC-C06-T01`），而 2026-11 按教材包重载内容库后，
+    #   机械基础只有 4 章、全库没有任何 `JXJC-C06-*` 节点，
+    #   那条映射指向空处 —— 命中后该批题一个知识点都不挂，且不报错。
+    #
+    #   所以改成守**不变量**（比原来更严）：
+    #     ① 每条映射的目标编码必须在库里真实存在（死映射一律红）；
+    #     ② 旧编号 `4.3` 现在走原生解析，且解析到「润滑与密封」这条内容；
+    #     ③ 显式传 `overrides={}` 与不传结果一致（显式优于隐式没被破坏）。
+    print("\n【3】章节号特例映射（守「目标必须存在」）")
     ov = chapter_overrides_for("JXJC")
-    check("JXJC 的 4.3 映射到 C06-T01",
-          ov.get("4.3") == "JXJC-C06-T01", str(ov))
+    check("★ `chapter_overrides_for` 返回字典（空表也是合法结果）",
+          isinstance(ov, dict), str(ov))
 
-    from apps.knowledge.models import Course
+    from apps.knowledge.models import Course, KnowledgeNode
 
-    course = Course.objects.for_org(org_id).get(code="JXJC")
-    t = TaskSelector.resolve_by_chapter_raw(
-        org_id, course.id, "4.3", overrides=ov
-    )
-    check("带 override 能解析 4.3", t is not None and t.code == "JXJC-C06-T01",
-          t.code if t else "None")
+    dangling = [
+        f"{course_code}:{raw}->{target}"
+        for course_code in CHAPTER_MAPPING_OVERRIDES
+        for raw, target in CHAPTER_MAPPING_OVERRIDES[course_code].items()
+        if not KnowledgeNode.objects.filter(code=target).exists()
+    ]
+    check("★★★ 每条章节映射的目标编码都真实存在（不留死映射）",
+          not dangling,
+          f"{len(CHAPTER_MAPPING_OVERRIDES)} 门课，死映射={dangling}")
+
+    # ★ 编码唯一性是 `(机构, 编码, 创建人)`（批次 B 一人一棵树之后）——
+    #   同一个机构里可能同时有平台账户的 JXJC 和教师挂载出来的 JXJC，
+    #   `get(code=)` 会抛 MultipleObjectsReturned。取 id 最小那门
+    #   （= 平台账户的公共课，即本脚本想要的种子课程）。
+    course = (Course.objects.for_org(org_id)
+              .filter(code="JXJC").order_by("id").first())
     t2 = TaskSelector.resolve_by_chapter_raw(org_id, course.id, "4.3")
-    check("不带 override 解析不到（显式优于隐式）", t2 is None)
+    check("★★ 旧编号 4.3 走原生解析能落到任务（内容仍在）",
+          t2 is not None and t2.code.startswith("JXJC-C"),
+          (t2.code, t2.name) if t2 else "None")
+    t3 = TaskSelector.resolve_by_chapter_raw(
+        org_id, course.id, "4.3", overrides={}
+    )
+    check("★ 显式传 `overrides={}` 与不传结果一致（显式优于隐式）",
+          (t3.code if t3 else None) == (t2.code if t2 else None),
+          f"{(t3.code if t3 else None)} vs {(t2.code if t2 else None)}")
 
     # ── 4. 新建章/任务/知识点 ──
     print("\n【4】新建章 / 任务 / 知识点")

@@ -57,6 +57,20 @@ class ProviderUnavailable(ProviderError):
     code = "AI.PROVIDER_UNAVAILABLE"
 
 
+class ProviderAuthError(ProviderError):
+    """厂商拒绝认证（HTTP 401/403）——Key 无效或过期。
+
+    ★ **不重试**：Key 错了重试一万次也是错的。
+      之前 401/403 被归进 `ProviderUnavailable`（retryable=True），
+      代价是「填错 Key」会白等 1s/2s 退避三次才报错；
+      更糟的是它和网络不通共用一个异常类型，错误分档根本分不出来
+      （「厂商拒绝：xxx」把 Key 问题伪装成网络问题，排查方向全错）。
+    """
+
+    retryable = False
+    code = "AI.INVALID_KEY"
+
+
 class ProviderRateLimited(ProviderError):
     """厂商侧限流（429）。
 
@@ -349,6 +363,9 @@ class EchoProvider(AIProvider):
             "images": list(images),
             "output_schema": output_schema,
             "timeout": timeout,
+            # ★ 记录温度：让「temperature 是否真的透传到 provider」
+            #   成为可断言的事实，而不是靠读代码相信它生效了。
+            "temperature": kw.get("temperature"),
         })
 
         if self.script:

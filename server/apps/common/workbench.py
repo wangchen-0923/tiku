@@ -33,7 +33,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.common.responses import ok
-from apps.common.scoping import scope_owned_or_public, scope_scores
+from apps.common.scoping import scope_assets, scope_scores
 
 
 def _card(
@@ -129,7 +129,10 @@ def count_cards(user, org_id: int) -> list[dict[str, Any]]:
     #   ★ 用 `_qs` 而不是 `review_queue`：后者带 `[:limit]` 切片，
     #     切片之后 `.count()` 拿到的是 `min(limit, total)`，
     #     首页会永远显示 200。
-    scan_qs = ScanCardSelector.review_queue_qs(org_id)
+    #   ★★ 必须传 `user`（V-167）：不传就是「本校全部卡」，
+    #     教师首页会出现别人作业的待仲裁卡（实测 8 张）。
+    #     与 `/omr/cards/` 列表同一个 `scope_cards()`，两处不会分叉。
+    scan_qs = ScanCardSelector.review_queue_qs(org_id, user=user)
     cards.append(_card(
         "scan_needs_review", "待仲裁答题卡", scan_qs.count(),
         unit="张", tone="danger",
@@ -152,11 +155,11 @@ def count_cards(user, org_id: int) -> list[dict[str, Any]]:
         #   也读它）。抄一份字符串，两处判据迟早分叉。
         review_status__in=FIGURE_BLOCKING_STATUSES,
     )
-    fig_qs = scope_owned_or_public(
-        Question.objects.for_org(org_id)
-        .filter(Exists(pending_img)),
-        user,
-        owner_field="created_by",
+    # ★ D1（2026-11-23 复核）：卡片与列表必须同一口径 —— 列表已按
+    #   「只看自己」收窄（`scope_assets`），卡片还按「本校全部」算就会
+    #   出现「卡片 1946 / 列表 3」，也就是 V-166 的老毛病。
+    fig_qs = scope_assets(
+        Question.objects.for_org(org_id).filter(Exists(pending_img)), user,
     )
     cards.append(_card(
         "question_figure_pending", "配图待确认", fig_qs.count(),
@@ -170,10 +173,10 @@ def count_cards(user, org_id: int) -> list[dict[str, Any]]:
 
     # ── 4. 草稿作业未发布 ─────────────────────────────
     #   列表：`GET /api/v1/assignments/?status=DRAFT`
-    draft_a = scope_owned_or_public(
+    draft_a = scope_assets(
         Assignment.objects.for_org(org_id).filter(
             status=AssignmentStatus.DRAFT),
-        user, owner_field="created_by",
+        user,
     )
     cards.append(_card(
         "assignment_draft", "草稿作业", draft_a.count(),
@@ -189,9 +192,8 @@ def count_cards(user, org_id: int) -> list[dict[str, Any]]:
     #   列表：`GET /api/v1/papers/?status=DRAFT`
     #   ★ 试卷不定稿就发不了作业（`ASSIGNMENT.PAPER_NOT_FINALIZED`），
     #     这是「发布作业」链路上的第一个卡点。
-    draft_p = scope_owned_or_public(
-        Paper.objects.for_org(org_id).filter(status=PaperStatus.DRAFT),
-        user, owner_field="created_by",
+    draft_p = scope_assets(
+        Paper.objects.for_org(org_id).filter(status=PaperStatus.DRAFT), user,
     )
     cards.append(_card(
         "paper_draft", "草稿试卷", draft_p.count(),
@@ -226,8 +228,49 @@ def count_cards(user, org_id: int) -> list[dict[str, Any]]:
         #   一旦某道题被提交到公共库，来源校那个知识点就会「凭空有了题」，
         #   而本校其实一道可组卷的题都没有 —— 这张卡的意义正是抓这种缺口。
         question__bank__kind=QuestionBankKind.PRIVATE,
+        # ★★ 必须带 `created_by`（V-167）：与 `QuestionSelector.kp_gap()`
+        #   同源。不带的话这张卡数的是「全校私有题覆盖后的缺口」，
+        #   而同一页签里的补标队列按「自己的题」算 —— 实测教师侧
+        #   卡片 222、队列缺口 465，同一件事两个数字。
+        #   这类分叉永不报错，只有把两个数并排看才会发现。
+        question__created_by=user,
     )
-    gap_qs = KnowledgeNode.objects.for_org(org_id).filter(~Exists(has_q))
+    # ── 7. 待绑定知识点（批次 B · D6）────────────────────
+    #   ★ 从公共库下载的题不再按 code 自动匹配知识点（一人一棵树之后
+    #     必然挂错或挂空），下载时可以不绑；不绑的题**不进组卷池**。
+    #     这张卡就是那个状态的可见面 —— 没有它，教师只会觉得
+    #     「下载完了怎么组卷抽不到」，而原因藏在数据库里。
+    from apps.questionbank.models import Question as _Q
+
+    has_any_kp = QuestionKnowledge.objects.filter(question_id=OuterRef("pk"))
+    bind_qs = (
+        _Q.objects.for_org(org_id).private_only()
+        .filter(created_by=user, source_question_id__isnull=False)
+        .annotate(_has_kp=Exists(has_any_kp))
+        .filter(_has_kp=False)
+    )
+    cards.append(_card(
+        "question_needs_knowledge", "待绑定知识点", bind_qs.count(),
+        unit="道", tone="warning",
+        hint="这些题是从公共库下载的，还没选你自己的知识点 —— 绑定前不会进组卷",
+        action_label="去绑定", action_path="/questions",
+        action_query={"needs_knowledge": 1},
+        source_api="/api/v1/questions/",
+        source_query={"needs_knowledge": 1, "page_size": 1},
+    ))
+
+    gap_qs = (
+        KnowledgeNode.objects.for_org(org_id)
+        # ★★ 只数**自己课程树上的**知识点（V-173，2026-11-23）。
+        #   一人一棵树之后，`for_org` 拿到的是「全校所有树」——
+        #   教师首页因此显示 465 个无题知识点，其中绝大多数是平台账户
+        #   名下公共课程库的节点，他既没有题可补、也挂不上（补标要求
+        #   题目与该知识点同属一个任务）。数字没错，口径错了。
+        #   ★ 与 `QuestionSelector.kp_gap()` 同一句过滤：首页卡片与
+        #     补标页的「还剩多少个点没题」必须是**同一个数**。
+        .filter(created_by=user)
+        .filter(~Exists(has_q))
+    )
     cards.append(_card(
         "question_gap", "无题知识点", gap_qs.count(),
         unit="个", tone="danger",

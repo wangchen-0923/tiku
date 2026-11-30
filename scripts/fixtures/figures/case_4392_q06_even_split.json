@@ -1,0 +1,20 @@
+{
+  "case": "4392-q06-even-split",
+  "desc": "选择题、选项全无文字、单张宽幅选项图组、A–D 字母齐全、空白带切不出 → 闸门通过，按 4 等分",
+  "source": "批次 4392 printed=6 的落库形态（opts=0、1 张图、宽高比 2.1:1、montage_blocks=0、needs_review=true）",
+  "item": {
+    "qtype": "SINGLE_CHOICE",
+    "options": []
+  },
+  "image": { "width": 840, "height": 400 },
+  "meta": {
+    "option_labels": [
+      { "page": 1, "text": "A", "bbox": [10, 290, 26, 305] },
+      { "page": 1, "text": "B", "bbox": [160, 290, 176, 305] },
+      { "page": 1, "text": "C", "bbox": [310, 290, 326, 305] },
+      { "page": 1, "text": "D", "bbox": [460, 290, 476, 305] }
+    ]
+  },
+  "img": { "page": 1, "bbox": [0, 0, 600, 300] },
+  "expect": { "n": 4 }
+}

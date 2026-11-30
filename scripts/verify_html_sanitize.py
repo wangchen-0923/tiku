@@ -155,6 +155,19 @@ check("前置：有课程与任务", course is not None and task is not None,
 
 qid = None
 try:
+    # ★ 建题必须有创建人（V-189，2026-11-23）：`question.created_by_id`
+    #   现在是 NOT NULL。这里原来显式传 `created_by_id=None`（模拟
+    #   「学校统一导入、没有创建者」的形态）—— 那个形态本身已经不存在：
+    #   它造出的题对谁都不显示，界面上看着就是「题目不见了」。
+    from django.contrib.auth import get_user_model as _gum
+
+    _owner = (
+        _gum().objects.filter(org_id=ORG, deleted_at__isnull=True)
+        .exclude(role="STUDENT").order_by("id").first()
+    )
+    if _owner is None:
+        raise SystemExit(f"✗ 机构 #{ORG} 没有任何可用账户，无法验证写入路径")
+
     payload_stem = '<b>题干加粗</b><script>alert(1)</script>'
     q = QuestionService.create_question(
         org_id=ORG, course_id=course.id, task_id=task.id,
@@ -168,7 +181,7 @@ try:
             {"label": "D", "content_text": "D 选项"},
         ],
         explanation='解析里也带 <script>alert(9)</script>',
-        created_by_id=None,
+        created_by_id=_owner.pk,
         check_duplicate=False,
     )
     qid = q.id

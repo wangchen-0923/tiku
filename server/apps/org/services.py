@@ -22,7 +22,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from apps.audit.services import audit_log
@@ -31,6 +31,13 @@ from apps.common.constants import (
     STUDENT_NO_MIN_DIGITS,
 )
 from apps.common.exceptions import ErrorCode, ValidationFailed, ZfError
+from apps.org.seatmap import (
+    SeatLayout,
+    SeatLayoutError,
+    auto_assign,
+    find_conflicts,
+    sort_seat_key,
+)
 from apps.org.models import (
     PLATFORM_ORG_NAME,
     PLATFORM_ORG_SHORT_NAME,
@@ -47,6 +54,11 @@ from apps.org.models import (
 #: 班级/名册的改动要能追溯 —— 「谁在什么时候把哪个学生转出了」是
 #: 成绩争议时唯一能还原的凭据。
 A_ORG_CLASSROOM = "org.classroom_change"
+#: 座位表保存 / 一键排座。★ 这两个码已登记进 `AuditAction`，
+#:   否则 `/audit/logs/actions/` 的下拉里没有它们、筛不出排座操作
+#:   （与本文件上面的 `org.classroom_change` 是同一类老问题）。
+A_ORG_SEATMAP = "classroom.seatmap_save"
+A_ORG_SEATMAP_AUTO = "classroom.seatmap_auto"
 
 # ══════════════════════════════════════════════════════════════
 #  导入结果结构
@@ -1055,7 +1067,12 @@ class ClassroomService:
         if cs is None:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="学生不存在")
 
-        before = {"status": cs.status, "name": cs.name}
+        # ★★ `before` 里**不许**放学生姓名（V-145，2026-11-07）：
+        #   审计是长期保留、跨机构可读的，而 `target_type` + `target_id`
+        #   已经能唯一定位到那一行 —— 姓名是**冗余 PII**。
+        #   这条泄露过 36 行（每跑一次验收脚本多一批），由
+        #   `verify_acceptance_resilience_perf_security` 的 A29 兜住。
+        before = {"status": cs.status}
         cs.status = ClassroomStudentStatus.LEFT
         cs.leave_at = timezone.now()
         cs.save(update_fields=["status", "leave_at", "updated_at"])
@@ -1064,3 +1081,265 @@ class ClassroomService:
             before=before, after={"status": cs.status},
             reason=reason or "学生转出",
         )
+
+
+# ══════════════════════════════════════════════════════════════
+#  座位表写入
+# ══════════════════════════════════════════════════════════════
+
+
+class SeatmapService:
+    """座位表保存 / 一键排座。
+
+    ★★ 三条不可省的校验（缺任何一条都会「保存成功但座位是错的」）：
+
+      1. **乐观锁**：客户端回传旧 `version` → 409，不覆盖别人的排座；
+      2. **同座两人**：应用层给「谁和谁撞」的明细，DB 唯一约束兜并发；
+      3. **地址越界**：布局改小后 `"9-1"` 这类地址必须报错或被清理，
+         不能留在库里 —— 它在导出时会被静默跳过，老师在讲台上找不到人。
+    """
+
+    @staticmethod
+    def _locked(org_id: int, classroom_id: int) -> Classroom:
+        """取班级并加行锁。★ 锁住的是「这个班的排布 + 版本」，不是整张表。"""
+        c = (
+            Classroom.objects.for_org(org_id)
+            .select_for_update()
+            .filter(pk=classroom_id)
+            .first()
+        )
+        if c is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="班级不存在")
+        return c
+
+    @staticmethod
+    def _layout_or_fail(layout: dict | None, fallback: dict) -> SeatLayout:
+        try:
+            return SeatLayout.from_dict(layout if layout is not None else fallback)
+        except SeatLayoutError as exc:
+            raise ZfError(
+                ErrorCode.SEAT_LAYOUT_INVALID,
+                detail=exc.message,
+                extra={"field": exc.field},
+            ) from exc
+
+    @staticmethod
+    def _active_rows(org_id: int, classroom_id: int) -> dict[int, ClassroomStudent]:
+        return {
+            cs.id: cs
+            for cs in ClassroomStudent.objects.for_org(org_id).filter(
+                classroom_id=classroom_id,
+                status=ClassroomStudentStatus.ACTIVE,
+            )
+        }
+
+    @staticmethod
+    @transaction.atomic
+    def save(
+        org_id: int,
+        classroom_id: int,
+        *,
+        layout: dict | None,
+        seats: list[dict],
+        version: int | None,
+        operator_id: int | None,
+    ) -> dict:
+        """保存排布与座位。
+
+        `seats` 是**全量提交**，但只覆盖「出现过的 roster_id」：
+        没出现的人保持原座位。
+        ★ 这条防的是「前端只传拖过的那几个 → 其余人全掉座」，
+          而那种错在界面上完全看不出来（座位表一刷新才空一片）。
+        """
+        c = SeatmapService._locked(org_id, classroom_id)
+
+        if version is not None and int(version) != c.seatmap_version:
+            raise ZfError(
+                ErrorCode.SEATMAP_STALE,
+                detail=(
+                    f"另一个窗口刚保存过（当前 v{c.seatmap_version}），"
+                    "请刷新后再排"
+                ),
+                extra={"current_version": c.seatmap_version},
+            )
+
+        lay = SeatmapService._layout_or_fail(layout, c.seat_layout)
+        valid = lay.valid_keys()
+        rows = SeatmapService._active_rows(org_id, classroom_id)
+
+        entries: dict[int, str] = {}
+        bad_ids: list[int] = []
+        for item in seats:
+            rid = int(item.get("roster_id") or 0)
+            if rid not in rows:
+                bad_ids.append(rid)
+                continue
+            entries[rid] = str(item.get("seat_key") or "").strip()
+        if bad_ids:
+            raise ZfError(
+                ErrorCode.COMMON_NOT_FOUND,
+                detail=f"名册里没有这些记录：{sorted(set(bad_ids))[:5]}",
+            )
+
+        final: dict[int, str] = {rid: (cs.seat_key or "") for rid, cs in rows.items()}
+        final.update(entries)
+
+        # ── 地址越界：报错，不静默丢 ──
+        bad_keys = sorted(
+            {k for k in final.values() if k and k not in valid}, key=sort_seat_key)
+        if bad_keys:
+            raise ZfError(
+                ErrorCode.SEAT_KEY_INVALID,
+                detail=(
+                    f"`{bad_keys[0]}` 不在当前排布内"
+                    f"（最多 {lay.rows} 排 {lay.lanes} 座）"
+                ),
+                extra={"keys": bad_keys},
+            )
+
+        # ── 同座两人：报错，带明细 ──
+        names = {rid: cs.effective_name for rid, cs in rows.items()}
+        conflicts = find_conflicts(final, names)
+        if conflicts:
+            first = conflicts[0]
+            raise ZfError(
+                ErrorCode.SEAT_CONFLICT,
+                detail=f"{first['key']} 有两人：{'、'.join(first['names'])}",
+                extra={"conflicts": conflicts},
+            )
+
+        changed = [
+            (rid, key) for rid, key in final.items()
+            if (rows[rid].seat_key or "") != key
+        ]
+        # 被布局变更作废的人：原来是有的、现在空了、且**客户端没点名清它**
+        cleared = [
+            {"roster_id": rid, "name": names[rid], "old_key": rows[rid].seat_key}
+            for rid, key in changed
+            if key == "" and rows[rid].seat_key and rid not in entries
+        ]
+
+        try:
+            with transaction.atomic():
+                # ★★ 必须「先腾空、再落位」两步，不能直接逐个写。
+                #
+                #   换座在前端是**互换**（拖到有人的座位 = 两人交换），
+                #   而逐个 UPDATE 时第一个人写到的目标位置**正被第二个人占着**：
+                #     甲 1-1 → 1-2（乙此刻还在 1-2）→ 违反 uq_classroom_seat_key。
+                #   于是「换个座位」这个最常用的操作 100% 失败，还会被
+                #   `except IntegrityError` 说成「另一个窗口刚保存过」——
+                #   老师只有一个窗口，看到这句只会以为系统在推卸。
+                #
+                #   条件唯一约束是 `~Q(seat_key="")`，所以空串不参与唯一性：
+                #   先把这批人全部腾空，任意置换（互换 / 多人环状轮转）都不会撞。
+                if changed:
+                    ClassroomStudent.objects.for_org(org_id).filter(
+                        id__in=[rid for rid, _ in changed]
+                    ).update(seat_key="", updated_at=timezone.now())
+                for rid, key in changed:
+                    if not key:
+                        continue  # 已是空（腾空那步已经写过了）
+                    cs = rows[rid]
+                    cs.seat_key = key
+                    cs.save(update_fields=["seat_key", "updated_at"])
+        except IntegrityError as exc:
+            # ★ 走到这里说明**不是**换座顺序问题（上面已经腾空过），
+            #   而是真的有人抢先占了同一个位置，或库里本来就有脏数据。
+            #   不再断言「另一个窗口刚保存过」——那是猜的，且大概率猜错。
+            raise ZfError(
+                ErrorCode.SEAT_CONFLICT,
+                detail=(
+                    "保存被数据库拒绝：有座位已被其他人占用。"
+                    "本次改动已全部回滚，未写入任何数据，请刷新后重新排座"
+                ),
+            ) from exc
+
+        old_layout = dict(c.seat_layout or {})
+        c.seat_layout = lay.to_dict()
+        c.seatmap_version += 1
+        c.save(update_fields=["seat_layout", "seatmap_version", "updated_at"])
+
+        audit_log.record(
+            A_ORG_SEATMAP, c, operator_id, org_id=org_id,
+            before={"layout": old_layout, "version": c.seatmap_version - 1},
+            after={"layout": c.seat_layout, "version": c.seatmap_version,
+                   "moved": len(changed), "cleared": [x["roster_id"] for x in cleared]},
+            reason="保存座位表",
+        )
+
+        return {
+            "version": c.seatmap_version,
+            "moved": len(changed),
+            "cleared": cleared,
+            "layout": c.seat_layout,
+        }
+
+    @staticmethod
+    @transaction.atomic
+    def auto(
+        org_id: int,
+        classroom_id: int,
+        *,
+        order: str | None = None,
+        include_side: bool = False,
+        keep_pinned: bool = False,
+        dry_run: bool = True,
+        operator_id: int | None = None,
+    ) -> dict:
+        """一键排座。★ 算法在服务端：地址编码只能有一份实现。"""
+        c = (
+            Classroom.objects.for_org(org_id)
+            .select_for_update()
+            .filter(pk=classroom_id)
+            .first()
+        )
+        if c is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="班级不存在")
+
+        lay = SeatmapService._layout_or_fail(None, c.seat_layout)
+        rows = SeatmapService._active_rows(org_id, classroom_id)
+        ordered = sorted(rows.values(), key=lambda cs: (cs.student_no, cs.id))
+        ids = [cs.id for cs in ordered]
+
+        pinned: dict[int, str] = {}
+        if keep_pinned:
+            valid = lay.valid_keys()
+            pinned = {
+                cs.id: cs.seat_key for cs in ordered
+                if cs.seat_key and cs.seat_key in valid
+            }
+
+        result = auto_assign(
+            lay, ids, pinned=pinned, include_side=include_side, order=order)
+        payload_seats = [
+            {"roster_id": rid, "seat_key": key}
+            for rid, key in sorted(result["seats"].items())
+        ]
+
+        if dry_run:
+            return {
+                "seats": payload_seats,
+                "unplaced": result["unplaced"],
+                "capacity": lay.capacity,
+                "version": c.seatmap_version,
+                "dry_run": True,
+            }
+
+        saved = SeatmapService.save(
+            org_id, classroom_id,
+            layout=lay.to_dict(), seats=payload_seats,
+            version=c.seatmap_version, operator_id=operator_id,
+        )
+        audit_log.record(
+            A_ORG_SEATMAP_AUTO, c, operator_id, org_id=org_id,
+            after={"order": order or lay.order, "kept_pinned": bool(keep_pinned),
+                   "moved": saved["moved"], "version": saved["version"]},
+            reason="一键排座",
+        )
+        return {
+            "seats": payload_seats,
+            "unplaced": result["unplaced"],
+            "capacity": lay.capacity,
+            "version": saved["version"],
+            "dry_run": False,
+        }

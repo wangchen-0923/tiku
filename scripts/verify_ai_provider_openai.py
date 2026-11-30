@@ -55,6 +55,7 @@ django.setup()
 
 from apps.ai.base import SanitizedPayload, sign_ticket  # noqa: E402
 from apps.ai.providers import (  # noqa: E402
+    ProviderAuthError,
     ProviderBadResponse,
     ProviderQuotaExceeded,
     ProviderRateLimited,
@@ -447,8 +448,10 @@ def p5_errors() -> None:
     print("\n【P5】错误映射（★ 类型决定重试策略）")
 
     cases = [
-        ("HTTP 401 → ProviderUnavailable", http_error(401), ProviderUnavailable),
-        ("HTTP 403 → ProviderUnavailable", http_error(403), ProviderUnavailable),
+        ("★ HTTP 401 → ProviderAuthError（Key 无效，不重试）",
+         http_error(401), ProviderAuthError),
+        ("★ HTTP 403 → ProviderAuthError（Key 无效，不重试）",
+         http_error(403), ProviderAuthError),
         ("★ HTTP 404 → ProviderBadResponse（模型名/路径错，重试无用）",
          http_error(404), ProviderBadResponse),
         ("★ HTTP 429 → ProviderRateLimited（不重试，直接降级）",

@@ -52,7 +52,7 @@ from apps.common.constants import (
 )
 from apps.common.exceptions import ErrorCode, ValidationFailed, ZfError
 from apps.common.pagination import StandardPagination
-from apps.common.scoping import assert_classroom_manage, scope_owned_or_public
+from apps.common.scoping import assert_classroom_manage, scope_assets
 from apps.common.permissions import IsTeacherAccount
 from apps.common.responses import branch, created, ok
 from apps.questionbank.figures import resolve_option_images, snapshot_images
@@ -102,7 +102,14 @@ class AssignmentListCreateView(APIView):
             qs = qs.filter(paper_id=int(q["paper_id"]))
         # ★ 作业是教师亲手布置的，**没有「公共作业」这回事** ——
         #   教师只看自己布置的；学校账户看本校全部（检查进度）。
-        qs = scope_owned_or_public(qs, request.user, owner_field="created_by")
+        # ★ 2026-11-22：这里原来调 `scope_owned_or_public`，与本注释自相矛盾
+        #   （那个函数会额外放行「学校账户建的」与「无主的」作业）。
+        #   换成 `scope_queryset` 才是注释描述的行为。
+        # ★★ D1（2026-11-23 复核补做）：默认**只看自己**布置的作业，
+        #   管理员也一样。原来走 `scope_queryset`，ORG_ALL 放行本校全部，
+        #   admin 的作业列表混着全校的作业。
+        #   要看某位教师的作业走资产管理页（`?owner_id=`）。
+        qs = scope_assets(qs, request.user, owner_id=q.get("owner_id"))
         qs = qs.order_by("-id")
 
         paginator = StandardPagination()
@@ -499,6 +506,17 @@ class StudentPaperView(APIView):
 
         ordering = _ordering_for(a, row)
         questions = _student_questions(a, ordering, row)
+        # ★ 断点续答：把该生未交卷的草稿按卷面题号回填（不含答案）。
+        if row.student_id:
+            from apps.response.services import ResponseService
+            drafts = ResponseService.drafts_payload(
+                org_id=a.org_id, assignment_id=a.id,
+                student_id=row.student_id,
+            )
+            for q in questions:
+                d = drafts.get(int(q["sheet_seq"]))
+                if d:
+                    q["draft"] = d
         return ok({
             "assignment_id": a.id,
             "title": a.title,
@@ -537,30 +555,40 @@ class StudentSubmitView(APIView):
 
         saved = 0
         errors: list[dict] = []
+        is_final = bool(v.get("final", True))
         for i, ans in enumerate(v.get("answers") or []):
             try:
-                # ★★ 走 `record_online`：它内部完成**乱序还原**，并且
-                #   **同时支持选项题与填空题**。
-                #
-                #   ★ 原来这里调的是 `record_scanned` —— 那个方法只认
-                #     单个选项字母（内部经 `label_index()`），填空题的
-                #     文本答案会被判「非法选项标识」。
-                #     后果是一期承诺的「在线作答 + 客观题/**填空题**
-                #     自动批改」（v2.1 功能清单第 12 项、03 计划 P1-74）
-                #     缺了一半：在线通道事实上只能收客观题。
-                #
-                #   ★ 调用方传的仍是**卷面题号**，绝不自己换算
-                #     —— 那是全班串号的成因。
+                payload = {
+                    "labels": [str(x).upper() for x in (ans.get("labels") or [])],
+                    "blanks": [str(x) for x in (ans.get("blanks") or [])],
+                    "subs": dict(ans.get("subs") or {}),
+                }
+                elapsed = int(ans.get("elapsed_ms") or 0)
                 with transaction.atomic():
-                    ResponseService.record_online(
-                        org_id=a.org_id, assignment_id=a.id,
-                        student_id=row.student_id,
-                        sheet_seq=ans["sheet_seq"],
-                        marked_labels=[str(x).upper()
-                                       for x in (ans.get("labels") or [])],
-                        blanks=[str(x) for x in (ans.get("blanks") or [])],
-                        source="ONLINE",
-                    )
+                    if is_final:
+                        # ★★ final=true 才写正式作答记录。
+                        #   走 `record_online`：它内部完成乱序还原，且同时支持
+                        #   选项题、填空题与整题（调用方只给卷面题号）。
+                        ResponseService.record_online(
+                            org_id=a.org_id, assignment_id=a.id,
+                            student_id=row.student_id,
+                            sheet_seq=ans["sheet_seq"],
+                            marked_labels=payload["labels"],
+                            blanks=payload["blanks"],
+                            subs=payload["subs"],
+                            source="ONLINE",
+                            elapsed_ms=elapsed,
+                        )
+                    else:
+                        # ★★ 草稿只写 ResponseDraft，绝不写 Response：
+                        #   自动保存频率高，写进正式表会造海量版本行、
+                        #   污染 answered_at 与学情，且让「是否交卷」语义不清。
+                        ResponseService.save_draft(
+                            org_id=a.org_id, assignment_id=a.id,
+                            student_id=row.student_id,
+                            sheet_seq=ans["sheet_seq"],
+                            payload=payload, elapsed_ms=elapsed,
+                        )
                 saved += 1
             except Exception as exc:      # noqa: BLE001
                 # ★ 逐题独立：一道题数据异常不该让整卷提交失败，
@@ -574,8 +602,13 @@ class StudentSubmitView(APIView):
                     a.id, row.student_id, ans.get("sheet_seq"), exc,
                 )
 
-        if v.get("final", True):
+        if is_final:
             AssignmentService.mark_submitted(
+                org_id=a.org_id, assignment_id=a.id,
+                student_id=row.student_id,
+            )
+            # ★ 交卷后清除草稿（草稿只在作答期间有意义）。
+            ResponseService.clear_drafts(
                 org_id=a.org_id, assignment_id=a.id,
                 student_id=row.student_id,
             )
@@ -612,10 +645,13 @@ class StudentSubmitView(APIView):
             "saved": saved,
             "failed": len(errors),
             "errors": errors,
-            "submitted": bool(v.get("final", True)),
+            "submitted": is_final,
+            #: 草稿保存时间（final=false 时供前端显示「草稿已保存于 HH:MM」）
+            "draft_saved_at": None if is_final else timezone.now().isoformat(),
             #: ★ 勾选了「交卷自动批改」时，这里回批改结果（否则为 null）
             "auto_grade": auto_grade,
-        }, message=f"已保存 {saved} 道题的作答")
+        }, message=(f"已交卷（{saved} 题）" if is_final
+                    else f"草稿已保存（{saved} 题）"))
 
 
 # ── 学生端辅助 ──
@@ -703,6 +739,49 @@ def _ordering_for(a: Assignment, row: AssignmentStudent):
     return ResponseService.ordering_for_row(org_id=a.org_id, row=row)
 
 
+def _student_sub_questions(snap: dict) -> list[dict]:
+    """整题的小问（**绝不含答案**）。
+
+    ★★ 为什么必须下发：整题（材料 + N 个小问）在卷面上是**一道题**，
+      学生端如果只渲染一个大文本框，学生就没法分问作答，交上来的
+      `answer_json` 里没有 `subs`，判分侧 `_auto_grade_multi()` 会
+      整题交人工 —— 于是「整题自动判分」在真实链路上一次都不会发生。
+
+    ★ 只给作答必需的五项（序号/题型/题干/配分/选项）：
+      `answer` / `answer_text` 是答案，一个字节都不能出站。
+    ★ 小问的选项**不参与卷面乱序**（卷面乱序是按卷面题的印位算的，
+      一整道题只有一个框），所以 `position_label` 直接用题库标签。
+    """
+    raw = [s for s in (snap.get("sub_questions") or [])
+           if isinstance(s, dict)]
+    out: list[dict] = []
+    for s in sorted(raw, key=lambda x: int(x.get("no") or 0)):
+        opts = []
+        for o in (s.get("options") or []):
+            if not isinstance(o, dict):
+                continue
+            label = str(o.get("label") or "").upper()
+            text = str(o.get("content_text") or "")
+            opts.append({
+                "sheet_label": label,
+                "position_label": label,
+                "content_html": str(o.get("content_html") or text),
+                "content_text": text,
+                "image_asset_id": o.get("image_asset_id"),
+            })
+        out.append({
+            "no": int(s.get("no") or 0),
+            "type": str(s.get("qtype") or ""),
+            "score": str(s.get("score") or 0),
+            # ★ 两个字段分开给：小问的 `stem_html` 可能为空（只有纯文本），
+            #   把纯文本塞进 html 字段会让它被当富文本渲染（换行丢失）。
+            "stem_html": str(s.get("stem_html") or ""),
+            "stem_text": str(s.get("stem_text") or ""),
+            "options": opts,
+        })
+    return out
+
+
 def _student_questions(a: Assignment, ordering, row) -> list[dict]:
     """构造**学生可见**的题面。
 
@@ -778,6 +857,10 @@ def _student_questions(a: Assignment, ordering, row) -> list[dict]:
             "options": options,
             # ★ 快照键名是 `images`；对外仍叫 `figures`（前端契约）
             "figures": snapshot_images(snap),
+            #: ★ 整题的小问（独立题为空数组）。学生端据此逐问作答 ——
+            #:   不下发就只能整题一个文本框，交上来没有 `subs`，
+            #:   判分侧会整题交人工（「整题自动判分」永远不会发生）。
+            "sub_questions": _student_sub_questions(snap),
             # 以下**刻意不返回**：answer / answer_text /
             # explanation_html / explanation_text / knowledge_nodes /
             # difficulty_* / question_id

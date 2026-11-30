@@ -271,9 +271,10 @@ def _extract_labels(raw: Any) -> list[str]:
 class BlankConfig:
     """填空题判分配置。
 
-    ★ 这一组默认值是**权威来源** —— `apps/common/config.py` 里虽然登记了
-      `grading.fill_blank.*`，但**没有任何代码读它**（全项目 grep 只有登记处），
-      所以改那边不生效。要么改这里，要么先把配置真正接上。
+    ★ 默认值只作兜底；生产路径统一走 `from_config()` 读
+      `apps/common/config.py` 的 `grading.fill_blank.*`（唯一事实源）。
+      早先编排层直接 `BlankConfig()` 用 dataclass 默认值，
+      导致配置文件里那组键**没有读取方**，改了不生效且不报错。
 
     ★ 2026-10-16 裁决：`fuzzy_accept` 由 0.92 降到 **0.85**。
       原值配上 `fuzzy_max_len=12` 是**数学上不可达**的：相似度 = 1 − 距离/长度，
@@ -289,12 +290,35 @@ class BlankConfig:
     fuzzy_accept: float = 0.85
     #: 相似度在此值与 accept 之间 → 判存疑
     fuzzy_review: float = 0.75
+    #: 存疑区间给的部分分比例（0 = 不给分；0.5 = 半分）
+    unsure_ratio: Decimal = Decimal("0.5")
     #: 是否启用 AI 等价判定
     enable_ai: bool = True
     #: AI 判等价的最低置信度
     ai_min_confidence: float = 0.85
     #: 同义词表：`{标准答案: [等价表述, ...]}`
     synonyms: dict[str, list[str]] = field(default_factory=dict)
+
+    @classmethod
+    def from_config(cls, *, org_id: int | None = None) -> "BlankConfig":
+        """从 `get_config()` 构造（唯一事实源）。
+
+        ★ 早先编排层直接 `BlankConfig()` 用 dataclass 默认值，
+          导致 `common/config.py` 里的 `grading.fill_blank.*` 键**没有读取方**
+          ——两份常量各自演进，配置改了不生效且不报错。
+          这里统一收口到 get_config，消除平行常量。
+        """
+        from apps.common.config import get_config
+        g = lambda k: get_config(k, org=org_id)  # noqa: E731
+        return cls(
+            fuzzy_max_len=int(g("grading.fill_blank.fuzzy_max_len")),
+            fuzzy_accept=float(g("grading.fill_blank.fuzzy_accept")),
+            fuzzy_review=float(g("grading.fill_blank.fuzzy_review")),
+            unsure_ratio=Decimal(
+                str(g("grading.fill_blank.unsure_ratio"))),
+            enable_ai=bool(g("grading.fill_blank.enable_ai")),
+            ai_min_confidence=float(g("grading.fill_blank.ai_min_confidence")),
+        )
 
     def __post_init__(self) -> None:
         """参数自检。★ 只警告不抛错——阈值是可配的，由管理员决定。"""
@@ -366,7 +390,7 @@ def grade_blank(
     ★ 同一入参永远得到同一结果（除了 `use_ai=True` 且传入回调时）——
       判分必须可复现，否则同样的卷子两次批改结果不同。
     """
-    cfg = cfg or BlankConfig()
+    cfg = cfg or BlankConfig.from_config()
     s = str(student_raw or "").strip()
     if not s:
         return GradingOutcome(ratio=Decimal("0"), method=M_EXACT,
@@ -415,12 +439,17 @@ def grade_blank(
                 result_code=R_FUZZY,
             )
         if best >= cfg.fuzzy_review:
-            # ★ 关键区间：**不自己判，交老师**
+            # ★ 关键区间：**给部分分，但仍交老师复核**
+            #   早先这里 ratio=0（一分不给）：老师面对「写成同义词的
+            #   正确答案」也只能整题重录。改为给 `unsure_ratio`（默认 0.5）
+            #   并保留 `needs_review=True` —— 分数先落地，老师改一空即覆盖，
+            #   未改则复核队列里有据可查。
             return GradingOutcome(
-                ratio=Decimal("0"), method=M_FUZZY, confidence=best,
+                ratio=cfg.unsure_ratio, method=M_FUZZY, confidence=best,
                 needs_review=True, matched=best_std,
                 detail=f"与「{best_std}」相似度 {best:.2f}"
-                       f"（{cfg.fuzzy_review}–{cfg.fuzzy_accept} 之间），需人工确认",
+                       f"（{cfg.fuzzy_review}–{cfg.fuzzy_accept} 之间），"
+                       f"给 {cfg.unsure_ratio:.0%} 分并需人工确认",
                 result_code=R_UNSURE,
             )
 
@@ -463,7 +492,7 @@ def grade_fill_blank_question(
       部分存疑时给出比例分但标 `needs_review`，
       老师改一空即可，不用整题重录。
     """
-    cfg = cfg or BlankConfig()
+    cfg = cfg or BlankConfig.from_config()
     blanks = answer.get("blanks") or []
     if not blanks:
         return GradingOutcome(
@@ -526,12 +555,20 @@ def grade_objective(
     multi_cfg: MultiChoiceConfig | None = None,
     blank_cfg: BlankConfig | None = None,
     subject: str | None = None,
+    use_ai: bool = False,
 ) -> GradingOutcome | None:
     """按题型分派判分。
 
     ★ 返回 `None` 表示**该题型不能自动判**（主观题），
       调用方必须走人工录分——而不是当作 0 分。
       把不能判的题静默判 0 分是最危险的错误之一。
+
+    ★ `use_ai`（2026-11-20 接通，P0-1）：默认 `False` 保持判分主链
+      「纯规则、无 IO、可复现」的语义不变。它只透传给填空路径的
+      AI 请求信号（见 `grade_blank` 第 5 步）——**本函数仍不调 AI**。
+      真正的 AI 等价判定在编排层 `FillBlankEquivService` 完成：
+      批量批改不会因这个开关变成 45 次同步调用。传 `True` 的语义是
+      「这道题在存疑区间时，交给编排层补一次语义判等」，不是「这里就调」。
     """
     if question_type == "SINGLE_CHOICE":
         return grade_single_choice(str(student_raw or ""), answer)
@@ -547,5 +584,6 @@ def grade_objective(
             raw = [x.strip() for x in raw.split("；")] if raw.strip() else []
         return grade_fill_blank_question(
             list(raw or []), answer, blank_cfg, subject=subject,
+            use_ai=use_ai,
         )
     return None

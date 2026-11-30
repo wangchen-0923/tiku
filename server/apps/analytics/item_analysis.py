@@ -27,7 +27,7 @@ import io
 import logging
 from typing import Any, Iterable
 
-from django.db import transaction
+from django.db import models, transaction
 
 from apps.analytics.measurement import (
     DIFFICULTY_BANDS,
@@ -129,10 +129,20 @@ def _student_totals(org_id: int, assignment_id: int) -> dict[int, float]:
     #   而老师会以为「区分度功能没做」。
     from apps.grading.models import ScoreResult
 
+    # ★★★ 只取**终态**分数，不是「排除作废」。
+    #   以前写 `.exclude(state="VOID")`，于是两类行被当成真实得分进来：
+    #     · `PENDING` 空行（出建议前建的行，`score` 是字段默认值 0）
+    #     · `NEEDS_REVIEW` 行的**暂记分**
+    #   后果：分母（每个人的总分）被 0 分拉低 → 区分度 D 与点二列相关系数
+    #   同向失真，而报表上不报任何错。
+    #   本功能（AI 自动批改）会让「每题每份都有一行」成为常态，
+    #   不先改这条，学情会静默算错。
+    from apps.common.constants import SCORE_FINAL_STATES
+
     rows = (
         ScoreResult.objects.for_org(org_id)
-        .filter(assignment_id=assignment_id)
-        .exclude(state="VOID")
+        .filter(assignment_id=assignment_id,
+                state__in=list(SCORE_FINAL_STATES))
         .values_list("student_id", "score")
     )
     for sid, sc in rows:
@@ -165,18 +175,58 @@ def compute_item_stats(
     totals = _student_totals(org_id, assignment_id)
     counts = _option_counts(org_id, assignment_id, [i.id for i in items])
 
+    # ★ 每题平均用时（毫秒）：一次聚合，避免逐题查库。
+    from apps.response.models import Response as _Response
+    elapsed_by_item: dict[int, float] = {
+        int(r["paper_item_id"]): float(r["avg"] or 0)
+        for r in (
+            _Response.objects.for_org(org_id)
+            .filter(assignment_id=assignment_id, elapsed_ms__gt=0)
+            .values("paper_item_id")
+            .annotate(avg=models.Avg("elapsed_ms"))
+        )
+    }
+
     #: `{paper_item_id: [(student_id, score, max_score)]}`
     by_item: dict[int, list[tuple[int, float, float]]] = {}
+    #: `{paper_item_id: {小问序号: [(student_id, 得分, 该问配分)]}}`
+    #:
+    #: ★ 只来自 `score_points.subs`（按小问录分时写的明细）。
+    #:   只给整题总分的那些份在 `by_sub` 里**没有**记录 —— 那是刻意的：
+    #:   拿总分按配分比例摊到各问是**编数据**，而且编得很像真的
+    #:   （比例看着合理、不给任何提示）。
+    from apps.common.constants import SCORE_FINAL_STATES
+
+    by_sub: dict[int, dict[int, list[tuple[int, float, float]]]] = {}
     for r in (
         ScoreResult.objects.for_org(org_id)
-        .filter(assignment_id=assignment_id)
-        .exclude(state="VOID")
-        .values("paper_item_id", "student_id", "score", "max_score")
+        .filter(assignment_id=assignment_id,
+                # ★ 只算终态：`PENDING` 空行（score=0）会把难度 P 拉低、
+                #   把 n 虚增；`NEEDS_REVIEW` 的暂记分不是「真实得分」。
+                state__in=list(SCORE_FINAL_STATES))
+        .values("paper_item_id", "student_id", "score", "max_score",
+                "score_points")
     ):
-        by_item.setdefault(int(r["paper_item_id"]), []).append(
-            (int(r["student_id"]), float(r["score"] or 0),
-             float(r["max_score"] or 0))
+        pid = int(r["paper_item_id"])
+        sid = int(r["student_id"])
+        by_item.setdefault(pid, []).append(
+            (sid, float(r["score"] or 0), float(r["max_score"] or 0))
         )
+        pts = r.get("score_points")
+        if not isinstance(pts, dict):
+            continue
+        for d in (pts.get("subs") or []):
+            if not isinstance(d, dict) or d.get("no") is None:
+                continue
+            try:
+                no = int(d["no"])
+                got = float(d.get("score") or 0)
+                mx = float(d.get("max") or 0)
+            except (TypeError, ValueError):
+                continue
+            if mx <= 0:
+                continue
+            by_sub.setdefault(pid, {}).setdefault(no, []).append((sid, got, mx))
 
     rows: list[dict[str, Any]] = []
     for it in items:
@@ -225,7 +275,12 @@ def compute_item_stats(
             "point_biserial": pb,
             "option_counts": option_counts,
             "zero_choice_options": zero,
+            "avg_elapsed_ms": int(round(elapsed_by_item.get(it.id, 0.0))),
             "sample_sufficient": n >= MIN_SAMPLES,
+            #: ★ 整题的小问明细（逐问得分率）；独立题为空数组。
+            #:   题型难度 P 对整题只给一个数，看不出「(2) 作图全班都不会」，
+            #:   而这正是老师要的那条信息。
+            "sub_items": _sub_rows(it, by_sub.get(it.id) or {}, n=n),
             "warnings": _row_warnings(
                 n=n, p=p, d=d_val, zero=zero, qtype=qtype,
                 option_counts=option_counts),
@@ -252,6 +307,73 @@ def compute_item_stats(
                 f"难度与区分度仅供参考，不做「好/差」判定"),
         },
     }
+
+
+def _sub_rows(
+    item,
+    by_no: dict[int, list[tuple[int, float, float]]],
+    *,
+    n: int,
+) -> list[dict[str, Any]]:
+    """整题的**逐小问**得分率（`(1)…(2)…` 分开看）。
+
+    ★★ 为什么需要：难度 P 对整题只给一个数。一道 8 分的大题，
+      学生总分拿到 5 分（P=0.63，看着「中等偏易」），
+      但完全可能是「判断题全对、作图题全错」—— 合起来的 0.63
+      把这两件完全不同的事抹平了，而老师要的恰恰是后者。
+
+    ★ 分母只算**有这一问明细**的份：只给整题总分的那部分学生，
+      在 `by_no` 里没有记录。按配分比例把总分摊到各问是编数据
+      （比例看着合理、不会有任何报错），所以宁可如实报出
+      `missing`（已批但没按小问给分的人次），让老师知道样本为什么少。
+
+    ★ `p` 一律走 `difficulty_index()`，与整题口径同一个函数：
+      这里手算一遍 `mean/max` 就等于给同一指标留了两份实现。
+    """
+    snap = item.snapshot_json or {}
+    raw = snap.get("sub_questions")
+    if not raw:
+        raw = getattr(item.question, "sub_questions", None)
+    subs = sorted(
+        [s for s in (raw or []) if isinstance(s, dict)],
+        key=lambda s: int(s.get("no") or 0),
+    )
+    if not subs:
+        return []
+
+    out: list[dict[str, Any]] = []
+    for s in subs:
+        no = int(s.get("no") or 0)
+        qtype = str(s.get("qtype") or "")
+        mx = float(s.get("score") or 0)
+        scores = [got for _sid, got, _m in by_no.get(no, [])]
+        k = len(scores)
+        out.append({
+            "no": no,
+            "qtype": qtype,
+            "type_label": _type_label(qtype),
+            "stem_text": str(s.get("stem_text") or "")[:200],
+            "max_score": mx,
+            "n": k,
+            #: 已批人次里**没有**这一问明细的份数
+            "missing": max(0, n - k),
+            "mean": round(sum(scores) / k, 2) if k else 0.0,
+            "p": difficulty_index(scores, mx) if k else None,
+            "sample_sufficient": k >= MIN_SAMPLES,
+        })
+    return out
+
+
+def _type_label(code: str) -> str:
+    """题型中文名。未知码原样返回（不猜成某个具体题型）。"""
+    from apps.common.constants import QuestionType
+
+    if not code:
+        return ""
+    try:
+        return str(QuestionType(code).label)
+    except ValueError:
+        return code
 
 
 def _row_warnings(
@@ -306,6 +428,7 @@ def _persist(org_id: int, assignment_id: int, rows: list[dict[str, Any]]) -> Non
                     "d": r["d"],
                     "point_biserial": r["point_biserial"],
                     "option_counts": r["option_counts"],
+                    "avg_elapsed_ms": r.get("avg_elapsed_ms", 0),
                     "sample_sufficient": r["sample_sufficient"],
                 },
             )
@@ -390,9 +513,16 @@ def export_items_csv(org_id: int, assignment_id: int) -> tuple[str, str]:
     w.writerow([
         "题号", "题型", "满分", "作答人数", "平均分",
         "难度p", "难度判档", "区分度D", "区分度判档",
-        "点二列相关", "零选择干扰项", "选项分布", "样本是否充足",
+        "点二列相关", "零选择干扰项", "选项分布", "小问得分率", "样本是否充足",
     ])
     for r in data["items"]:
+        # ★ 小问得分率拼成 `(1)0.67; (2)0.80`：不加列的话，
+        #   导出到 Excel 后整题 P=0.63 会把「作图那问全班不会」这件事抹平，
+        #   而教研就是拿这份表去挑要重讲的题的。
+        sub_txt = "; ".join(
+            f"({s['no']})" + ("" if s["p"] is None else f"{s['p']:.2f}")
+            for s in (r.get("sub_items") or [])
+        )
         w.writerow([
             r["seq"], r["question_type"], f"{r['max_score']:.2f}", r["n"],
             f"{r['mean']:.2f}",
@@ -402,6 +532,7 @@ def export_items_csv(org_id: int, assignment_id: int) -> tuple[str, str]:
             "、".join(r["zero_choice_options"]),
             "; ".join(f"{k}={v}" for k, v in sorted(
                 r["option_counts"].items())),
+            sub_txt,
             "是" if r["sample_sufficient"] else "否",
         ])
     return f"item-analysis-{assignment_id}.csv", "\ufeff" + buf.getvalue()

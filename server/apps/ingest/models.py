@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from django.core.validators import MinValueValidator
 from django.db import models
+from django.db.models import Value
 from django.utils.translation import gettext_lazy as _
 
 from apps.common.managers import OrgScopedManager
@@ -113,6 +114,49 @@ class IngestBatch(models.Model):
         _("解析策略"), max_length=20, choices=ParseStrategy.choices,
         blank=True, default="",
     )
+    #: 上传时选的那门课（第七轮）。**只用于 AI 推荐知识点的候选范围**。
+    #:
+    #: ★★ 为什么必须落库、而不是从请求里现取：
+    #:   `node` 建议跑在**后台任务**里（`ai_job`），而且老师随时可以
+    #:   「重跑 AI」。没有这一列的话，重跑时课程信息已经不在请求里了，
+    #:   候选只能退回「全校所有节点」—— 于是同一道题两次推荐给出
+    #:   两个不同课程的节点，而界面上看不出区别。
+    #:
+    #: ★★ **只用于存量批次，新代码不再写这一列。** 单值列表达不了多选，
+    #:   多科目范围一律写 `course_ids`；读取走 `scope_course_ids`。
+    course = models.ForeignKey(
+        "knowledge.Course", on_delete=models.SET_NULL,
+        null=True, blank=True, related_name="+", verbose_name=_("课程"),
+        help_text=_("存量兼容：单科目批次。新批次请用 course_ids"),
+    )
+    #: 上传时选的**科目范围**（多选）。`[]` = 全部科目。
+    #:
+    #: ★★ 为什么不是 `ManyToManyField`：这里的语义是「AI 推荐知识点的候选
+    #:   范围」，不是一个需要反查的关系 —— 没有任何代码问「哪些批次属于这门
+    #:   课」；M2M 却要多一张中间表、多一次 JOIN，还要给存量批次补行。
+    #:   它与 `file_keys` 是同一种存法（JSON 列表）。
+    #:
+    #: ★★ 为什么不选科目就「不带过滤条件」了事：候选是
+    #:   `order_by("id")[:200]`，全校 465 个节点里按 id 取前 200 条，
+    #:   实测零件测量占 159 条、机械基础只剩 41 条 —— 那样「全部科目」
+    #:   实际等于「只覆盖一半的科目」，而且不报错。均衡取样在
+    #:   `ai_assist._candidate_rows()`。
+    #:
+    #: ★ `db_default` 不是多余的：`default=` 只作用于 Python 侧，生成的列是
+    #:   NOT NULL 且**没有 DB 默认值**。迁移完成而进程未重启的那个窗口期
+    #:   （`runserver --noreload` 下极常见），旧 ORM 的 INSERT 不带这一列 →
+    #:   PG 报 not-null violation → 整条导入事务回滚 → 界面只剩「服务内部错误」。
+    #:
+    #: ★★ 必须传**列表** `[]`，不能传字符串 `"[]"`：
+    #:   `Value("[]", output_field=JSONField())` 生成的是 `DEFAULT '"[]"'::jsonb`
+    #:   —— 那是 JSON **字符串**，不是数组。读出来 `for x in "[]"` 得到 `'['`，
+    #:   `int('[')` 直接崩，批次详情 500（本轮实测踩到）。
+    #:   `IngestPage.symbols` 里是同一个错法，待单独订正（不在本轮范围）。
+    course_ids = models.JSONField(
+        _("科目范围"), default=list, blank=True,
+        db_default=Value([], output_field=models.JSONField()),
+        help_text=_("AI 推荐知识点的候选科目 id 列表；空 = 全部科目"),
+    )
 
     detected_count = models.IntegerField(_("识别题数"), default=0)
     confirmed_count = models.IntegerField(_("确认入库数"), default=0)
@@ -122,6 +166,23 @@ class IngestBatch(models.Model):
         help_text=_("各阶段耗时与中间结果"),
     )
     warnings = models.JSONField(_("告警"), default=list, blank=True)
+
+    #: 答案文件的匹配报告（`answerkey.match_items()` 产出）。
+    #:
+    #: ★★ **`null` 是一个有含义的值**：这个批次没有上传答案文件。
+    #:   前端据此**不渲染**「答案匹配 22/25」那一行 —— 渲染成 0/0 会让老师
+    #:   以为「答案一个都没配上」，从而去查一份根本不存在的答案册。
+    #:   所以这里不用 `default=dict`：`{}` 与「没传文件」必须分得开。
+    #:
+    #: ★ 为什么单独一列而不是塞进 `parse_log`：`parse_log` 是排查用的日志袋，
+    #:   而这份报告要**直接驱动界面**（汇总行、异常筛选、冲突双方值）。
+    #:   界面读日志袋，就等于把日志格式变成对外契约。
+    #: ★ 可空列不需要 `db_default`：老代码的 INSERT 不带这一列就是 NULL，
+    #:   不会撞 NOT NULL（与 `IngestPage.symbols` 那类必填 JSON 列不同）。
+    answer_match = models.JSONField(
+        _("答案匹配"), null=True, blank=True, default=None,
+        help_text=_("答案文件匹配报告；null = 这个批次没有答案文件"),
+    )
 
     created_at = models.DateTimeField(auto_now_add=True)
     completed_at = models.DateTimeField(_("完成时间"), null=True, blank=True)
@@ -148,6 +209,24 @@ class IngestBatch(models.Model):
         if not self.detected_count:
             return 0.0
         return self.confirmed_count / self.detected_count
+
+    @property
+    def scope_course_ids(self) -> list[int]:
+        """AI 候选的科目范围。`[]` = **全部科目**。
+
+        ★★ 这是唯一读法，不要分别去读 `course_ids` / `course`：
+          新批次只有 `course_ids`，存量批次只有 `course`。哪一处漏了另一种
+          形态，表现都是「明明选了两门课，AI 只在一门里找」—— 推荐结果
+          看着正常、只是偏差，界面上没有任何异常可看。
+        """
+        raw = self.course_ids or []
+        ids = [int(x) for x in raw if x] if raw else []
+        if ids:
+            return ids
+        # 存量批次：第七轮只存了单值。空 `course` 仍是「全部科目」（旧行为）。
+        if self.course_id:
+            return [int(self.course_id)]
+        return []
 
 
 class IngestPage(models.Model):
@@ -186,6 +265,40 @@ class IngestPage(models.Model):
     lines = models.JSONField(
         _("行表"), default=list, blank=True,
         help_text=_("[{text, bbox:[x0,y0,x1,y1], y}]，bbox 为图 px"),
+    )
+    #: ★★ 行内符号位图（P5 · 符号字典的**落点**）。
+    #:
+    #:   这批 5×8pt 的小图不是配图、也不是公式，是**单个制图符号**（批次 2688
+    #:   的 15 张是 φ）。它们既不能 OCR 认（RapidOCR 认文字行，不认单字图形），
+    #:   也不能进 `images`（会去「悬挂/拆分/裁剪」一个符号）。
+    #:
+    #:   所以把**出现位置**留在这里，由老师标注一次（「这是 φ」），
+    #:   同一个 `key` 在全卷、以及**后续任何一份卷子**里都直接套用。
+    #:   存位置而不是只存文本的理由：文本落在题干哪个字符位置取决于版面，
+    #:   存了位置才说得清「这 15 处分别在哪」，也才画得出提示。
+    #:
+    #:   ★ 坐标口径与 `lines` **一致**（图 px），前端同一个画布直接叠。
+    #:     混口径会整块偏移且不报错（`pages.pts_to_px` 的注释）。
+    #:   ★★ `db_default` 不是多余的：Django 的 `default=` **只作用于 Python 侧**，
+    #:     生成的列是 `NOT NULL` 且**没有 DB 默认值**。于是「库已经迁移、进程还是
+    #:     旧代码」的那个窗口期（`runserver --noreload` 下极常见：改完模型忘了重启），
+    #:     旧 ORM 的 INSERT 不带这一列 → PG 直接
+    #:     `null value in column "symbols" violates not-null constraint`
+    #:     → 整个导入事务回滚 → 界面只显示「服务内部错误」，连批次都不留。
+    #:     实测：19:34 加的这列，10:00 启动的进程在 20:37 上传就 500 了。
+    #:     带 `db_default` 后，旧代码写入会由 PG 填 `[]`，两个版本能共存。
+    #:
+    #:   ★★★ 必须是 `Value([])`（**空列表**），不是 `Value("[]")`（字符串）。
+    #:     写成字符串时迁移模板会渲染成 `DEFAULT '"[]"'::jsonb` —— 那是一个
+    #:     **JSON 字符串**而不是 JSON 数组：`for x in "[]"` 会按字符迭代、
+    #:     `int('[')` 直接崩。`IngestBatch.course_ids` 已经踩过一次
+    #:     （V-157：存量 4 行批次详情 500）。此处 0007 迁移写的就是字符串形态，
+    #:     因存量 10 行都由 ORM 写入（`default=list` 生效）才没当场炸；
+    #:     但「PG 填默认值」这条路径一直是有毒的，0012 迁移一并订正。
+    symbols = models.JSONField(
+        _("行内符号"), default=list, blank=True,
+        db_default=Value([], output_field=models.JSONField()),
+        help_text=_("[{key, bbox:[x0,y0,x1,y1], w, h, text}]，bbox 为图 px"),
     )
 
     created_at = models.DateTimeField(auto_now_add=True)
@@ -276,3 +389,67 @@ class IngestItem(models.Model):
     @property
     def needs_review(self) -> bool:
         return self.status == IngestItemStatus.PENDING
+
+
+# ══════════════════════════════════════════════════════════
+#  符号字典（P5）—— 标注一次，全批复用
+# ══════════════════════════════════════════════════════════
+
+
+class IngestSymbol(models.Model):
+    """**符号字典**：`symbol_key` → 人话（例如「φ」）。
+
+    ★★ 为什么必须落库、而不是每份卷子各标一次：
+      同一个符号（φ、≤、±、▽）一张卷子里出现十几次，下一份卷子还会再出现。
+      逐张 OCR 认不出（实测 15 张：13 张空、2 张猜成 '1' 和 'm'），
+      而且**猜错比认不出更糟** —— 老师看不出哪个字是猜的。
+
+    ★ 键是 `symbol_key`，即**内在位图字节的 sha1**（`extract._symbol_key`），
+      不是位置：位置每次导入都变，字节不变。这也意味着**换分辨率、
+      换渲染 dpi 都能复用**。
+
+    ★ 不按 `org` 之外的维度隔离：同一所学校里两个老师对 φ 的标注应当共用，
+      否则「标注一次」这句话就是假的。跨机构不共享（各校用的符号体系不同）。
+
+    ★ 不做 `SoftDeleteModel`：字典条目没有业务状态，删了就是没标注过。
+      真正的风险是**标注错了** —— 那是 `text` 的更新，不是删除。
+    """
+
+    org = models.ForeignKey(
+        "org.Org", on_delete=models.CASCADE, related_name="ingest_symbols",
+        verbose_name=_("机构"),
+    )
+    symbol_key = models.CharField(
+        _("符号指纹"), max_length=64, db_index=True,
+        help_text=_("内在位图字节的 sha1；不是位置，换 dpi 也能复用"),
+    )
+    text = models.CharField(
+        _("符号文本"), max_length=32,
+        help_text=_("老师给的写法，如「φ」「≤」「±」。不是 OCR 猜的"),
+    )
+    #: 这个符号被套用过多少次（每次标注追加，不做覆盖式重置）。
+    #: ★ 它是「这个标注帮到了多少处」的度量，不是业务字段，删掉不影响判据。
+    uses = models.PositiveIntegerField(_("复用次数"), default=0)
+    created_by = models.ForeignKey(
+        "accounts.User", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+", verbose_name=_("标注人"),
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "ingest_symbol"
+        verbose_name = _("导入符号")
+        verbose_name_plural = _("导入符号")
+        constraints = [
+            models.UniqueConstraint(
+                fields=["org", "symbol_key"], name="uq_ingest_symbol_org_key",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["org", "symbol_key"],
+                         name="idx_ingest_symbol_org_key"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.text}@{self.symbol_key[:8]}"

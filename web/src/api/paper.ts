@@ -29,6 +29,19 @@ export type PaperStatus = 'DRAFT' | 'FINALIZED' | 'ARCHIVED'
 export type ComposeMode = 'MANUAL' | 'RULE' | 'DIAGNOSIS'
 export type PaperPurpose = 'EXAM' | 'QUIZ' | 'HOMEWORK' | 'PRACTICE'
 
+/**
+ * 组卷方式的中文名（**唯一事实源**）。
+ *
+ * ★ 此前列表页与组卷工作台各写一遍：列表页是三目链（认 DIAGNOSIS），
+ *   工作台直接打印枚举（老师看到「DIAGNOSIS」）。同一个概念两处表述，
+ *   加一种模式必然漏掉一处。
+ */
+export const COMPOSE_MODE_LABEL: Record<ComposeMode, string> = {
+  MANUAL: '手动',
+  RULE: '规则',
+  DIAGNOSIS: '学情',
+}
+
 /** 列表项（对齐 `PaperListSerializer`）。 */
 export interface PaperBrief {
   id: number
@@ -52,6 +65,14 @@ export interface PaperBrief {
   finalized_at: string | null
   created_at: string
   updated_at: string
+  /**
+   * 当前用户能不能改这份卷 —— **只认后端下发的这个字段**。
+   *
+   * ★ 不要再用 `status === 'DRAFT'` 推断：状态只说明卷子是否定稿，
+   *   不说明它是不是**你的**。曾经这样判，于是教师点开学校账户的
+   *   草稿卷也看得到编辑按钮，点下去接口真的放行（越权改）。
+   */
+  can_edit?: boolean
 }
 
 /** 卷面题（对齐 `PaperItemSerializer`）。 */
@@ -763,8 +784,12 @@ export async function getAssetBlob(assetId: number): Promise<Blob> {
 export interface CandidateQuery {
   paperId?: number
   courseId?: number
+  /** ★ 章节（知识体系升级）：经 Task.chapter_id 派生任务，与其余维度取交集 */
+  chapterIds?: number[]
   taskIds?: number[]
   nodeIds?: number[]
+  /** ★ 个性标签（批次 C）：后端解析成节点集合，与 `nodeIds` 取交集 */
+  tagIds?: number[]
   types?: string[]
   difficultyBands?: string[]
   page?: number
@@ -777,8 +802,10 @@ export async function listCandidates(
   return http.get<Paged<CandidateItem>>('/api/v1/papers/candidates/', {
     paper_id: q.paperId,
     course_id: q.courseId,
+    chapter_id: q.chapterIds?.length ? q.chapterIds.join(',') : undefined,
     task_id: q.taskIds?.length ? q.taskIds.join(',') : undefined,
     node_id: q.nodeIds?.length ? q.nodeIds.join(',') : undefined,
+    tag_id: q.tagIds?.length ? q.tagIds.join(',') : undefined,
     type: q.types?.length ? q.types.join(',') : undefined,
     difficulty_band: q.difficultyBands?.length
       ? q.difficultyBands.join(',')
@@ -794,6 +821,8 @@ export async function listCandidates(
 
 export const QUESTION_TYPE_LABEL: Record<string, string> = {
   SINGLE_CHOICE: '单项选择',
+  // ★ 后端常量是 `MULTIPLE_CHOICE`；`MULTI_CHOICE` 只作历史数据别名保留
+  MULTIPLE_CHOICE: '多项选择',
   MULTI_CHOICE: '多项选择',
   TRUE_FALSE: '判断题',
   FILL_BLANK: '填空题',

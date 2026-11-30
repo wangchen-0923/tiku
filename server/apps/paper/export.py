@@ -177,6 +177,10 @@ def build_render_data(
             "options": opts,
             "answer": answer,
             "answer_text": answer_text,
+            # ★★ 整题的小问（2026-11-07）：卷面必须把它们**连排**在材料题干
+            #   下面。不进这里的话，整题在卷面上只剩一段材料 —— 小问一道都
+            #   不印，而排版层不会有任何异常（学生拿到一张没有问题的「大题」）。
+            "sub_questions": list(snap.get("sub_questions") or []),
             # ★ 选择题且题干自带选项 → 只印字母（防止选项印两遍）
             "force_letter": bool(
                 qtype in L.CHOICE_TYPES
@@ -263,6 +267,11 @@ def build_render_data(
             "types": types,
             "stems": stems,
             "scores": scores,
+            # ★ 整题的小问按题号带进排版层（只有整题才有，其他题是空列表）
+            "subs_by_seq": {
+                sq: items[sq].get("sub_questions") or []
+                for sq in seqs if items[sq].get("sub_questions")
+            },
             "opt_texts_by_seq": opt_texts_by_seq,
             "force_letter_by_seq": force_letter_by_seq,
             "figures_by_seq": {

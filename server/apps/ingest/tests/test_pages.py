@@ -155,7 +155,11 @@ def test_start_batch_archives_source_and_page_rows(world, memory_storage):
     assert batch.file_keys, "源文件没有留档：框选将无法按 300dpi 重裁配图"
     from apps.media.models import Asset
 
-    src = Asset.objects.get(pk=batch.file_keys[0])
+    # ★ 2026-11-09：`file_keys` 现在是 `[{asset_id, role}]`（试卷 + 答案文件）。
+    #   这里断言的是**源文件**角色，不是「数组第一个元素」。
+    from apps.ingest import filekeys
+
+    src = Asset.objects.get(pk=filekeys.paper_asset_ids(batch.file_keys)[0])
     assert src.kind == "UPLOAD_SOURCE"
     assert src.org_id == world["org"].id
 

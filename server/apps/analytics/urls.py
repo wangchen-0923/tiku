@@ -24,6 +24,7 @@ from apps.analytics.views import (
     StudentMasteryView,
     StudentTrendView,
     StudentWeakNodesView,
+    StudySummaryView,
 )
 
 app_name = "analytics"
@@ -46,6 +47,9 @@ urlpatterns: list = [
     #   但保持「列表 → 导出」的阅读顺序。
     path("assignments/<int:pk>/items/",
          ItemAnalysisView.as_view(), name="item-analysis"),
+    # ★ 学情摘要（3 结论 + 3 建议 + 干扰项错因）：只展示，不参与判分
+    path("assignments/<int:pk>/summary/",
+         StudySummaryView.as_view(), name="study-summary"),
     path("assignments/<int:pk>/items/export/",
          ItemAnalysisExportView.as_view(), name="item-analysis-export"),
     # ★ 题目长期校准（跨场次累计）

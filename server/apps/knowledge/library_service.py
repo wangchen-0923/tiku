@@ -1,0 +1,600 @@
+"""独立知识库 · 资料域 Service（P1 HTTP 闭环，v6.1a 冻结基线）。
+
+═══════════════════════════════════════════════════════════════════
+ 定位：纯加法新建文件，不碰既有 services.py / views.py 的任何一行。
+═══════════════════════════════════════════════════════════════════
+
+  P-1 垂直切片已经把 service 层原语（verify_quote /
+  recompute_entry_visibility / find_equivalent_block / EvidenceService）
+  与模型层（0013 迁移）做完并验证全绿。本文件补的是**资料域的编排**：
+  把「上传文件 → 落 Asset → 建资料 → 抽取切块 → 原文块落库」这条
+  原本只由 prepare_p1_slice.py 脚本造数的链路，变成系统可调用的 Service。
+
+★ 视图层禁止直接 ORM 写（views.py 模块头铁律）；所有写操作在这里，
+  且都在 `transaction.atomic()` 内。权限判据由视图层在调用前完成，
+  Service 只做「本机构内」的二次收窄（ defence in depth，R29）。
+"""
+
+from __future__ import annotations
+
+import hashlib
+from typing import Any
+
+from django.db import transaction
+
+from apps.common.constants import AssetKind
+from apps.common.exceptions import ErrorCode, ValidationFailed, ZfError
+from apps.knowledge.models import (
+    DocumentParseStatus,
+    KnowledgeBlockFlag,
+    KnowledgeDocument,
+    KnowledgeDocumentNode,
+    KnowledgeEntry,
+    KnowledgeEntryBlockRef,
+    KnowledgeSourceBlock,
+    QuestionEvidenceRef,
+)
+from apps.knowledge.services import recompute_entry_visibility
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+# ══════════════════════════════════════════════════════════════
+#  序列化辅助（视图层只读调用，不做业务计算）
+# ══════════════════════════════════════════════════════════════
+
+
+def document_dict(doc: KnowledgeDocument, *, with_counts: bool = True) -> dict[str, Any]:
+    """资料详情/列表的统一形态（列表与统计同一口径，R61）。"""
+    data: dict[str, Any] = {
+        "id": doc.pk,
+        "title": doc.title,
+        "source_filename": doc.source_filename,
+        "parse_status": doc.parse_status,
+        "needs_ocr": bool(doc.needs_ocr),
+        "ocr_page_numbers": list(doc.ocr_page_numbers or []),
+        "page_count": doc.page_count,
+        "char_count": doc.char_count,
+        "full_text_sha256": doc.full_text_sha256,
+        "visibility": doc.visibility,
+        "current_revision": doc.current_revision,
+        "commit_batch_count": doc.commit_batch_count,
+        "commit_entry_count": doc.commit_entry_count,
+        "analysis_batch_ref": doc.analysis_batch_ref,
+        "asset_id": doc.asset_id,
+        "created_by_id": doc.created_by_id,
+        "created_at": doc.created_at.isoformat() if doc.created_at else None,
+    }
+    if with_counts:
+        data["block_count"] = KnowledgeSourceBlock.objects.filter(
+            document=doc, deleted_at__isnull=True,
+            revision=doc.current_revision,
+        ).count()
+        data["node_count"] = KnowledgeDocumentNode.objects.filter(document=doc).count()
+    # ★ R58/R59/P1-11：不返回裸 PARSED，前端按 commit_entry_count 显示语义文案。
+    #   ★★ 检查修复：parse_status 全库从不写 PARSED（只有枚举定义 + 本处读取），
+    #      强依赖它会让「已入库 N 条」的资料恒显示未完成。以入库事实为准。
+    data["is_complete"] = doc.commit_entry_count > 0
+    return data
+
+
+def block_dict(block: KnowledgeSourceBlock, *, context: bool = False) -> dict[str, Any]:
+    """原文块形态。★ `text` 原文照抄，供引文校验与追溯。
+
+    ★ 检查修复：`context=True` 时前后邻块必须能取到**历史 revision 的软删块**
+      （题目依据区指向旧块，邻块同批被软删）——默认 manager 会过滤掉它们，
+      导致 `prev_text/next_text` 恒空却 200。这里统一用 `_base_manager` 按
+      `(document, revision)` 精确定位，与 `flags_for_current_equivalent` 同口径。
+    """
+    data: dict[str, Any] = {
+        "id": block.pk,
+        "document_id": block.document_id,
+        "seq": block.seq,
+        "revision": block.revision,
+        "occurrence": block.occurrence,
+        "page_no": block.page_no,
+        "heading_path": block.heading_path,
+        "text": block.text,
+        "char_count": block.char_count,
+        "sha256": block.sha256,
+        "stable_key": block.stable_key,
+        "start_offset": block.start_offset,
+        "end_offset": block.end_offset,
+        "lifecycle": block.lifecycle,
+        "error_msg": block.error_msg,
+    }
+    if context:
+        # 前后上下文：按全文偏移取相邻块（P0 验收判据 3「点引文看上下文」）。
+        siblings = list(
+            KnowledgeSourceBlock._base_manager.filter(
+                document_id=block.document_id,
+                revision=block.revision,
+            ).order_by("start_offset", "id")
+        )
+        idx = next((i for i, b in enumerate(siblings) if b.pk == block.pk), -1)
+        data["prev_text"] = siblings[idx - 1].text if idx > 0 else ""
+        data["next_text"] = (
+            siblings[idx + 1].text if 0 <= idx < len(siblings) - 1 else ""
+        )
+        data["flags"] = [
+            {
+                "id": f.pk,
+                "reason": f.reason,
+                "flagged_at": f.flagged_at.isoformat() if f.flagged_at else None,
+                "flagged_by_id": f.flagged_by_id,
+                "resolved_by_revision": f.resolved_by_revision,
+            }
+            # ★ N+1 修复：走反向关系命中 prefetch（question_evidences 用
+            #   Prefetch 预取并排好序），不再每条证据新建一条 QuerySet。
+            for f in block.flags.all()
+        ]
+    return data
+
+
+# ══════════════════════════════════════════════════════════════
+#  资料域写操作
+# ══════════════════════════════════════════════════════════════
+
+
+class KnowledgeLibraryService:
+    """资料上传 / 抽取切块 / 共享切换 / 重建 / 标记。"""
+
+    @staticmethod
+    @transaction.atomic
+    def create_document(
+        *, org_id: int, asset, title: str, source_filename: str,
+        created_by_id: int | None, visibility: str = "ORG",
+    ) -> KnowledgeDocument:
+        """从已落库的 Asset 建一条资料（初始 PENDING，抽取另调 extract）。"""
+        return KnowledgeDocument.objects.create(
+            org_id=org_id,
+            asset=asset,
+            title=title or source_filename or "未命名资料",
+            source_filename=source_filename,
+            visibility=visibility,
+            parse_status=DocumentParseStatus.PENDING.value,
+            created_by_id=created_by_id,
+        )
+
+    @staticmethod
+    @transaction.atomic
+    def extract_and_chunk(
+        *, org_id: int, document_id: int, full_text: str,
+        page_char_counts: list[int] | None = None,
+        needs_ocr: bool = False, ocr_page_numbers: list[int] | None = None,
+        revision: int | None = None,
+    ) -> dict[str, Any]:
+        """抽取全文 → 切块 → 原文块落库，并计算 full_text_sha256（R60）。
+
+        ★ 块落库幂等：`(document, seq, revision)` 唯一，重复抽取同 revision
+          命中则更新 text/sha/offset，不重复插行。
+        ★ `full_text_sha256` 首次抽取即写入（R60）；reextract 时重算比较。
+        """
+        from apps.knowledge.import_service import split_document
+
+        doc = KnowledgeDocument.objects.filter(
+            pk=document_id, org_id=org_id, deleted_at__isnull=True,
+        ).first()
+        if doc is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资料不存在")
+
+        rev = revision if revision is not None else doc.current_revision
+        sections = split_document(full_text)
+        if not sections:
+            raise ValidationFailed(detail="抽取到的文本为空，无法切块")
+
+        full_hash = _sha(full_text)
+        created = 0
+        # 累计偏移：块的 start/end 按切出的正文顺序定位。
+        cursor = 0
+        for sec in sections:
+            start = full_text.find(sec.text, cursor)
+            if start < 0:
+                start = cursor
+            end = start + len(sec.text)
+            cursor = end
+            page_no = None
+            if page_char_counts:
+                # 用累计字符数推断页码（1 基），无法精确时留空。
+                acc = 0
+                for i, cnt in enumerate(page_char_counts, start=1):
+                    acc += int(cnt or 0)
+                    if start < acc:
+                        page_no = i
+                        break
+            defaults = {
+                "org_id": org_id,
+                "text": sec.text,
+                "char_count": sec.chars,
+                "sha256": _sha(sec.text),
+                "stable_key": f"{doc.pk}:{page_no}:{_sha(sec.text)}:{0}",
+                "page_no": page_no,
+                "heading_path": sec.heading_path,
+                "start_offset": start,
+                "end_offset": end,
+                "lifecycle": "ACTIVE",
+            }
+            _, was_created = KnowledgeSourceBlock.objects.update_or_create(
+                document=doc, seq=sec.index, revision=rev, defaults=defaults,
+            )
+            if was_created:
+                created += 1
+
+        doc.full_text = full_text
+        doc.full_text_sha256 = full_hash
+        doc.char_count = len(full_text)
+        doc.page_count = len(page_char_counts) if page_char_counts else doc.page_count
+        doc.needs_ocr = bool(needs_ocr)
+        doc.ocr_page_numbers = list(ocr_page_numbers or [])
+        doc.parse_status = DocumentParseStatus.EXTRACTED.value
+        doc.save(update_fields=[
+            "full_text", "full_text_sha256", "char_count", "page_count",
+            "needs_ocr", "ocr_page_numbers", "parse_status", "updated_at",
+        ])
+        return {
+            "document_id": doc.pk,
+            "revision": rev,
+            "block_count": len(sections),
+            "created_blocks": created,
+            "full_text_sha256": full_hash,
+            "parse_status": doc.parse_status,
+        }
+
+    @staticmethod
+    @transaction.atomic
+    def set_visibility(
+        *, org_id: int, document_id: int, visibility: str,
+    ) -> dict[str, Any]:
+        """切换共享范围，同事务级联重算 DERIVED 知识卡（R37/R45）。
+
+        ★ MANUAL 卡一律不动（recompute_entry_visibility 内部保证）。
+        """
+        if visibility not in ("ORG", "PERSONAL"):
+            raise ValidationFailed(detail="visibility 只能是 ORG 或 PERSONAL")
+        doc = KnowledgeDocument.objects.filter(
+            pk=document_id, org_id=org_id, deleted_at__isnull=True,
+        ).first()
+        if doc is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资料不存在")
+        doc.visibility = visibility
+        doc.save(update_fields=["visibility", "updated_at"])
+        # 级联：所有引用了本文档原块的 DERIVED 卡重算。
+        entry_ids = list(
+            KnowledgeEntryBlockRef.objects.filter(
+                block__document=doc,
+            ).values_list("entry_id", flat=True).distinct()
+        )
+        changed = 0
+        for eid in entry_ids:
+            entry = KnowledgeEntry.objects.filter(
+                pk=eid, visibility_source="DERIVED",
+            ).first()
+            if entry is None:
+                continue
+            before = entry.visibility
+            after = recompute_entry_visibility(entry)
+            if after != before:
+                changed += 1
+        return {
+            "document_id": doc.pk,
+            "visibility": visibility,
+            "recomputed_entries": len(entry_ids),
+            "changed_entries": changed,
+        }
+
+    @staticmethod
+    @transaction.atomic
+    def set_nodes(
+        *, org_id: int, document_id: int, node_ids: list[int],
+    ) -> dict[str, Any]:
+        """维护资料↔知识点（覆盖式）。"""
+        doc = KnowledgeDocument.objects.filter(
+            pk=document_id, org_id=org_id, deleted_at__isnull=True,
+        ).first()
+        if doc is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资料不存在")
+        from apps.knowledge.models import KnowledgeNode
+        valid = set(
+            KnowledgeNode.objects.filter(
+                pk__in=node_ids, org_id=org_id, deleted_at__isnull=True,
+            ).values_list("id", flat=True)
+        )
+        invalid = sorted(set(node_ids) - valid)
+        if invalid:
+            raise ValidationFailed(
+                detail="存在无效的知识点 ID：" + "、".join(str(i) for i in invalid)
+            )
+        KnowledgeDocumentNode.objects.filter(document=doc).exclude(
+            node_id__in=valid,
+        ).delete()
+        created = 0
+        for nid in node_ids:
+            _, was_created = KnowledgeDocumentNode.objects.get_or_create(
+                document=doc, node_id=nid,
+                defaults={"org_id": org_id, "source": "TEACHER"},
+            )
+            if was_created:
+                created += 1
+        return {"document_id": doc.pk, "node_ids": sorted(valid), "created": created}
+
+    @staticmethod
+    @transaction.atomic
+    def mark_segment_error(
+        *, org_id: int, block_id: int, reason: str, user_id: int | None,
+    ) -> dict[str, Any]:
+        """标记切块错误：置 FLAGGED + 插 flag 行（R64），不改原文。"""
+        block = KnowledgeSourceBlock.objects.filter(
+            pk=block_id, org_id=org_id, deleted_at__isnull=True,
+        ).first()
+        if block is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="原文块不存在")
+        # ★ 检查修复：重复点击/重试不得重复插 flag（审计行虚高、界面重复展示）。
+        #   同一块 + 同一未解决原因 + 同一标记人只保留一条，重复调用更新理由即可。
+        flag = KnowledgeBlockFlag.objects.filter(
+            block=block, reason=reason or "", flagged_by_id=user_id,
+            resolved_by_revision__isnull=True,
+        ).first()
+        if flag is None:
+            KnowledgeBlockFlag.objects.create(
+                org_id=org_id, block=block, reason=reason or "",
+                flagged_by_id=user_id,
+            )
+        if block.lifecycle != "DEPRECATED" and (
+            block.lifecycle != "FLAGGED" or block.error_msg != (reason or "")
+        ):
+            block.lifecycle = "FLAGGED"
+            block.error_msg = reason or ""
+            block.save(update_fields=["lifecycle", "error_msg", "updated_at"])
+        # ★ P3：把带上下文与新旗标的完整块形态一并返回，界面一次刷新到位，
+        #   避免「标完还得再发一次 GET /blocks/{id}/」的接缝（老字段保留兼容）。
+        return {
+            "block_id": block.pk,
+            "lifecycle": block.lifecycle,
+            "flag_count": KnowledgeBlockFlag.objects.filter(block=block).count(),
+            "block": block_dict(block, context=True),
+            "historical_flags": flags_for_current_equivalent(
+                org_id=org_id, block=block,
+            ),
+        }
+
+    @staticmethod
+    @transaction.atomic
+    def reextract_document(
+        *, org_id: int, document_id: int, full_text: str,
+    ) -> dict[str, Any]:
+        """整份重建：软删旧块 → 新 revision 切块 → 推进 revision（同一事务）。
+
+        ★ 旧实现把「软删旧块」放在视图层、在 `extract_and_chunk` 的事务之外：
+          一旦切块抛错（如空文本校验失败），旧块已被软删而新块未建 → 资料
+          当前 revision 无块可读，资料内容丢失。整段必须同事务，要么全成
+          要么全回滚（R43/R46）。
+        ★ 视图层禁止直接 ORM 写（本文件模块头铁律）：编排统一收口到 service。
+        """
+        import hashlib
+        from django.utils import timezone
+
+        doc = KnowledgeDocument.objects.filter(
+            pk=document_id, org_id=org_id, deleted_at__isnull=True,
+        ).first()
+        if doc is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资料不存在")
+        if not (full_text or "").strip():
+            raise ValidationFailed(detail="必须提供 text 才能整份重建")
+
+        old_sha = doc.full_text_sha256
+        new_sha = hashlib.sha256(full_text.encode("utf-8")).hexdigest()
+        new_rev = doc.current_revision + 1
+        now = timezone.now()
+        # 旧 revision 块软删；历史 QuestionEvidenceRef 仍指向旧块（PROTECT 不丢）。
+        KnowledgeSourceBlock.objects.filter(
+            document=doc, revision=doc.current_revision,
+            deleted_at__isnull=True,
+        ).update(deleted_at=now)
+
+        result = KnowledgeLibraryService.extract_and_chunk(
+            org_id=org_id, document_id=document_id,
+            full_text=full_text, revision=new_rev,
+        )
+        # extract_and_chunk 内部重新查 doc 并写了 full_text_sha256 / parse_status；
+        # 这里重新取最新实例再推进 revision，避免覆盖它刚写的字段。
+        doc.refresh_from_db()
+        doc.current_revision = new_rev
+        doc.save(update_fields=["current_revision", "updated_at"])
+        # ★ 检查修复：旧 revision 块已软删，DERIVED 卡必须按"存活来源"重算可见性。
+        _recompute_entries_for_document(doc)
+
+        result["rollback_hint"] = (
+            "切块边界已调整，原文内容未变" if old_sha and old_sha == new_sha
+            else "原文内容已变更"
+        )
+        result["previous_sha256"] = old_sha
+        return result
+
+    @staticmethod
+    @transaction.atomic
+    def soft_delete_document(*, org_id: int, document_id: int) -> dict[str, Any]:
+        """软删资料：资料+块软删，历史引用仍指向旧块（R29/R57）。"""
+        doc = KnowledgeDocument.objects.filter(
+            pk=document_id, org_id=org_id, deleted_at__isnull=True,
+        ).first()
+        if doc is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资料不存在")
+        from django.utils import timezone
+        now = timezone.now()
+        doc.deleted_at = now
+        doc.save(update_fields=["deleted_at", "updated_at"])
+        KnowledgeSourceBlock.objects.filter(
+            document=doc, deleted_at__isnull=True,
+        ).update(deleted_at=now)
+        # ★ 检查修复：块随资料软删后，DERIVED 卡必须重算（否则卡在旧 PERSONAL，
+        #   collect() 的 ORG 过滤把证据全丢，而且此时已无块可恢复）。
+        _recompute_entries_for_document(doc)
+        return {"document_id": doc.pk, "deleted": True}
+
+    @staticmethod
+    def node_documents(
+        *, org_id: int, node_id: int, visibility: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """知识点下资料反向导航（R25）：按 document.visibility 过滤。"""
+        qs = KnowledgeDocument.objects.filter(
+            org_id=org_id,
+            deleted_at__isnull=True,
+            document_nodes__node_id=node_id,
+        )
+        if visibility:
+            qs = qs.filter(visibility=visibility)
+        else:
+            qs = qs.filter(visibility="ORG")
+        return [document_dict(d, with_counts=False) for d in qs.distinct()]
+
+
+# ══════════════════════════════════════════════════════════════
+#  P3 · 题目「依据」区（只读组装，视图层禁写仍成立）
+# ══════════════════════════════════════════════════════════════
+
+
+def flags_for_current_equivalent(*, org_id: int, block: KnowledgeSourceBlock) -> list[dict[str, Any]]:
+    """按 R64 把**旧 revision 等价块**上的未解决标记带出来（P1-22）。
+
+    ★ 等价判据与 `find_equivalent_block()` 同源：`(document, page_no,
+      heading_path, sha256)`，同页多块再比 `start_offset`。原文变更导致
+      sha256 不同则不带出（不张冠李戴）。
+    ★ `resolved_by_revision <= 当前 revision` 视为已解决，不再展示；该字段
+      目前只有读路径，按方案语义先行实现，后补写入方即可自动生效。
+    ★ 当前块自身的标记由 `block_dict(context=True)["flags"]` 给出；这里只
+      返回**历史**标记，界面需标注「历史标记来自 revision N」，不重复输出。
+    """
+    # ★★ 必须用 `_base_manager`：旧 revision 块在 reextract 时已软删，
+    #   `KnowledgeSourceBlock.objects`（OrgScopedManager）默认过滤 deleted_at，
+    #   用它查旧块恒空 —— 与 P2 踩过的软删管理器坑同款，且接口照样 200。
+    old = KnowledgeSourceBlock._base_manager.filter(
+        org_id=org_id,
+        document_id=block.document_id,
+        revision__lt=block.revision,
+        page_no=block.page_no,
+        heading_path=block.heading_path,
+        sha256=block.sha256,
+    ).exclude(pk=block.pk)
+    if block.start_offset is not None:
+        old = old.filter(start_offset=block.start_offset)
+    out: list[dict[str, Any]] = []
+    for old_block in old.prefetch_related("flags"):
+        for flag in old_block.flags.all():
+            if flag.resolved_by_revision is not None and \
+                    flag.resolved_by_revision <= block.revision:
+                continue
+            out.append({
+                "id": flag.pk,
+                "reason": flag.reason,
+                "flagged_at": flag.flagged_at.isoformat() if flag.flagged_at else None,
+                "flagged_by_id": flag.flagged_by_id,
+                "from_revision": old_block.revision,
+                "from_block_id": old_block.pk,
+                "resolved_by_revision": flag.resolved_by_revision,
+                "historical": True,
+                "label": f"历史标记来自 revision {old_block.revision}",
+            })
+    return out
+
+
+def _recompute_entries_for_document(doc: KnowledgeDocument) -> int:
+    """资料软删/重切后，重算所有引用过本文档原块的 DERIVED 卡可见性。
+
+    ★ 检查修复：软删块/重建 revision 会让"卡绑的 PERSONAL 块"消失，若不重算，
+      卡仍卡在 PERSONAL，`collect()` 的 ORG 过滤把整张卡的证据全部丢弃。
+      与 `set_visibility` 的级联口径一致，收口成一个函数避免两处分叉。
+    """
+    entry_ids = list(
+        KnowledgeEntryBlockRef._base_manager.filter(
+            block__document=doc,
+        ).values_list("entry_id", flat=True).distinct()
+    )
+    changed = 0
+    for eid in entry_ids:
+        entry = KnowledgeEntry.objects.filter(
+            pk=eid, visibility_source="DERIVED",
+        ).first()
+        if entry is None:
+            continue
+        before = entry.visibility
+        after = recompute_entry_visibility(entry)
+        if after != before:
+            changed += 1
+    return changed
+
+
+def question_evidences(*, org_id: int, question: Any) -> dict[str, Any]:
+    """题目「依据」区取数：逐条 `QuestionEvidenceRef` + 块定位/上下文/标记。
+
+    ★ 权限由视图层先过 `can_read_content(question)`；这里只做机构收窄。
+    ★ `block` 是 PROTECT：资料软删/整份重建后历史证据仍指向旧块，本函数
+      照常返回（审计需要）；界面按 lifecycle 展示警示，不隐藏。
+    """
+    from django.db.models import Prefetch
+
+    from apps.knowledge.models import QuestionEntryRef
+
+    refs = QuestionEntryRef.objects.filter(
+        question=question,
+    ).select_related("entry_version", "node").order_by("id")
+    # ★ N+1 修复：Prefetch 显式排序，block_dict 走 `block.flags.all()` 命中缓存。
+    evs = QuestionEvidenceRef.objects.filter(
+        question_ref__in=refs, org_id=org_id,
+    ).select_related(
+        "block__document", "question_ref__entry_version", "question_ref__entry",
+    ).prefetch_related(
+        Prefetch(
+            "block__flags",
+            queryset=KnowledgeBlockFlag.objects.order_by("-flagged_at"),
+        ),
+    ).order_by("id")
+
+    items: list[dict[str, Any]] = []
+    documents: dict[int, dict[str, Any]] = {}
+    for ev in evs:
+        block = ev.block
+        ref = ev.question_ref
+        bd = block_dict(block, context=True)
+        current_flags = list(bd.pop("flags"))
+        historical = flags_for_current_equivalent(org_id=org_id, block=block)
+        items.append({
+            "evidence_id": ev.pk,
+            "question_ref_id": ref.pk,
+            # ★ 双口径兼容：`block_id`/`block_text` 与 EvidenceService.trace 同键，
+            #   `id`/`text` 与 block_dict 同键 —— 前端依据区用前者，编辑器用后者。
+            "block_id": block.pk,
+            "block_text": block.text,
+            "entry_id": ref.entry_id,
+            "entry_title": ref.entry_version.title if ref.entry_version_id else "",
+            "entry_version_no": (
+                ref.entry_version.version_no if ref.entry_version_id else None
+            ),
+            "is_current": ref.is_current,
+            "section": ref.section,
+            "section_index": ref.section_index,
+            "node_id": ref.node_id,
+            "evidence_quote": ev.evidence_quote,
+            "verify_state": ev.verify_state,
+            "verified_at": ev.verified_at.isoformat() if ev.verified_at else None,
+            "verify_method": ev.verify_method,
+            **bd,
+            "flags": current_flags,
+            "historical_flags": historical,
+        })
+        doc = block.document
+        if doc.pk not in documents and doc.org_id == org_id and \
+                doc.deleted_at is None:
+            documents[doc.pk] = {
+                "id": doc.pk,
+                "title": doc.title,
+                "visibility": doc.visibility,
+                "current_revision": doc.current_revision,
+            }
+    return {
+        "question_id": question.pk,
+        "items": items,
+        "total": len(items),
+        "documents": sorted(documents.values(), key=lambda d: d["id"]),
+    }

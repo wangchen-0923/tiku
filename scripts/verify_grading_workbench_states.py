@@ -106,12 +106,31 @@ def cleanup(org_id: int) -> None:
         User._base_manager.filter(pk=u.pk).delete()
 
 
+def _owner_id(org_id: int) -> int:
+    """该机构的题目归属人（`question.created_by_id` 为 NOT NULL，V-189）。
+
+    ★ `_mk()` 是模块级函数，引用不到 `_run()` 里的局部 `stu`
+      —— 那样会 NameError。
+    """
+    from django.contrib.auth import get_user_model
+
+    user = (
+        get_user_model().objects
+        .filter(org_id=org_id, deleted_at__isnull=True)
+        .exclude(role="STUDENT").order_by("id").first()
+    )
+    if user is None:
+        raise SystemExit(f"✗ 机构 #{org_id} 没有任何可用账户，无法造题")
+    return user.pk
+
+
 def _mk(org_id: int, course, stem: str, qtype: str, options, answer) -> Question:
     q = QuestionService.create_question(
         org_id=org_id, course_id=course.id, question_type=qtype,
         stem_text=stem,
         options=[{"label": lbl, "content_text": txt} for lbl, txt in options],
         answer=answer, source_type="TEST",
+        created_by_id=_owner_id(org_id),
     )
     QuestionService.approve_question(org_id=org_id, question_id=q.id)
     return Question.objects.for_org(org_id).get(pk=q.id)

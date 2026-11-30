@@ -175,8 +175,11 @@ class PaperSelector:
         *,
         paper_id: int | None = None,
         course_id: int | None = None,
+        chapter_ids: list[int] | None = None,
         task_ids: list[int] | None = None,
         node_ids: list[int] | None = None,
+        tag_ids: list[int] | None = None,
+        tag_owner=None,
         question_types: list[str] | None = None,
         difficulty_bands: list[str] | None = None,
         exclude_question_ids: list[int] | None = None,
@@ -188,11 +191,17 @@ class PaperSelector:
           **已在本卷的题**，避免同一份卷子重复出题。
 
         `paper_id` 与 `exclude_question_ids` 可同时传，取并集排除。
+
+        ★ `tag_ids`（批次 C）：个性标签在 `usable_for_paper()` 里被翻译成
+          节点集合，这里只负责透传 —— 组卷引擎不知道「标签」这回事。
         """
         qs = QuestionSelector.usable_for_paper(
             org_id,
+            chapter_ids=chapter_ids,
             task_ids=task_ids,
             node_ids=node_ids,
+            tag_ids=tag_ids,
+            tag_owner=tag_owner,
             question_types=question_types,
             difficulty_bands=difficulty_bands,
         )

@@ -3,20 +3,13 @@
 职责：参数校验、权限、调 Service/Selector、序列化。
 ★ 禁止业务计算、禁止直接 ORM 写。
 
-★★ 本模块最重要的一个接口是 `POST /ai/questions/generate/`，
-  它有**两条出口**，而这两条出口的区别是全项目最容易被误解的地方：
+★★ 本模块最重要的一个接口是 `POST /ai/questions/generate/`。
 
-    HTTP 200 + `code="AI.KB_INSUFFICIENT"`  知识库依据不足
-                                            （**非错误**，是业务分支）
-    HTTP 202 + `task_id`                    通过闸门，异步生题
-
-  ★ 前端**必须先判 `code` 再判状态码**。若把 `KB_INSUFFICIENT`
-    当成错误提示成红色报错，老师会以为系统坏了——而正确动作是
-    「去补一条知识库内容」。
-
-  ★ 「不调用模型」这件事**必须留痕**：`KB_EMPTY` 与
-    `KB_INSUFFICIENT` 都要能被运营统计到，否则
-    「AI 生题为什么这么慢/这么贵」永远查不清。
+  2026-11-24 起（决策 D7）知识库**数量门禁取消**：0 条或少于阈值
+  不再返回 `AI.KB_INSUFFICIENT` 分支，统一 202 + `task_id` 进入生题，
+  通过 `kb_warning` 黄条提示质量风险。
+  ★ `AI.KB_INSUFFICIENT` / `KB_EMPTY` 仅保留给历史日志与旧响应解释，
+    不是当前接口会新产生的分支。
 """
 
 from __future__ import annotations
@@ -276,6 +269,7 @@ def _enqueue_generation(
         "kb_entry_ids": gate["kb_entry_ids"],
         "kb_hit_count": gate["kb_hit_count"],
         "kb_min_entries": gate["kb_min_entries"],
+        "kb_warning": gate.get("warning", ""),
         "availability_mode": availability["mode"],
         "prompt_template_key": summary.get("prompt_template") or matcher_key(
             getattr(nodes[0], "subject", "") or "general",
@@ -386,21 +380,26 @@ def _record_feedback(
 ):
     """写一条人工反馈。
 
-    ★★ `ai_call_log_id` 是**必填**的——不是「可选」。
+    ★★ `ai_call_log_id` 在本函数里仍是**必填**，但数据库已不再强制
+      （`AIFeedback.ai_call_log` 于 P6 改为 `null=True / SET_NULL`）。
 
-      我第一版把它当可空（`ai_call_log = None` 时也建记录），
-      被数据库的 NOT NULL 约束挡下来了。**约束是对的，我错了**：
+      为什么两处口径不同：
 
-        「这次 AI 调用被采纳 / 修改 / 拒绝」这句话，
-        主语是**一次调用**。没有它，这条反馈就只是一条
-        孤立的「某题被改过」——无法归因到任何一次 AI 输出，
-        也就不可能用来评估提示词或模型质量。
+        · **本函数**服务的是「AI 产出被采纳 / 修改 / 拒绝」，主语是
+          **一次具体的调用**。没有它就无法归因到任何一次 AI 输出，
+          也就无法评估提示词或模型质量。所以这里继续拒收空值。
+        · **切题训练**（`apps.ingest.training`）判定的是「这道题切对了吗」，
+          而切题有纯规则通道（Level0/1 不调 AI），那时**没有调用可指向**。
+          原来的 `null=False` 逼调用方二选一：塞一条假 call_log（污染成本
+          与命中率报表），或者不记反馈（训练页没有数据）。两条都更糟。
 
-      ★ 顺带：约束在数据库层而不是只在 `clean()` 里，
-        这是对的；否则绕过 API 的写入（脚本、后台）会漏进去。
+      ★ 空值的语义是明确的：「这条判定与某次 AI 调用无关」。
+        与「日志被清理了」也能区分：前者建的时候就是 null，
+        后者是删日志时被 SET_NULL 置空。
 
-    ★ 还要校验它属于本机构：否则可以把反馈挂到别人机构的调用上，
-      从而污染那家的采纳率统计。
+      ★ 我不再坚持「约束放在数据库层更安全」这句：它对「必须有」的字段成立，
+        对「按业务类型有的必须有」不成立 —— DB 约束表达不了这种条件性，
+        硬塞会逼出假数据。条件校验放本函数，是唯一诚实的位置。
     """
     from apps.ai.models import AIFeedback, AICallLog
     from apps.questionbank.selectors import QuestionSelector

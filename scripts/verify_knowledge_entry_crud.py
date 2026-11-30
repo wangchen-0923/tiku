@@ -1,17 +1,16 @@
-﻿"""知识库条目 **更新 / 删除 + 依赖校验** 回归（需求 3 · P1-16b · 决策 Q7）。
+﻿"""知识库条目 **更新 / 删除 + 版本留痕** 回归（决策 D3/D7）。
 
-★★ 需求方口径（照此实现，不自行发明）：
+★★ 2026-11-24 口径变更：旧「有题不可改/删」闸门已取消。
 
-    > **该「知识点」下没有任何题目时，才允许改/删该知识点的条目。**
+    条目的**依据可编辑**，但不能让老题的依据漂移。新口径三条：
 
-    落实成三条可证伪的规则：
+      ① 有题知识点上的条目照样可 PATCH / DELETE；
+      ② 每次编辑生成**不可变版本快照 v2+**，旧版本不改写；
+      ③ 题目若登记过 `QuestionEntryRef`，它锁定的是当时版本，
+         条目改版/摘挂都不影响历史题目的可追溯依据。
 
-      ① **按知识点整体判断**，不是按条目逐条判断；
-      ② 一条条目可关联**多个**知识点（`KnowledgeEntry` 没有
-         `knowledge_node` 外键，走中间表 `entry_links`）——
-         **任一**知识点下有题就拒；
-      ③ 「有题」按 `QuestionKnowledge` 关联、题目**未软删**统计，
-         ★ **草稿题（DRAFT）也算**（保守口径，宁可挡住）。
+    ★ 依赖取数 `question_dependency()` 仍保留，只用于统计展示
+      （「被 N 题引用」），不再作为写操作门禁。
 
 ★★ 本脚本跑在**真库 PostgreSQL**（机构 1 有 44 个知识点 / 110 条条目 /
     1944 道在用题）。所有构造数据都按**本次创建的精确 id**清理，
@@ -64,9 +63,13 @@ from apps.accounts.services import AuthService  # noqa: E402
 from apps.audit.models import AuditLog  # noqa: E402
 from apps.common.constants import KnowledgeEntryStatus  # noqa: E402
 from apps.knowledge.models import (  # noqa: E402
+    Chapter,
+    Course,
     KnowledgeEntry,
     KnowledgeEntryNode,
+    KnowledgeEntryVersion,
     KnowledgeNode,
+    Task,
 )
 from apps.knowledge.services import KnowledgeEntryService  # noqa: E402
 from apps.org.models import Org  # noqa: E402
@@ -82,6 +85,11 @@ URL_ONE = KN + "/entries/{eid}/"
 #:   清理只认这些标识 + 运行时记下的精确 id。
 TEST_USERS = ("zfre3_admin_probe", "zfre3_teacher_probe")
 TEST_NODE_CODES = ("ZFR3-FREE", "ZFR3-FREE2", "ZFR3-DRAFT", "ZFR3-OTHER")
+#: ★ 本脚本自建的**私有课程**编码（2026-11-23，一人一棵树之后）。
+#:   原来把测试知识点挂在**公共课程**（机械基础）下，而写判据
+#:   `can_write_course()` 只认课程创建者 ⇒ 全部 PATCH/DELETE 403
+#:   「该课程在公共课程库中，只能挂载到自己的课程」。接口没错，夹具错了。
+TEST_COURSE_CODE = "ZFR3-OWN"
 TEST_ORG_NAME = "回归3-隔离机构"
 TEST_STEM_PREFIX = "回归3 草稿题"
 #: 条目按**标题/正文**识别（脚本里的常量，不是模糊前缀匹配）
@@ -103,12 +111,21 @@ MINE = {
     "entry": set(),
     "link": set(),
     "node": set(),
+    "course": set(),
+    "chapter": set(),
+    "task": set(),
     "question": set(),
     "qlink": set(),
     "user": set(),
     "org": set(),
     "audit": set(),
 }
+
+#: 创建条目的「操作者」= 本脚本自建的管理员。由 `_run()` 赋值。
+#: ★ 不给 `created_by_id` 建出来的条目 `created_by IS NULL`，
+#:   会被判成「平台统一导入的公共条目」⇒ 谁都改不了（403）。
+#:   这正是本轮 6 条断言红的直接原因。
+OPERATOR_ID: int | None = None
 
 
 # ══════════════════════════════════════════════════════════════
@@ -153,6 +170,9 @@ def counts() -> dict[str, int]:
         "knowledge_entry": KnowledgeEntry._base_manager.count(),
         "knowledge_entry_node": KnowledgeEntryNode._base_manager.count(),
         "knowledge_node": KnowledgeNode._base_manager.count(),
+        "knowledge_course": Course._base_manager.count(),
+        "knowledge_chapter": Chapter._base_manager.count(),
+        "knowledge_task": Task._base_manager.count(),
         "question": Question._base_manager.count(),
         "question_knowledge": QuestionKnowledge._base_manager.count(),
         "audit_log": AuditLog.objects.count(),
@@ -183,6 +203,15 @@ def cleanup(audit_floor: int = 0) -> None:
         Question._base_manager.filter(id__in=list(MINE["question"])).delete()
     if MINE["node"]:
         KnowledgeNode._base_manager.filter(id__in=list(MINE["node"])).delete()
+    # ★ 自建课程树按「任务 → 章 → 课」反序删：外键是 PROTECT，
+    #   顺序反了会 ProtectedError，而它发生在 finally 里 ——
+    #   清理只做一半，下一轮基线全歪。
+    if MINE["task"]:
+        Task._base_manager.filter(id__in=list(MINE["task"])).delete()
+    if MINE["chapter"]:
+        Chapter._base_manager.filter(id__in=list(MINE["chapter"])).delete()
+    if MINE["course"]:
+        Course._base_manager.filter(id__in=list(MINE["course"])).delete()
     if MINE["user"]:
         User._base_manager.filter(id__in=list(MINE["user"])).delete()
     if MINE["org"]:
@@ -225,6 +254,14 @@ def adopt_residue() -> int:
         Question._base_manager.filter(stem_text__startswith=TEST_STEM_PREFIX))
     org_ids = [o.id for o in orgs]
     node_ids = [n.id for n in nodes]
+    # ★ 自建课程树也要认领：否则上一轮崩溃后课程/章/任务留在库里，
+    #   本轮「回到基线」永远差 3 个，而报错看起来像「代码多建了东西」。
+    courses = list(Course._base_manager.filter(code=TEST_COURSE_CODE))
+    course_ids = [c.id for c in courses]
+    chapter_ids = list(Chapter._base_manager.filter(
+        course_id__in=course_ids).values_list("id", flat=True))
+    task_ids = list(Task._base_manager.filter(
+        course_id__in=course_ids).values_list("id", flat=True))
 
     entries = list(
         KnowledgeEntry._base_manager.filter(title__in=TEST_ENTRY_MARKERS)
@@ -237,13 +274,14 @@ def adopt_residue() -> int:
     entry_ids = sorted({e.id for e in entries})
 
     n = (len(users) + len(orgs) + len(node_ids) + len(questions)
-         + len(entry_ids))
+         + len(entry_ids) + len(course_ids))
     if not n:
         return 0
 
     print(f"★ 发现上一轮残留（精确标识）：entry={entry_ids} "
           f"node={node_ids} question={[q.id for q in questions]} "
-          f"org={org_ids} user={[u.username for u in users]}")
+          f"course={course_ids} org={org_ids} "
+          f"user={[u.username for u in users]}")
     QuestionKnowledge._base_manager.filter(
         question_id__in=[q.id for q in questions]).delete()
     KnowledgeEntryNode._base_manager.filter(entry_id__in=entry_ids).delete()
@@ -252,6 +290,9 @@ def adopt_residue() -> int:
         id__in=[q.id for q in questions]).delete()
     KnowledgeNode._base_manager.filter(org_id__in=org_ids).delete()
     KnowledgeNode._base_manager.filter(id__in=node_ids).delete()
+    Task._base_manager.filter(course_id__in=course_ids).delete()
+    Chapter._base_manager.filter(course_id__in=course_ids).delete()
+    Course._base_manager.filter(id__in=course_ids).delete()
     User._base_manager.filter(id__in=[u.id for u in users]).delete()
     Org._base_manager.filter(id__in=org_ids).delete()
     print(f"★ 已清理 {n} 类残留（共 {len(entry_ids)} 条条目）")
@@ -260,10 +301,17 @@ def adopt_residue() -> int:
 
 def make_entry(*, content: str, node_ids: list[int], org_id: int = ORG,
                title: str = "") -> KnowledgeEntry:
-    """用**服务层**建条目（顺带验证 create 仍在工作）。"""
+    """用**服务层**建条目（顺带验证 create 仍在工作）。
+
+    ★★ `created_by_id` 必须给（2026-11-23）：不给就落成 `NULL`，
+      而 `NULL` 在写判据里等于「平台统一导入的公共条目」——
+      于是本脚本后面所有 PATCH/DELETE 全 403，看起来像权限坏了。
+      实测 6 条断言就这么红的。
+    """
     e = KnowledgeEntryService.create_entry(
         org_id=org_id, content=content, node_ids=node_ids,
         title=title or content[:40],
+        created_by_id=OPERATOR_ID,
     )
     MINE["entry"].add(e.id)
     for link in KnowledgeEntryNode._base_manager.filter(entry_id=e.id):
@@ -418,6 +466,31 @@ def _run(base: dict[str, int]) -> int:
     ac = new_client(token)
     tc = new_client(ttoken)
 
+    # ★★ 自建**私有课程树**（2026-11-23，「一人一棵树」之后）：
+    #   写判据 `can_write_course()` 只认「课程创建者本人」，
+    #   而原来这里把测试知识点挂在公共课程（`机械基础`）下 ——
+    #   所有写操作必然 403「该课程在公共课程库中」，接口完全正确。
+    #   自建一门课，`created_by` 必须是**本脚本的操作者**，
+    #   否则文案会变成「这不是你创建的课程」，同样是 403。
+    global OPERATOR_ID
+    OPERATOR_ID = admin.id
+    own_course = Course.objects.create(
+        org_id=ORG, name="回归3-自建课程", code=TEST_COURSE_CODE,
+        created_by_id=admin.id,
+    )
+    MINE["course"].add(own_course.id)
+    own_chapter = Chapter.objects.create(
+        course=own_course, name="回归3章", subject="专业课", seq=1,
+    )
+    MINE["chapter"].add(own_chapter.id)
+    own_task = Task.objects.create(
+        course=own_course, chapter=own_chapter, name="回归3任务",
+        code="ZFR3-OWN-T", seq=1,
+    )
+    MINE["task"].add(own_task.id)
+    print(f"\n夹具：自建课程 #{own_course.id} / 章 #{own_chapter.id} / "
+          f"任务 #{own_task.id}（创建者={admin.username}）")
+
     # ══════════════════════════════════════════════════════════
     section("R0 · 路由与基线（新增端点必须挂上）")
     # ══════════════════════════════════════════════════════════
@@ -447,10 +520,12 @@ def _run(base: dict[str, int]) -> int:
     # ★ 造两个**全新**的知识点，专供本脚本使用：
     #   这样「无题」这件事是我自己保证的，不依赖既有数据分布，
     #   也不会因为别人给既有节点挂题而让回归结果漂移。
+    #   ★ 挂到**自建课程**上（不是 `free_nodes[0].course`）：
+    #     公共课程树上的条目改不动，见 `_run` 里夹具那段的说明。
     def _mk_node(suffix: str) -> KnowledgeNode:
         n = KnowledgeNode.objects.create(
-            org_id=ORG, course=free_nodes[0].course, task=free_nodes[0].task,
-            subject=free_nodes[0].subject, name=f"回归3-{suffix}",
+            org_id=ORG, course=own_course, task=own_task,
+            subject=own_chapter.subject or "专业课", name=f"回归3-{suffix}",
             code=f"ZFR3-{suffix}", level=4, status="ACTIVE", sort_order=900,
         )
         MINE["node"].add(n.id)
@@ -518,62 +593,61 @@ def _run(base: dict[str, int]) -> int:
           f"HTTP {r.status_code} · {body(r).get('message')}")
 
     # ══════════════════════════════════════════════════════════
-    section("R2 · 知识点有题 → PATCH / DELETE 被拒，且列出有题的知识点")
+    section("R2 · 知识点有题 → 仍可 PATCH / DELETE，旧版本不漂移")
     # ══════════════════════════════════════════════════════════
     e2 = make_entry(content="R2 挂有题知识点", node_ids=[n_busy.id])
+    v1 = KnowledgeEntryVersion.objects.filter(
+        entry=e2, version_no=1).first()
+    check("前置：创建条目即建 v1 不可变快照", v1 is not None,
+          f"versions={list(KnowledgeEntryVersion.objects.filter(entry=e2).values_list('version_no', flat=True))}")
 
     r = ac.patch(URL_ONE.format(eid=e2.id),
-                 data=json.dumps({"title": "R2 试图改标题"}),
+                 data=json.dumps({"title": "R2 改后标题"}),
                  content_type="application/json")
     b = body(r)
-    check("★★★ 有题 → PATCH 被拒（409）", r.status_code == 409,
-          f"HTTP {r.status_code}")
-    check("★★★ 错误码 = KNOWLEDGE.ENTRY_IN_USE",
-          b.get("code") == "KNOWLEDGE.ENTRY_IN_USE", str(b.get("code")))
-    blocking = (b.get("data") or {}).get("blocking") or []
-    check("★★★ 响应列出**有题的知识点编码**（老师要知道去哪处理）",
-          any(x.get("code") == n_busy.code for x in blocking),
-          f"blocking={blocking}")
-    check("★★ 阻塞项带名称与题数",
-          all({"node_id", "code", "name", "question_count"} <= set(x)
-              for x in blocking) and blocking
-          and blocking[0]["question_count"] == busy_cnt,
-          f"{blocking}")
-    check("★★ 错误文案里也含编码（不只 JSON 里）",
-          n_busy.code in str(b.get("message")), str(b.get("message"))[:90])
+    check("★★★ 有题 → PATCH 放行（D7 取消写门禁）", r.status_code == 200,
+          f"HTTP {r.status_code} · {b.get('message')}")
     e2.refresh_from_db()
-    check("★★ 被拒后**没有落库**（标题还是原样）",
-          e2.title == "R2 挂有题知识点", e2.title)
+    check("★★★ 值真的改了（不是只回 200）",
+          e2.title == "R2 改后标题", e2.title)
+    v2 = KnowledgeEntryVersion.objects.filter(
+        entry=e2, version_no=2).first()
+    check("★★★ 编辑生成 v2 不可变快照", v2 is not None,
+          f"versions={list(KnowledgeEntryVersion.objects.filter(entry=e2).values_list('version_no', flat=True))}")
+    v1.refresh_from_db()
+    check("★★ v1 仍是原标题（旧题依据不漂移）",
+          v1.title == "R2 挂有题知识点", v1.title)
+    check("★★ 条目当前版本号推进到 2", e2.current_version_no == 2,
+          e2.current_version_no)
+
     r = ac.get(URL_ONE.format(eid=e2.id))
-    check("★ GET（只读）不受依赖校验影响 → 200",
-          r.status_code == 200, f"HTTP {r.status_code}")
+    b = body(r)
+    check("★ GET（只读）仍 200", r.status_code == 200,
+          f"HTTP {r.status_code}")
+    check("★ 详情带回当前版本号",
+          (b.get("data") or {}).get("current_version_no") == 2,
+          (b.get("data") or {}).get("current_version_no"))
 
     r = ac.delete(URL_ONE.format(eid=e2.id))
-    b = body(r)
-    check("★★★ 有题 → DELETE 被拒（409）", r.status_code == 409,
-          f"HTTP {r.status_code}")
-    check("★★★ 删除被拒的错误码一致",
-          b.get("code") == "KNOWLEDGE.ENTRY_IN_USE", str(b.get("code")))
-    check("★★★ 删除被拒时同样列出有题的知识点",
-          any(x.get("code") == n_busy.code
-              for x in ((b.get("data") or {}).get("blocking") or [])),
-          f"{(b.get('data') or {}).get('blocking')}")
-    check("★★ 被拒后**行没被软删**（deleted_at 仍为空）",
-          KnowledgeEntry._base_manager.get(pk=e2.id).deleted_at is None)
+    check("★★★ 有题 → DELETE 也放行（旧题仍锁定版本快照）",
+          r.status_code == 200,
+          f"HTTP {r.status_code} · {body(r).get('message')}")
+    check("★★ 条目已软删", KnowledgeEntry._base_manager.get(
+        pk=e2.id).deleted_at is not None)
 
     # ══════════════════════════════════════════════════════════
     section("R2b · 权限：教师可读；写要「本人创建」或学校账户")
     # ══════════════════════════════════════════════════════════
-    # ★ 越权断言必须用**可改的**条目（`e1` 挂在无题知识点上，管理员能改）。
-    #   若拿挂在有题知识点上的 `e2` 来试，403 与 409 都会出现，
-    #   就分不清「是权限拦的」还是「是依赖校验拦的」—— 断言失去证伪能力。
+    # ★ 越权断言必须用**未删除**的条目（`e1` 挂在无题知识点上）。
+    #   `e2` 在 R2 末尾已按 D7 软删，用它测 GET 只会拿到 404，
+    #   那就分不清「权限」与「删除态」—— 断言失去证伪能力。
     #
     # ★★ 2026-10-23 口径变更：条目归属老师个人（`created_by`），
     #   教师不再「一律不能写」，而是「只能写自己创建的」。
     #   这里的 `e1` 是**管理员**用服务层建的（`created_by` 为空/管理员），
     #   所以教师仍然 403 —— 但原因已经不是「写操作要机构管理员」，
     #   而是「不是本人创建」。完整矩阵见 `verify_knowledge_entry_owner.py`。
-    r = tc.get(URL_ONE.format(eid=e2.id))
+    r = tc.get(URL_ONE.format(eid=e1.id))
     check("★ 教师（TEACHER）可以 GET 单条详情 → 200", r.status_code == 200,
           f"HTTP {r.status_code}")
     r = tc.patch(URL_ONE.format(eid=e1.id),
@@ -597,31 +671,30 @@ def _run(base: dict[str, int]) -> int:
           r.status_code == 200, f"HTTP {r.status_code} · {body(r).get('message')}")
 
     # ══════════════════════════════════════════════════════════
-    section("R3 · 关联两个知识点、只有一个有题 → **任一有题即拒**")
+    section("R3 · 双挂（一个有题）→ 仍可编辑/删除，版本保留")
     # ══════════════════════════════════════════════════════════
     e3 = make_entry(content="R3 双挂条目", node_ids=[n_free.id, n_busy.id])
     check("前置：条目确实挂了两个知识点", len(link_ids(e3.id)) == 2,
           f"links={link_ids(e3.id)}")
 
-    r = ac.delete(URL_ONE.format(eid=e3.id))
-    b = body(r)
-    bl = (b.get("data") or {}).get("blocking") or []
-    check("★★★ 两个知识点只有一个有题 → DELETE 仍被拒（口径：任一有题即拒）",
-          r.status_code == 409, f"HTTP {r.status_code} · {b.get('code')}")
-    check("★★★ 阻塞清单**只列有题的那个**（无题的不用老师处理）",
-          [x["code"] for x in bl] == [n_busy.code],
-          f"{[x['code'] for x in bl]} vs 期望 [{n_busy.code}]")
-    check("★★ 被拒后行还在（未软删）",
-          KnowledgeEntry._base_manager.get(pk=e3.id).deleted_at is None)
-
     r = ac.patch(URL_ONE.format(eid=e3.id),
                  data=json.dumps({"title": "R3 改标题"}),
                  content_type="application/json")
-    check("★★★ 同一情形 PATCH 也被拒（改内容同样是动依据）",
-          r.status_code == 409, f"HTTP {r.status_code}")
+    check("★★★ 双挂含有题点 → PATCH 仍 200", r.status_code == 200,
+          f"HTTP {r.status_code} · {body(r).get('message')}")
+    e3.refresh_from_db()
+    check("★★ 标题真的改了", e3.title == "R3 改标题", e3.title)
+    check("★★ v2 快照已落", KnowledgeEntryVersion.objects.filter(
+        entry=e3, version_no=2).exists())
+
+    r = ac.delete(URL_ONE.format(eid=e3.id))
+    check("★★★ 双挂含有题点 → DELETE 仍 200", r.status_code == 200,
+          f"HTTP {r.status_code} · {body(r).get('message')}")
+    check("★★ 条目已软删", KnowledgeEntry._base_manager.get(
+        pk=e3.id).deleted_at is not None)
 
     # ══════════════════════════════════════════════════════════
-    section("R4 · 草稿题（DRAFT）也算「有题」→ 被拒（保守口径守卫）")
+    section("R4 · 草稿题（DRAFT）依赖仍可见，但不再拦写")
     # ══════════════════════════════════════════════════════════
     n_draft = _mk_node("DRAFT")
     q = Question.objects.create(
@@ -631,6 +704,7 @@ def _run(base: dict[str, int]) -> int:
         type="TRUE_FALSE", stem_text="回归3 草稿题：草稿也算有题吗？",
         stem_html="<p>回归3 草稿题</p>", answer="T",
         status="DRAFT",                        # ★ 草稿
+        created_by=teacher,
     )
     MINE["question"].add(q.id)
     ql = QuestionKnowledge.objects.create(
@@ -652,16 +726,20 @@ def _run(base: dict[str, int]) -> int:
 
     e4 = make_entry(content="R4 挂草稿题知识点", node_ids=[n_draft.id])
     r = ac.patch(URL_ONE.format(eid=e4.id),
-                 data=json.dumps({"content": "R4 试图改内容"}),
+                 data=json.dumps({"content": "R4 改后内容"}),
                  content_type="application/json")
-    check("★★★ 草稿题也算有题 → PATCH 被拒 409",
-          r.status_code == 409, f"HTTP {r.status_code} · {body(r).get('code')}")
+    check("★★★ 草稿题也算依赖，但 PATCH 仍 200", r.status_code == 200,
+          f"HTTP {r.status_code} · {body(r).get('message')}")
+    e4.refresh_from_db()
+    check("★★ 内容真的改了", e4.content == "R4 改后内容", e4.content)
+    check("★★ v2 快照已落", KnowledgeEntryVersion.objects.filter(
+        entry=e4, version_no=2).exists())
     r = ac.delete(URL_ONE.format(eid=e4.id))
-    check("★★★ 草稿题也算有题 → DELETE 被拒 409",
-          r.status_code == 409, f"HTTP {r.status_code} · {body(r).get('code')}")
+    check("★★★ 草稿题也算依赖，但 DELETE 仍 200", r.status_code == 200,
+          f"HTTP {r.status_code} · {body(r).get('message')}")
 
     # ══════════════════════════════════════════════════════════
-    section("R5 · 改动把**有题**的知识点新增进关联 → 被拒")
+    section("R5 · 改动把有题/草稿题知识点新增进关联 → 放行")
     # ══════════════════════════════════════════════════════════
     e5 = make_entry(content="R5 本来只挂无题点", node_ids=[n_free.id])
     check("前置：当前只挂无题知识点", link_ids(e5.id) == [n_free.id])
@@ -669,22 +747,21 @@ def _run(base: dict[str, int]) -> int:
     r = ac.patch(URL_ONE.format(eid=e5.id),
                  data=json.dumps({"node_ids": [n_free.id, n_busy.id]}),
                  content_type="application/json")
-    b = body(r)
-    check("★★★ 新增「有题」知识点到关联 → 被拒 409",
-          r.status_code == 409, f"HTTP {r.status_code} · {b.get('code')}")
-    check("★★★ 被拒时也列出那个有题的知识点编码",
-          any(x.get("code") == n_busy.code
-              for x in ((b.get("data") or {}).get("blocking") or [])),
-          f"{(b.get('data') or {}).get('blocking')}")
-    check("★★ 关联**没有被改动**（失败不留半成品）",
-          link_ids(e5.id) == [n_free.id], f"links={link_ids(e5.id)}")
+    check("★★★ 新增「有题」知识点到关联 → 放行",
+          r.status_code == 200,
+          f"HTTP {r.status_code} · {body(r).get('message')}")
+    check("★★ 关联真的改了（不留半截）",
+          link_ids(e5.id) == sorted([n_free.id, n_busy.id]),
+          f"links={link_ids(e5.id)}")
 
-    # 同一入口新增**草稿题**知识点也要拒
+    # 同一入口新增**草稿题**知识点也放行
     r = ac.patch(URL_ONE.format(eid=e5.id),
                  data=json.dumps({"node_ids": [n_draft.id]}),
                  content_type="application/json")
-    check("★★ 新增「只有草稿题」的知识点 → 同样被拒",
-          r.status_code == 409, f"HTTP {r.status_code}")
+    check("★★ 新增「只有草稿题」的知识点 → 同样放行",
+          r.status_code == 200, f"HTTP {r.status_code}")
+    check("★★ 关联换成草稿题知识点", link_ids(e5.id) == [n_draft.id],
+          f"links={link_ids(e5.id)}")
 
     # ── 只接受可编辑字段：派生/外键字段改了要报错 ──
     r = ac.patch(URL_ONE.format(eid=e5.id),
@@ -858,73 +935,47 @@ def _run(base: dict[str, int]) -> int:
     check("★ GET 不存在的 id → 404", r.status_code == 404, f"HTTP {r.status_code}")
 
     # ══════════════════════════════════════════════════════════
-    section("R10 · 绕过守卫：改挂**摘掉**有题的知识点 → 仍 409（新旧关联取并集）")
+    section("R10 · 改挂摘掉有题知识点 → 放行；旧版本仍锁定依据")
     # ══════════════════════════════════════════════════════════
-    # ★★ 这条是**实测复现过的绕道**（R10 之前没有任何用例覆盖它）：
-    #
-    #     条目同时挂 [无题点 A, 有题点 B]
-    #     → PATCH {"node_ids": [A]}        期望 409（B 有点在练，不许动依据）
-    #     → 实测旧实现返回 **200**，并把 B 的关联行摘掉（links 2 → 1）
-    #     → 此后 DELETE 该条目不再被拦（条目已不挂 B）→ B 的 AI 生题依据被删
-    #
-    #   根因：闸门只对**目标集合**取数（`node_ids` = {A}），而 docstring
-    #   承诺的是「新、旧**全部**关联一起过闸门」。修法是取**并集**。
-    #
-    # ★ 这里的断言分三层，缺一层这条用例就证伪不了：
-    #   ① HTTP 409 + `KNOWLEDGE.ENTRY_IN_USE`（不是 400/403，也不是 200）；
-    #   ② `data.blocking` 列出**被摘掉的那个**有题知识点（老师要知道为什么被拒）；
-    #   ③ 关联**真的没变**（links 仍 2 条、B 仍在）——只看状态码的话，
-    #      一个「返回 409 但已经把关联改了一半」的实现也会骗过用例。
-    e10 = make_entry(content="R10 双挂绕过用例", node_ids=[n_free.id, n_busy.id])
-    check("前置：绕过用例的条目确实同时挂无题点与有题点",
-          link_ids(e10.id) == sorted([n_free.id, n_busy.id]),
-          f"links={link_ids(e10.id)}")
+    # ★ 原「新旧并集门禁」已随 D7 取消。这里改钉真正要保证的事：
+    #   摘挂/删除可以发生，但编辑会生成不可变新版本；题目若引用旧版本，
+    #   仍可从旧快照追溯，不会跟着当前条目一起漂移。
+    e10 = make_entry(content="R10 双挂版本用例", node_ids=[n_free.id, n_busy.id])
+    v10_1 = KnowledgeEntryVersion.objects.filter(
+        entry=e10, version_no=1).first()
+    check("前置：条目同时挂无题点与有题点，且已有 v1",
+          link_ids(e10.id) == sorted([n_free.id, n_busy.id])
+          and v10_1 is not None,
+          f"links={link_ids(e10.id)} v1={v10_1}")
 
     r = ac.patch(URL_ONE.format(eid=e10.id),
                  data=json.dumps({"node_ids": [n_free.id]}),
                  content_type="application/json")
-    b = body(r)
-    bl10 = (b.get("data") or {}).get("blocking") or []
-    check("★★★ 改挂时**摘掉有题知识点** → 409（旧的只判目标集合会漏成 200）",
-          r.status_code == 409, f"HTTP {r.status_code} · {b.get('message')}")
-    check("★★★ 错误码 = KNOWLEDGE.ENTRY_IN_USE",
-          b.get("code") == "KNOWLEDGE.ENTRY_IN_USE", str(b.get("code")))
-    check("★★★ 阻塞清单列的是**被摘掉的那个**有题知识点（不是新集合）",
-          [x.get("code") for x in bl10] == [n_busy.code],
-          f"{[x.get('code') for x in bl10]} vs 期望 [{n_busy.code}]")
-    check("★★ 阻塞项带题数（与 `question_dependency` 的取数一致）",
-          bool(bl10) and bl10[0].get("question_count") == busy_cnt,
-          f"blocking={bl10}")
-    check("★★★ 关联**一条都没变**：links 仍 2 条、B 仍在（失败不留半成品）",
-          link_ids(e10.id) == sorted([n_free.id, n_busy.id])
-          and n_busy.id in link_ids(e10.id),
-          f"links={link_ids(e10.id)}（应为 {sorted([n_free.id, n_busy.id])}）")
-    e10.refresh_from_db()
-    check("★★ 被拒后条目本身也没被改动（内容仍是原样）",
-          e10.content == "R10 双挂绕过用例", e10.content)
-
-    # ★ 端到端：绕道的第一步被堵死之后，原本要保护的「B 的 AI 生题依据」
-    #   仍然挂在那里 → 紧接着的 DELETE 依旧被拦（旧实现这里会 200）。
-    r = ac.delete(URL_ONE.format(eid=e10.id))
-    check("★★★ 绕道失败后 DELETE 依旧 409（B 的依据没被摘掉）",
-          r.status_code == 409, f"HTTP {r.status_code} · {body(r).get('code')}")
-    check("★★★ 被拒的 DELETE 之后行仍在、关联仍是 2 条",
-          KnowledgeEntry._base_manager.get(pk=e10.id).deleted_at is None
-          and link_ids(e10.id) == sorted([n_free.id, n_busy.id]),
-          f"deleted_at={KnowledgeEntry._base_manager.get(pk=e10.id).deleted_at} "
+    check("★★★ 摘掉有题知识点 → 200（不再 409）", r.status_code == 200,
+          f"HTTP {r.status_code} · {body(r).get('message')}")
+    check("★★ 关联真的摘掉了", link_ids(e10.id) == [n_free.id],
           f"links={link_ids(e10.id)}")
+    check("★★ 摘挂也生成 v2 快照", KnowledgeEntryVersion.objects.filter(
+        entry=e10, version_no=2).exists())
+    v10_1.refresh_from_db()
+    check("★★ v1 内容仍是原样（老题依据不漂移）",
+          v10_1.title == "R10 双挂版本用例", v10_1.title)
 
-    # ★ 同一并集口径也覆盖**草稿题**（与 `assert_entry_modifiable` 的保守
-    #   口径一致）：摘掉「只有草稿题」的知识点同样要拒。
+    r = ac.delete(URL_ONE.format(eid=e10.id))
+    check("★★★ 摘挂后 DELETE 也 200", r.status_code == 200,
+          f"HTTP {r.status_code} · {body(r).get('message')}")
+    check("★★ 版本快照不随软删消失",
+          KnowledgeEntryVersion.objects.filter(entry=e10).count() >= 2)
+
+    # ★ 同一并集口径也覆盖**草稿题**：摘掉「只有草稿题」的知识点同样放行。
     e10d = make_entry(content="R10 摘掉草稿题知识点", node_ids=[n_free.id, n_draft.id])
     r = ac.patch(URL_ONE.format(eid=e10d.id),
                  data=json.dumps({"node_ids": [n_free.id]}),
                  content_type="application/json")
-    b = body(r)
-    check("★★★ 摘掉「只有草稿题」的知识点 → 409（草稿题也算有题）",
-          r.status_code == 409, f"HTTP {r.status_code} · {b.get('message')}")
-    check("★★ 关联没变（links 仍 2 条、草稿题知识点仍在）",
-          link_ids(e10d.id) == sorted([n_free.id, n_draft.id]),
+    check("★★★ 摘掉「只有草稿题」的知识点 → 200",
+          r.status_code == 200, f"HTTP {r.status_code} · {body(r).get('message')}")
+    check("★★ 关联确实摘掉了草稿题知识点",
+          link_ids(e10d.id) == [n_free.id],
           f"links={link_ids(e10d.id)}")
 
     # ★★ 反向守卫：`node_ids` **保持不变**的正常编辑必须仍然 200

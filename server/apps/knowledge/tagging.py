@@ -374,6 +374,7 @@ class KnowledgeReviewService:
     def review(
         *, org_id: int, link_id: int, state: str,
         operator_id: int | None = None, reason: str = "",
+        scope_user=None,
     ) -> Any:
         """确认 / 驳回一条知识点标注。
 
@@ -388,9 +389,19 @@ class KnowledgeReviewService:
         if state not in ("CONFIRMED", "REJECTED", "PENDING"):
             raise ValidationFailed(detail=f"未知的确认状态 {state}")
         link = QuestionKnowledge.objects.for_org(org_id).filter(
-            pk=link_id).select_related("knowledge_node").first()
+            pk=link_id).select_related("knowledge_node", "question").first()
         if link is None:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="标注不存在")
+
+        # ★ 只能确认**自己的题**的标注（V-173）：队列已按人收窄，
+        #   接口再拦一次 —— 否则知道 link_id 就能改别人的挂点确认状态，
+        #   而这件事不会体现在任何页面上。
+        if scope_user is not None and \
+                link.question.created_by_id != getattr(scope_user, "pk", None):
+            raise ZfError(
+                ErrorCode.AUTH_FORBIDDEN,
+                detail="这条标注属于别人的题，只能确认自己的题",
+            )
 
         before = {"review_state": link.review_state,
                   "is_primary": link.is_primary}
@@ -414,14 +425,24 @@ class KnowledgeCoverageService:
 
     @staticmethod
     def coverage_report(
-        org_id: int, *, course_id: int | None = None,
+        org_id: int, *, course_id: int | None = None, scope_user=None,
     ) -> dict[str, Any]:
-        """按章节 / 节点统计标注覆盖。"""
+        """按章节 / 节点统计标注覆盖。
+
+        ★★ `scope_user`（V-173，2026-11-23）：不传 `course_id` 时，
+          节点/题目/关联三张表原来都按**全校**统计 —— 一人一棵树之后，
+          教师看到的覆盖率是「全校私有题的覆盖率」，而他的树上可能
+          一道题都没有。三处都要收：节点（分母的结构）、题目（分母）、
+          关联（分子），漏一处就会得出「覆盖率 100% 但我的课没题」。
+        """
         from apps.questionbank.models import Question, QuestionKnowledge
 
+        node_qs = (KnowledgeNode.objects.for_org(org_id)
+                   .filter(deprecated_at__isnull=True))
+        if scope_user is not None:
+            node_qs = node_qs.filter(created_by=scope_user)
         nodes = list(
-            KnowledgeNode.objects.for_org(org_id)
-            .filter(deprecated_at__isnull=True)
+            node_qs
             .select_related("task", "task__chapter")
             .order_by("sort_order", "id")
         )
@@ -433,10 +454,15 @@ class KnowledgeCoverageService:
         questions = Question.objects.for_org(org_id).private_only()
         if course_id:
             questions = questions.filter(course_id=course_id)
+        if scope_user is not None:
+            questions = questions.filter(created_by=scope_user)
         total_q = questions.count()
 
+        link_qs = QuestionKnowledge.objects.for_org(org_id)
+        if scope_user is not None:
+            link_qs = link_qs.filter(question__created_by=scope_user)
         links = list(
-            QuestionKnowledge.objects.for_org(org_id)
+            link_qs
             .values("question_id", "knowledge_node_id", "is_primary",
                     "review_state")
         )
@@ -509,12 +535,27 @@ class KnowledgeCoverageService:
     @staticmethod
     def review_queue(
         org_id: int, *, review_state: str = "PENDING", limit: int = 100,
+        course_id: int | None = None, scope_user=None,
     ) -> dict[str, Any]:
         """标注确认队列（按置信度升序：最不可信的排前面）。
 
         ★ 升序而不是降序：老师的时间应该花在**最可能错**的标注上。
           按置信度降序排等于让他先看 100 条显然正确的。
+
+        ★★ `stem_preview` 取 `Question.stem_text`——**不要**写
+          `getattr(q, "stem", "")`。`Question` 没有 `stem` 字段（只有
+          `stem_html` / `stem_text`），`getattr` 带默认值不抛错，会
+          静默返回空串，界面上整列变成「（无题干）」而接口 200。
+          实测踩过一次：185 条待确认标注全部显示「无题干」，96 道题
+          的题干其实一条都不缺。**取字段一律直接属性访问**，写错名字
+          就让它 AttributeError，比空串安全。
+
+        ★ `course_id` 过滤：队列原本是全库的，进了多门课以后
+          「机械基础」页面会列出别的课的标注，老师确认时看不出
+          那条挂点属于哪门课。
         """
+        from django.utils.html import strip_tags
+
         from apps.questionbank.models import QuestionKnowledge
 
         qs = (
@@ -523,15 +564,23 @@ class KnowledgeCoverageService:
             .select_related("question", "knowledge_node")
             .order_by("confidence", "id")
         )
+        if course_id:
+            qs = qs.filter(knowledge_node__task__chapter__course_id=course_id)
+        if scope_user is not None:
+            # ★ 只列**自己的题**的标注（V-173）：确认动作会写关联行，
+            #   别人的题既写不了也不该出现在我的待办里。
+            qs = qs.filter(question__created_by=scope_user)
         total = qs.count()
         rows = []
         for link in qs[:limit]:
             q = link.question
+            # 纯文本优先；极少数只落了 HTML 的题退回去标签，别让界面空着
+            stem = (q.stem_text or "").strip() or strip_tags(q.stem_html or "")
             rows.append({
                 "link_id": link.id,
                 "question_id": link.question_id,
                 "question_type": str(q.type or ""),
-                "stem_preview": str(getattr(q, "stem", "") or "")[:120],
+                "stem_preview": " ".join(stem.split())[:120],
                 "node_id": link.knowledge_node_id,
                 "node_name": link.knowledge_node.name,
                 "is_primary": link.is_primary,

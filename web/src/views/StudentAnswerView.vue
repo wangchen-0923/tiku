@@ -27,7 +27,7 @@
  *     而后端会拒（`ASSIGNMENT_ALREADY_SUBMITTED`），体验很糟。
  */
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
 import { BusinessBranch } from '@/api/http'
@@ -50,10 +50,30 @@ const bindError = ref('')
 const binding = ref(false)
 
 // ── 作答 ──
-/** `sheet_seq → 作答`：选项题存卷面字母数组，填空题存逐空文本 */
-const answers = reactive<Record<number, { labels: string[]; blanks: string[] }>>(
-  {},
-)
+/**
+ * 一个小问的作答槽。
+ *
+ * ★ `value` 三态：`''` 未作答 / `'A'`·`'AC'` 选择题 / `true`·`false` 判断题。
+ *   判断题不能用 `false` 表示「未答」—— `false` 是**有效答案**（判为错）。
+ */
+interface SubSlot {
+  value: string | boolean
+  blanks: string[]
+  text: string
+}
+
+interface AnswerSlot {
+  /** 选项题存卷面字母数组 */
+  labels: string[]
+  /** 填空题存逐空文本 */
+  blanks: string[]
+  /** ★ 整题（材料 + N 个小问）逐问作答，键是小问序号 */
+  subs: Record<number, SubSlot>
+  /** ★ 本题累计作答用时（毫秒），不含切后台时间 */
+  elapsedMs: number
+}
+
+const answers = reactive<Record<number, AnswerSlot>>({})
 const index = ref(0)
 const submitting = ref(false)
 const savedTip = ref('')
@@ -62,6 +82,32 @@ const studentName = ref('')
 // ── 倒计时 ──
 const now = ref(Date.now())
 let timer: number | undefined
+
+// ── 每题计时 ──
+/** 当前正在作答的卷面题号与进入时刻；切换题目时把停留时间结算到该题。 */
+let activeSeq: number | null = null
+let activeSince = 0
+/** 页面隐藏时暂停计时（切后台不算作答时间）。 */
+let hiddenAt = 0
+
+function startTiming(seq: number): void {
+  // 先结算上一题
+  settleTiming()
+  activeSeq = seq
+  activeSince = Date.now()
+}
+
+function settleTiming(): void {
+  if (activeSeq === null || activeSince <= 0) return
+  const slot = answers[activeSeq]
+  if (slot) {
+    const hiddenMs = hiddenAt > 0 ? Date.now() - hiddenAt : 0
+    slot.elapsedMs += Math.max(0, Date.now() - activeSince - hiddenMs)
+  }
+  activeSeq = null
+  activeSince = 0
+  hiddenAt = 0
+}
 
 const questions = computed<StudentQuestion[]>(() => paper.value?.items ?? [])
 const current = computed<StudentQuestion | null>(
@@ -73,11 +119,26 @@ const answeredCount = computed(
     questions.value.filter((q) => {
       const a = answers[q.sheet_seq]
       if (!a) return false
+      // ★ 整题：任一小问有内容就算「答了」——不要求每问都答，
+      //   学生可能确实只会第一问；未答的小问由判分按 0 分计并在明细里写明。
+      const subs = q.sub_questions || []
+      if (subs.length) {
+        return subs.some((sq) => subHasAnswer(sq, a.subs[sq.no]))
+      }
       return S.isOptionType(q.type)
         ? a.labels.length > 0
         : a.blanks.some((x) => x.trim() !== '')
     }).length,
 )
+
+/** 一个小问是否已有作答内容。 */
+function subHasAnswer(sq: S.StudentSubQuestion, slot?: SubSlot): boolean {
+  if (!slot) return false
+  if (sq.type === 'TRUE_FALSE') return typeof slot.value === 'boolean'
+  if (S.isOptionType(sq.type)) return String(slot.value || '') !== ''
+  if (sq.type === 'FILL_BLANK') return slot.blanks.some((x) => x.trim() !== '')
+  return slot.text.trim() !== ''
+}
 const remain = computed(() => S.remainMs(paper.value?.end_at ?? '', now.value))
 const timeText = computed(() => S.formatDuration(remain.value))
 const overtime = computed(() => Boolean(paper.value) && remain.value <= 0)
@@ -91,8 +152,54 @@ function ensureSlots(): void {
         blanks: S.isOptionType(q.type)
           ? []
           : new Array(S.countBlanks(q.stem_text || q.stem_html || '')).fill(''),
+        subs: {},
+        elapsedMs: 0,
       }
     }
+    // ★ 整题：每个小问一个槽。按小问题型决定槽的形状 ——
+    //   不给填空题建满空的 `blanks` 数组的话，学生看不到「第几空」，
+    //   而判分是按空对位的。
+    const slot = answers[q.sheet_seq]
+    for (const sq of q.sub_questions || []) {
+      if (slot.subs[sq.no]) continue
+      slot.subs[sq.no] = {
+        value: '',
+        blanks: sq.type === 'FILL_BLANK'
+          ? new Array(
+            S.countBlanks(sq.stem_text || sq.stem_html || ''),
+          ).fill('')
+          : [],
+        text: '',
+      }
+    }
+  }
+}
+
+/** 断点续答：把后端回填的草稿写回本地作答槽。 */
+function applyDrafts(): void {
+  for (const q of questions.value) {
+    const d = q.draft
+    if (!d) continue
+    const slot = answers[q.sheet_seq]
+    if (!slot) continue
+    if (Array.isArray(d.labels)) slot.labels = [...d.labels]
+    if (Array.isArray(d.blanks)) {
+      // 按空位对位回填，长度与本地槽一致（避免增删空导致错位）
+      d.blanks.forEach((v, i) => {
+        if (i < slot.blanks.length) slot.blanks[i] = v
+      })
+    }
+    if (d.subs) {
+      for (const [noStr, sub] of Object.entries(d.subs)) {
+        const no = Number(noStr)
+        const target = slot.subs[no]
+        if (!target || !sub) continue
+        if (sub.value !== undefined) target.value = sub.value
+        if (Array.isArray(sub.blanks)) target.blanks = [...sub.blanks]
+        if (sub.text !== undefined) target.text = sub.text
+      }
+    }
+    slot.elapsedMs = Number(d.elapsed_ms ?? 0)
   }
 }
 
@@ -124,6 +231,7 @@ async function loadPaper(): Promise<boolean> {
   try {
     paper.value = await S.getPaper(token.value)
     ensureSlots()
+    applyDrafts()
     // ★ 后端会在绑定返回里带 `has_submitted`；这里再判一次，
     //   覆盖「绑定后离开、再回来」的情况。
     const st = paper.value.status
@@ -133,6 +241,8 @@ async function loadPaper(): Promise<boolean> {
     }
     if (st === 'NOT_STARTED' || st === 'IN_PROGRESS') {
       phase.value = 'answering'
+      // 首题开始计时
+      if (questions.value.length) startTiming(questions.value[0].sheet_seq)
       return true
     }
     phase.value = 'error'
@@ -151,15 +261,47 @@ async function loadPaper(): Promise<boolean> {
   }
 }
 
+/** 自动保存定时器（每 30 秒一次，静默保存）。 */
+let autoSaveTimer: number | undefined
+
 onMounted(async () => {
   await load()
   timer = window.setInterval(() => {
     now.value = Date.now()
   }, 1000)
+  // ★ 定时自动保存草稿（30 秒），断网/切后台/强刷都不丢答案
+  autoSaveTimer = window.setInterval(() => {
+    if (phase.value === 'answering') void saveProgress(true)
+  }, 30_000)
+  document.addEventListener('visibilitychange', onVisibilityChange)
 })
+
+// 切题时结算上一题用时、开始新题计时（覆盖所有切题入口）
+watch(index, () => {
+  const q = current.value
+  if (q && phase.value === 'answering') startTiming(q.sheet_seq)
+})
+
+// 页面隐藏时暂停计时、回来继续（切后台不算作答时间）
+function onVisibilityChange(): void {
+  if (document.hidden) {
+    hiddenAt = Date.now()
+    // 切后台时静默保存一次草稿，防止学生直接关页丢失
+    if (phase.value === 'answering') void saveProgress(true)
+  } else {
+    if (hiddenAt > 0 && activeSeq !== null) {
+      // 把隐藏期间的时间从本题计时里剔除
+      activeSince += Date.now() - hiddenAt
+      hiddenAt = 0
+    }
+  }
+}
 
 onBeforeUnmount(() => {
   if (timer) window.clearInterval(timer)
+  if (autoSaveTimer) window.clearInterval(autoSaveTimer)
+  settleTiming()
+  document.removeEventListener('visibilitychange', onVisibilityChange)
 })
 
 // ══════════════════════════════════════════════════
@@ -223,11 +365,81 @@ function isPicked(q: StudentQuestion, label: string): boolean {
   return (answers[q.sheet_seq]?.labels ?? []).includes(label)
 }
 
+// ── 整题：逐问交互 ──
+
+/** 当前这道题的小问（独立题为空数组）。 */
+const currentSubs = computed<S.StudentSubQuestion[]>(
+  () => current.value?.sub_questions || [],
+)
+
+/** 取某个小问的作答槽（没有就现建，避免模板里可选链满天飞）。 */
+function subSlot(sq: S.StudentSubQuestion): SubSlot {
+  const seq = current.value?.sheet_seq
+  const a = seq ? answers[seq] : undefined
+  if (!a) return { value: '', blanks: [], text: '' }
+  if (!a.subs[sq.no]) {
+    a.subs[sq.no] = { value: '', blanks: [], text: '' }
+  }
+  return a.subs[sq.no]
+}
+
+/** 点选小问的选项（多选可多选，单选/判断再点一次取消）。 */
+function pickSubOption(
+  sq: S.StudentSubQuestion, slot: SubSlot, label: string,
+): void {
+  if (S.isMultiSelect(sq.type)) {
+    const set = new Set(String(slot.value || '').split('').filter(Boolean))
+    if (set.has(label)) set.delete(label)
+    else set.add(label)
+    // ★ 字母序拼串：后端与判分侧都按字母序比对
+    slot.value = [...set].sort().join('')
+    return
+  }
+  slot.value = slot.value === label ? '' : label
+}
+
+function isSubPicked(slot: SubSlot, label: string): boolean {
+  return String(slot.value || '').split('').includes(label)
+}
+
+/** 判断题小问：两个按钮。★ 再点一次取消（与选项题同手感）。 */
+function pickSubTrueFalse(slot: SubSlot, v: boolean): void {
+  slot.value = slot.value === v ? '' : v
+}
+
 function buildPayload(): AnswerPayload[] {
   const out: AnswerPayload[] = []
   for (const q of questions.value) {
     const a = answers[q.sheet_seq]
     if (!a) continue
+
+    // ★★ 整题：把**已作答的小问**逐问提交。
+    //   键是小问序号（不是界面顺序）—— 后端按序号对位判分，
+    //   重排过的序号会把答案写到别的问上，而且不报错。
+    const subs = q.sub_questions || []
+    if (subs.length) {
+      const payload: Record<string, S.SubAnswer> = {}
+      for (const sq of subs) {
+        const slot = a.subs[sq.no]
+        if (!slot || !subHasAnswer(sq, slot)) continue
+        if (sq.type === 'TRUE_FALSE') {
+          payload[String(sq.no)] = { value: slot.value as boolean }
+        } else if (S.isOptionType(sq.type)) {
+          payload[String(sq.no)] = { value: String(slot.value) }
+        } else if (sq.type === 'FILL_BLANK') {
+          // ★ 空也照传：后端按「第 i 空」对位，中间留空不能把后面的空往前挤
+          payload[String(sq.no)] = { blanks: slot.blanks.map((x) => x.trim()) }
+        } else {
+          payload[String(sq.no)] = { text: slot.text }
+        }
+      }
+      // 一个小问都没答 → 不提交：提交空 subs 会让这道题看起来「已作答」
+      if (Object.keys(payload).length) {
+        out.push({ sheet_seq: q.sheet_seq, subs: payload })
+      }
+      continue
+    }
+
     if (S.isOptionType(q.type)) {
       if (a.labels.length) {
         out.push({ sheet_seq: q.sheet_seq, labels: [...a.labels] })
@@ -243,24 +455,33 @@ function buildPayload(): AnswerPayload[] {
       }
     }
   }
+  // ★ 统一附加每题累计用时（毫秒）
+  for (const p of out) {
+    p.elapsed_ms = answers[p.sheet_seq]?.elapsedMs ?? 0
+  }
   return out
 }
 
-/** 保存进度（不交卷）。★ 断网/切后台时学生不会丢答案。 */
-async function saveProgress(): Promise<void> {
+/** 保存进度（不交卷）。★ 断网/切后台时学生不会丢答案。
+ *  @param silent true=自动保存（不弹提示、不显示 loading）
+ */
+async function saveProgress(silent = false): Promise<void> {
   if (submitting.value) return
-  submitting.value = true
+  if (!silent) submitting.value = true
+  const payload = buildPayload()
+  if (!payload.length) return
   try {
-    const r = await S.submit(token.value, buildPayload(), false)
-    savedTip.value = `已保存 ${r.saved} 道题`
-    if (r.failed) {
-      // ★ 部分失败必须告诉学生：否则他以为都存上了
+    const r = await S.submit(token.value, payload, false)
+    savedTip.value = r.draft_saved_at
+      ? `草稿已保存于 ${new Date(r.draft_saved_at).toLocaleTimeString('zh-CN', { hour12: false })}`
+      : `已保存 ${r.saved} 道题`
+    if (r.failed && !silent) {
       ElMessage.warning(`${r.failed} 道题未能保存，请检查后重试`)
     }
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '保存失败')
+    if (!silent) ElMessage.error(e instanceof Error ? e.message : '保存失败')
   } finally {
-    submitting.value = false
+    if (!silent) submitting.value = false
   }
 }
 
@@ -279,6 +500,7 @@ async function handleSubmit(): Promise<void> {
   }
   submitting.value = true
   try {
+    settleTiming()  // 把当前题的停留时间结算进去
     const r = await S.submit(token.value, buildPayload(), true)
     if (r.failed) {
       // ★★ 部分失败**不能**说「交卷成功」——学生会以为全交上了。
@@ -397,46 +619,138 @@ async function handleSubmit(): Promise<void> {
                 `$\frac{1}{2}$`」这种最尴尬的不一致。 -->
         <MathText tag="div" class="sa__stem" :source="current.stem_html" />
 
-        <!-- 选项题 -->
-        <div v-if="S.isOptionType(current.type)" class="sa__opts">
-          <button
-            v-for="o in current.options"
-            :key="o.position_label"
-            class="sa__opt"
-            :class="{ 'sa__opt--on': isPicked(current, o.position_label) }"
-            @click="pickOption(current, o.position_label)"
-          >
-            <!-- ★ 显示 `sheet_label`（判断题印 T/F），提交 `position_label`（A/B 位置） -->
-            <span class="sa__optlabel">{{ o.sheet_label }}</span>
+        <!-- ═════════ 整题（材料 + N 个小问）：逐问作答 ═════════
+             ★★ 一整道题在卷面上只有一个答题区，但学生要**分问写**。
+               原来这里只有一个大文本框（甚至没有输入框），学生交上去的
+               作答里没有 `subs`，判分侧就只能整题交人工。 -->
+        <div v-if="currentSubs.length" class="sa__subs">
+          <div v-for="sq in currentSubs" :key="sq.no" class="sa__sub">
+            <div class="sa__submeta">
+              <span class="sa__subno">({{ sq.no }})</span>
+              <span class="sa__badge">{{ S.typeLabel(sq.type) }}</span>
+              <span class="zf-dim">{{ Number(sq.score).toFixed(0) }} 分</span>
+            </div>
             <MathText
-              class="sa__opttext"
-              :source="o.content_html || o.content_text"
+              tag="div"
+              class="sa__substem"
+              :source="sq.stem_html || sq.stem_text"
             />
-          </button>
-          <p v-if="!current.options.length" class="sa__noopt">
-            这道题没有选项数据，请联系老师（题号 {{ current.sheet_seq }}）
+
+            <!-- 判断题小问：两个按钮（A 正确 / B 错误） -->
+            <div v-if="sq.type === 'TRUE_FALSE'" class="sa__opts">
+              <button
+                class="sa__opt"
+                :class="{ 'sa__opt--on': subSlot(sq).value === true }"
+                @click="pickSubTrueFalse(subSlot(sq), true)"
+              >
+                <span class="sa__optlabel">A</span>
+                <span class="sa__opttext">正确</span>
+              </button>
+              <button
+                class="sa__opt"
+                :class="{ 'sa__opt--on': subSlot(sq).value === false }"
+                @click="pickSubTrueFalse(subSlot(sq), false)"
+              >
+                <span class="sa__optlabel">B</span>
+                <span class="sa__opttext">错误</span>
+              </button>
+            </div>
+
+            <!-- 选择小问 -->
+            <div v-else-if="S.isOptionType(sq.type)" class="sa__opts">
+              <button
+                v-for="o in sq.options"
+                :key="o.position_label"
+                class="sa__opt"
+                :class="{ 'sa__opt--on': isSubPicked(subSlot(sq), o.position_label) }"
+                @click="pickSubOption(sq, subSlot(sq), o.position_label)"
+              >
+                <span class="sa__optlabel">{{ o.sheet_label }}</span>
+                <MathText
+                  class="sa__opttext"
+                  :source="o.content_html || o.content_text"
+                />
+              </button>
+              <p v-if="!sq.options.length" class="sa__noopt">
+                第 ({{ sq.no }}) 问没有选项数据，请联系老师
+              </p>
+            </div>
+
+            <!-- 填空小问 -->
+            <div v-else-if="sq.type === 'FILL_BLANK'" class="sa__blanks">
+              <div
+                v-for="(_, i) in subSlot(sq).blanks"
+                :key="i"
+                class="sa__blank"
+              >
+                <span class="sa__blankno">第 {{ i + 1 }} 空</span>
+                <input
+                  v-model="subSlot(sq).blanks[i]"
+                  class="sa__input"
+                  autocomplete="off"
+                  :placeholder="`请输入第 ${i + 1} 空的答案`"
+                />
+              </div>
+            </div>
+
+            <!-- 主观小问（简答/计算/作图/分析） -->
+            <div v-else class="sa__blanks">
+              <textarea
+                v-model="subSlot(sq).text"
+                class="sa__textarea"
+                rows="4"
+                :placeholder="`请作答第 (${sq.no}) 问`"
+              />
+            </div>
+          </div>
+          <p class="zf-dim sa__hint">
+            本题有 {{ currentSubs.length }} 个小问，按小问分别作答。
           </p>
         </div>
 
-        <!-- 填空题 -->
-        <div v-else class="sa__blanks">
-          <div
-            v-for="(_, i) in answers[current.sheet_seq]?.blanks ?? []"
-            :key="i"
-            class="sa__blank"
-          >
-            <span class="sa__blankno">第 {{ i + 1 }} 空</span>
-            <input
-              v-model="answers[current.sheet_seq].blanks[i]"
-              class="sa__input"
-              autocomplete="off"
-              :placeholder="`请输入第 ${i + 1} 空的答案`"
-            />
+        <!-- ═════════ 独立题：选项 / 填空 ═════════ -->
+        <template v-else>
+          <!-- 选项题 -->
+          <div v-if="S.isOptionType(current.type)" class="sa__opts">
+            <button
+              v-for="o in current.options"
+              :key="o.position_label"
+              class="sa__opt"
+              :class="{ 'sa__opt--on': isPicked(current, o.position_label) }"
+              @click="pickOption(current, o.position_label)"
+            >
+              <!-- ★ 显示 `sheet_label`（判断题印 T/F），提交 `position_label`（A/B 位置） -->
+              <span class="sa__optlabel">{{ o.sheet_label }}</span>
+              <MathText
+                class="sa__opttext"
+                :source="o.content_html || o.content_text"
+              />
+            </button>
+            <p v-if="!current.options.length" class="sa__noopt">
+              这道题没有选项数据，请联系老师（题号 {{ current.sheet_seq }}）
+            </p>
           </div>
-          <p class="zf-dim sa__hint">
-            按空的顺序填写。不会的空可以跳过，不要填错位。
-          </p>
-        </div>
+
+          <!-- 填空题 -->
+          <div v-else class="sa__blanks">
+            <div
+              v-for="(_, i) in answers[current.sheet_seq]?.blanks ?? []"
+              :key="i"
+              class="sa__blank"
+            >
+              <span class="sa__blankno">第 {{ i + 1 }} 空</span>
+              <input
+                v-model="answers[current.sheet_seq].blanks[i]"
+                class="sa__input"
+                autocomplete="off"
+                :placeholder="`请输入第 ${i + 1} 空的答案`"
+              />
+            </div>
+            <p class="zf-dim sa__hint">
+              按空的顺序填写。不会的空可以跳过，不要填错位。
+            </p>
+          </div>
+        </template>
       </main>
 
       <footer class="sa__foot">
@@ -490,7 +804,7 @@ async function handleSubmit(): Promise<void> {
           <button
             class="sa__btn sa__btn--sm"
             :disabled="submitting"
-            @click="saveProgress"
+            @click="saveProgress()"
           >
             保存进度
           </button>
@@ -759,6 +1073,51 @@ async function handleSubmit(): Promise<void> {
 
 .sa__blanks {
   margin-top: var(--zf-space-5);
+}
+
+/* ── 整题：逐小问作答 ── */
+.sa__subs {
+  margin-top: var(--zf-space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--zf-space-5);
+}
+.sa__sub {
+  padding: var(--zf-space-3);
+  border: 1px solid var(--zf-border);
+  border-radius: var(--zf-radius-md);
+}
+.sa__submeta {
+  display: flex;
+  align-items: center;
+  gap: var(--zf-space-2);
+  margin-bottom: var(--zf-space-2);
+  font-size: var(--zf-text-xs);
+}
+.sa__subno {
+  font-weight: var(--zf-weight-semibold);
+  color: var(--zf-text-primary);
+}
+.sa__substem {
+  font-size: 16px;
+  line-height: 1.7;
+  word-break: break-word;
+}
+/* 主观小问的作答框：手机上要够大，否则学生写不了几步 */
+.sa__textarea {
+  width: 100%;
+  padding: var(--zf-space-2);
+  border: 1px solid var(--zf-border);
+  border-radius: var(--zf-radius-sm);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-primary);
+  font-size: 16px;
+  line-height: 1.6;
+  resize: vertical;
+}
+.sa__textarea:focus {
+  outline: none;
+  border-color: var(--zf-brand);
 }
 .sa__blank {
   margin-bottom: var(--zf-space-4);

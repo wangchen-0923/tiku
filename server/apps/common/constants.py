@@ -100,6 +100,66 @@ BOOL_ANSWER_MAP: dict[str, bool] = {
 
 
 # ══════════════════════════════════════════════════════════════
+#  整题化 · 分析题的小问（2026-11-07）
+# ══════════════════════════════════════════════════════════════
+
+#: 一道大题的小问数上限。
+#:
+#: ★ 这个数字不是业务口径，而是**挂点档位**（`FigureAttachPoint.SUB_1..SUB_12`）
+#:   决定的物理上限：第 13 个小问没有配图挂点可用。
+#:   超限必须报错（`SUB_OVERFLOW`），不许静默把图退回 `MATERIAL` ——
+#:   退回去的表现是「第 13 问的图跑到题面上方」，而且不报错。
+#: ★ 单一事实源：模型枚举、入库校验、前端提示三处都读这里，不许各写一份。
+SUB_QUESTION_MAX = 12
+
+#: 小问允许的题型。
+#:
+#: ★ 不含 `ESSAY`（论述题）：论述题在卷面上没有「一题多问」的形态，
+#:   允许它只会让切题层把「请论述……」误切成一串小问。
+#: ★ 父题题型只取 `ANALYSIS / CALCULATION / DRAWING` 三者（由大题标题定），
+#:   小问题型**各自独立**，不继承父题 —— 同一道分析题里既有判断题小问
+#:   又有计算题小问是常态，父题不因此改名。
+SUB_QUESTION_TYPES = frozenset(
+    {
+        QuestionType.SINGLE_CHOICE,
+        QuestionType.MULTIPLE_CHOICE,
+        QuestionType.TRUE_FALSE,
+        QuestionType.FILL_BLANK,
+        QuestionType.SHORT_ANSWER,
+        QuestionType.ANALYSIS,
+        QuestionType.CALCULATION,
+        QuestionType.DRAWING,
+    }
+)
+
+#: 小问可以挂在哪些父题型下（即「整题化」的题型白名单）。
+#: ★ 与 `SUBJECTIVE_TYPES` 不同：论述题在 `SUBJECTIVE_TYPES` 里，
+#:   但不能是整题的宿主，两个集合不能互相替代。
+SUB_QUESTION_HOST_TYPES = frozenset(
+    {
+        QuestionType.ANALYSIS,
+        QuestionType.CALCULATION,
+        QuestionType.DRAWING,
+    }
+)
+
+
+def sub_attach_point(no: int) -> str:
+    """第 `no` 个小问的配图挂点（`SUB_n`）。
+
+    ★ 只有这一个函数能生成挂点字符串：前端、入库、回退脚本都调它。
+      各处自己拼 `f"SUB_{no}"` 的话，上限判断会漏在某一条路径上，
+      而漏掉的那条正好是「第 13 问」。
+    """
+    if not isinstance(no, int) or isinstance(no, bool):
+        raise TypeError(f"小问序号必须是 int，收到 {type(no).__name__}")
+    if not 1 <= no <= SUB_QUESTION_MAX:
+        raise ValueError(
+            f"小问序号 {no} 超出挂点范围 1..{SUB_QUESTION_MAX}（SUB_OVERFLOW）")
+    return f"SUB_{no}"
+
+
+# ══════════════════════════════════════════════════════════════
 #  5.3 配图确认状态（v2.1）
 # ══════════════════════════════════════════════════════════════
 
@@ -188,8 +248,22 @@ class GradingMethod(models.TextChoices):
     AUTO_FUZZY = "AUTO_FUZZY", "模糊匹配"
     AUTO_SYNONYM = "AUTO_SYNONYM", "同义词匹配"
     AI_EQUIV = "AI_EQUIV", "AI 判等"
+    #: ★ 扫描/拍照填空：**先看图转录、再判等**。与 `AI_EQUIV` 分开记，
+    #:   是为了让「有 AI 看过卷面」这件事在统计与审计里一眼可辨
+    #:   （转录出错是这类判分唯一的系统性风险，出问题时必须能一键筛出）。
+    AI_TRANSCRIBE = "AI_TRANSCRIBE", "AI 看图转录后判定"
+    #: ★ 主观题 AI 自动批改（逐评分点、双评一致后才自动落分）。
+    #:   与 `AI_TRANSCRIBE`（填空）分开记：两者的异常率与复核方式不同，
+    #:   合在一起就看不出「哪一类 AI 落分更需要人看」。
+    #:   ★★★ 教研抽查的**唯一入口**就是按这个 method 筛 —— 不许与
+    #:   `AI_EQUIV`/`AI_TRANSCRIBE` 合并成一个「AI」口径。
+    AI_SUBJECTIVE = "AI_SUBJECTIVE", "AI 主观题批改"
     MANUAL = "MANUAL", "人工评分"
     MANUAL_AGGREGATE = "MANUAL_AGGREGATE", "快速模式分摊"
+    #: ★ 有评分记录但还没有任何评分方式（P1：主观题出建议前先建的空行）。
+    #:   不沿用 `MANUAL`：那一行确实没有任何人评过，记成「人工评分」
+    #:   会让「谁批的」这类审计与工作台口径多出一条假记录。
+    PENDING = "PENDING", "待评分"
     #: ★ 识别存疑题（浅涂 / 多涂）按 0 分暂记，等老师确认。
     #:   单列这个值而**不复用 `MANUAL`**，是为了让「人工评分」的统计
     #:   保持干净——没有任何人评过这些题，它们只是机器不敢下结论。
@@ -409,6 +483,11 @@ class KnowledgeSourceType(models.TextChoices):
     UPLOADED_DOC = "UPLOADED_DOC", "上传文档"
     EXTERNAL = "EXTERNAL", "外部资料"
     PLATFORM = "PLATFORM", "平台预置"
+    #: ★ 从公共课程库挂载时复制出来的条目（批次 B）。
+    #: 单独一个类型是为了让「检查更新」能分辨
+    #: 「这条是我自己写的」与「这条是挂载带来的副本」——
+    #: 后者可以被源课程的新版本替换，前者绝对不能动。
+    MOUNT = "MOUNT", "挂载复制"
 
 
 class KnowledgeEntryStatus(models.TextChoices):
@@ -436,6 +515,7 @@ class PracticeSetStatus(models.TextChoices):
     TEACHER_APPROVED = "TEACHER_APPROVED", "教师已确认"
     PUBLISHED = "PUBLISHED", "已发布"
     COMPLETED = "COMPLETED", "已完成"
+    EXPIRED = "EXPIRED", "已过期"
     CANCELLED = "CANCELLED", "已取消"
 
 

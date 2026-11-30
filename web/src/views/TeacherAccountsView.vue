@@ -26,6 +26,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import * as A from '@/api/accounts'
+import * as B from '@/api/billing'
 import { ApiError } from '@/api/http'
 
 const users = ref<A.AccountUser[]>([])
@@ -36,6 +37,19 @@ const keyword = ref('')
 const onlyActive = ref(true)
 const page = ref(1)
 const pageSize = 20
+
+/**
+ * 积分（批次 D）。
+ *
+ * ★ 为什么单独拉一次 `/billing/org/accounts/` 而不是塞进账号列表序列化器：
+ *   积分是 billing 域的数据，挂到 `UserSerializer` 上会让**每一次**
+ *   读用户（登录、`/auth/me/`、学生名册）都多带一份计费字段。
+ *   这一页的账号数是个位数到几十，多一次请求比全站多一个字段便宜。
+ */
+const creditMap = ref<Map<number, B.OrgAccountRow>>(new Map())
+const creditError = ref('')
+/** 角色默认月配额（弹窗里显示「跟随角色默认是多少」） */
+const roleDefault = ref<string | null>(null)
 
 // ── 新建 / 编辑 ──
 const formVisible = ref(false)
@@ -61,12 +75,29 @@ const transferSource = ref<A.AccountUser | null>(null)
 const transferTo = ref<number | null>(null)
 const transferReason = ref('')
 
+// ── 积分（批次 D）──
+const quotaVisible = ref(false)
+/** 弹窗针对谁；`null` = 批量（顶部按钮进入） */
+const quotaTarget = ref<A.AccountUser | null>(null)
+/** 是否「应用到全部教师」 */
+const quotaApplyAll = ref(false)
+/** 是否跟随「积分规则」里的角色默认（= 后端 `monthly_quota: null`） */
+const quotaFollowRole = ref(true)
+const quotaValue = ref(0)
+const quotaSaving = ref(false)
+
 /** 接收人候选：同列表里的其他在岗账号（学生身份行不在列表里） */
 const transferCandidates = computed(() =>
   users.value.filter(
     (u) => u.is_active !== false && u.id !== transferSource.value?.id,
   ),
 )
+
+const quotaTitle = computed(() => {
+  const u = quotaTarget.value
+  if (!u) return '批量设积分'
+  return `${u.real_name || u.username} 的积分`
+})
 
 function errMsg(e: unknown): string {
   if (e instanceof ApiError) return e.message
@@ -92,6 +123,48 @@ async function load(): Promise<void> {
   } finally {
     loading.value = false
   }
+  // 积分单独拉：它失败了不该让整页「账号都没了」
+  await loadCredits()
+}
+
+/**
+ * 拉全校积分账户。
+ *
+ * ★ 失败时把 `creditError` 显示在列里，**不**把余额当 0 显示 ——
+ *   「余额 0」和「没读到」在界面上长得一样，管理员会以为教师真的没分了。
+ */
+async function loadCredits(): Promise<void> {
+  creditError.value = ''
+  try {
+    const r = await B.getOrgAccounts()
+    const m = new Map<number, B.OrgAccountRow>()
+    for (const row of r.items) {
+      if (row.user_id !== null) m.set(row.user_id, row)
+    }
+    creditMap.value = m
+  } catch (e) {
+    creditError.value = errMsg(e)
+    // ★ 清空而不是保留上一次：留下旧的余额比空着更危险
+    creditMap.value = new Map()
+  }
+}
+
+function creditOf(userId: number): B.OrgAccountRow | undefined {
+  return creditMap.value.get(userId)
+}
+
+/** `"200.0000"` → `"200"`；`"12.5000"` → `"12.5"` */
+function fmtCredit(v: string | null | undefined): string {
+  if (v === null || v === undefined || v === '') return '—'
+  const n = Number(v)
+  if (!Number.isFinite(n)) return v
+  if (Number.isInteger(n)) return String(n)
+  return n.toFixed(2).replace(/0+$/, '').replace(/\.$/, '')
+}
+
+/** 配额来源：只有手动设过才标记，默认值不加装饰 */
+function quotaIsCustom(row: B.OrgAccountRow | undefined): boolean {
+  return row?.quota_source === 'CUSTOM'
 }
 
 function search(): void {
@@ -222,6 +295,77 @@ async function submitTransfer(): Promise<void> {
   }
 }
 
+// ══════════════════════════════════════════════════════════════
+//  积分配置（批次 D）
+// ══════════════════════════════════════════════════════════════
+
+/**
+ * 打开积分弹窗。
+ *
+ * @param u        针对的账号；`null` = 批量（顶部「批量设积分」）
+ * @param applyAll 是否默认勾上「应用到全部教师」
+ */
+async function openQuota(
+  u: A.AccountUser | null,
+  applyAll = false,
+): Promise<void> {
+  quotaTarget.value = u
+  quotaApplyAll.value = applyAll
+  const row = u ? creditOf(u.id) : undefined
+  // 没设过配额（`monthly_quota === null`）就是「跟随角色默认」
+  quotaFollowRole.value = !row || row.monthly_quota === null
+  quotaValue.value = row?.monthly_quota ? Number(row.monthly_quota) : 0
+  quotaVisible.value = true
+  // ★ 角色默认值懒加载：只有真打开弹窗才去问积分规则
+  if (roleDefault.value === null) {
+    try {
+      const s = await B.getSettings()
+      roleDefault.value = s.settings.credit_monthly_quota_teacher.value
+    } catch {
+      // 读不到就显示「未知」—— 但下面把它当前数字留空会说清原因
+      roleDefault.value = ''
+    }
+  }
+}
+
+async function submitQuota(): Promise<void> {
+  // ★ 三态映射（与后端 `monthly_quota` 的语义一一对应）：
+  //   跟随角色默认 → null；不发放 → "0"；固定额度 → "200"
+  const quota = quotaFollowRole.value ? null : String(quotaValue.value)
+
+  if (!quotaFollowRole.value && quotaValue.value < 0) {
+    ElMessage.warning('配额不能为负；不发放请填 0')
+    return
+  }
+  if (!quotaFollowRole.value && !Number.isFinite(Number(quotaValue.value))) {
+    ElMessage.warning('请填写数字')
+    return
+  }
+
+  quotaSaving.value = true
+  try {
+    if (quotaApplyAll.value) {
+      const r = await B.bulkSetQuota({
+        monthly_quota: quota,
+        applyAllTeachers: true,
+      })
+      ElMessage.success(`已更新 ${r.updated_count} 位教师的本月配额`)
+    } else if (quotaTarget.value) {
+      await B.setAccountQuota(quotaTarget.value.id, quota)
+      ElMessage.success('已更新该教师的本月配额')
+    } else {
+      ElMessage.warning('没有指定要改谁')
+      return
+    }
+    quotaVisible.value = false
+    await loadCredits()
+  } catch (e) {
+    ElMessage.error(errMsg(e))
+  } finally {
+    quotaSaving.value = false
+  }
+}
+
 onMounted(load)
 </script>
 
@@ -231,8 +375,7 @@ onMounted(load)
       <div>
         <h1 class="zf-page-title">教师账号</h1>
         <p class="zf-page-desc">
-          学校只负责<b>授权账号</b>；班级、试卷、题目由教师自己建，
-          教师之间互不可见。离职时请<b>先移交、再停用</b>。
+          学校只负责<b>授权账号</b>；离职时<b>先移交、再停用</b>。
         </p>
       </div>
       <div class="ta__acts">
@@ -253,7 +396,12 @@ onMounted(load)
     <section class="zf-card">
       <div class="zf-card__head">
         <h2 class="zf-card__title">账号</h2>
-        <span class="zf-dim">{{ total }} 个</span>
+        <div class="ta__head-right">
+          <el-button link type="primary" size="small" @click="openQuota(null, true)">
+            批量设积分
+          </el-button>
+          <span class="zf-dim">{{ total }} 个</span>
+        </div>
       </div>
       <div class="zf-card__body">
         <div class="ta__filters">
@@ -298,10 +446,34 @@ onMounted(load)
           <el-table-column label="手机号" width="140">
             <template #default="{ row }">{{ row.phone || '—' }}</template>
           </el-table-column>
-          <el-table-column label="操作" min-width="260">
+          <!-- ★ 积分（批次 D）：余额一格，本月已用/配额一格。
+               两个数字必须同屏 —— 只看余额分不清「够用」还是「早就补过」。 -->
+          <el-table-column label="积分" width="140">
+            <template #default="{ row }">
+              <div v-if="creditOf(row.id)" class="ta__credit">
+                <span class="ta__credit-bal">
+                  {{ fmtCredit(creditOf(row.id)?.balance) }}
+                </span>
+                <span class="ta__credit-sub">
+                  本月 {{ fmtCredit(creditOf(row.id)?.month_used) }} /
+                  <span :class="{ 'ta__quota--custom': quotaIsCustom(creditOf(row.id)) }">
+                    {{ fmtCredit(creditOf(row.id)?.effective_quota) }}
+                  </span>
+                </span>
+              </div>
+              <span v-else-if="creditError" class="ta__credit-sub">
+                读取失败
+              </span>
+              <span v-else class="ta__credit-sub">未发放</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" min-width="320">
             <template #default="{ row }">
               <el-button link type="primary" size="small" @click="openEdit(row)">
                 编辑
+              </el-button>
+              <el-button link type="primary" size="small" @click="openQuota(row)">
+                积分
               </el-button>
               <el-button link type="primary" size="small" @click="openReset(row)">
                 重置密码
@@ -431,6 +603,54 @@ onMounted(load)
         <el-button type="primary" @click="submitTransfer">移交</el-button>
       </template>
     </el-dialog>
+
+    <!-- ══════════ 积分配置（批次 D） ══════════ -->
+    <el-dialog v-model="quotaVisible" :title="quotaTitle" width="430px">
+      <div class="qa">
+        <div class="qa__row">
+          <span>跟随积分规则</span>
+          <el-switch v-model="quotaFollowRole" />
+        </div>
+        <p v-if="quotaFollowRole" class="qa__hint">
+          每月按角色默认发放
+          <b>{{ roleDefault === null ? '读取中…' : (roleDefault || '未知') }}</b>
+          分。以后在「积分」页改规则，这个账号也跟着变。
+        </p>
+        <template v-else>
+          <div class="qa__row">
+            <span>月配额</span>
+            <el-input-number
+              v-model="quotaValue"
+              :min="0"
+              :step="50"
+              :precision="0"
+              controls-position="right"
+            />
+            <span>分</span>
+          </div>
+          <p class="qa__hint">
+            填 <b>0</b> = 这个账号不发放（以后改积分规则也不会跟着变）。
+          </p>
+        </template>
+        <p class="qa__hint qa__hint--warn">
+          这里只决定<b>下次发放</b>多少，已经到账的分不会因为调低配额被收回。
+        </p>
+        <el-checkbox v-if="quotaTarget" v-model="quotaApplyAll">
+          同时应用到全部教师
+        </el-checkbox>
+        <!-- ★ 批量入口进来时没有那一行复选框，必须在这里说清影响面：
+             否则「保存」按下去改的是全机构，而弹窗上没有任何提示。 -->
+        <p v-else class="qa__hint qa__hint--scope">
+          将应用到本机构<b>全部在岗教师</b>。
+        </p>
+      </div>
+      <template #footer>
+        <el-button @click="quotaVisible = false">取消</el-button>
+        <el-button type="primary" :loading="quotaSaving" @click="submitQuota">
+          保存
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -451,5 +671,65 @@ onMounted(load)
   color: var(--zf-text-dim);
   font-size: var(--zf-text-sm);
   line-height: 1.5;
+}
+
+.ta__head-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+/* ── 积分列 ── */
+.ta__credit {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.35;
+}
+
+.ta__credit-bal {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.ta__credit-sub {
+  color: var(--zf-text-dim);
+  font-size: var(--zf-text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 手动设过配额才着色：默认值不加装饰，一眼能看出「这个人是特例」 */
+.ta__quota--custom {
+  color: var(--zf-color-primary, #409eff);
+  font-weight: 600;
+}
+
+/* ── 积分弹窗 ── */
+.qa {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.qa__row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.qa__hint {
+  margin: 0;
+  color: var(--zf-text-dim);
+  font-size: var(--zf-text-sm);
+  line-height: 1.6;
+}
+
+.qa__hint--warn {
+  border-left: 3px solid var(--zf-color-warning, #e6a23c);
+  padding-left: 8px;
+}
+
+/* 批量模式的影响面提示：它不是「装饰性说明」，而是「这一下会改多少人」 */
+.qa__hint--scope {
+  color: var(--zf-text-primary);
 }
 </style>

@@ -1,0 +1,70 @@
+{
+  "_comment": "P1 结构回归（题型与题组）· 批次 2688 · 2026-11-02",
+  "_scope": "只记**结构性**期望：题号是否齐全、题干是否被页脚/先决条件污染、小题是否占用全局题号。不记行数与 id —— 那些会漂。",
+  "batch": 2688,
+  "page": 4,
+  "cases": [
+    {
+      "key": "p4#35",
+      "printed_seq": 35,
+      "title": "附表 1/2/3 与共用先决条件被并进第 35 题题干",
+      "before": "题干尾部 = '…32.617mm。\\n(  )\\n附表1…\\n附表2…\\n附表3…\\n识读轴承座零件图\\n,分析并判断第\\n36题\\n~\\n40题\\n。'",
+      "expect": {
+        "no_page_furniture": true,
+        "no_shared_material_decl": true
+      },
+      "human": "第35题是一道螺纹公差判断题，附表是它的查表依据；「识读轴承座零件图」属于 36~40 题，不该挂在 35 题上"
+    },
+    {
+      "key": "p4#36",
+      "printed_seq": 36,
+      "title": "「二、是非选择题」下 36~40 的题型",
+      "before": "SINGLE_CHOICE + OPTIONS_MISSING",
+      "expect": {"qtype": "TRUE_FALSE"},
+      "human": "36~40 全是陈述句 + (  )，属于「二、是非选择题」，不是单选"
+    },
+    {
+      "key": "p4#38",
+      "printed_seq": 38,
+      "title": "`38.` 单独成行导致整题消失",
+      "before": "第 37 题题干 = '37.M14×1.5 6H 表示…(  ) 38. 32H8表示…'，38 题不存在",
+      "expect": {
+        "exists": true,
+        "stem_starts_with": "32H8"
+      },
+      "human": "38 题的题号与内容被抽层断成两行，题号行只有『38.』；切题正则要求题号与内容同行，于是整题并进了 37 题"
+    },
+    {
+      "key": "p4#40",
+      "printed_seq": 40,
+      "title": "页脚被并进第 40 题题干",
+      "before": "题干尾部 = '…内孔表面。\\n(  )\\n机械类试题卷 第9页(共10页)\\n机械类试题卷 第10页(共10页)'",
+      "expect": {"no_page_furniture": true},
+      "human": "页脚不是题干。题干是命题规范的 ground truth，多一行就是脏数据"
+    },
+    {
+      "key": "p4#material",
+      "material_range": [36, 40],
+      "title": "共用先决条件识别为题组头",
+      "before": "整句被并进第 35 题题干，材料头不存在",
+      "expect": {
+        "kind": "group",
+        "group_kind": "MATERIAL",
+        "stem": "识读轴承座零件图,分析并判断第36题~40题。",
+        "y0_is_null": true
+      },
+      "human": "36~40 共用这张轴承座零件图；这句话要能单独看到，否则老师不知道这 5 题依据同一份材料"
+    },
+    {
+      "key": "p5#group_children",
+      "title": "题组小题不再占用全局题号",
+      "before": "printed_seq = 1..8，与真正的第 1~8 题重号（全卷 8 个题号各出现 2 次）",
+      "expect": {
+        "child_printed_seq_is_null": true,
+        "parent_seq": 43,
+        "unique_printed_seq": true
+      },
+      "human": "第 44 题的题号显示成 1 是错的 —— 卷面上它只有 (1)，没有独立题号；重号会让「第1题图」挂到小题上"
+    }
+  ]
+}

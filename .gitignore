@@ -109,3 +109,12 @@ web/public/uploads/
 # ── 依赖锁（按需保留）──
 # 前端用 pnpm，锁文件必须入库；这两个是历史遗留的备份，不入库
 *-lock.json.bak
+
+# 本机工具（cloudflared 等，53MB 级二进制，不入库）
+/.tools/
+
+# 本地数据库备份（14MB 级，含学生数据，不入库）
+server/db.sqlite3.dev-only.bak-*
+
+# 前端构建产物备份（每次 30MB+，不入库；正式产物走 web/dist/ 且也已忽略）
+web/dist.bak.*/

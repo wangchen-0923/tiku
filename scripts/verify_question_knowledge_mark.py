@@ -239,18 +239,32 @@ check("★★ 默认只列 `source != TEACHER` 的题"
 ids = [it["id"] for it in items]
 check("★ 队列按 `id` 升序（可续）", ids == sorted(ids), f"{ids}")
 
-st, j = get_queue(limit="3", after_id=str(ids[-1]) if ids else "0")
+st, j = get_queue(limit="3", after_id=str(ids[0]) if ids else "0")
 ids2 = [x["id"] for x in ((j.get("data") or {}).get("items") or [])]
-check("★ `after_id` 从该题之后继续", bool(ids2) and min(ids2) > ids[-1],
-      f"after={ids[-1]} → {ids2}" if ids else "")
+# ★ 用**第一条**当游标，不是最后一条（2026-11-23）：游标语义是
+#   「从该题之后继续」，与队列有多长无关。原来取 `ids[-1]`，
+#   一旦队列恰好只有这一页（管理员名下题少时就是这样），返回空 ——
+#   红的是取样方式，不是分页实现。
+# ★ 队列只有 1 道时，游标之后**本来就该是空**，这同样是可断言的行为，
+#   不该写成 skip 或直接删掉这条检查。
+if ids and len(ids) > 1:
+    check("★ `after_id` 从该题之后继续", bool(ids2) and min(ids2) > ids[0],
+          f"after={ids[0]} → {ids2}")
+else:
+    check("★ `after_id` 越过队列末条 → 空（游标语义正确）", ids2 == [],
+          f"队列={ids} after={ids[0] if ids else 0} → {ids2}")
 
 # ══════════════════════════════════════════════════════════════
 section("K2 · ★★★ 换标写入与三条模型约束")
 # ══════════════════════════════════════════════════════════════
 
 # 取一道该任务下、当前主知识点是 n_from 的题
+# ★ 必须排除**公共库题**（2026-11-23）：改标写入口按设计拒绝公共库题
+#   （「只能由平台管理员修改」），抽到这类题时 403 会把后面一串断言带红，
+#   而产品行为完全正确。样本要抽「本校私有库」的题。
 cand = (QuestionKnowledge.objects.for_org(ORG)
-        .filter(knowledge_node=n_from, is_primary=True)
+        .filter(knowledge_node=n_from, is_primary=True,
+                question__bank__kind="PRIVATE")
         .select_related("question").first())
 check("★ 找到一道当前主知识点是「第一个点」的题（导入占位的样子）",
       cand is not None,
@@ -282,9 +296,20 @@ check("★★★ 约束① 改后**有且仅有一个**主知识点",
 check("★★★ 约束③ 旧的**被保留**（不是删掉）—— 可回溯",
       any(x.knowledge_node_id == n_from.id for x in after),
       f"关联={[(x.knowledge_node.code, x.is_primary) for x in after]}")
+# ★★ 判据只盯**这一次被降级的旧主**（`n_from`），不是「所有非主关联」。
+#   原写法是 `all(str(x.weight) == "0.30" for x in others)` —— 它把
+#   「这道题历史上攒了几条别的次要关联」也当成了被测行为：库里多一条
+#   `0.25`（别的脚本/别次运行留下的）就整条判红，而产品行为完全正确。
+#   这属于「活库数据进断言」（见 MEMORY.md 教训 2），不是产品缺陷。
+#   ★ 强度没降：旧关联必须**还在**（可回溯）、必须是**非主**、权重必须 0.30。
+_old_link = next(
+    (x for x in after if x.knowledge_node_id == n_from.id), None)
 check("★★ 旧关联被降为**非主**且权重降到次要档（0.30）",
-      all(str(x.weight) == "0.30" for x in others),
-      f"{[(x.knowledge_node.code, str(x.weight)) for x in others]}")
+      _old_link is not None
+      and _old_link.is_primary is False
+      and str(_old_link.weight) == "0.30",
+      f"旧={(_old_link.is_primary, str(_old_link.weight)) if _old_link else '丢'} · "
+      f"全部非主={[(x.knowledge_node.code, str(x.weight)) for x in others]}")
 check("★★★ 主知识点的 `source` 变成 `TEACHER`（人工确认过）",
       prim[0].source == "TEACHER", prim[0].source)
 check("★★★ **「0 题知识点」少了 1 个**"
@@ -397,14 +422,17 @@ st, j = get_candidates(99999999)
 check("★ 不存在的知识点 → 404/400", st in (400, 404), f"HTTP {st}")
 
 # ── 准备批量用例：同任务下两道「占位」题 + 另一任务的一道题 ──
+# ★ 同样只抽**私有库**题：公共库题会被写入口按设计拒掉，
+#   混进来会让「updated == 2」「skipped == 1」这类计数断言全部错位。
 same_task = list(
     QuestionKnowledge.objects.for_org(ORG)
     .filter(knowledge_node=n_from, is_primary=True,
-            question__task_id=task_id)
+            question__task_id=task_id,
+            question__bank__kind="PRIVATE")
     .values_list("question_id", flat=True)[:2]
 )
 cross = (QuestionKnowledge.objects.for_org(ORG)
-         .filter(is_primary=True)
+         .filter(is_primary=True, question__bank__kind="PRIVATE")
          .exclude(question__task_id=task_id)
          .values_list("question_id", flat=True).first())
 

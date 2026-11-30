@@ -42,6 +42,24 @@ def _org(name: str) -> Org:
     return Org.objects.create(name=name, type=OrgType.SCHOOL)
 
 
+def _teacher(org: Org):
+    """造一个测试教师（题目必须归到人）。
+
+    ★ 2026-11-23 起 `create_question()` 与 `Question` 的 `created_by`
+      都是**必填且非空**：无主的题在题库列表里对谁都不显示
+      （「题目不见了」那个故障就是这么来的）。
+      username 带随机后缀，同一次测试里可能被调多次，不能撞唯一约束。
+    """
+    import uuid
+
+    from apps.accounts.models import Role, User
+
+    return User.objects.create_user(
+        username=f"ofr_{uuid.uuid4().hex[:8]}", password="x",
+        role=Role.TEACHER, org=org,
+    )
+
+
 def _question(org: Org, stem: str = "下列哪张图是正确的三视图？") -> Question:
     bank = QuestionBank.objects.create(
         org=org, name="默认私有库", kind=QuestionBankKind.PRIVATE
@@ -55,6 +73,7 @@ def _question(org: Org, stem: str = "下列哪张图是正确的三视图？") -
         stem_text=stem,
         stem_hash=f"h-{stem}-{org.id}",
         status=QuestionStatus.APPROVED,
+        created_by=_teacher(org),
     )
 
 
@@ -204,6 +223,7 @@ def test_create_question_writes_option_figure_as_question_image():
             {"label": "D", "content_text": ""},
         ],
         check_duplicate=False,
+        created_by_id=_teacher(org).id,
     )
 
     imgs = QuestionImage.objects.filter(question=q, deleted_at__isnull=True)
@@ -249,4 +269,7 @@ def test_create_question_rejects_unknown_option_asset():
                 {"label": "D", "content_text": ""},
             ],
             check_duplicate=False,
+            # ★ 必须带创建人：否则会因「缺创建人」先抛 ZfError，
+            #   `pytest.raises` 照样通过，验的却不是「未知 asset 被拒」。
+            created_by_id=_teacher(org).id,
         )

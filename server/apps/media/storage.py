@@ -95,8 +95,13 @@ KIND_EXTENSIONS: dict[str, frozenset[str]] = {
     #   而 UPLOAD_SOURCE 的扩展名白名单里原本没有它 —— 源文件留档一上线，
     #   Excel 导入就会在 `ExtensionNotAllowed` 上崩（切题本身是好的）。
     #   这类"白名单漏一项"不会在校验单测里暴露，只有真跑一次该格式才会炸。
-    "UPLOAD_SOURCE": frozenset({"pdf", "docx", "xlsx", "png", "jpg", "jpeg",
-                                "webp", "zip"}),
+    # ★ `txt` 是 2026-11-09 补的：导入支持「另传一份参考答案文件」，
+    #   而教务给的电子答案常常就是纯文本。白名单漏一项的后果与上面
+    #   那次完全一样 —— 答案册归档失败、`file_keys` 里没有它的角色，
+    #   而切题与匹配本身是好的（只有「这份批次的答案文件是哪一份」
+    #   在界面与报告里变成空）。
+    "UPLOAD_SOURCE": frozenset({"pdf", "docx", "xlsx", "txt", "png", "jpg",
+                                "jpeg", "webp", "zip"}),
     "INGEST_PAGE": frozenset({"png"}),
     "REPORT_PDF": frozenset({"pdf", "xlsx"}),
     "KNOWLEDGE_ATTACH": frozenset({"pdf", "png", "jpg", "jpeg", "webp",
@@ -538,16 +543,46 @@ class MemoryStorage(StorageBackend):
 # ── 本地目录后端（开发）──
 
 
+def _default_local_root() -> Path:
+    """本地存储根的**唯一**判定处。
+
+    ★★ 绝不能回落到 `os.getcwd()`（曾经的写法，已修）：服务由 `start.py`
+      以 cwd=`server/` 启动，而脚本习惯在仓库根执行 —— 同一个 `oss_key`
+      会落到两个不同目录，脚本写进去的图服务读不到，表现为
+      「上传 201、读图 500 + `StorageError: 对象不存在`」。
+      实测一天内就积累 30 个这种文件。
+
+    判定顺序：`ZF_STORAGE_ROOT` → `settings.ZF_OBJECT_STORAGE["root"]`
+    → `<server>/.zf-storage`。三者都是绝对路径，与 cwd 无关。
+    """
+    env_root = (os.environ.get("ZF_STORAGE_ROOT") or "").strip()
+    if env_root:
+        return Path(env_root)
+
+    try:
+        from django.conf import settings as _settings
+
+        cfg = getattr(_settings, "ZF_OBJECT_STORAGE", {}) or {}
+        cfg_root = str(cfg.get("root") or "").strip()
+        if cfg_root:
+            return Path(cfg_root)
+        base = getattr(_settings, "BASE_DIR", None)
+        if base:
+            return Path(base) / ".zf-storage"
+    except Exception:  # noqa: BLE001 — settings 未配置时走文件位置兜底
+        pass
+
+    # 兜底：本文件位于 <server>/apps/media/storage.py，往上三层即 server/
+    return Path(__file__).resolve().parents[2] / ".zf-storage"
+
+
 class LocalStorage(StorageBackend):
     """本地目录存储。★ 开发用；不是生产方案（无多副本、无 CDN）。"""
 
     name = "local"
 
     def __init__(self, root: str | Path | None = None):
-        self.root = Path(
-            root or os.environ.get("ZF_STORAGE_ROOT")
-            or os.path.join(os.getcwd(), ".zf-storage")
-        )
+        self.root = Path(root or _default_local_root())
         self.root.mkdir(parents=True, exist_ok=True)
 
     def _path(self, key: str) -> Path:
@@ -743,7 +778,7 @@ def get_backend() -> StorageBackend:
             endpoint=cfg.get("endpoint", ""),
         )
     else:
-        _backend = LocalStorage()
+        _backend = LocalStorage(cfg.get("root") or None)
     logger.info("对象存储后端：%s", _backend.name)
     return _backend
 

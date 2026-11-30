@@ -220,7 +220,13 @@ def grant_monthly(
     user_ids: list[int] | None = None,
     operator_id: int | None = None,
 ) -> dict[str, Any]:
-    """按角色月配额发放。★ 幂等：同一账期重复执行不会双发。"""
+    """按角色月配额发放。★ 幂等：同一账期重复执行不会双发。
+
+    ★★ 额度的取法（批次 D）：**账户上的 `monthly_quota` 优先**，
+      为空才回落到角色默认。判空必须是 `is None` ——
+      `monthly_quota or quota_for_role(...)` 会把「显式设 0」吃成默认值，
+      而管理员设 0 的场景恰恰是「这个账号这学期不给额度」。
+    """
     from apps.accounts.models import User
 
     period = period or period_of()
@@ -232,13 +238,29 @@ def grant_monthly(
     if user_ids:
         qs = qs.filter(id__in=user_ids)
 
+    # ★ 一次取完账户行，不在循环里逐人查（`iterator()` 里再查会变成 N+1，
+    #   而「发放慢了 10 秒」没人会联想到是这里）
+    users = list(qs.only("id", "role", "username"))
+    account_map = {
+        a.user_id: a
+        for a in CreditAccount.objects.for_org(org_id).filter(
+            user_id__in=[u.id for u in users]
+        )
+    } if users else {}
+
     granted = 0
     skipped = 0
     total = ZERO
     details: list[dict[str, Any]] = []
 
-    for user in qs.only("id", "role", "username").iterator():
-        quota = quota_for_role(user.role, org=org)
+    for user in users:
+        account = account_map.get(user.id)
+        if account is not None and account.monthly_quota is not None:
+            quota = account.monthly_quota.quantize(QUANT)
+            quota_source = "CUSTOM"
+        else:
+            quota = quota_for_role(user.role, org=org)
+            quota_source = "ROLE"
         if quota <= 0:
             skipped += 1
             continue
@@ -261,6 +283,10 @@ def grant_monthly(
                 "username": user.username,
                 "role": user.role,
                 "amount": str(quota),
+                # ★ 这行是给管理员看的：同样是 100 分，一个是按角色默认，
+                #   一个是有人手动设过。混在一起后，「我改过他怎么还是 100」
+                #   永远查不出原因。
+                "quota_source": quota_source,
             })
 
     return {
@@ -269,6 +295,133 @@ def grant_monthly(
         "skipped_users": skipped,
         "total_credits": str(total.quantize(QUANT)),
         "details": details,
+    }
+
+
+def effective_quota(account: CreditAccount | None, role: str, *, org=None) -> Decimal:
+    """某账号**当前生效**的月配额。
+
+    ★ 这是「配额」的唯一判据：界面上的数字、发放时的金额、验收脚本的断言
+      都调它，不允许任何一处自己写 `quota or quota_for_role(...)`。
+    """
+    if account is not None and account.monthly_quota is not None:
+        return account.monthly_quota.quantize(QUANT)
+    return quota_for_role(role, org=org)
+
+
+@transaction.atomic
+def set_monthly_quota(
+    *,
+    org_id: int,
+    user_id: int,
+    quota,
+    operator_id: int | None = None,
+) -> CreditAccount:
+    """设置某个账号的月度配额。`quota=None` 表示恢复按角色默认。
+
+    ★★ 这不是「调账」，两条路不要混：
+
+      · 改配额（本函数）：只影响**下一次发放**的金额。已发到账上的分
+        一分不动，也**不写流水** —— 账本只记真实发生过的资金/积分变动，
+        记一条「配额从 100 改成 200」进去，对账时余额就对不上了。
+      · 调余额（`adjust`）：真正加减分，写一条 ADJUST 流水。
+        想「把已经发出去的分收回来」走那条。
+    """
+    from apps.accounts.models import User
+
+    target = (
+        User.objects.filter(
+            id=user_id, org_id=org_id, is_active=True, deleted_at__isnull=True
+        )
+        .only("id", "role", "username")
+        .first()
+    )
+    if target is None:
+        raise ValidationFailed(detail="目标账号不存在、不属于本机构或已停用")
+
+    value: Decimal | None
+    if quota is None:
+        value = None
+    else:
+        value = _as_quota(quota)
+
+    account = _lock_account(org_id, user_id)
+    account.monthly_quota = value
+    account.save(update_fields=["monthly_quota", "updated_at"])
+    logger.info(
+        "配额变更 org=%s user=%s quota=%s by=%s",
+        org_id, user_id, value, operator_id,
+    )
+    return account
+
+
+def _as_quota(raw) -> Decimal:
+    """把外部传入的配额规整成 Decimal。★ 负数直接拒，不夹到 0。"""
+    from decimal import InvalidOperation
+
+    try:
+        value = Decimal(str(raw))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValidationFailed(detail=f"配额必须是数字，收到 {raw!r}") from None
+    if value != value:  # NaN
+        raise ValidationFailed(detail="配额不能是 NaN")
+    if value < 0:
+        raise ValidationFailed(detail="配额不能为负；不想发放请设 0")
+    return value.quantize(QUANT)
+
+
+@transaction.atomic
+def set_monthly_quota_bulk(
+    *,
+    org_id: int,
+    user_ids: list[int] | None,
+    apply_all_teachers: bool,
+    quota,
+    operator_id: int | None = None,
+) -> dict[str, Any]:
+    """批量设配额（「全部应用」）。
+
+    ★ 两个入参只能选一个：`apply_all_teachers=True` 时忽略 `user_ids`。
+      两者都不给 = 调用方没想清楚要改谁，直接拒，不猜。
+    """
+    from apps.accounts.models import User
+
+    if apply_all_teachers:
+        ids = list(
+            User.objects.filter(
+                org_id=org_id, is_active=True, deleted_at__isnull=True,
+                role="TEACHER",
+            ).values_list("id", flat=True)
+        )
+    elif user_ids:
+        ids = list(dict.fromkeys(int(i) for i in user_ids))
+    else:
+        raise ValidationFailed(
+            detail="请指定 user_ids，或显式传 apply_all_teachers=true"
+        )
+
+    # 本机构的在岗员工：不在其中的 id 单独列出来，不静默跳过
+    valid = set(
+        User.objects.filter(
+            org_id=org_id, id__in=ids, is_active=True, deleted_at__isnull=True
+        ).values_list("id", flat=True)
+    )
+    done: list[int] = []
+    skipped: list[int] = []
+    for uid in ids:
+        if uid not in valid:
+            skipped.append(uid)
+            continue
+        set_monthly_quota(
+            org_id=org_id, user_id=uid, quota=quota, operator_id=operator_id
+        )
+        done.append(uid)
+
+    return {
+        "monthly_quota": None if quota is None else str(_as_quota(quota)),
+        "updated": done,
+        "skipped": skipped,
+        "updated_count": len(done),
     }
 
 

@@ -174,6 +174,104 @@ const CACHE_LIMIT = 600
 const cache = new Map<string, string>()
 
 /**
+ * 一侧是不是「公差数字」：**带正负号，或带小数点**，二者至少其一。
+ *
+ * ★ 这条判据是 `alignTolerance()` 的安全阀：`x^{0}_{1}`、`a^{2}_{3}`
+ *   这类普通上下标必须原样保留居中（那才是对的），不能被当成公差右推。
+ */
+function isToleranceSide(s: string): boolean {
+  if (!s || !/^[+-]?\d*(?:\.\d+)?$/.test(s)) return false
+  return /^[+-]/.test(s) || s.includes('.')
+}
+
+/**
+ * 宽侧「个位数之前」的那一段字符 —— 就是 `\phantom{}` 该填的内容。
+ *
+ *   `+0.025` → `+`      `-12.5` → `-1`      `0.025` → `''`
+ *
+ * 返回 `''`：宽侧**以个位数开头**。两行本来就共用左起点（见
+ * `alignTolerance`），`0` 天然落在个位上，什么都不用补。
+ * 返回 `null`：定位不到个位（`+.5` 这种没有整数位的写法），调用方保持原样。
+ */
+function tolerancePad(wide: string): string | null {
+  const m = /^([+-]?)(\d*)(?:\.\d+)?$/.exec(wide)
+  if (!m) return null
+  const sign = m[1]
+  const intPart = m[2]
+  if (!intPart) return null
+  return sign + intPart.slice(0, -1)
+}
+
+/** `^{…}_{…}`：两侧都不含花括号（含 `\frac` 这类嵌套的一律不碰） */
+const TOL_PAIR_RE = /\^\{([^{}]{1,24})\}_\{([^{}]{1,24})\}/g
+
+/**
+ * 尺寸公差「上/下偏差」的对齐（GB/T 4458.5）。
+ *
+ * `$\varphi 50^{+0.025}_{0}$` 里那个 `0` 必须落在 `+0.025` 的**个位数**
+ * 下面 —— 也就是**小数点前那一位 `0`**，不是 `+` 号，也不是末位 `5`：
+ *
+ * ```
+ *      +0.025      +0.025      +0.025
+ *        0          0                 0
+ *        ↑          ↑                 ↑
+ *      个位      贴在 + 下           末位
+ * ```
+ *
+ * 只有第一种是对的。
+ *
+ * KaTeX 排 `^{a}_{b}` 时两行**共用左起点**（不是居中），所以上宽下窄时
+ * `0` 会贴在 `+` 底下，读起来像「零点零几」。这不是老师写错了，
+ * 是排版这一层少了条规则。
+ *
+ * 修法：给窄的一侧补上「宽侧个位之前的宽度」，把它顶到个位：
+ *
+ * ```
+ * ^{+0.025}_{0}  →  ^{+0.025}_{\phantom{+}0}
+ * ```
+ *
+ * ★★ **`\phantom` 的内容是「个位之前」，不是「去掉最后一个字符」。**
+ *   上一版就是按「右边缘对齐」推的，`0` 落到了末位 `5` 底下 ——
+ *   看起来「两行齐了」，但齐错了地方：GB 对齐的是**个位**（小数点前
+ *   那一位），不是右边缘。KaTeX 数学字体数字等宽，逐字符宽度可加，
+ *   所以 `phantom 宽度 + 0 的宽度` 落点正好是宽侧的个位。
+ *
+ * ★ 为什么在渲染层改，而不是让老师手写 `\phantom`：
+ *   一是老师不该为了对齐去背 TeX 命令；二是**存量数据里已经存的是
+ *   `^{+0.025}_{0}`** —— 只改插入口只对新题有效，老题永远歪着。
+ * ★ 范围故意收得很小：只认「一侧是纯 `0`」+「另一侧带符号或小数点」+
+ *   「两侧都是 `^{…}_{…}`」三个条件同时成立。手写 `_0` 的单字符变体
+ *   不处理（保持原样贴左，与改之前一致，不会更差）。
+ * ★ **不处理「两侧位数不同」**（`^{+0.025}_{-0.01}`）。那种情况 GB 要求
+ *   补零成 `-0.010` 再对齐 —— 但补零是**改数据**，不是排版。软件替老师
+ *   补一位小数，等于替他把公差精度说死了，没人会去核对。位数不齐该在
+ *   录入时提示，不该在渲染时偷偷抹平。
+ * ★ **改这里必须同步另两处**，否则「预览里对齐、导出的 PDF 里不对齐」：
+ *   · `render-service/src/math.js`          （PDF，KaTeX SSR）
+ *   · `server/apps/common/mathtext.py`      （Word/纯文本降级，丢弃 phantom）
+ */
+export function alignTolerance(tex: string): string {
+  if (!tex.includes('^') || !tex.includes('_')) return tex
+  return tex.replace(TOL_PAIR_RE, (whole, up: string, down: string) => {
+    const u = up.trim()
+    const d = down.trim()
+    // `_{0}` —— 0 在**下**标：按上偏差的个位顶开
+    if (d === '0' && u !== '0' && isToleranceSide(u)) {
+      const pad = tolerancePad(u)
+      if (!pad) return whole
+      return `^{${up}}_{\\phantom{${pad}}0}`
+    }
+    // `^{0}` —— 0 在**上**标：按下偏差的个位顶开
+    if (u === '0' && d !== '0' && isToleranceSide(d)) {
+      const pad = tolerancePad(d)
+      if (!pad) return whole
+      return `^{\\phantom{${pad}}0}_{${down}}`
+    }
+    return whole
+  })
+}
+
+/**
  * 单条 TeX → KaTeX HTML。
  *
  * ★ `output: 'html'` —— 不要 MathML 那份。KaTeX 默认同时输出
@@ -191,7 +289,9 @@ export function renderTex(tex: string, display = false): string {
 
   let html: string
   try {
-    html = katex.renderToString(tex, {
+    // ★ 先过一遍公差对齐：纯排版修正，不改语义（见 `alignTolerance`）。
+    //   缓存 key 仍用**原始 tex** —— 同一条原文永远映射到同一份 HTML。
+    html = katex.renderToString(alignTolerance(tex), {
       displayMode: display,
       throwOnError: false,
       errorColor: '#c62828',
@@ -483,6 +583,29 @@ export const MATH_SNIPPETS: MathSection[] = [
       { label: '\\beta', snippet: '\\beta ', title: 'β' },
       { label: '\\theta', snippet: '\\theta ', title: 'θ' },
       { label: '\\omega', snippet: '\\omega ', title: 'ω' },
+    ],
+  },
+  {
+    // ★★ 第十一轮：中职机械制图的**尺寸标注**符号。
+    //   收的全是「键盘打不出来」或「打出来与国标不一致」的：
+    //   · 直径符号键盘上只有 ø/Φ，国标是卷曲的 φ → `\varphi`；
+    //   · 公差的上偏差在右上、下偏差在右下（不是上下两行）→ `^{+}_{-}`；
+    //   · 单位必须正体 → 微米写成 `\mu \mathrm{m}`，不是斜体 `\mu m`。
+    name: '机械制图',
+    items: [
+      { label: '\\varphi', snippet: '\\varphi ', title: '直径 φ（φ50）' },
+      { label: '\\Phi', snippet: '\\Phi ', title: '直径 Φ（部分教材写法，同 φ）' },
+      { label: 'R', snippet: 'R§', title: '半径 R（R20）' },
+      { label: 'SR', snippet: 'SR§', title: '球面半径 SR' },
+      { label: '{}^{+}_{-}', snippet: '^{+§}_{-}', title: '上/下偏差（φ50^{+0.025}_{0}）' },
+      { label: 'H7/g6', snippet: 'H7/g6', title: '配合代号（φ50H7/g6）' },
+      { label: '\\square', snippet: '\\square ', title: '正方形 □（方孔 / 方钢）' },
+      { label: 'M\\times', snippet: 'M§\\times', title: '螺纹 M（M20×1.5）' },
+      { label: 'C', snippet: 'C§', title: '倒角 C（C2 即 2×45°）' },
+      { label: 'R_a', snippet: 'R_a§', title: '表面粗糙度 Ra（Ra 3.2）' },
+      { label: '\\mu m', snippet: '\\mu \\mathrm{m}', title: '微米 μm（公差常以此计）' },
+      { label: '\\Delta', snippet: '\\Delta ', title: '偏差量 Δ' },
+      { label: '\\bigcirc', snippet: '\\bigcirc ', title: '圆度 ○' },
     ],
   },
   {

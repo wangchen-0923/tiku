@@ -80,8 +80,8 @@ def test_ai_tag_is_not_counted():
 
 def test_teacher_tag_is_counted():
     """教师确认过的才算。"""
-    items = [E.make_learning_tag(tag="单位缺失", source=E.SOURCE_TEACHER)]
-    assert E.counted_tags(items) == ["单位缺失"]
+    items = [E.make_learning_tag(tag="计算错误", source=E.SOURCE_TEACHER)]
+    assert E.counted_tags(items) == ["计算错误"]
     assert E.pending_ai_tags(items) == [], "确认过的就不再是待核实线索"
 
 
@@ -93,12 +93,12 @@ def test_teacher_override_keeps_ai_original():
     而那时再回头补数据是不可能的（当时没记）。
     """
     item = E.make_learning_tag(
-        tag="审题失误", source=E.SOURCE_TEACHER,
+        tag="审题偏差", source=E.SOURCE_TEACHER,
         ai_original="概念混淆",
     )
-    assert item["tag"] == "审题失误"
+    assert item["tag"] == "审题偏差"
     assert item["tag_ai_original"] == "概念混淆"
-    assert E.counted_tags([item]) == ["审题失误"]
+    assert E.counted_tags([item]) == ["审题偏差"]
 
 
 def test_ai_original_omitted_when_same():
@@ -123,10 +123,27 @@ def test_pending_keeps_confidence_for_display():
 
 
 @pytest.mark.parametrize("tag", [
-    "概念混淆", "计算错误", "审题失误", "单位缺失", "公式记错", "空白未答",
+    "概念混淆", "计算错误", "规则遗忘", "审题偏差",
 ])
-def test_six_learning_tags_are_valid(tag):
+def test_four_learning_tags_are_valid(tag):
+    """四类（2026-11-21 由六类收敛）。
+
+    ★ 旧值（审题失误 / 单位缺失 / 公式记错）**不再合法**：
+      迁移已把它们改名，这里断言「旧值进不来」，
+      否则旧客户端或旧脚本写进去会在统计里变成孤儿行。
+    """
     assert E.valid_learning_tag(tag) is True
+
+
+@pytest.mark.parametrize("tag", ["空白未答"])
+def test_blank_is_not_a_writable_learning_tag(tag):
+    """「空白未答」由系统按有无作答自己数，**不允许写入**（否则计两次）。"""
+    assert E.valid_learning_tag(tag) is False
+
+
+@pytest.mark.parametrize("tag", ["审题失误", "单位缺失", "公式记错"])
+def test_legacy_tags_are_rejected(tag):
+    assert E.valid_learning_tag(tag) is False
 
 
 @pytest.mark.parametrize("tag", [

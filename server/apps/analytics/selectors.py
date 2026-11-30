@@ -252,10 +252,14 @@ class MeasurementSelector:
         if not items:
             return MeasurementSelector._empty("这份试卷还没有题")
 
+        from apps.common.constants import SCORE_FINAL_STATES
+
         rows = list(
             ScoreResult.objects.for_org(org_id)
-            .filter(assignment_id=assignment_id)
-            .exclude(state="VOID")
+            .filter(assignment_id=assignment_id,
+                    # ★ 只取终态：`PENDING` 空行（score=0）会把未批学生算成
+                    #   「考了 0 分」，直接把难度与信度一起拖低。
+                    state__in=list(SCORE_FINAL_STATES))
             .values_list("student_id", "paper_item_id", "score")
         )
         # ★ 只统计**有成绩的学生**（有评分记录的人）。

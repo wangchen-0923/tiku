@@ -80,6 +80,9 @@ _TASK_BUCKET: dict[str, str] = {
     "ocr_question": "vision",
     "extract_figures": "vision",
     "verify_figure_binding": "vision",
+    # ★ 需求 4：视觉增强识别真的读图，占的是视觉配额（单价也按视觉算）
+    "resegment_vision": "vision",
+    "grading_crop_transcribe": "vision",
     "generate_question": "generate",
 }
 

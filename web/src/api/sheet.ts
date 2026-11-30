@@ -122,6 +122,8 @@ export interface FillBlankItem {
   per_line: number
   /** 该小题是否另起一行（默认 false） */
   new_line?: boolean
+  /** P0.5：封闭小方框配置；缺省表示仍用开放下划线 */
+  box?: { h_mm: number }
   blank_scores: number[]
   score?: number
 }
@@ -359,7 +361,11 @@ export interface LayoutPage {
       show_qno: boolean
       qno_x_mm: number
       qno: string
-      blanks: Array<{ x1_mm: number; x2_mm: number; y_mm: number }>
+      blanks: Array<{
+        x1_mm: number; x2_mm: number; y_mm: number
+        /** P0.5：有框时按这个毫米矩形画封闭虚线框 */
+        box?: { x_mm: number; y_mm: number; w_mm: number; h_mm: number }
+      }>
     }>
   }>
   subjective: Array<{

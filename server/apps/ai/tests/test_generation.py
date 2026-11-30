@@ -258,6 +258,7 @@ def test_duplicate_stem_is_reported_as_failed_item(world, echo):
             {"label": "D", "content": "取决于螺母材料"},
         ],
         check_duplicate=False,
+        created_by_id=world["teacher"].id,
     )
     dup_id = Question.objects.get(stem_text="螺纹自锁的条件是什么？").id
 
@@ -320,22 +321,26 @@ def test_more_questions_than_requested_are_trimmed(world, echo):
 # ══════════════════════════════════════════════════════════════
 
 
-def test_no_kb_entries_rejects_without_calling_model(world, echo):
-    """★★ 知识库为空 → **不调模型**，返回 REJECTED_NO_KB。
+def test_no_kb_entries_generates_with_warning(world, echo):
+    """★★ D7：知识库为空 → 不再拒绝，照常生成并回软提示。
 
-    ★ 这是防幻觉的第一层：没有依据的生题一定是模型编的。
-      同时是成本保护 —— 调了也是白花钱。
+    条目改六段结构后，条数不再是质量信号；0 条只提示质量风险，
+    不再用「防幻觉」的名义静默卡住老师。
+    ★ 0 条时没有可申报依据，`cited_entry_ids` 必须显式给空数组。
     """
     KnowledgeEntryNode.objects.all().delete()
     KnowledgeEntry.objects.all().delete()
 
-    p = echo([_out(world, [_single_choice("不该被用到的题干内容")])])
+    p = echo([_out(world, [_single_choice(
+        "零依据仍应生成", cited_entry_ids=[], evidence_quote="")])])
     out = _gen(world)
 
-    assert out["status"] == "REJECTED_NO_KB"
-    assert out["created_count"] == 0
-    # ★ provider 一次都没被调用 —— 这条断言是「省了钱」的唯一证据
-    assert p.calls == []
+    assert out["status"] == "SUCCESS"
+    assert out["created_count"] == 1
+    assert Question.objects.filter(org_id=world["org"].id).count() == 1
+    assert "暂无知识库参考依据" in out["kb_warning"]
+    # ★ provider 被调用 —— 数量门禁取消后不再有「静默省钱」路径
+    assert p.calls
 
 
 def test_provider_failure_creates_no_question(world, echo):
@@ -444,6 +449,7 @@ def test_partial_when_some_duplicated(world, echo):
             {"label": "D", "content": "取决于螺母材料"},
         ],
         check_duplicate=False,
+        created_by_id=world["teacher"].id,
     )
     echo([_out(world, [
         _single_choice("螺纹自锁条件是什么？"),

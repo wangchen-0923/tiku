@@ -37,8 +37,14 @@ class ResolvedCredential:
     """解析出来的可用来调用的凭据。★ `api_key` 是明文，只在内存。"""
 
     api_key: str
+    #: ★ 已解析为**实际请求地址**：非 custom 供应商恒为目录里的官方地址，
+    #:   custom 为用户存的地址。调用方不要再做任何回落（回落即静默降级）。
     base_url: str
     provider: str
+    vendor: str
+    #: ★ 已解析为**实际模型名**：空（Auto）已回落为该供应商推荐模型。
+    #:   编排层直接用它，不要再 `or route.model`。
+    model: str
     source: str          # PERSONAL / ORG
     credential_id: int
 
@@ -75,26 +81,46 @@ def upsert(
     org_id: int,
     user_id: int | None,
     scope: str,
-    provider: str,
+    vendor: str,
     api_key: str,
     base_url: str = "",
+    model: str = "",
 ) -> ApiCredential:
     """新增或覆盖一把 Key。
 
-    ★ 同一作用域 + 同一厂商视为**覆盖**（换了新 Key 不该报「已存在」，
+    ★ 同一作用域 + 同一**供应商**视为**覆盖**（换了新 Key 不该报「已存在」，
       因为用户本来就是要换掉旧的）。指纹不同才更新密文。
     """
+    from apps.ai.providers import catalog
+
     if scope == CredentialScope.PERSONAL and not user_id:
         raise ValidationFailed(detail="个人 Key 必须指定用户")
     if scope == CredentialScope.ORG and user_id:
         raise ValidationFailed(detail="机构 Key 不能挂在某个用户下")
 
+    # ★ 服务层再拦一次（不能全信 serializer）：vendor 认不出必须报错
+    #   并给出可选值，绝不 setdefault 成某个默认供应商
+    v = catalog.normalize_vendor(vendor or "")
+    if not v:
+        allowed = "、".join(s.display_name for s in catalog.VENDORS.values())
+        raise ValidationFailed(detail=f"此供应商尚未接入，可选：{allowed}")
+    spec = catalog.vendor_spec(v)
+    if spec.allow_custom_base_url and not (base_url or "").strip():
+        raise ValidationFailed(detail="自建服务必须填写接口地址（Base URL）")
+    if not spec.allow_custom_base_url and (base_url or "").strip():
+        raise ValidationFailed(
+            detail=f"{spec.display_name} 使用官方接口地址，无需填写 Base URL"
+        )
+    if not (model or "").strip() and not spec.default_model:
+        raise ValidationFailed(detail="自建服务必须选择模型名称")
+
     key = _validate_key(api_key)
-    provider = (provider or "openai_compat").strip()
+    provider = spec.adapter
+    model = (model or "").strip()
     fp = fingerprint(key)
 
     qs = ApiCredential.objects.for_org(org_id).filter(
-        scope=scope, provider=provider
+        scope=scope, vendor=v
     )
     qs = qs.filter(user_id=user_id) if scope == CredentialScope.PERSONAL \
         else qs.filter(user__isnull=True)
@@ -105,12 +131,16 @@ def upsert(
 
     if cred is None:
         return ApiCredential.objects.create(
-            org_id=org_id, user_id=user_id, scope=scope, provider=provider,
+            org_id=org_id, user_id=user_id, scope=scope, vendor=v,
+            provider=provider, model=model[:100],
             base_url=(base_url or "").strip()[:500],
             key_cipher=cipher, key_last4=last4, key_fingerprint=fp,
             status=CredentialStatus.ACTIVE,
         )
 
+    cred.vendor = v
+    cred.provider = provider
+    cred.model = model[:100]
     cred.key_cipher = cipher
     cred.key_last4 = last4
     cred.key_fingerprint = fp
@@ -121,6 +151,7 @@ def upsert(
     cred.last_test_ok = None
     cred.last_test_message = ""
     cred.save(update_fields=[
+        "vendor", "provider", "model",
         "key_cipher", "key_last4", "key_fingerprint", "base_url", "status",
         "last_tested_at", "last_test_ok", "last_test_message", "updated_at",
     ])
@@ -164,20 +195,25 @@ def resolve(
     ★ 解不开密文时**不抛**，记日志后降级到下一级：
       一把坏掉的个人 Key 不应该让整个机构的 AI 都不能用。
       但必须留下明确的日志——否则「为什么我的 Key 没生效」无从查起。
+
+    ★ 只匹配 ACTIVE 且 vendor 非空的行：vendor="" 是存量未回填的失效行，
+      它们已被迁移显式标为 DISABLED，这里再拦一道，双保险。
     """
+    from apps.ai.providers import catalog
+
     candidates = []
     if user_id:
         candidates.append(
             ApiCredential.objects.for_org(org_id).filter(
                 scope=CredentialScope.PERSONAL, user_id=user_id,
                 provider=provider, status=CredentialStatus.ACTIVE,
-            ).first()
+            ).exclude(vendor="").first()
         )
     candidates.append(
         ApiCredential.objects.for_org(org_id).filter(
             scope=CredentialScope.ORG, user__isnull=True,
             provider=provider, status=CredentialStatus.ACTIVE,
-        ).first()
+        ).exclude(vendor="").first()
     )
 
     for cred in candidates:
@@ -191,10 +227,23 @@ def resolve(
                 cred.id, cred.scope,
             )
             continue
+        try:
+            base_url = catalog.base_url_for(cred.vendor, cred.base_url)
+            model = catalog.model_for(cred.vendor, cred.model)
+        except ValueError as exc:
+            # 目录对不上（例如 custom 没存模型）——这行配置是坏的，
+            # 记清楚再降级，绝不能拿环境变量里的地址悄悄顶上
+            logger.error(
+                "自定义 Key 配置不完整，降级到下一级 id=%s vendor=%r：%s",
+                cred.id, cred.vendor, exc,
+            )
+            continue
         return ResolvedCredential(
             api_key=key,
-            base_url=cred.base_url or "",
+            base_url=base_url,
             provider=cred.provider,
+            vendor=cred.vendor,
+            model=model,
             source=cred.scope,
             credential_id=cred.id,
         )
@@ -209,59 +258,20 @@ def resolve(
 def test_credential(cred: ApiCredential, *, timeout: int = 20) -> dict:
     """真发一次最小请求验证 Key 能用。
 
+    ★ 判定实现（构造 provider → 发探针 → 异常分档）在
+      `apps.billing.probe._probe` —— 与前置 probe **共用一份**，
+      这里只负责「已落库」这半边：解密、把结论写回 `last_test_*`。
+
     ★ 不走 `AIOrchestrator`：编排器会扣积分、会写 `ai_call_log`，
       而「测 Key 能不能用」不该产生计费记录，也不该因为余额不足失败。
-
-    ★ 结果写回 `last_test_*`，前端据此显示「上一次测试：通过 / 密钥无效」。
     """
-    from django.utils import timezone
+    from apps.billing.probe import probe_stored
 
-    from apps.ai.providers import ProviderError, get_provider
-
-    ok = False
-    message = ""
-    try:
-        key = decrypt_secret(cred.key_cipher)
-        provider = get_provider(cred.provider)
-        if hasattr(provider, "with_credentials"):
-            provider = provider.with_credentials(
-                api_key=key, base_url=cred.base_url or ""
-            )
-        resp = provider.invoke(
-            payload=_probe_payload(),
-            model=getattr(provider, "default_model", "") or "test",
-            system_prompt="你是连通性探针。只输出 JSON：{\"ok\":true}",
-            user_prompt="ping",
-            output_schema={
-                "type": "object",
-                "required": ["ok"],
-                "properties": {"ok": {"type": "boolean"}},
-            },
-            timeout=timeout,
-        )
-        ok = resp is not None
-        message = "连通正常" if ok else "返回为空"
-    except ProviderError as exc:
-        message = f"厂商拒绝：{exc}"[:300]
-    except Exception as exc:      # noqa: BLE001
-        message = f"测试失败：{type(exc).__name__}: {exc}"[:300]
-
-    cred.last_tested_at = timezone.now()
-    cred.last_test_ok = ok
-    cred.last_test_message = message
-    cred.save(update_fields=[
-        "last_tested_at", "last_test_ok", "last_test_message", "updated_at",
-    ])
-    return {"ok": ok, "message": message, "tested_at": cred.last_tested_at.isoformat()}
-
-
-def _probe_payload():
-    """探针用的最小脱敏 payload。
-
-    ★ 必须走 `sanitize()` 而不是手搓 `SanitizedPayload`：
-      后者需要有效票据，手搓会直接抛 `LeakDetected`。
-    """
-    from apps.ai.masking import sanitize
-
-    payload, _, _ = sanitize({"probe": "ping"}, persist_mapping=False)
-    return payload
+    result = probe_stored(cred, timeout=timeout)
+    return {
+        "ok": result.ok,
+        "reason": result.reason,
+        "message": result.message,
+        "model": result.model,
+        "tested_at": cred.last_tested_at.isoformat(),
+    }

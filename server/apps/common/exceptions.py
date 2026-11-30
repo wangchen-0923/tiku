@@ -44,6 +44,19 @@ class ErrorCode:
     #: ★ 21 文档任务六：组卷体检有阻断项，不许发布（409）。
     PAPER_COVERAGE_BLOCKED = "PAPER.COVERAGE_BLOCKED"
 
+    # ── 班级座位表（28 文档）──
+    #: 排布参数非法（400）。消息必须指出是哪一项、允许什么 ——
+    #: 「参数错误」对老师毫无用处，他还得自己猜是排数还是每桌人数。
+    SEAT_LAYOUT_INVALID = "ORG.SEAT_LAYOUT_INVALID"
+    #: 座位地址不在当前排布内（400）。典型场景：改小排数后仍传 `"9-1"`。
+    #: ★ 不能静默丢弃：导出的座位表会漏掉这些人，而老师在讲台上找不到人。
+    SEAT_KEY_INVALID = "ORG.SEAT_KEY_INVALID"
+    #: 同一座位有两人（409）。必须带 `extra.conflicts`（谁和谁撞）。
+    SEAT_CONFLICT = "ORG.SEAT_CONFLICT"
+    #: 乐观锁失效（409）：另一个窗口刚保存过。
+    #: ★ 不覆盖：覆盖会让先保存的那位老师的排座凭空消失，而双方都看到「已保存」。
+    SEATMAP_STALE = "ORG.SEATMAP_STALE"
+
     # ── 题库 ──
     QUESTION_DUPLICATE = "QUESTION.DUPLICATE"
     QUESTION_NOT_APPROVED = "QUESTION.NOT_APPROVED"
@@ -121,6 +134,12 @@ class ErrorCode:
 
     AI_KB_INSUFFICIENT = "AI.KB_INSUFFICIENT"                    # ★ 非错误
     AI_CITATION_INVALID = "AI.CITATION_INVALID"
+
+    # ── 自定义 API Key（U24 · 供应商目录 / 前置探测）──
+    #: vendor 不在目录里（400）。★ extra 里带 allowed 列表，前端据此提示可选值
+    BILLING_VENDOR_UNSUPPORTED = "BILLING.VENDOR_UNSUPPORTED"
+    #: base_url 不允许（400）：SSRF 闸门拒绝 / 非 custom 供应商不允许自填
+    BILLING_BASE_URL_NOT_ALLOWED = "BILLING.BASE_URL_NOT_ALLOWED"
 
     # ── 个性化练习 ──
     # ★ 业务分支（HTTP 200 + ok=false）：题库不足以组成
@@ -224,6 +243,8 @@ ERROR_CODE_HTTP: dict[str, int] = {
     ErrorCode.AI_CREDIT_INSUFFICIENT: status.HTTP_402_PAYMENT_REQUIRED,
     ErrorCode.AI_KB_INSUFFICIENT: status.HTTP_200_OK,
     ErrorCode.AI_CITATION_INVALID: status.HTTP_502_BAD_GATEWAY,
+    ErrorCode.BILLING_VENDOR_UNSUPPORTED: status.HTTP_400_BAD_REQUEST,
+    ErrorCode.BILLING_BASE_URL_NOT_ALLOWED: status.HTTP_400_BAD_REQUEST,
     # ★ 业务分支：题库不足不是错误，是「要做的事没做完」
     ErrorCode.PRACTICE_BANK_INSUFFICIENT: status.HTTP_200_OK,
     ErrorCode.EXPORT_TASK_RUNNING: status.HTTP_409_CONFLICT,
@@ -238,6 +259,10 @@ ERROR_CODE_HTTP: dict[str, int] = {
     ErrorCode.EXAM_ITEM_SEQ_CONFLICT: status.HTTP_409_CONFLICT,
     ErrorCode.EXAM_ITEM_AI_STALE: status.HTTP_409_CONFLICT,
     ErrorCode.EXAM_ITEM_AI_PROTECTED: status.HTTP_400_BAD_REQUEST,
+    ErrorCode.SEAT_LAYOUT_INVALID: status.HTTP_400_BAD_REQUEST,
+    ErrorCode.SEAT_KEY_INVALID: status.HTTP_400_BAD_REQUEST,
+    ErrorCode.SEAT_CONFLICT: status.HTTP_409_CONFLICT,
+    ErrorCode.SEATMAP_STALE: status.HTTP_409_CONFLICT,
 }
 
 #: 默认中文提示文案（可在 raise 时覆盖）
@@ -310,6 +335,13 @@ ERROR_CODE_MESSAGE: dict[str, str] = {
         "这段文字在校对之后被改过了，请重新校对",
     ErrorCode.EXAM_ITEM_AI_PROTECTED:
         "这条建议改动了数字/单位/运算符，已拦下",
+    ErrorCode.BILLING_VENDOR_UNSUPPORTED: "此供应商尚未接入",
+    ErrorCode.BILLING_BASE_URL_NOT_ALLOWED:
+        "该接口地址不被允许",
+    ErrorCode.SEAT_LAYOUT_INVALID: "座位排布参数不合法",
+    ErrorCode.SEAT_KEY_INVALID: "座位地址不在当前排布内",
+    ErrorCode.SEAT_CONFLICT: "同一座位有两人",
+    ErrorCode.SEATMAP_STALE: "座位表已被其他窗口修改，请刷新后再排",
 }
 
 

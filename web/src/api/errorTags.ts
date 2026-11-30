@@ -26,6 +26,13 @@ import { http } from './http'
 export interface ErrorTagOption {
   value: string
   label: string
+  /**
+   * 是否推荐（按当前题型的常见错法排序后的前三个）。
+   *
+   * ★ 只影响**显示顺序与折叠**，不影响可选范围：四类都能选，
+   *   不推荐的那几个收在「更多错因」里。隐藏会让某类错因永远统计不到。
+   */
+  recommended?: boolean
 }
 
 /** 一条待核实线索。 */
@@ -185,9 +192,14 @@ export async function confirmTags(
 export async function listCandidates(
   assignmentId: number,
   limit = 100,
+  /** 当前卷面题：后端据此把该题型最常见的错因排前面（只排序，不隐藏） */
+  paperItemId?: number,
 ): Promise<ErrorTagCandidates> {
   return http.get<ErrorTagCandidates>(
     `/api/v1/grading/assignments/${assignmentId}/error-tag-candidates/`,
-    { limit },
+    {
+      limit,
+      ...(paperItemId ? { paper_item_id: paperItemId } : {}),
+    },
   )
 }

@@ -16,9 +16,11 @@ from apps.questionbank.views import (
     FigureBatchConfirmView,
     FigureConfirmView,
     FigureDetachView,
+    MySharesView,
     PublicArchiveView,
     PublicBatchReviewView,
     PublicDownloadView,
+    PublicQuestionKnowledgeView,
     PublicQuestionDetailView,
     PublicReviewQueueView,
     PublicReviewView,
@@ -75,6 +77,8 @@ urlpatterns: list = [
     # ★★ 公共题库（双轨 U14/U15）—— 全部是静态段，必须排在 `<int:pk>/` 之前。
     #   注意 `public/` 下面还有 `<int:pk>/`，但它前面还有一层固定前缀，
     #   不会和题目主键撞车。
+    # ★ 批次 E：「我的共享」是教师端自查提交状态的入口，静态段放最前
+    path("my-shares/", MySharesView.as_view(), name="my-shares"),
     path("public/review-queue/", PublicReviewQueueView.as_view(),
          name="public-review-queue"),
     path("public/batch-review/", PublicBatchReviewView.as_view(),
@@ -89,6 +93,8 @@ urlpatterns: list = [
          name="public-review"),
     path("public/<int:pk>/archive/", PublicArchiveView.as_view(),
          name="public-archive"),
+    path("public/<int:pk>/knowledge/", PublicQuestionKnowledgeView.as_view(),
+         name="public-question-knowledge"),
     path("public/<int:pk>/download/", PublicDownloadView.as_view(),
          name="public-download"),
     path("", QuestionListCreateView.as_view(), name="list-create"),

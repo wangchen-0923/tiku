@@ -483,28 +483,35 @@ def run() -> int:
         print(f"  （当前 KEK 来源：{kek_source()}）")
 
         print("\n== C21 Key 写入 / 覆盖 / 三级优先级 ==")
+        # ★ vendor 语义（批 5-2）：供应商走目录（deepseek），
+        #   provider 由目录推导为适配器注册名（openai_compat）。
         org_cred = creds.upsert(
             org_id=org.id, user_id=None, scope=CredentialScope.ORG,
-            provider="fake_cred", api_key=_fake_key("org-9999999999"),
-            base_url="https://org.example/v1",
+            vendor="deepseek", api_key=_fake_key("org-9999999999"),
         )
         check("机构 Key 已建", org_cred.scope == CredentialScope.ORG)
+        check("provider 由目录推导为适配器名",
+              org_cred.provider == "openai_compat", org_cred.provider)
         check("落库不含明文", _fake_key("org-9999999999").encode()
               not in bytes(org_cred.key_cipher))
 
         r_org = creds.resolve(
-            org_id=org.id, user_id=teacher.id, provider="fake_cred"
+            org_id=org.id, user_id=teacher.id, provider="openai_compat"
         )
         check("无个人 Key 时用机构 Key",
               r_org is not None and r_org.source == CredentialScope.ORG,
               str(r_org.source if r_org else None))
+        check("地址解析为目录官方地址（非 custom 不存地址）",
+              r_org is not None
+              and r_org.base_url == "https://api.deepseek.com/v1",
+              str(getattr(r_org, "base_url", None)))
 
         personal = creds.upsert(
             org_id=org.id, user_id=teacher.id, scope=CredentialScope.PERSONAL,
-            provider="fake_cred", api_key=_fake_key("personal-88888888"),
+            vendor="deepseek", api_key=_fake_key("personal-88888888"),
         )
         r_personal = creds.resolve(
-            org_id=org.id, user_id=teacher.id, provider="fake_cred"
+            org_id=org.id, user_id=teacher.id, provider="openai_compat"
         )
         check("个人 Key 优先于机构",
               r_personal is not None
@@ -513,15 +520,15 @@ def run() -> int:
         check("解出的明文正确", r_personal is not None
               and r_personal.api_key == _fake_key("personal-88888888"))
 
-        # 覆盖同一把（同 provider）：应复用同一行，不新增
+        # 覆盖同一把（同 vendor）：应复用同一行，不新增
         again = creds.upsert(
             org_id=org.id, user_id=teacher.id, scope=CredentialScope.PERSONAL,
-            provider="fake_cred", api_key=_fake_key("personal-77777777"),
+            vendor="deepseek", api_key=_fake_key("personal-77777777"),
         )
         check("同厂商覆盖不新建行", again.id == personal.id)
         check("覆盖后密文更新",
               creds.resolve(org_id=org.id, user_id=teacher.id,
-                            provider="fake_cred").api_key
+                            provider="openai_compat").api_key
               == _fake_key("personal-77777777"))
         check("覆盖后清空测试结论", again.last_test_ok is None)
 
@@ -532,7 +539,7 @@ def run() -> int:
         broken.key_cipher = b"\x01" + b"\x00" * 40
         broken.save(update_fields=["key_cipher"])
         r_fallback = creds.resolve(
-            org_id=org.id, user_id=teacher.id, provider="fake_cred"
+            org_id=org.id, user_id=teacher.id, provider="openai_compat"
         )
         check("降级到机构 Key",
               r_fallback is not None and r_fallback.source == CredentialScope.ORG,
@@ -544,21 +551,26 @@ def run() -> int:
 
         received: dict = {}
 
-        class _FakeCredProvider(EchoProvider):
-            name = "fake_cred"
+        class _FakeCompatProvider(EchoProvider):
+            # ★ 桩注册在 openai_compat 名下（覆盖真适配器，仅本进程）：
+            #   目录把 deepseek 映射到这个适配器名，resolve()/routing
+            #   都按它匹配——走与生产完全一致的「vendor → adapter」链路。
+            name = "openai_compat"
 
-            def with_credentials(self, *, api_key: str, base_url: str = ""):
-                clone = _FakeCredProvider(script=list(self.script))
-                clone.name = "fake_cred"
+            def with_credentials(self, *, api_key: str, base_url: str = "",
+                                 model: str = "", transport=None):
+                clone = _FakeCompatProvider(script=list(self.script))
+                clone.name = "openai_compat"
                 received["api_key"] = api_key
                 received["base_url"] = base_url
+                received["model"] = model
                 return clone
 
-        register(_FakeCredProvider())
+        register(_FakeCompatProvider())
         org.ai_config = dict(org.ai_config or {})
         org.ai_config["routing"] = {
             "polish_stem": [{
-                "provider": "fake_cred", "model": "fake-v1",
+                "provider": "openai_compat", "model": "fake-v1",
                 "price_in_per_m": 10.0, "price_out_per_m": 10.0,
             }],
         }
@@ -567,7 +579,7 @@ def run() -> int:
         # 修好个人 Key（上一段故意写坏了）
         creds.upsert(
             org_id=org.id, user_id=teacher.id, scope=CredentialScope.PERSONAL,
-            provider="fake_cred", api_key=_fake_key("personal-final-6666"),
+            vendor="deepseek", api_key=_fake_key("personal-final-6666"),
         )
         bal_before_key = services.ensure_account(org.id, teacher.id).balance
         r_key = AIOrchestrator.invoke(
@@ -579,6 +591,12 @@ def run() -> int:
         check("provider 收到的是我的 Key",
               received.get("api_key") == _fake_key("personal-final-6666"),
               str(received.get("api_key"))[:12])
+        check("地址听凭据的（目录官方地址，非路由表）",
+              received.get("base_url") == "https://api.deepseek.com/v1",
+              str(received.get("base_url")))
+        check("Auto 模型已解析为推荐模型（压过路由表 fake-v1）",
+              received.get("model") == "deepseek-flash",
+              str(received.get("model")))
         check("余额一分未扣（自带 Key）",
               services.ensure_account(org.id, teacher.id).balance == bal_before_key,
               str(services.ensure_account(org.id, teacher.id).balance))

@@ -13,8 +13,9 @@
 
 from __future__ import annotations
 
-from django.core.validators import RegexValidator
+from django.core.validators import MinValueValidator, RegexValidator
 from django.db import models
+from django.db.models import Value
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
@@ -247,6 +248,31 @@ class Classroom(SoftDeleteModel):
         _("状态"), max_length=20, choices=ClassroomStatus.choices,
         default=ClassroomStatus.ACTIVE,
     )
+    #: 座位排布。空 `{}` = 从未设置（接口回默认值 5×4×2，**不落库**）。
+    #:
+    #: ★★ 只存「教室的形状」，不存「谁坐哪」——人在 `ClassroomStudent.seat_key`。
+    #:
+    #: `{rows, groups, per, side:{l,r}, order, podium}`
+    #: 座位列数不是参数：`lanes = groups * per`（见 `apps/org/seatmap.py`）。
+    #: ★★ `db_default` 必须给**字典**，不能给字符串 `"{}"`：
+    #:   `Value("{}", output_field=JSONField())` 会经 `get_db_prep_value`
+    #:   走 `json.dumps("{}")`，落库的是 JSON **字符串** `"{}"` ——
+    #:   读回来是 `str` 而不是 `dict`，于是「从未设置」被判成「排布损坏」，
+    #:   每次打开座位表都提示「已保存的排布无法识别」。
+    #:   这类错不抛异常，只是把默认值当成坏数据处理（org/0009 已回填）。
+    seat_layout = models.JSONField(
+        _("座位排布"), default=dict, blank=True,
+        db_default=Value({}, output_field=models.JSONField()),
+        help_text=_("{rows,groups,per,side:{l,r},order,podium}；空 = 未设置"),
+    )
+    #: 座位表版本（乐观锁）。每次保存 +1；客户端回传旧值 → 409。
+    #:
+    #: ★ 两个人（或两个标签页）同时排座时，没有它就会出现「后保存的静默覆盖
+    #:   先保存的」，而双方界面都显示成功。
+    seatmap_version = models.PositiveIntegerField(
+        _("座位表版本"), default=0, db_default=0,
+        validators=[MinValueValidator(0)],
+    )
 
     # ★ created_at / updated_at / deleted_at 由 SoftDeleteModel 提供，
     #   不要在这里重复声明——重复声明会遮蔽基类字段，
@@ -341,6 +367,19 @@ class ClassroomStudent(SoftDeleteModel):
         help_text=_("处理重名，如「张三(大)」"),
     )
     seat_no = models.CharField(_("座位号"), max_length=20, blank=True, default="")
+    #: 座位地址：`"3-5"`（第 3 排第 5 座）/ `"L0"`（讲台左侧第一个）。
+    #:
+    #: ★★ 只存**地址字符串**，不存 `seat_row/seat_col` 两列：
+    #:   改桌型或排数后，地址语义不变（"3-5" 还是第 3 排第 5 座），
+    #:   而两列会与 `layout` 自相矛盾（同一行既是第 3 排又是第 4 排）。
+    #:   地址由 `Classroom.seat_layout` + 本字段一起解释，只有一处解释得通。
+    #:
+    #: ★ 与 `seat_no` 是两件事：`seat_no` 是老师自己的座位号（答题卡/考场用），
+    #:   本字段是**系统排的坐标**。界面必须同时显示并注明哪个是哪个。
+    seat_key = models.CharField(
+        _("座位地址"), max_length=8, blank=True, default="", db_default="",
+        help_text=_("'3-5' / 'L0'；由 seat_layout 推导"),
+    )
 
     join_at = models.DateTimeField(_("加入时间"), default=timezone.now)
     leave_at = models.DateTimeField(_("离开时间"), null=True, blank=True)
@@ -372,6 +411,19 @@ class ClassroomStudent(SoftDeleteModel):
                 condition=models.Q(
                     status="ACTIVE", deleted_at__isnull=True, student__isnull=False
                 ),
+            ),
+            # ★★ 同一班同一座位只能有一个人。这是**第二道闸门**：
+            #   应用层先校验并给出「3-5 有两人：20260101 张浩然、20260107 王敏」
+            #   这样的 409；并发两窗口同时保存时，DB 这层兜底抛 IntegrityError，
+            #   视图转成同一个 409 —— 不让 500 冒出去。
+            #   ★ 只做应用层：SELECT 通过 → UPDATE，并发下能存进两份。
+            #   ★ 条件必须带 `status=ACTIVE`：已转出的人允许留着历史地址。
+            models.UniqueConstraint(
+                "classroom", "seat_key",
+                name="uq_classroom_seat_key",
+                condition=models.Q(
+                    status="ACTIVE", deleted_at__isnull=True,
+                ) & ~models.Q(seat_key=""),
             ),
         ]
         indexes = [

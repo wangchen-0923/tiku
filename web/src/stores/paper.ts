@@ -67,10 +67,14 @@ export const usePaperStore = defineStore('paper', () => {
   const candidateFilters = ref<{
     types: string[]
     difficultyBands: string[]
+    /** ★ 按章节筛选（知识体系升级；经 Task 派生任务，与其余维度取交集） */
+    chapterIds: number[]
     /** ★ 按知识点筛选（后端 `node_id`，见 `PaperCandidatesView`） */
     nodeIds: number[]
+    /** ★ 按标签筛选（含个人/考纲预置/考纲副本；后端解析成节点集合取交集） */
+    tagIds: number[]
     keyword: string
-  }>({ types: [], difficultyBands: [], nodeIds: [], keyword: '' })
+  }>({ types: [], difficultyBands: [], chapterIds: [], nodeIds: [], tagIds: [], keyword: '' })
 
   // ── 定稿检查 ──
   const finalizeInfo = ref<FinalizeCheck | null>(null)
@@ -104,7 +108,21 @@ export const usePaperStore = defineStore('paper', () => {
   const selectedIdSet = computed(
     () => new Set((paper.value?.items ?? []).map((i) => i.question_id)),
   )
-  const canEdit = computed(() => paper.value?.status === 'DRAFT')
+  /**
+   * 能否在组卷工作台里改这份卷。
+   *
+   * ★★ 判据是**后端下发的 `can_edit`**（归属）**加上** 状态：
+   *   原来只写 `status === 'DRAFT'` —— 那只看卷子定没定稿，
+   *   不看是不是你的。于是教师打开学校账户的草稿卷，
+   *   编辑/加题/拖拽全都亮着，点下去后端也放行（越权）。
+   *
+   * ★ 前端**不要**再自己推一遍归属（比如比 created_by），
+   *   判据只能在后端 `can_access_content()` 一处；这里照抄一份
+   *   一定会漂移，而漂移时不报错——按钮能点、点了 403。
+   */
+  const canEdit = computed(
+    () => paper.value?.can_edit === true && paper.value?.status === 'DRAFT',
+  )
 
   // ══════════════════════════════════════════════════
   //  加载
@@ -148,8 +166,12 @@ export const usePaperStore = defineStore('paper', () => {
         paperId: paper.value.id,
         types: candidateFilters.value.types,
         difficultyBands: candidateFilters.value.difficultyBands,
+        // ★ 章节筛选（经 Task 派生任务；与其余维度取交集）
+        chapterIds: candidateFilters.value.chapterIds,
         // ★ 知识点筛选（后端 `node_id`，可多选）
         nodeIds: candidateFilters.value.nodeIds,
+        // ★ 个性标签（后端 `tag_id`，可多选；与知识点同时给时取交集）
+        tagIds: candidateFilters.value.tagIds,
         page: candidatePage.value,
         pageSize: candidatePageSize.value,
       })

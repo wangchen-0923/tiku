@@ -45,6 +45,7 @@ from apps.common.constants import (
     QuestionStatus,
     QuestionType,
 )
+from apps.common.fields import StrictJSONListField
 from apps.common.managers import OrgScopedManager, SoftDeleteModel
 
 
@@ -233,9 +234,33 @@ class QuestionQuerySet(models.QuerySet):
         mention = Q()
         for kw in FIGURE_MENTION_KEYWORDS:
             mention |= Q(stem_text__contains=kw)
-        return qs.annotate(
+        qs = qs.annotate(
             _has_any_image=Exists(has_image)
         ).exclude(mention & Q(_has_any_image=False))
+
+        # ★★ 条件 4（2026-11-22 批次 B · D6）：**从公共库下载来的题
+        #    必须已绑定知识点**，没绑的不进组卷池。
+        #
+        #    背景：下载公共题以前按 `node.code` 自动匹配本校知识点。
+        #    课程现在按人归属（一人一棵树），同一个 code 在每位教师树里
+        #    各有一份 —— 自动匹配必然把题挂到别人树上、或挂空，
+        #    而且**不报错**。所以改为手动绑定（`download_public(node_ids=)`）。
+        #
+        #    ★ 为什么必须在这里拦：教师下载完看不到题进卷子，
+        #      只会觉得「下载失败」；而实际是「题在库里，只是没知识点」。
+        #      这条门禁 + 首页「待绑定知识点」卡片，才能让原因可见。
+        #
+        #    ★ 只约束 `source_question_id IS NOT NULL` 的副本：
+        #      存量 43 道无知识点的历史题（平台导入）不受影响 ——
+        #      它们本来就参与不了按知识点的组卷，但按任务/关键词仍可用。
+        #      一刀切会让这 43 道题**突然**从组卷池消失，而没人知道为什么。
+        has_kp = QuestionKnowledge.objects.filter(
+            question_id=OuterRef("pk")
+        )
+        qs = qs.annotate(_has_any_kp=Exists(has_kp))
+        return qs.exclude(
+            Q(source_question_id__isnull=False) & Q(_has_any_kp=False)
+        )
 
     def with_figures(self):
         return self.filter(has_figure=True)
@@ -444,12 +469,20 @@ class QuestionGroup(SoftDeleteModel):
 
 
 class DifficultySource(models.TextChoices):
-    """`question.difficulty_source`。"""
+    """`question.difficulty_source`。
+
+    ★ `DEFAULT` 是「系统兜底，不是人标的」。**没有它的时候**，
+      `create_question()` 在 `difficulty=None` 分支里已经在写字符串
+      `"DEFAULT"` —— 而这个值不在 choices 里，PG 不拦（`CharField` 的
+      choices 只是 Python 层校验），于是教研统计分不清「老师选的 3」和
+      「系统兜底的 3」，且 admin 按来源筛选时这类行会消失（V-95）。
+    """
 
     MANUAL = "MANUAL", "教师标定"
     STAT = "STAT", "统计推断"
     MANUAL_STAT_BLEND = "MANUAL_STAT_BLEND", "标定与统计混合"
     MANUAL_OVERRIDE = "MANUAL_OVERRIDE", "教师覆盖统计值"
+    DEFAULT = "DEFAULT", "系统兜底"
 
 
 class Question(SoftDeleteModel):
@@ -546,6 +579,43 @@ class Question(SoftDeleteModel):
         validators=[MinValueValidator(0)],
         help_text=_("材料题/分析题的小题序号；(1)(2)… 的编号"),
     )
+    #: ★★ `group` / `group_seq` 是**旧模型**（一道大题 = 组 + 若干小题各一条 Question），
+    #:   2026-11-06 起改为 `sub_questions`（整题一条 Question，小问是它内部的结构）。
+    #:   保留不删的理由见 `artifacts/import-r6/第4项-分析题整题化迁移设计.md` §9：
+    #:   `PROTECT` 外键还在，删列会让「回退」变成不可能。
+    #:   **新代码不再写这两个字段**；回退脚本 `rollback_multi_to_groups.py` 会写。
+    #:
+    #: ── 小问（2026-11-06 · 第十轮第 6 项）──
+    #: 分析题在卷面上本来就是「一段材料 + 若干小问」，而一道题的作答、判分、
+    #: 入库、组卷都是**整题**为单位。把每个小问做成一条 Question 会带来三个后果：
+    #: 小问进组卷池（被单独抽出来）、题量统计虚高、学情按小问切碎。
+    #: 所以小问落 JSON：它不是题目，只是这道题内部的段落。
+    #:
+    #: 形状：`[{no, stem_text, stem_html, qtype, options, answer, answer_text, score}]`
+    #:   · `qtype` **每个小问各自带**（同一道分析题里可以既有 ANALYSIS 又有 CALCULATION）；
+    #:   · 小问图不落这里，走 `QuestionImage(attach_point="SUB_n")` ——
+    #:     裸 asset id 列表会绕开「一图一挂点 + 确认态」，那正是
+    #:     `QuestionGroup.figure_asset_ids` 已经被记过一次的技术债。
+    sub_questions = StrictJSONListField(
+        _("小问"), default=list, blank=True,
+        # ★ `db_default` 不是可选项：迁移跑完到进程重启之间，老进程按旧列清单
+        #   INSERT，没有 DB 侧的默认值就会整条 INSERT 失败并回滚整笔事务
+        #   （V-84）。
+        # ★★ 传的是**列表** `[]` 而不是字符串 `"[]"`（2026-11-07 修正）：
+        #   `Value("[]")` 会让 PG 落成 '"[]"'::jsonb —— JSON 字符串，
+        #   读出来是 Python `str`，`len()` 得 2、`if x:` 恒真。
+        #   存量 2071 行已由迁移 0014 回填，列默认值同时改正。
+        db_default=models.Value([], output_field=models.JSONField()),
+        help_text=_("分析题/材料题的小问：[{no, stem_text, qtype, answer, score}]"),
+    )
+    #: 小问数（冗余）。
+    #: ★ 冗余的唯一用途是**筛选与排序**（「几问以上的分析题」），
+    #:   展示一律读 `len(sub_questions)` —— 两处口径不一致时以 JSON 为准。
+    #: ★ 别在保存时用 `sub_count or 1` 兜底：0 就是「不是整题」。
+    sub_count = models.SmallIntegerField(
+        _("小问数"), default=0, db_default=0,
+        validators=[MinValueValidator(0)],
+    )
 
     type = models.CharField(_("题型"), max_length=30, choices=QuestionType.choices)
 
@@ -636,8 +706,24 @@ class Question(SoftDeleteModel):
     )
     reviewed_at = models.DateTimeField(_("审核时间"), null=True, blank=True)
 
+    # ★★ 创建人：**必填且禁止物理删账号**（2026-11-23，V-189）。
+    #
+    #   原来是 `SET_NULL, null=True`，理由大概是「删账号别连带删题」——
+    #   但这个组合造出过一场真实故障：库里 1992 条题 `created_by IS NULL`
+    #   （识别批量导入留下的），题库列表按 `created_by=自己` 收窄之后，
+    #   这批题**谁都看不见**，界面上就是「题目不见了」，而接口一路 200。
+    #
+    #   为什么改 PROTECT 而不是保持 SET_NULL：
+    #     · 产品侧删账号是**软删**（`accounts/services.py` 置 deleted_at），
+    #       根本不触发 `on_delete`，所以 PROTECT 不影响正常业务；
+    #     · 只有**物理删**（清理脚本、裸 SQL）会撞 PROTECT，
+    #       而那正是「删之前必须先把题移交掉」的场景 —— 报错比静默置空好。
+    #     · 「离职先移交再停用」是前端 `TeacherAccountsView` 已经写死的流程。
+    #
+    #   ★ 数据库侧另有 `questionbank/0015` 的 NOT NULL 约束兜底：
+    #     声明与约束两处都在，才不会「模型说非空、库里能写 NULL」。
     created_by = models.ForeignKey(
-        "accounts.User", on_delete=models.SET_NULL, null=True, blank=True,
+        "accounts.User", on_delete=models.PROTECT,
         related_name="created_questions", verbose_name=_("创建人"),
     )
     # ★ `created_at` / `updated_at` / `deleted_at` 由 `SoftDeleteModel` 提供，
@@ -883,6 +969,26 @@ class FigureAttachPoint(models.TextChoices):
     OPTION_B = "OPTION_B", "选项 B"
     OPTION_C = "OPTION_C", "选项 C"
     OPTION_D = "OPTION_D", "选项 D"
+    #: ★ 小问图（2026-11-06 · 整题化）。`SUB_1` = 第 1 小问的图。
+    #: 只有配到小问上的图才用这些值；题干图仍是 `STEM`。
+    #:
+    #: ★★ 档位是**硬上限**（`SUB_QUESTION_MAX`）：第 13 个小问没有挂点，
+    #:   入库必须报 `SUB_OVERFLOW` 而不是退回 `MATERIAL` —— 退回去的表现是
+    #:   「第 13 问的图跑到题面上方」，且不报错。
+    #:   9 → 12（2026-11-07 需求方拍板）：职教综合题确有一题十余问，
+    #:   9 是当初写枚举时手边写到 9，不是业务口径。
+    SUB_1 = "SUB_1", "第 1 小问"
+    SUB_2 = "SUB_2", "第 2 小问"
+    SUB_3 = "SUB_3", "第 3 小问"
+    SUB_4 = "SUB_4", "第 4 小问"
+    SUB_5 = "SUB_5", "第 5 小问"
+    SUB_6 = "SUB_6", "第 6 小问"
+    SUB_7 = "SUB_7", "第 7 小问"
+    SUB_8 = "SUB_8", "第 8 小问"
+    SUB_9 = "SUB_9", "第 9 小问"
+    SUB_10 = "SUB_10", "第 10 小问"
+    SUB_11 = "SUB_11", "第 11 小问"
+    SUB_12 = "SUB_12", "第 12 小问"
 
 
 class FigureSrcPath(models.TextChoices):

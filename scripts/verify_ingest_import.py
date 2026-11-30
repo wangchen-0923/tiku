@@ -215,6 +215,67 @@ node = KnowledgeNode.objects.for_org(ORG).filter(task_id=task.id).first()
 other_node = (KnowledgeNode.objects.for_org(ORG)
               .exclude(task_id=task.id).first())
 
+
+#: 本脚本造的 5 道样例题干（落库形态，不带题号）。
+#: ★ 只用它做「残留清理」的识别键，不用它当断言 —— I4 判重仍靠
+#:   I3 真入库的题，判据没有放宽。
+SAMPLE_STEMS = [
+    "45 钢中的 45 表示什么？",
+    "下列材料中淬透性最好的是？",
+    "铸铁的抗压强度高于抗拉强度。",
+    "钢的含碳量越高塑性越好。",
+    "布氏硬度的符号是＿＿＿＿。",
+]
+
+
+def purge_stale_samples() -> list[int]:
+    """清掉**上一次被强杀**留下的样例题。
+
+    ══════════════════════════════════════════════════════════════
+     为什么需要这一步（不是「让测试变绿」）
+    ══════════════════════════════════════════════════════════════
+    末尾 `finally` 里的清理只在**正常退出**时跑。上一轮用 Bash 跑本脚本
+    撞上 120s 超时被 kill（SIGKILL）→ `finally` 不执行 → 3 道样例题留在
+    题库里。于是下一次跑 I3 时 `check_duplicate=True` 全部命中「题库里已有
+    重复题」，`created=0`，I3 的 3 条断言全红 —— 红的原因与本次改动无关，
+    但「跑绿过一次不证明现在还是绿的」这条纪律要求它**能重复跑**。
+
+    ★ 三条同时命中才删：本脚本用的 teacher + 本脚本写的题干 + 没有卷面引用。
+      任一条不满足就不动（宁可红一次，也不误删真人题）。
+    """
+    from apps.paper.models import PaperItem
+
+    ids = list(Question._base_manager.filter(
+        created_by=teacher, stem_text__in=SAMPLE_STEMS,
+    ).values_list("id", flat=True))
+    if not ids:
+        return []
+
+    used = set(PaperItem._base_manager.filter(
+        question_id__in=ids).values_list("question_id", flat=True))
+    gone: list[int] = []
+    kept: list[int] = []
+    for q in Question._base_manager.filter(id__in=ids):
+        # ★ hard_delete() 走 Django Model.delete()，会把实例 pk 清成 None；
+        #   必须在删除前先存 id，否则下面 sorted(gone) 对 None 排序会崩。
+        qid = q.id
+        if qid in used:
+            kept.append(qid)
+            continue
+        QuestionOption._base_manager.filter(question_id=qid).delete()
+        QuestionKnowledge._base_manager.filter(question_id=qid).delete()
+        q.hard_delete()
+        gone.append(qid)
+
+    if gone:
+        print(f"  · 上一次运行被中断，已按 id 清理残留样例题：{sorted(gone)}")
+    if kept:
+        print(f"  ★ 有样例题被卷面引用，未删除（需人工处理）：{sorted(kept)}")
+    return gone
+
+
+purge_stale_samples()
+
 # ══════════════════════════════════════════════════════════════
 section("I1 · 文件抽取")
 # ══════════════════════════════════════════════════════════════
@@ -465,59 +526,111 @@ try:
           and withfig[0]["figures"][0].get("asset_id"),
           str([(it["seq"], len(it.get("figures") or []))
                for it in res8["items"]]))
-    check("★★★ 图左有字母 B → 挂到选项 B",
-          bool(withfig) and withfig[0]["figures"][0].get("attach_point")
-          == "OPTION_B",
+    # ★★ 2026-11-02 口径修正（P3-L2）：这条原来断言「图左有字母 B → 挂到
+    #   选项 B」。批次 2688 的人工判定证明那条判据是错的 ——
+    #   第 17 题（图注「第17题图」+ 贴图字母 B、四个选项都是文字）
+    #   老师判为**题干图**，界面上却显示成「B 选项的图」。
+    #   这就是本条 fixture 的同一种形态：`_pdf_with_figure` 里第 2 题四个
+    #   选项全是文字（A. 0.45% …），图不可能属于任何一个选项。
+    #   ★ 冲突按「人工判定优先」处理：期望改成 STEM，并把「为什么不是 B」
+    #     钉进断言 —— 不是把断言删掉。
+    #   ★ 「字母贴图仍能挂选项」这条能力没有被取消：选项**无文字**时照旧，
+    #     由 `verify_ingest_figure_direction` 的 F01/F02 覆盖（28 项）。
+    fig8 = (withfig[0]["figures"][0] if withfig else {})
+    check("★★★ 选项全是文字时，贴图字母不再把题干图判成「B 选项的图」",
+          fig8.get("attach_point") == "STEM",
           str([f.get("attach_point") for it in res8["items"]
                for f in (it.get("figures") or [])]))
+    check("★★ 这一步留了痕（界面能说清为什么不是 B）",
+          "文字" in str((fig8.get("attach_debug") or {}).get("reason") or ""),
+          str((fig8.get("attach_debug") or {}).get("reason")))
     IngestBatch._base_manager.filter(pk=bid8).delete()
 
     # ══════════════════════════════════════════════════════════
-    section("I9 · ★★ 分析题：材料 + (1)(2) 小题 → 题组 + 小题")
+    section("I9 · ★★ 分析题：材料 + (1)(2)(3) 小题 → **一条整题**")
     # ══════════════════════════════════════════════════════════
+    #
+    # ★★ 2026-11-07 整题化：这里原来断言的是「1 题组头 + 3 道小题
+    #   （`kind=child`）+ `QuestionGroup`」。那个模型会把一道分析题
+    #   拆成 3 道独立题入库、材料只挂在题组上，组卷池里只剩 3 个小问
+    #   —— 正是需求方要求推翻的结构。现在的口径是：
+    #   **一道题 = 1 条 Question + N 个小问（`sub_questions`）**，
+    #   题组表停写（表还在，PROTECT 外键，删了无法回退）。
 
     ana_doc = make_docx([
         "五、分析题",
-        "1. 识读零件图，回答下列问题。",
-        "（1）该零件的尺寸公差是多少？",
-        "（2）表面粗糙度要求是什么？",
-        "（3）该零件材料的热处理方式？",
+        "1. 某传动机构由带传动与齿轮传动组成，回答下列问题。",
+        "（1）该机构的传动比如何计算？",
+        "（2）带传动的主要失效形式是什么？",
+        "（3）该机构适合什么工况？",
     ])
     res9 = pipeline.start_batch(
         org_id=ORG, user=teacher, filename="analysis.docx", data=ana_doc)
     bid9 = res9["batch_id"]
     kinds9 = [it.get("kind") for it in res9["items"]]
-    check("★★ 切成「1 题组头 + 3 小题」",
-          kinds9 == ["group", "child", "child", "child"], str(kinds9))
+    check("★★ 切成 1 条整题（不再拆成「题组头 + 3 小题」）",
+          kinds9 == ["multi"], str(kinds9))
 
     rows9 = list(IngestItem.objects.for_org(ORG)
                  .filter(batch_id=bid9).order_by("seq"))
-    for it in rows9:
-        if (it.raw_segment or {}).get("kind") != "child":
-            continue
-        pipeline.update_item(
-            org_id=ORG, user=teacher, item_id=it.id,
-            patch={"status": "CONFIRMED", "node_id": node.id,
-                   "difficulty": 3, "answer_raw": "0.02"})
+    # ★ 小问存 `raw_segment`（`IngestItem` 没有独立列 —— 校对期还没定稿，
+    #   不该在批次表上再造一套小问结构）。整题化后这里是唯一的读取位置。
+    seg9 = (rows9[0].raw_segment or {}) if rows9 else {}
+    subs9_raw = seg9.get("sub_questions") or []
+    check("★★ 切题产物带 3 个小问，序号 1/2/3",
+          len(rows9) == 1 and [s.get("no") for s in subs9_raw] == [1, 2, 3],
+          str([s.get("no") for s in subs9_raw]) if rows9 else "没有产物")
+    check("★★ 材料留在**父题**题干上（不是只剩小问）",
+          bool(rows9 and "传动机构" in (seg9.get("stem_text") or "")),
+          (seg9.get("stem_text") or "")[:40] if rows9 else "")
+
+    # 逐问填参考答案：整题的答案由小问派生（`_sub_answer_of`），
+    # 小问缺答案会在入库时被 `_validate_sub_answer` 拦住。
+    subs9 = [
+        {**s, "answer": {"text": f"第{s.get('no')}问的答案"},
+         "answer_text": f"第{s.get('no')}问的答案"}
+        for s in subs9_raw
+    ]
+    pipeline.update_item(
+        org_id=ORG, user=teacher, item_id=rows9[0].id,
+        patch={"status": "CONFIRMED", "node_id": node.id, "difficulty": 3,
+               "sub_questions": subs9})
+
+    groups_before = QuestionGroup.objects.for_org(ORG).count()
     r9 = pipeline.apply_batch(
         org_id=ORG, user=teacher, batch_id=bid9, explain_missing=False)
     qids9 = [x["question_id"] for x in r9["created_items"]]
-    check("★★★ 小题入库 3 道、失败 0", r9["created"] == 3 and r9["failed"] == 0,
+    check("★★★ 入库 1 道整题（不是 3 道小题）",
+          r9["created"] == 1 and r9["failed"] == 0,
           f"created={r9['created']} failed={r9['failed']}")
-    groups9 = list(QuestionGroup.objects.for_org(ORG)
-                   .filter(questions__in=qids9).distinct())
-    gid9 = groups9[0].id if groups9 else None
-    check("★★★ 3 道小题挂在同一个题组下（组内序号 1/2/3）",
-          len(groups9) == 1
-          and sorted(Question.objects.for_org(ORG)
-                     .filter(pk__in=qids9)
-                     .values_list("group_seq", flat=True)) == [1, 2, 3],
-          f"groups={[g.id for g in groups9]}")
+    check("★★★ `question_group` 一行都不增（旧题组表不再写）",
+          QuestionGroup.objects.for_org(ORG).count() == groups_before,
+          f"{groups_before} → {QuestionGroup.objects.for_org(ORG).count()}")
+
+    one9 = Question.objects.for_org(ORG).filter(pk=qids9[0]).first() \
+        if qids9 else None
+    check("★★ 入库题带 3 个小问，`sub_count` 与实际一致",
+          one9 is not None and len(one9.sub_questions or []) == 3
+          and one9.sub_count == 3,
+          f"subs={len(one9.sub_questions or []) if one9 else '-'} "
+          f"sub_count={getattr(one9, 'sub_count', '-')}")
     from apps.questionbank.selectors import QuestionSelector
 
-    check("★★ 题组小题**不**进组卷池",
-          not QuestionSelector.usable_for_paper(ORG)
-          .filter(pk__in=qids9).exists(), "")
+    check("★★ 整题**进**组卷池（它就是一道合法题，不是「材料头」）",
+          bool(one9) and QuestionSelector.usable_for_paper(ORG)
+          .filter(pk=one9.id).exists(), "")
+    from apps.questionbank.serializers import QuestionDetailSerializer
+
+    d9 = QuestionDetailSerializer(one9).data if one9 else {}
+    check("★★ B2② 题目详情能读到 3 个小问",
+          len(d9.get("sub_questions") or []) == 3,
+          str(len(d9.get("sub_questions") or [])))
+    check("★★ B3 答案能按小问读出（(1)/(2)/(3) 前缀分行）",
+          bool(one9) and (one9.answer_text or "").startswith("(1) ")
+          and "\n(2) " in (one9.answer_text or "")
+          and "\n(3) " in (one9.answer_text or ""),
+          ((one9.answer_text or "")[:90].replace("\n", " / ")
+           if one9 else ""))
 finally:
     # ── 清理：先删引用方（练习/卷面没有引用测试题，直接删题即可）──
     try:

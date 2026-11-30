@@ -85,6 +85,7 @@ def recalc_question_error_stats(
 
     from apps.analytics.models import QuestionErrorStat, StatScopeType
     from apps.assignment.models import Assignment, AssignmentStudent
+    from apps.common.constants import SCORE_FINAL_STATES
     from apps.grading.models import ScoreResult
     from apps.paper.models import PaperItem
     from apps.response.models import Response
@@ -131,14 +132,16 @@ def recalc_question_error_stats(
     # 逐题：判分结果 + 作答记录
     scores = list(
         ScoreResult.objects.for_org(org_id)
-        .filter(assignment_id=assignment_id, paper_item_id__in=item_ids)
-        .exclude(state="VOID")
+        .filter(assignment_id=assignment_id, paper_item_id__in=item_ids,
+                # ★ 只取终态（见下方「口径」注释）：`PENDING` 空行与
+                #   `NEEDS_REVIEW` 暂记分都不是「判过的分」。
+                state__in=list(SCORE_FINAL_STATES))
         .values("paper_item_id", "student_id", "score", "max_score")
     )
     responses = list(
         Response.objects.for_org(org_id)
         .filter(assignment_id=assignment_id, paper_item_id__in=item_ids)
-        .values("paper_item_id", "answer_json")
+        .values("paper_item_id", "student_id", "answer_json")
     )
 
     n_rows = 0
@@ -146,8 +149,22 @@ def recalc_question_error_stats(
         rows = [r for r in scores if r["paper_item_id"] == pid]
         resp_rows = [r for r in responses if r["paper_item_id"] == pid]
 
-        answered = len(rows)
-        wrong = sum(1 for r in rows if (r["score"] or 0) == 0)
+        # ★★★ 口径（2026-11-21 修）：以前 `answered = len(rows)` 直接数评分行，
+        #   而 AI 出建议/自动批改会给**每题每份**都建行 —— 于是
+        #   `PENDING` 空行（score=0）被当成「答了且答错」：
+        #   `wrong_count` 虚增、`correct_rate` 被压低，老师讲评会讲错重点。
+        #   现在：
+        #     answered = 有作答记录 ∪ 有终态判分（扫描件可能没有 response 行）
+        #     wrong    = **终态**判 0 分的人数（未批 ≠ 答错）
+        #     正确率的分母是「判过的人」，不是「作答人数」
+        resp_sids = {int(r["student_id"]) for r in resp_rows if r["student_id"]}
+        graded = {
+            int(r["student_id"]): (r["score"] or 0)
+            for r in rows if r["student_id"]
+        }
+        answered = len(resp_sids | set(graded))
+        wrong = sum(1 for sc in graded.values() if sc == 0)
+        graded_n = len(graded)
         blank = max(0, roster_n - answered)
 
         # 选项分布：按**原题标签**计数（乱序已在 record 时还原）
@@ -159,12 +176,12 @@ def recalc_question_error_stats(
                 dist[key] = dist.get(key, 0) + 1
 
         correct_rate = (
-            _D(answered - wrong) / _D(answered) if answered else _D("0")
+            _D(graded_n - wrong) / _D(graded_n) if graded_n else _D("0")
         )
         blank_rate = _D(blank) / _D(roster_n) if roster_n else _D("0")
         avg = (
-            sum((r["score"] or 0) for r in rows) / _D(answered)
-            if answered else _D("0")
+            sum((sc or 0) for sc in graded.values()) / _D(graded_n)
+            if graded_n else _D("0")
         )
 
         QuestionErrorStat.objects.for_org(org_id).update_or_create(
@@ -386,6 +403,7 @@ def _fetch_answer_rows(
       代价是取回的行数略多（每题一行而非聚合一行）。在 2 万题、
       10 万 `score_result` 规模下仍是单次查询，符合 10 文档的性能预算。
     """
+    from apps.common.constants import SCORE_FINAL_STATES
     from apps.grading.models import ScoreResult
     # ★ 导入必须在函数开头，**不能插在方法链中间** ——
     #   我第一版把 `from django.db.models import Q` 写在了
@@ -395,8 +413,10 @@ def _fetch_answer_rows(
 
     qs = (
         ScoreResult.objects.for_org(org_id)
-        .filter(student_id=student_id, created_at__gte=since)
-        .exclude(state="VOID")
+        .filter(student_id=student_id, created_at__gte=since,
+                # ★ 只取终态：`PENDING` 行 score=0 会被当成「这题不会」的样本，
+                #   把掌握度整体往下压；`NEEDS_REVIEW` 的暂记分同样不是定论。
+                state__in=list(SCORE_FINAL_STATES))
         # ★★★ 2026-10-17 修：这里原来是两句 ——
         #     `.filter(assignment__students__student_id=student_id)`
         #     `.exclude(assignment__students__status="ABSENT")`

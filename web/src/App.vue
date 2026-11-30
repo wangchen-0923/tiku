@@ -95,6 +95,11 @@ function handleLogout(): void {
         <RouterLink class="zf-navlink" :to="{ name: 'Knowledge' }">
           知识体系
         </RouterLink>
+        <!-- ★ 独立知识库（v6.1a）：上传教材资料 → 抽取切块 → 知识卡 → 引文追溯。
+             与「知识体系」并列但数据不同：这里是资料，那边是知识点树。 -->
+        <RouterLink class="zf-navlink" :to="{ name: 'KnowledgeBase' }">
+          知识库
+        </RouterLink>
 
         <RouterLink class="zf-navlink" :to="{ name: 'Classroom' }">
           班级
@@ -121,9 +126,9 @@ function handleLogout(): void {
           设置
         </RouterLink>
 
-        <!-- ★ 公共题审核（U14 题库双轨）：**仅平台管理员**，保留一级。
-             理由是它不属于任何机构页面（机构管理员根本进不去），
-             平台管理员登录后只有这一件正事。 -->
+        <!-- ★ 公共题审核（U14 题库双轨；批次 E 放开到 L2）：
+             学校平台账户审**本校提交的**，系统管理员审全部。
+             范围差异在后端（决策 D3），前端只决定要不要给这个入口。 -->
         <RouterLink
           v-if="auth.can('platform.public.review')"
           class="zf-navlink"

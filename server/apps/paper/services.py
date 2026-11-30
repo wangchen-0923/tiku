@@ -49,6 +49,47 @@ A_PAPER_TOTAL = "paper.total_score_change"
 FIGURE_WORDS = ("如图", "下图", "上图", "图所示", "图1", "图 1", "见图", "示意图")
 
 
+def _figure_scale_of(im: QuestionImage) -> float:
+    """一张 `QuestionImage` 的显示比例（相对原尺寸，1.0 = 100%）。
+
+    ★ 唯一的来源是 `source_ref.display_scale`（入库时从校对页带过来的）。
+      读不到 / 值非法 → 1.0：这里**不许**抛异常，否则存量题目一读快照就炸。
+    """
+    ref = im.source_ref if isinstance(im.source_ref, dict) else {}
+    try:
+        scale = float(ref.get("display_scale") or 1.0)
+    except (TypeError, ValueError):
+        return 1.0
+    if not (scale == scale) or scale <= 0:      # NaN / 0 / 负数
+        return 1.0
+    return scale
+
+
+def _figure_scales(snap: dict[str, Any]) -> dict[str, float]:
+    """快照里的图 → `PaperItem.figure_display_scale`（键 = `image_id` 字符串）。
+
+    ★★ 键是 **`image_id`**，与 `export._figure_payload` 的查表顺序一致
+      （它先按 `image_id` 查、再退回 `asset_id`）。写成 asset_id 也不会报错，
+      只会在「同一张图被两道题共用」时互相串比例。
+
+    ★ 只收**非 1.0** 的项：`figure_display_scale` 为空字典 = 全按原尺寸，
+      这是存量行为，塞一堆 `1.0` 进去只会让「老师调过哪张」看不出来。
+    """
+    out: dict[str, float] = {}
+    for im in (snap.get("images") or []):
+        if not isinstance(im, dict):
+            continue
+        image_id = im.get("image_id")
+        try:
+            scale = float(im.get("display_scale") or 1.0)
+        except (TypeError, ValueError):
+            continue
+        if image_id is None or abs(scale - 1.0) < 1e-6 or scale <= 0:
+            continue
+        out[str(image_id)] = round(scale, 2)
+    return out
+
+
 class PaperService:
     """组卷写操作。"""
 
@@ -157,7 +198,17 @@ class PaperService:
                        f"如需修改请先复制为新卷"
             )
 
+        from apps.common.config import get_config
+        from apps.common.constants import ComposeMode
+
         config = paper.compose_config or {}
+        # ★ 学情组卷（DIAGNOSIS）分支：薄弱知识点配额是本模式的特有参数。
+        #   这里读 config 的 weak_quota（唯一事实源），求解后写进
+        #   compose_rationale 供教师审阅「为什么出这些题」。
+        #   ★ 用字符串字面量 "DIAGNOSIS" 比对，避免与枚举赋值混淆。
+        is_diagnosis = str(paper.compose_mode) == str(ComposeMode.DIAGNOSIS)
+        weak_quota = float(get_config("paper.diagnosis.weak_quota")) if is_diagnosis else 0.0
+
         # ★ 先校验配置，**失败即退出**（在查候选池之前）。
         #   否则「配置写错了」和「候选不够」会混在一起报，
         #   而这两种原因的处置完全不同：改配置 vs 补题。
@@ -227,11 +278,26 @@ class PaperService:
             )
 
         # 期望难度：用实际组出的卷面难度回写，而不是留着配置里的空值
+        paper_update: dict[str, Any] = {}
         if items:
-            Paper.objects.for_org(org_id).filter(pk=paper_id).update(
-                difficulty_expect=Decimal(f"{plan.difficulty_mean:.2f}"),
-                updated_at=timezone.now(),
-            )
+            paper_update["difficulty_expect"] = Decimal(f"{plan.difficulty_mean:.2f}")
+        # ★ 学情组卷说明：把「针对哪些薄弱点、占分比、配置快照」写进
+        #   compose_rationale，教师审阅时可读；非 DIAGNOSIS 模式不写。
+        if is_diagnosis:
+            rational = config.get("compose_rationale") or {}
+            paper_update["compose_rationale"] = {
+                "mode": "DIAGNOSIS",
+                "weak_node_ids": list(required_nodes),
+                "weak_quota": weak_quota,
+                "weak_score_target": str(
+                    (Decimal(str(plan.total_score)) * Decimal(str(weak_quota)))
+                    .quantize(Decimal("0.01"))),
+                "notes": str(rational.get("notes") or ""),
+                "target_nodes": list(rational.get("target_nodes") or []),
+            }
+        if paper_update:
+            paper_update["updated_at"] = timezone.now()
+            Paper.objects.for_org(org_id).filter(pk=paper_id).update(**paper_update)
 
         # ★ 审计接口是 `audit_log.record(action, target, operator_id, ...)`
         #   —— `audit_log` 是 `AuditService` 的**实例**，不是函数。
@@ -423,6 +489,7 @@ class PaperService:
 
             next_seq += 1
             sec = (it.get("section_title") or section_title or "")
+            snap = PaperService._build_snapshot(q)
             created.append(
                 PaperItem.objects.create(
                     org_id=org_id,
@@ -431,9 +498,11 @@ class PaperService:
                     section_title=sec,
                     seq=next_seq,
                     score=Decimal(str(it.get("score", 0))),
-                    snapshot_json=PaperService._build_snapshot(q),
+                    snapshot_json=snap,
                     layout_flags=[],
-                    figure_display_scale={},
+                    # ★ 需求 1：把老师在校对页调的配图大小带进卷面
+                    #   （空字典 = 全按原尺寸，与改造前一致）
+                    figure_display_scale=_figure_scales(snap),
                     option_order=[
                         o.label for o in q.options.order_by("sort_order")
                     ],
@@ -538,7 +607,8 @@ class PaperService:
                 score=Decimal(str(score)),
                 snapshot_json=snap,
                 layout_flags=[],
-                figure_display_scale={},
+                # ★ 需求 1：题组小题同样按图片自身调过的大小印
+                figure_display_scale=_figure_scales(snap),
                 option_order=[o.label for o in ch.options.order_by("sort_order")],
                 group_key=gkey,
             ))
@@ -629,6 +699,11 @@ class PaperService:
                 "caption": im.caption,
                 "review_status": im.review_status,
                 "figure_category": getattr(im, "figure_category", ""),
+                # ★★ 2026-11-10 需求 1：老师在校对页调的配图大小。
+                #   存在 `QuestionImage.source_ref` 里（入库时写进去的），
+                #   在这里抄进快照，再由 `_figure_scales()` 落到
+                #   `PaperItem.figure_display_scale` —— 导出只读后者的。
+                "display_scale": _figure_scale_of(im),
             }
             for im in q.images.filter(deleted_at__isnull=True)
             .order_by("seq_in_question")
@@ -642,6 +717,7 @@ class PaperService:
             }
             for link in q.knowledge_links.select_related("knowledge_node")
         ]
+        subs = PaperService._snapshot_subs(q)
 
         return {
             "question_uuid": str(q.uuid),
@@ -656,11 +732,50 @@ class PaperService:
             "explanation_html": q.explanation_html,
             "images": images,
             "knowledge_nodes": nodes,
+            # ★★ 整题（2026-11-07）：快照必须带**每个小问的完整可判分数据**。
+            #   只带 `answer_text`（`(1)…(2)…` 那段文字）是不够的：
+            #   · 判分要按小问累加 → 需要每问的题型、选项、标准答案、分值；
+            #   · 历史卷子不能随题库变 → 小问必须在定稿时固化下来。
+            #   少一项的后果都不是报错，而是「判分时静默少算一问」。
+            "sub_questions": subs,
+            "sub_count": len(subs),
+            "sub_scores": {str(r["no"]): r["score"] for r in subs},
             "difficulty_effective": str(q.difficulty_effective),
             "difficulty_band": q.difficulty_band,
             "source_type": q.source_type,
             "snapshot_at": timezone.now().isoformat(),
         }
+
+    @staticmethod
+    def _snapshot_subs(q: Question) -> list[dict[str, Any]]:
+        """整题的小问 → 快照里的结构（按 `no` 升序）。
+
+        ★ 排序必须在这里做一次：`sub_questions` 是老师编过的 JSON，
+          顺序**通常**是对的，但「删一问再补一问」会留下 1/3/2 这种残留。
+          卷面按数组顺序印刷，判分按 `no` 对位 —— 两者不一致时，
+          学生会看到「第 (2) 问」而机器去对第 (3) 问的标准答案，
+          错得不留痕迹。
+        """
+        rows: list[dict[str, Any]] = []
+        for s in (q.sub_questions or []):
+            if not isinstance(s, dict):
+                continue
+            ans = s.get("answer")
+            rows.append({
+                "no": int(s.get("no") or 0),
+                "stem_text": s.get("stem_text") or "",
+                "stem_html": s.get("stem_html") or "",
+                "qtype": str(s.get("qtype") or ""),
+                "options": list(s.get("options") or []),
+                "answer": dict(ans) if isinstance(ans, dict) else {},
+                "answer_text": s.get("answer_text") or "",
+                # ★ 分值存成字符串：`Decimal` 进 JSONField 会在
+                #   `json.dumps` 上炸，而 `float` 会引入 0.1+0.2 那种误差。
+                "score": str(s.get("score") or 0),
+                "warnings": list(s.get("warnings") or []),
+            })
+        rows.sort(key=lambda r: r["no"])
+        return rows
 
     # ══════════════════════════════════════════════════════════
     #  ★ 定稿门禁

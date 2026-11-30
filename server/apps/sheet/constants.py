@@ -232,7 +232,18 @@ ESSAY_MARKER_GAP_MM: Final[float] = 6.0
 HANDWRITE_WIDTH_RATIO: Final[float] = 0.40
 
 #: 学号区
-STUDENT_NO_DIGITS_MIN, STUDENT_NO_DIGITS_MAX = 3, 8
+#: 考号（学号）位数范围。
+#:
+#: ★★ 为什么是 1–12（2026-11-07，A37）：
+#:   原值是 3–8，把需求里的「1 位」和「12 位」都挡在门外 —— 而且挡在
+#:   `services._validate_info()` 里，报错文案是「考号位数须为 3–8」，
+#:   读起来像「格式不对」，不像「本就不支持」。
+#:   扩展**不需要改渲染**：`layout.build_sheet_layout()` 按
+#:   `rows = ceil(digits / per_row)` 换行，`per_row` 上限就是 `digits`，
+#:   所以 12 位自动排成两行（8+4）、1 位排成一行一格。
+#:   ★ 上下界都别按「常见学号长度」拍 —— 位数是学校自己的编号制度，
+#:   跨校差异很大（中职有 12 位学籍号，也有 1 位班内序号）。
+STUDENT_NO_DIGITS_MIN, STUDENT_NO_DIGITS_MAX = 1, 12
 STUDENT_NO_DIGITS_DEFAULT = 8
 STUDENT_NO_PER_ROW_DEFAULT = 8
 STUDENT_NO_GROUP_SIZE_DEFAULT = 4
@@ -314,3 +325,18 @@ DEFAULT_THRESHOLD_CONFIG: Final[dict] = {
 
 def default_threshold_config() -> dict:
     return dict(DEFAULT_THRESHOLD_CONFIG)
+
+
+# ══════════════════════════════════════════════════════════════
+#  填空「封闭小方框」（P0.5）
+# ══════════════════════════════════════════════════════════════
+#: `sections[].items[].box.h_mm` 的默认值与合法范围。
+#: 缺省 8mm 与现有填空裁切框（上 7.6 + 下 0.4）完全一致——
+#: 打开方框只是把那条开放线段变成同范围的封闭框，不改变作答区大小。
+FILL_BOX_HEIGHT_DEFAULT_MM: Final[float] = 8.0
+FILL_BOX_HEIGHT_MIN_MM: Final[float] = 3.0
+FILL_BOX_HEIGHT_MAX_MM: Final[float] = 20.0
+#: box 的 y 是**上边**，底边固定在下划线 y + 该值。
+FILL_BOX_DESCENT_MM: Final[float] = 0.4
+#: 有 box 的题块切图四边内缩，避免把印刷虚线框切进 AI 输入图。
+FILL_BOX_CROP_INSET_MM: Final[float] = 0.3

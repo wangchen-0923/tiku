@@ -55,6 +55,7 @@ from apps.sheet.constants import (
     STATUS_DRAFT,
     STUDENT_NO_DIGITS_MAX,
     STUDENT_NO_DIGITS_MIN,
+    STUDENT_NO_GROUP_SIZE_DEFAULT,
     TITLE_FONT_MAX_PT,
     TITLE_FONT_MIN_PT,
     default_info_config,
@@ -242,7 +243,14 @@ def validate_style_payload(
     per_row = _i(sn.get("per_row"), digits)
     if not (1 <= per_row <= digits):
         raise ValidationFailed(detail=f"每行位数须为 1–{digits}，收到 {per_row}")
-    group = _i(sn.get("group_size"), 4)
+    # ★★ 默认值必须**跟着 digits 收**（V-146，2026-11-07）。
+    #   原来写死 4：位数 1~3 的学号（中职有班内序号当学号的）
+    #   建样式时必然撞「分组线间隔须为 1–1，收到 4」——
+    #   而「分组线间隔」是用户没设过、也没想设的字段，
+    #   报错把他指向一个不相干的地方，真正的原因（位数太小）说不出口。
+    #   显式传了超限的值仍报错：那是真的要求了不可能的东西。
+    group = _i(sn.get("group_size"),
+               min(STUDENT_NO_GROUP_SIZE_DEFAULT, digits))
     if not (1 <= group <= digits):
         raise ValidationFailed(detail=f"分组线间隔须为 1–{digits}，收到 {group}")
     info["student_no"] = {

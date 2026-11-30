@@ -148,13 +148,50 @@ def cleanup(org_id: int) -> None:
     # ★ 顺序要紧：`AIFeedback.teacher` 是 **PROTECT**，
     #   必须先删反馈再删用户，否则 `ProtectedError`。
     AIFeedback._base_manager.filter(org_id=org_id).delete()
-    for u in User._base_manager.filter(username__startswith="test_ap_"):
-        User._base_manager.filter(pk=u.pk).delete()
+    # ★★ 积分账户也是 PROTECT 链：本脚本会真调 AI，于是留下
+    #   `CreditHold` / `CreditLedger`，它们都 PROTECT `CreditAccount`，
+    #   而 `CreditAccount.user` 又 PROTECT `User`。直接删用户会抛
+    #   `ProtectedError: Cannot delete ... 'CreditAccount.user'`
+    #   （2026-11-01 全量复跑实测，此前的单跑没触发是因为没走到真调用）。
+    #   顺序：hold / ledger → account → user，三层都是物理删。
+    from apps.billing.models import (
+        CreditAccount,
+        CreditHold,
+        CreditLedger,
+    )
+
+    # ★★ 顺序：题 → 积分链 → 用户（2026-11-23 修正）。
+    #
+    #   `Question.created_by` 改成了 `PROTECT`（V-189：题必须有主人，
+    #   否则题库列表里对谁都不显示）。所以**必须先删题再删用户**，
+    #   否则 `User.delete()` 会抛
+    #   `ProtectedError: Cannot delete ... 'Question.created_by'`。
+    #
+    #   ★ 只按 `source_type="TEST_API"` 过滤是**不够**的：本脚本还会
+    #     留下 AI 生成的题（`source_type=AI_GENERATED`，题干里带
+    #     「TESTAP知识库」），它们同样 PROTECT 该用户。
+    #     所以先按「测试用户名下」删一遍，再按 source_type 扫一遍。
+    _test_users = User._base_manager.filter(username__startswith="test_ap_")
+    for q in Question._base_manager.filter(created_by__in=_test_users):
+        QuestionKnowledge._base_manager.filter(question=q).delete()
+        QuestionOption._base_manager.filter(question=q).delete()
+        q.hard_delete()
     for q in Question._base_manager.filter(org_id=org_id,
                                            source_type="TEST_API"):
         QuestionKnowledge._base_manager.filter(question=q).delete()
         QuestionOption._base_manager.filter(question=q).delete()
         q.hard_delete()
+
+    for u in User._base_manager.filter(username__startswith="test_ap_"):
+        acct_ids = list(CreditAccount._base_manager.filter(
+            user_id=u.pk).values_list("id", flat=True))
+        if acct_ids:
+            CreditHold._base_manager.filter(
+                account_id__in=acct_ids).delete()
+            CreditLedger._base_manager.filter(
+                account_id__in=acct_ids).delete()
+            CreditAccount._base_manager.filter(id__in=acct_ids).delete()
+        User._base_manager.filter(pk=u.pk).delete()
     KBRetrievalLog._base_manager.filter(org_id=org_id).delete()
     AICallLog._base_manager.filter(
         org_id=org_id, idempotency_key__startswith="TESTAPI").delete()
@@ -170,7 +207,12 @@ def cleanup(org_id: int) -> None:
 
 def _run(org_id: int) -> int:
     cleanup(org_id)
-    course = Course.objects.for_org(org_id).get(code="JXJC")
+    # ★ 编码唯一性是 `(机构, 编码, 创建人)`（批次 B 一人一棵树之后）——
+    #   同一个机构里可能同时有平台账户的 JXJC 和教师挂载出来的 JXJC，
+    #   `get(code=)` 会抛 MultipleObjectsReturned。取 id 最小那门
+    #   （= 平台账户的公共课，即本脚本想要的种子课程）。
+    course = (Course.objects.for_org(org_id)
+              .filter(code="JXJC").order_by("id").first())
     chapter = course.chapters.order_by("seq").first()
     task = chapter.tasks.order_by("seq").first()
 
@@ -305,10 +347,26 @@ def _run(org_id: int) -> int:
         check("★ 返回提示词模板 key",
               "." in str(d.get("prompt_template_key")),
               str(d.get("prompt_template_key")))
-        check("★★ 诚实标出 Celery 尚未接线",
-              d.get("wired") is False and "接线" in str(d.get("wired_note")),
-              "★ 伪造一个 task_id 会让前端轮询一个不存在的任务")
-        check("★ 状态为 PENDING", d.get("status") == "PENDING")
+        # ★★ 2026-11-01：生题链路已真接线（`apps/ai/generation.py`），
+        #   `wired` 恒 True、inline 模式下 `status` 是终态而不再是 PENDING。
+        #   旧断言钉的是「尚未接线」这个**历史事实**，它已经不存在了。
+        #   但原来要防的东西必须继续防 —— 换一种钉法，而且更严：
+        #     ① 不许伪造受理凭据（接线了就必须给 run_id，否则前端轮询不到）；
+        #     ② 不许给假汇总（inline 的 created_count 必须等于 created 条数；
+        #        queued 的必须恒 0，否则界面会写「已生成 3 道」而队列还没跑）；
+        #     ③ status 必须与 queued 一致。
+        check("★ 已接线时必须给 run_id（否则前端轮询一个不存在的任务）",
+              bool(d.get("run_id")), str(d.get("run_id")))
+        _queued = bool(d.get("queued"))
+        _cc = d.get("created_count")
+        _cn = len(d.get("created") or [])
+        check("★★ 回执不给假汇总：inline 计数=条数 / queued 恒 0",
+              (_cc == _cn) if not _queued else (_cc == 0),
+              f"queued={_queued} created_count={_cc} created={_cn}")
+        check("★ status 与 queued 一致（queued→PENDING，inline→终态）",
+              (d.get("status") == "PENDING") if _queued
+              else (d.get("status") not in (None, "", "PENDING")),
+              f"queued={_queued} status={d.get('status')}")
     else:
         check("（闸门未通过，跳过 DRAFT 断言）", True,
               f"{r.status_code} {json.dumps(_body(r), ensure_ascii=False)[:110]}")
@@ -390,6 +448,7 @@ def _run(org_id: int) -> int:
         org_id=org_id, course_id=course.id, question_type="SINGLE_CHOICE",
         stem_text="TESTAP 用于采纳反馈的题干内容足够长",
         options=[{"label": l, "content_text": f"选项{l}"} for l in "ABCD"],
+            created_by_id=teacher.id,
         answer={"value": "A"}, source_type="TEST_API")
     r = c.post(f"{AI}/questions/{q.id}/apply/", data=json.dumps({
         "action": "MODIFIED", "diff": {"stem": "改了"},
@@ -494,6 +553,7 @@ def _run(org_id: int) -> int:
             options=[{"label": l, "content_text": f"选项{l}"}
                      for l in "ABCD"],
             answer={"value": "A"}, source_type="TEST_API",
+                created_by_id=teacher.id,
             difficulty=3.0, node_ids=[node.id])
         QuestionService.approve_question(org_id=org_id, question_id=qq.id)
         qs.append(Question.objects.for_org(org_id).get(pk=qq.id))
@@ -655,10 +715,20 @@ def _run(org_id: int) -> int:
 
     # ══════════════ P3 批量与权限 ══════════════
     print("\n【P3】批量生成与权限")
+    # ★ 必须给名单：空名单现在是 400（「请至少选择一名学生」）。
+    #   原来这里只传 `source_assignment_id`，靠「200 + 业务错误码」蒙过
+    #   `status_code == 200` —— 断言在**失败响应**上也是绿的。
+    #   现在同时钉住「真的生成了」，批量这条链路才算验过。
     r = c.post(f"{PR}/generate-batch/", data=json.dumps({
-        "source_assignment_id": a.id}), content_type="application/json")
-    check("批量生成 200", r.status_code == 200,
-          f"{r.status_code} {json.dumps(_body(r), ensure_ascii=False)[:130]}")
+        "source_assignment_id": a.id, "student_ids": [stu.id]}),
+        content_type="application/json")
+    b = _body(r)
+    created = (b.get("data") or {}).get("created_count")
+    check("批量生成 200 且真的生成了一份",
+          r.status_code == 200 and b.get("code") == "OK"
+          and (created or 0) >= 1,
+          f"{r.status_code} created={created} "
+          f"{json.dumps(b, ensure_ascii=False)[:110]}")
 
     for url in (f"{AI}/logs/", f"{AI}/generate/availability/",
                 f"{PR}/sets/"):

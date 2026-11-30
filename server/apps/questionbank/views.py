@@ -24,8 +24,15 @@ from rest_framework.views import APIView
 
 from apps.common.exceptions import ErrorCode, ValidationFailed, ZfError
 from apps.common.pagination import StandardPagination
-from apps.common.scoping import scope_owned_or_public
-from apps.common.permissions import IsSystemAdmin, IsTeacherAccount
+from apps.common.scoping import (
+    assert_content_writable,
+    can_read_question,
+    scope_assets,
+)
+from apps.common.permissions import (
+    IsSchoolAdmin,
+    IsTeacherAccount,
+)
 from apps.common.responses import created, ok
 from apps.questionbank.selectors import QuestionSelector
 from apps.questionbank.serializers import (
@@ -72,6 +79,91 @@ def _org_id(request: Request) -> int:
             detail="当前账号未绑定机构，无法访问题库",
         )
     return int(org_id)
+
+
+def _assert_question_writable(request: Request, pk: int) -> None:
+    """取题 + 校验写权限。**所有「改已有题」的端点都走这里**。
+
+    ★ 为什么不各自写一遍：判据一旦分叉，漂移时**不报错**——
+      有的端点拦、有的不拦，而后者只在越权时才体现出来，
+      功能测试全绿。判据只有 `assert_content_writable` 一份，
+      这里只负责「先取到题」这一件共同的准备工作。
+    """
+    q = QuestionSelector.get(_org_id(request), pk)
+    if q is None:
+        raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="题目不存在")
+    assert_content_writable(request.user, q, what="该题目", question_id=pk)
+
+
+def _assert_figure_writable(request: Request, figure_id: int) -> None:
+    """配图端点的 `pk` 是**图 id**，先换成它所属的题，再判归属。
+
+    ★ 不能拿配图自己去判：`QuestionImage` 没有 `created_by`，它的归属
+      是**题**的。按图的字段判会恒定放行或恒定拒绝，而且不报错——
+      正是本项目最常见的静默降级形态。
+    """
+    from apps.questionbank.models import QuestionImage
+
+    img = (
+        QuestionImage.objects.filter(pk=figure_id, deleted_at__isnull=True)
+        .select_related("question")
+        .first()
+    )
+    if img is None:
+        raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="配图不存在")
+    assert_content_writable(
+        request.user, img.question, what="该题目的配图", figure_id=figure_id,
+    )
+
+
+def _assert_questions_writable(request: Request, question_ids: list[int]) -> None:
+    """批量版：**任一题不属于自己就整批拒绝**，不做静默过滤。
+
+    ★ 静默过滤（只处理自己有权的、跳过其余）看起来更"友好"，实际更坏：
+      老师点了「批量关联知识点」，界面提示成功，而其中一半被跳过、
+      一句提示都没有。宁可整批 403 让他知道「这里面有不属于你的题」。
+    """
+    ids = [int(i) for i in question_ids]
+    if not ids:
+        return
+    rows = list(
+        QuestionSelector.list_questions(_org_id(request)).filter(pk__in=ids)
+    )
+    found = {q.pk for q in rows}
+    missing = [i for i in ids if i not in found]
+    if missing:
+        raise ZfError(
+            ErrorCode.COMMON_NOT_FOUND,
+            detail=f"{len(missing)} 道题目不存在或不在本机构",
+            extra={"missing": missing[:20]},
+        )
+    for q in rows:
+        assert_content_writable(request.user, q, what="该题目",
+                                question_id=q.pk)
+
+
+def _assert_figures_writable(request: Request, figure_ids: list[int]) -> None:
+    """批量配图版，规则同上：先确认都存在，再逐条判归属。"""
+    from apps.questionbank.models import QuestionImage
+
+    ids = [int(i) for i in figure_ids]
+    if not ids:
+        return
+    rows = list(
+        QuestionImage.objects.filter(pk__in=ids, deleted_at__isnull=True)
+        .select_related("question")
+    )
+    found = {img.pk for img in rows}
+    missing = [i for i in ids if i not in found]
+    if missing:
+        raise ZfError(
+            ErrorCode.COMMON_NOT_FOUND,
+            detail=f"{len(missing)} 张配图不存在",
+            extra={"missing": missing[:20]},
+        )
+    for img in rows:
+        assert_content_writable(request.user, img.question,
+                                what="该题目的配图", figure_id=img.pk)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -173,14 +265,49 @@ class QuestionListCreateView(APIView):
             )
 
         if not is_public:
-            # ★★ 教师看「自己创建的 + 学校公共的」题（2026-10-21 规则改版）。
-            #   学校账户统一导入的 1900+ 道题属于公共题库，教师照常可用；
-            #   同事个人录入的题不再可见。
+            # ★★ 私有库：教师**只看自己建的**（2026-11-22 口径回归）。
+            #
+            #   曾经这里是 `scope_owned_or_public`（自己的 + 学校账户建的 +
+            #   无主的）。那个写法是为了「教师登录后别一题都没有」，
+            #   但它把「可见」放到了「可写」前面 —— 列表能看见的题，
+            #   PATCH/DELETE 也就能改能删（当时两处都不校验 created_by）。
+            #   实测：教师能改掉学校账户的草稿题、能删掉它。
+            #
+            #   模块头的定稿（2026-10-21）本来就写着「教师只看 created_by=自己，
+            #   要共享走公共题库（上传→审核→全校可见）」。所以这里换回
+            #   `scope_queryset`，与 `can_access_content` 同一口径：
+            #   **看得见的一定改得动，看不见的一定改不动**。
+            #
+            #   ★ 学校统一导入的存量题已归到学校账户名下（见
+            #     `scripts/migrate_content_to_school_account.py`），
+            #     教师需要时从「公共题库」下载到本校私有库，那是另一条路。
             #
             #   ★ 只对**私有**列表收窄。公共库不收窄的原因见 docstring：
             #     它本来就是跨机构共享的，按创建人收窄等于「公共库只有
             #     自己提交的那几道」，双轨也就失去意义了。
-            qs = scope_owned_or_public(qs, request.user, owner_field="created_by")
+            # ★★ D1（2026-11-23 复核补做）：默认**只看自己**，管理员也一样。
+            #
+            #   原来走 `scope_queryset`，它对学校平台账户（ORG_ALL）放行
+            #   **本校全部** —— 实测 admin 打开题库是 1993 道，其中只有
+            #   3 道是他自己建的，其余是历史账号与教师的题混在一起。
+            #   这正是第 2 条意见要治的「全校数据混在一个列表里分不清谁的」。
+            #   当时只做了「知识库课程」这条线，题目/试卷/作业漏了。
+            #
+            #   要看某位教师的题库走「资产管理」页（`?owner_id=<教师>`）：
+            #   那是**显式选择**，不是默认混排。
+            qs = scope_assets(qs, request.user, owner_id=q.get("owner_id"))
+
+        # ★ 待绑定知识点（批次 B · D6）：从公共库下载、还没选自己知识点的题。
+        #   这些题**不进组卷池**（见 `usable_for_paper` 条件 4），
+        #   必须有入口能筛出来，否则教师只能凭记忆找。
+        if q.get("needs_knowledge") in ("1", "true", "True"):
+            from django.db.models import Exists, OuterRef
+
+            from apps.questionbank.models import QuestionKnowledge as _QK
+
+            qs = qs.filter(source_question_id__isnull=False).annotate(
+                _has_kp=Exists(_QK.objects.filter(question_id=OuterRef("pk")))
+            ).filter(_has_kp=False)
 
         # ★ 配图待确认（放在作用域收窄**之后**：两者都只是 filter，
         #   顺序不影响结果，但放在这里读起来是「先定能看哪些题，再筛状态」）
@@ -201,7 +328,7 @@ class QuestionListCreateView(APIView):
 
         paginator = StandardPagination()
         page = paginator.paginate_queryset(qs, request, view=self)
-        data = QuestionListSerializer(page, many=True).data
+        data = QuestionListSerializer(page, many=True, context={"request": request}).data
         return paginator.get_paginated_response(data)
 
     def post(self, request: Request) -> Response:
@@ -230,9 +357,13 @@ class QuestionListCreateView(APIView):
             source_ref=v.get("source_ref") or {},
             created_by_id=request.user.id,
             check_duplicate=v.get("check_duplicate", True),
+            # ★ 整题化（2026-11-07）：这里曾经漏传 —— `create_question` 早就
+            #   支持 `sub_questions`，序列化器也收，就这一行不传，于是
+            #   「新建分析题带小问」变成「小问被丢掉、题建成单问」，接口照样 201。
+            sub_questions=v.get("sub_questions") or None,
         )
         detail = QuestionSelector.get(org_id, q.id)
-        return created(QuestionDetailSerializer(detail).data)
+        return created(QuestionDetailSerializer(detail, context={"request": request}).data)
 
 
 class QuestionDetailView(APIView):
@@ -245,7 +376,19 @@ class QuestionDetailView(APIView):
         q = QuestionSelector.get(org_id, pk)
         if q is None:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="题目不存在")
-        return ok(QuestionDetailSerializer(q).data)
+        # ★ 列表已按 D1 收窄到「自己」，但**详情的读**仍放行管理员：
+        #   资产页（显式选人）与纠错需要看得到别人的题。
+        #   写则由 `assert_content_writable` 挡住（只认创建者）。
+        #   —— 这就是 D1 要求的「看得到、改不动」两件事分开判。
+        # ★ 公共题单独走 `can_read_question`：它的 org 是平台机构，
+        #   通用判据会把「别的学校点开公共题」判成越权（V-179）。
+        if not can_read_question(request.user, q):
+            raise ZfError(
+                ErrorCode.AUTH_FORBIDDEN,
+                detail="你无权查看该题目",
+                extra={"question_id": pk},
+            )
+        return ok(QuestionDetailSerializer(q, context={"request": request}).data)
 
     def patch(self, request: Request, pk: int) -> Response:
         """编辑题目。
@@ -256,6 +399,12 @@ class QuestionDetailView(APIView):
           但会让老师以为改的是同一题。
         """
         org_id = _org_id(request)
+
+        # ★★ 先判归属，再验参数。
+        #   顺序不能反：先验参数会把「这个字段非法」透给一个本不该
+        #   碰这道题的人，等于免费给他一个校验器探针。
+        _assert_question_writable(request, pk)
+
         s = QuestionUpdateSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         v = s.validated_data
@@ -274,11 +423,14 @@ class QuestionDetailView(APIView):
             operator_id=request.user.id,
         )
         q = QuestionSelector.get(org_id, pk)
-        return ok(QuestionDetailSerializer(q).data)
+        return ok(QuestionDetailSerializer(q, context={"request": request}).data)
 
     def delete(self, request: Request, pk: int) -> Response:
         """删除题目（软删，且校验引用）。"""
         org_id = _org_id(request)
+
+        _assert_question_writable(request, pk)
+
         s = QuestionDiscardSerializer(data=request.data or {})
         s.is_valid(raise_exception=True)
         QuestionService.delete_question(
@@ -313,6 +465,8 @@ class QuestionReviseView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
+        # ★ 撤回会改动题与引用它的未发布卷，属于写操作，必须先判归属。
+        _assert_question_writable(request, pk)
         s = QuestionReviseSerializer(data=request.data or {})
         s.is_valid(raise_exception=True)
         # ★ `revise_question` 在 **`QuestionEditService`** 上，
@@ -325,7 +479,7 @@ class QuestionReviseView(APIView):
             reason=s.validated_data.get("reason", ""),
         )
         q = QuestionSelector.get(org_id, pk)
-        return ok(QuestionDetailSerializer(q).data,
+        return ok(QuestionDetailSerializer(q, context={"request": request}).data,
                   message="已撤回为草稿，现在可以编辑")
 
 
@@ -355,7 +509,7 @@ class QuestionApproveView(APIView):
             msg = "已驳回"
 
         q = QuestionSelector.get(org_id, pk)
-        return ok(QuestionDetailSerializer(q).data, message=msg)
+        return ok(QuestionDetailSerializer(q, context={"request": request}).data, message=msg)
 
 
 class QuestionSubmitToPublicView(APIView):
@@ -399,6 +553,42 @@ class QuestionSubmitToPublicView(APIView):
         )
 
 
+class MySharesView(APIView):
+    """`GET /api/v1/questions/my-shares/` 我提交到公共库的题及审核状态。
+
+    ★★ 这个接口补的是 R7 的另一半：「教师等不到反馈」不只是审核慢，
+      还因为**教师根本看不到自己那道题现在在哪**。提交成功只有一个
+      toast，之后状态只能靠问管理员，被驳回了也不知道理由。
+
+    ★ 教师看自己提交的，学校平台账户看本校全部（判据在
+      `QuestionBankService.my_shares_qs`，不在视图里复制一份）。
+
+    ★ 只读，且**不返回题干全文**（给 120 字预览）：
+      列表页不需要全文；要看去公共详情端点，那里有归属校验。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request) -> Response:
+        q = request.query_params
+        statuses = _str_list(q.get("status")) or None
+        limit = min(int(q.get("limit") or 200), 500)
+
+        # ★ 一次取全量，再在内存里筛状态并算 stats。
+        #   分两次查（不筛 + 筛）会出现「刚被驳回一道，页签数字变了列表没变」，
+        #   而这两者在同一个响应里必须自洽。
+        all_rows = QuestionBankService.my_shares(user=request.user, limit=500)
+        stats = {"PENDING_REVIEW": 0, "APPROVED": 0, "REJECTED": 0, "ARCHIVED": 0}
+        for r in all_rows:
+            if r["status"] in stats:
+                stats[r["status"]] += 1
+
+        rows = [
+            r for r in all_rows if not statuses or r["status"] in statuses
+        ][:limit]
+        return ok({"items": rows, "total": len(rows), "stats": stats})
+
+
 class PublicQuestionDetailView(APIView):
     """`GET /api/v1/questions/public/{id}/` 公共题详情（U14，含待审）。
 
@@ -409,38 +599,70 @@ class PublicQuestionDetailView(APIView):
       `PENDING_REVIEW` —— 于是「审核队列里点进去看全文」会 404，
       审核只能盲审。这个缺口是双轨设计里最容易漏的一环。
 
-    ★ 权限：仅 `PLATFORM_ADMIN`。普通教师拿不到未审核内容的全文。
+    ★★ 权限（批次 E / D3）：学校平台账户可看**本校提交的**未审题，
+      系统管理员看全部。不能只看「谁能调这个接口」—— 机构管理员拿
+      别校的 id 直接 GET，等于绕过审核队列读别人还没上架的题。
     """
 
-    permission_classes = [IsAuthenticated, IsSystemAdmin]
+    permission_classes = [IsAuthenticated, IsSchoolAdmin]
 
     def get(self, request: Request, pk: int) -> Response:
+        from apps.common.scoping import in_review_scope
+
         q = QuestionService._must_get_public(pk)
-        return ok(QuestionDetailSerializer(q).data)
+        if not in_review_scope(request.user, q):
+            # ★ 已通过审核的题对所有人都可见（公共库本来就是公开的），
+            #   只有「未审 / 被驳回 / 已下架」才受归属限制。
+            from apps.questionbank.models import QuestionStatus
+
+            if q.status != QuestionStatus.APPROVED:
+                raise ZfError(
+                    ErrorCode.AUTH_FORBIDDEN,
+                    detail="未通过审核的公共题只有提交校与系统管理员可以查看",
+                )
+        return ok(QuestionDetailSerializer(q, context={"request": request}).data)
 
 
 class PublicReviewQueueView(APIView):
     """`GET /api/v1/questions/public/review-queue/` 公共题审核队列（U14）。
 
-    ★ 仅 `PLATFORM_ADMIN`：审核是平台级职责，机构管理员不该看到
-      别的机构提交的题（那等于把「哪所学校在提交什么」暴露给同行）。
+    ★★ 权限（批次 E / D3 定稿）：
+
+      · 系统管理员：全部机构的提交
+      · 学校平台账户：**只看本校提交的**（`source_ref.submitted_from_org_id`）
+      · 教师：无权进入
+
+      原实现是「仅系统管理员」。而这一页的用户在界面上自称「平台管理员」
+      却看不到队列 —— 这就是第 3.1 条说的「审核人只有 sysadmin」。
+      放开时必须同时收窄，否则一所学校能看到同行在提交什么。
 
     ★ 返回 `stats`（待审/已过/已拒/已下架）+ `items` 两段：
       审核工作台首屏既要数字也要列表，分两个请求会闪一次。
+      ★ 两段必须用**同一个** `submitting_org_id`，否则会出现
+      「待审 3、列表 0 条」（V-173 的统计/列表不同源）。
     """
 
-    permission_classes = [IsAuthenticated, IsSystemAdmin]
+    permission_classes = [IsAuthenticated, IsSchoolAdmin]
 
     def get(self, request: Request) -> Response:
+        from apps.common.scoping import content_review_org_id
+
         q = request.query_params
         statuses = _str_list(q.get("status")) or None
         limit = min(int(q.get("limit") or 50), 200)
         offset = max(int(q.get("offset") or 0), 0)
 
+        # ★ 自己的机构范围由登录身份决定；系统管理员才允许用参数筛某一校
+        scope_org = content_review_org_id(request.user)
+        asked_org = _int_or_none(q.get("submitting_org_id"))
+        submitting_org_id = (
+            asked_org if scope_org is None and asked_org is not None else scope_org
+        )
+
         qs = QuestionBankService.review_queue(
             statuses=statuses,
             keyword=(q.get("keyword") or "").strip(),
-            submitting_org_id=_int_or_none(q.get("submitting_org_id")),
+            submitting_org_id=submitting_org_id,
             after_id=_int_or_none(q.get("after_id")),
         )
         total = qs.count()
@@ -489,7 +711,10 @@ class PublicReviewQueueView(APIView):
             })
 
         return ok({
-            "stats": QuestionBankService.review_queue_stats(),
+            "stats": QuestionBankService.review_queue_stats(
+                submitting_org_id=submitting_org_id
+            ),
+            "scope_org_id": submitting_org_id,
             "total": total,
             "limit": limit,
             "offset": offset,
@@ -500,7 +725,7 @@ class PublicReviewQueueView(APIView):
 class PublicReviewView(APIView):
     """`POST /api/v1/questions/public/{id}/review/` 审核单道公共题（U14）。"""
 
-    permission_classes = [IsAuthenticated, IsSystemAdmin]
+    permission_classes = [IsAuthenticated, IsSchoolAdmin]
 
     def post(self, request: Request, pk: int) -> Response:
         s = QuestionApproveSerializer(data=request.data or {})
@@ -521,7 +746,7 @@ class PublicReviewView(APIView):
 class PublicBatchReviewView(APIView):
     """`POST /api/v1/questions/public/batch-review/` 批量审核（U14）。"""
 
-    permission_classes = [IsAuthenticated, IsSystemAdmin]
+    permission_classes = [IsAuthenticated, IsSchoolAdmin]
 
     def post(self, request: Request) -> Response:
         s = PublicBatchReviewSerializer(data=request.data or {})
@@ -545,7 +770,7 @@ class PublicBatchReviewView(APIView):
 class PublicArchiveView(APIView):
     """`POST /api/v1/questions/public/{id}/archive/` 下架公共题（U14）。"""
 
-    permission_classes = [IsAuthenticated, IsSystemAdmin]
+    permission_classes = [IsAuthenticated, IsSchoolAdmin]
 
     def post(self, request: Request, pk: int) -> Response:
         s = QuestionDiscardSerializer(data=request.data or {})
@@ -555,6 +780,65 @@ class PublicArchiveView(APIView):
             reason=s.validated_data.get("reason", ""),
         )
         return ok(result, message="已下架（已下载的副本不受影响）")
+
+
+class PublicQuestionKnowledgeView(APIView):
+    """`GET /api/v1/questions/public/{id}/knowledge/` 原题挂了哪些考点。
+
+    ★★ 为什么需要这个接口（D6 第 2 步）：
+
+      下载公共题时，知识点必须由教师在**自己的树上手动选**——
+      `code` 在每人的树里各有一份，按 code 自动匹配会挂到别人的树
+      或挂空，而且不报错。但教师看不到来源机构的课程树，
+      要知道「该在自己树上找什么」，前提是知道原题讲了什么。
+
+      所以这里只返回**知识点的名字与编码**（不返回题干、答案、解析）——
+      题干的边界仍由 `public/{id}/` 详情的归属校验把关（批次 E：
+      只有提交校与系统管理员能看未审题的全文）。
+
+    ★ 只放已审核的公共题：未审核的题不该被任意教师看到挂了什么考点。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        from apps.questionbank.models import (QuestionKnowledge,
+                                              QuestionStatus)
+
+        src = QuestionService._must_get_public(pk)
+        if src.status != QuestionStatus.APPROVED:
+            raise ZfError(
+                ErrorCode.COMMON_NOT_FOUND,
+                detail="该题未通过审核，不能查看",
+            )
+
+        links = (
+            QuestionKnowledge.objects.filter(question_id=pk)
+            .select_related("knowledge_node", "knowledge_node__task",
+                            "knowledge_node__task__chapter",
+                            "knowledge_node__course")
+            .order_by("-is_primary", "id")
+        )
+        items = []
+        for link in links:
+            node = link.knowledge_node
+            task = node.task if node.task_id else None
+            chapter = task.chapter if task and task.chapter_id else None
+            items.append({
+                "code": node.code,
+                "name": node.name,
+                "is_primary": bool(link.is_primary),
+                # ★ 带上出处，教师才知道该在自己树的哪个项目下找
+                "course_name": node.course.name if node.course_id else "",
+                "chapter_name": chapter.name if chapter else "",
+                "task_name": task.name if task else "",
+            })
+        return ok({
+            "question_id": pk,
+            "source_nodes": items,
+            # ★ 空列表要说清是「原题本来就没挂考点」，而不是「加载失败」
+            "note": "" if items else "这道公共题本身没有挂知识点",
+        })
 
 
 class PublicDownloadView(APIView):
@@ -578,10 +862,12 @@ class PublicDownloadView(APIView):
             course_id=v["course_id"],
             task_id=v.get("task_id"),
             bank_id=v.get("bank_id"),
+            node_ids=v.get("node_ids") or None,
         )
-        msg = "已下载到本校私有库（草稿，需审核后组卷）"
-        if result["unmapped_node_codes"]:
-            msg += f"；{len(result['unmapped_node_codes'])} 个知识点未能在本校匹配"
+        msg = "已下载到你的题库（草稿，需审核后组卷）"
+        if result["needs_knowledge_binding"]:
+            # ★ 这句话必须说清后果，否则教师只会觉得「下载完了怎么组卷抽不到」
+            msg += "；还没有绑定知识点，绑定前这道题不会进入组卷"
         return created(result, message=msg)
 
 
@@ -636,18 +922,21 @@ class QuestionStatsView(APIView):
     def get(self, request: Request) -> Response:
         org_id = _org_id(request)
         node_ids = _int_list(request.query_params.get("node_id"))
+        # ★★ 必须带 `scope_user`：这四个数字要和下面的列表**同一口径**。
+        #   漏传过一次，界面出现「可组卷 1946」而列表 0 条的自我矛盾。
         return ok({
             "usable_total": QuestionSelector.count_usable(
-                org_id, node_ids=node_ids),
+                org_id, node_ids=node_ids, scope_user=request.user),
             "by_band": QuestionSelector.stats_by_band(
-                org_id, node_ids=node_ids),
+                org_id, node_ids=node_ids, scope_user=request.user),
             "by_type": QuestionSelector.stats_by_type(
-                org_id, node_ids=node_ids),
+                org_id, node_ids=node_ids, scope_user=request.user),
             # ★★ 难度分层健康度 —— 「决策 7」的机械判据。
             #   题库全是默认难度时，个性化练习取不到题，
             #   而报错只给 `PRACTICE.BANK_INSUFFICIENT`。
             #   把这个数字给界面，界面才能说出**根因是数据**。
-            "difficulty": QuestionSelector.difficulty_health(org_id),
+            "difficulty": QuestionSelector.difficulty_health(
+                org_id, scope_user=request.user),
         })
 
 
@@ -666,7 +955,7 @@ class QuestionPendingFiguresView(APIView):
         qs = QuestionSelector.questions_with_pending_figures(org_id)
         paginator = StandardPagination()
         page = paginator.paginate_queryset(qs, request, view=self)
-        data = QuestionListSerializer(page, many=True).data
+        data = QuestionListSerializer(page, many=True, context={"request": request}).data
         return paginator.get_paginated_response(data)
 
 
@@ -685,6 +974,7 @@ class FigureConfirmView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
+        _assert_figure_writable(request, pk)
         s = FigureConfirmSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         v = s.validated_data
@@ -718,6 +1008,7 @@ class FigureAttachView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
+        _assert_question_writable(request, pk)
         s = FigureAttachSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         v = s.validated_data
@@ -769,6 +1060,7 @@ class FigureDetachView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
+        _assert_figure_writable(request, pk)
         reason = str(request.data.get("reason") or "")[:200]
         QuestionService.detach_figure(
             org_id=org_id, image_id=pk,
@@ -792,6 +1084,8 @@ class FigureBatchConfirmView(APIView):
         s = FigureBatchConfirmSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         v = s.validated_data
+
+        _assert_figures_writable(request, v["figure_ids"])
 
         res = FigureService.batch_confirm(
             org_id=org_id,
@@ -927,14 +1221,15 @@ class QuestionMarkQueueView(APIView):
         limit = min(max(_int_or_none(q.get("limit")) or 20, 1), 50)
 
         qs = QuestionSelector.mark_queue(
-            org_id, only_unmarked=only_unmarked, course_id=course_id,
+            org_id, scope_user=request.user,
+            only_unmarked=only_unmarked, course_id=course_id,
             question_types=types, after_id=after_id,
         )
         rows = list(qs[:limit])
         return ok({
             "items": QuestionMarkSerializer(rows, many=True).data,
             "progress": QuestionSelector.mark_progress(
-                org_id, course_id=course_id),
+                org_id, scope_user=request.user, course_id=course_id),
             "only_unmarked": only_unmarked,
             "has_more": qs.count() > len(rows),
         })
@@ -971,6 +1266,7 @@ class QuestionMarkDifficultyView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
+        _assert_question_writable(request, pk)
         s = MarkDifficultySerializer(data=request.data)
         s.is_valid(raise_exception=True)
         level = s.validated_data["difficulty"]
@@ -985,7 +1281,7 @@ class QuestionMarkDifficultyView(APIView):
         #   不会把刚标过的题又给一遍。
         q2 = request.query_params
         nxt_qs = QuestionSelector.mark_queue(
-            org_id,
+            org_id, scope_user=request.user,
             only_unmarked=_truthy(q2.get("only_unmarked"), default=True),
             course_id=_int_or_none(q2.get("course_id")),
             after_id=pk,
@@ -1000,7 +1296,8 @@ class QuestionMarkDifficultyView(APIView):
             # ★ 下一题（可能为 None = 标完了）
             "next": (QuestionMarkSerializer(nxt).data if nxt else None),
             "progress": QuestionSelector.mark_progress(
-                org_id, course_id=_int_or_none(q2.get("course_id"))),
+                org_id, scope_user=request.user,
+                course_id=_int_or_none(q2.get("course_id"))),
         }, message=f"已标为 {level} 级")
 
 class QuestionKpQueueView(APIView):
@@ -1031,15 +1328,17 @@ class QuestionKpQueueView(APIView):
         limit = min(max(_int_or_none(q.get("limit")) or 20, 1), 50)
 
         qs = QuestionSelector.kp_queue(
-            org_id, only_unmarked=only_unmarked, course_id=course_id,
+            org_id, scope_user=request.user,
+            only_unmarked=only_unmarked, course_id=course_id,
             task_ids=[task_id] if task_id else None, after_id=after_id,
         )
         rows = list(qs[:limit])
         return ok({
             "items": QuestionKnowledgeQueueSerializer(rows, many=True).data,
             "progress": QuestionSelector.kp_progress(
-                org_id, course_id=course_id),
-            "gap": QuestionSelector.kp_gap(org_id),
+                org_id, scope_user=request.user, course_id=course_id),
+            "gap": QuestionSelector.kp_gap(
+                org_id, scope_user=request.user, course_id=course_id),
             "only_unmarked": only_unmarked,
             "has_more": qs.count() > len(rows),
         })
@@ -1075,16 +1374,27 @@ class QuestionKpCandidatesView(APIView):
 
         node = (KnowledgeNode.objects.for_org(org_id)
                 .filter(pk=node_id)
-                .select_related("task").first())
+                .select_related("task", "course").first())
         if node is None:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="知识点不存在")
+
+        # ★★ 候选池只服务「补标写入」，所以这里按**可写**判据拦一次
+        #   （V-173，2026-11-23）：一人一棵树之后，教师能在公共课程库里
+        #   浏览平台账户的 262 个知识点，前端若把课程选错（旧代码写死
+        #   `courseId=1`），他会在别人的树里挑一个点、再看到一堆自己的题
+        #   —— 勾完一提交全部 `failed`（跨任务挂点被拒），一屏红色报错，
+        #   而真正的原因是「这个点不属于你」。
+        #   在取候选这一步就说清楚，比让他勾 50 道再逐条失败好。
+        from apps.knowledge.scoping import assert_course_writable
+
+        assert_course_writable(request.user, node.course, what="该知识点所属课程")
 
         after_id = _int_or_none(q.get("after_id"))
         limit = min(max(_int_or_none(q.get("limit")) or 50, 1), 200)
         only_unmarked = _truthy(q.get("only_unmarked"), default=False)
 
         base = QuestionSelector.kp_queue(
-            org_id,
+            org_id, scope_user=request.user,
             only_unmarked=only_unmarked,
             task_ids=[node.task_id] if node.task_id else None,
             after_id=after_id,
@@ -1124,6 +1434,8 @@ class QuestionSetKnowledgeBatchView(APIView):
         s.is_valid(raise_exception=True)
         v = s.validated_data
 
+        _assert_questions_writable(request, v["question_ids"])
+
         res = QuestionEditService.set_primary_knowledge_batch(
             org_id=org_id,
             knowledge_node_id=v["knowledge_node_id"],
@@ -1149,6 +1461,7 @@ class QuestionSetKnowledgeView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
+        _assert_question_writable(request, pk)
         s = SetPrimaryKnowledgeSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         v = s.validated_data
@@ -1165,7 +1478,7 @@ class QuestionSetKnowledgeView(APIView):
         course_id = _int_or_none(q2.get("course_id"))
         task_id = _int_or_none(q2.get("task_id"))
         nxt = QuestionSelector.kp_queue(
-            org_id,
+            org_id, scope_user=request.user,
             only_unmarked=_truthy(q2.get("only_unmarked"), default=True),
             course_id=course_id,
             task_ids=[task_id] if task_id else None,
@@ -1174,8 +1487,9 @@ class QuestionSetKnowledgeView(APIView):
         res["next"] = (QuestionKnowledgeQueueSerializer(nxt).data
                        if nxt else None)
         res["progress"] = QuestionSelector.kp_progress(
-            org_id, course_id=course_id)
-        res["gap"] = QuestionSelector.kp_gap(org_id)
+            org_id, scope_user=request.user, course_id=course_id)
+        res["gap"] = QuestionSelector.kp_gap(
+            org_id, scope_user=request.user, course_id=course_id)
         return ok(res, message=f"已改标为「{res.get('primary_node_name') or res.get('primary_node_code')}」")
 
 
@@ -1204,6 +1518,7 @@ class QuestionGenerateExplanationView(APIView):
         from apps.questionbank.explain_service import generate_explanation
 
         org_id = _org_id(request)
+        _assert_question_writable(request, pk)
         s = GenerateExplanationSerializer(data=request.data or {})
         s.is_valid(raise_exception=True)
         v = s.validated_data

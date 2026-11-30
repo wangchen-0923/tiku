@@ -4,17 +4,11 @@
   - 事务边界在这里
   - 禁止解析 request、禁止返回 Response
 
-★★ 本模块承载「**AI 生题的 L1 检索闸门**」——三条不可绕过保证之一。
+★★ 本模块承载「**AI 生题的 L1 检索预检**」。
 
-    没有足够知识库依据时**不调用生成模型**：
-      · 省掉一次注定低质的调用（钱 + 时间）
-      · 更重要的是：不给模型「编造」的机会
-
-    「不调用」这个动作必须能被运营看到，所以它有两种出口：
-
-      闸门未过 → `AI.KB_INSUFFICIENT` 分支（HTTP 200，非错误）
-                 并写一条 `REJECTED_NO_KB` 的调用日志
-      闸门通过 → 才走编排器
+    2026-11-24 起（决策 D7）**数量门禁取消**：0 条或少于阈值都只给
+    `warning` 软提示，仍然放行生成。历史字段 `code` / `kb_min_entries`
+    保留，避免前端契约断裂；`AI.KB_*` 分支仅保留给历史日志解释。
 """
 
 from __future__ import annotations
@@ -138,26 +132,17 @@ class KnowledgeGateService:
         min_weight: float | None = None,
         min_entries: int | None = None,
     ) -> dict[str, Any]:
-        """判闸门是否通过。
+        """知识库依据预检 —— 2026-11-24 起**数量门禁取消**（决策 D7）。
 
-        返回：
+        ★★ 永远 `passed=True`、`code=""`。0 条或少于阈值条目都只给
+          `warning` 软提示（前端黄条），**不拦截生成**。
 
-            {
-              "passed": bool,
-              "code": "AI.KB_EMPTY" | "AI.KB_INSUFFICIENT" | "",
-              "message": "...",                 # 面向老师，含「怎么办」
-              "kb_hit_count": int,
-              "kb_min_entries": int,
-              "kb_entry_ids": [...],
-            }
+          理由同 `AIOrchestrator.check_kb_gate`：条目改六段结构后，
+          「数量」不再是「质量」的信号。1 条结构完备的条目优于
+          4 条把同一段拆开、标题带序号的条目。
 
-        ★★ `KB_EMPTY` 与 `KB_INSUFFICIENT` **必须分开**：
-
-            0 条    → 老师要去**新建**知识库内容
-            1 条（阈值 2）→ 老师只需要**再补一条**
-
-          两者在界面上该给不同的引导。合成一个码会让
-          「去补一条」和「从零开始写」变成同一句话。
+        ★ 保留 `code` / `kb_min_entries` 字段：前端与 `ai_call_log`
+          依赖这些键名，删掉会静默破坏（无异常，只是字段消失）。
         """
         need = int(min_entries) if min_entries is not None \
             else int(get_config("ai.kb_min_hits_for_generate"))
@@ -166,43 +151,27 @@ class KnowledgeGateService:
             min_weight=min_weight)
 
         names = "、".join((node_names or [])[:3]) or "该知识点"
-        if res["hit_count"] == 0:
-            return {
-                "passed": False,
-                "code": "AI.KB_EMPTY",
-                "message": (
-                    f"{names} 还没有知识库内容，无法生成有依据的题目。"
-                    f"请先在「知识体系」里为它补充知识库条目"
-                    f"（至少 {need} 条），或改用「改写现有题目」。"
-                ),
-                "kb_hit_count": 0,
-                "kb_min_entries": need,
-                "kb_entry_ids": [],
-                "suggestion": "kb_entry",
-            }
-        if res["hit_count"] < need:
-            return {
-                "passed": False,
-                "code": "AI.KB_INSUFFICIENT",
-                "message": (
-                    f"{names} 的知识库内容不足"
-                    f"（当前 {res['hit_count']} 条，至少需要 {need} 条），"
-                    f"无法保证生成质量。建议先补充知识库内容，"
-                    f"或改用「改写现有题目」。"
-                ),
-                "kb_hit_count": res["hit_count"],
-                "kb_min_entries": need,
-                "kb_entry_ids": res["entry_ids"],
-                "suggestion": "kb_entry",
-            }
+        count = int(res["hit_count"])
+        warning = ""
+        if count <= 0:
+            warning = (
+                f"{names} 暂无知识库参考依据"
+                f"（当前 0 条，至少需要 {need} 条），生题质量可能下降"
+            )
+        elif 0 < need and count < need:
+            warning = (
+                f"{names} 参考依据较少"
+                f"（当前 {count} 条，至少需要 {need} 条），生题质量可能下降"
+            )
         return {
             "passed": True,
             "code": "",
             "message": "",
-            "kb_hit_count": res["hit_count"],
+            "warning": warning,          # ★ 软提示，前端黄条展示，不拦截
+            "kb_hit_count": count,
             "kb_min_entries": need,
             "kb_entry_ids": res["entry_ids"],
-            "suggestion": "",
+            "suggestion": "kb_entry" if warning else "",
         }
 
 

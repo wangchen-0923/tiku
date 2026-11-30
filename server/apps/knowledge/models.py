@@ -19,9 +19,13 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from typing import Any
 
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
+from django.db.models import Q
+from django.db.models.functions import Coalesce
+from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
 from apps.common.constants import (
@@ -47,6 +51,41 @@ class CourseStatus(models.TextChoices):
 
     ACTIVE = "ACTIVE", "启用"
     ARCHIVED = "ARCHIVED", "归档"
+
+
+class KnowledgeScope(models.TextChoices):
+    """知识库归属域。
+
+    ★★ 为什么课程树需要「域」而不是只有 `org`（2026-11-22，批次 B）：
+
+      在此之前 `Course` 只有 `org` —— 一个机构只有一套课程树，
+      全校共用、谁都能改。教师既没有「自己的课程」，
+      也没有「公共课程库」这个概念，所以「个人知识库」无从谈起。
+
+      · `PERSONAL` —— 教师自己建的（或从公共库挂载出来的副本）；
+      · `PUBLIC`   —— 公共课程库里的源课程，只读，
+                      教师挂载时**复制**一份到自己名下（D4 定稿）。
+
+    ★ 与 `QuestionBank.kind` 同构（题库早就分了个人库/公共库，
+      知识库一直缺这一层），命名与语义刻意保持一致。
+    """
+
+    PERSONAL = "PERSONAL", "个人"
+    PUBLIC = "PUBLIC", "公共"
+
+
+class KnowledgeReviewStatus(models.TextChoices):
+    """课程共享审核状态（个人课程 → 公共课程库）。
+
+    ★ 与题库的 `submit_to_public` / `review_public` 同构：
+      提交是**复制**（原地不动），审核通过才进公共库。
+      `NONE` 是默认值 —— 绝大多数课程从未提交过共享。
+    """
+
+    NONE = "NONE", "未提交"
+    PENDING = "PENDING", "待审核"
+    APPROVED = "APPROVED", "已通过"
+    REJECTED = "REJECTED", "已驳回"
 
 
 class Course(SoftDeleteModel):
@@ -103,6 +142,42 @@ class Course(SoftDeleteModel):
         default=CourseStatus.ACTIVE,
     )
 
+    # ── 归属与共享（批次 B，2026-11-22）──
+    created_by = models.ForeignKey(
+        "accounts.User",
+        on_delete=models.PROTECT,
+        null=True, blank=True,
+        related_name="owned_courses",
+        verbose_name=_("创建人"),
+        help_text=_("课程归属人；为空表示历史数据尚未回填（迁移后应为 0 条）"),
+    )
+    kind = models.CharField(
+        _("归属域"), max_length=20, choices=KnowledgeScope.choices,
+        default=KnowledgeScope.PERSONAL,
+        db_default=KnowledgeScope.PERSONAL,
+        help_text=_("PERSONAL=教师的个人课程；PUBLIC=公共课程库（只读，可供挂载）"),
+    )
+    review_status = models.CharField(
+        _("共享审核"), max_length=20, choices=KnowledgeReviewStatus.choices,
+        default=KnowledgeReviewStatus.NONE,
+        db_default=KnowledgeReviewStatus.NONE,
+        help_text=_("个人课程提交到公共库的审核状态"),
+    )
+    source_id = models.BigIntegerField(
+        _("来源课程"), null=True, blank=True,
+        help_text=_("从公共课程库挂载而来时，记源课程 id（用于判重与「检查更新」）"),
+    )
+    source_name = models.CharField(
+        _("来源课程名"), max_length=200, blank=True, default="",
+        help_text=_("冗余存源课程名：源课程下架后，挂载副本仍能显示「来自哪门课」"),
+    )
+    submitted_at = models.DateTimeField(_("提交审核时间"), null=True, blank=True)
+    reviewed_at = models.DateTimeField(_("审核时间"), null=True, blank=True)
+    review_note = models.CharField(
+        _("审核意见"), max_length=500, blank=True, default="",
+        help_text=_("驳回理由；通过时留空"),
+    )
+
     # ★ `created_at` / `updated_at` / `deleted_at` 由 `SoftDeleteModel` 提供，
     #   不要在这里重复声明——重复声明会遮蔽基类字段，
     #   并让 `hard_delete()` / `is_deleted` 的行为与字段定义脱节。
@@ -114,10 +189,16 @@ class Course(SoftDeleteModel):
         verbose_name = _("课程")
         verbose_name_plural = _("课程")
         constraints = [
+            # ★★ 唯一键是 **(org, code, created_by)**，不是 (org, code)。
+            #   2026-11-22 批次 B：课程按人归属之后，每位教师都该能拥有
+            #   自己的一门「机械基础」。若仍旧全机构唯一，第二个建课的教师
+            #   会拿到 400「编码已存在」—— 而他并没有重复建课，
+            #   只是别人的课先占了这个编码。
             models.UniqueConstraint(
                 models.functions.Coalesce("org_id", models.Value(0)),
                 "code",
-                name="uq_course_org_code",
+                "created_by",
+                name="uq_course_org_code_owner",
                 condition=models.Q(deleted_at__isnull=True),
             )
         ]
@@ -214,6 +295,17 @@ class Chapter(SoftDeleteModel):
     is_template = models.BooleanField(_("平台模板"), default=False)
     status = models.CharField(_("状态"), max_length=20, default="ACTIVE")
 
+    # ── 归属（批次 B）★ 冗余跟随课程，见 `apps.knowledge.services` ──
+    created_by = models.ForeignKey(
+        "accounts.User", on_delete=models.PROTECT,
+        null=True, blank=True, related_name="owned_chapters",
+        verbose_name=_("创建人"),
+    )
+    kind = models.CharField(
+        _("归属域"), max_length=20, choices=KnowledgeScope.choices,
+        default=KnowledgeScope.PERSONAL, db_default=KnowledgeScope.PERSONAL,
+    )
+
     # ★ `created_at` / `updated_at` / `deleted_at` 由 `SoftDeleteModel` 提供，
     #   不要在这里重复声明——重复声明会遮蔽基类字段，
     #   并让 `hard_delete()` / `is_deleted` 的行为与字段定义脱节。
@@ -232,7 +324,8 @@ class Chapter(SoftDeleteModel):
             models.UniqueConstraint(
                 models.functions.Coalesce("org_id", models.Value(0)),
                 "code",
-                name="uq_chapter_org_code",
+                "created_by",
+                name="uq_chapter_org_code_owner",
                 condition=models.Q(deleted_at__isnull=True) & ~models.Q(code=""),
             ),
         ]
@@ -291,6 +384,17 @@ class Task(SoftDeleteModel):
     sort_order = models.IntegerField(_("排序"), default=0)
     status = models.CharField(_("状态"), max_length=20, default="ACTIVE")
 
+    # ── 归属（批次 B）★ 冗余跟随课程，见 `apps.knowledge.services` ──
+    created_by = models.ForeignKey(
+        "accounts.User", on_delete=models.PROTECT,
+        null=True, blank=True, related_name="owned_tasks",
+        verbose_name=_("创建人"),
+    )
+    kind = models.CharField(
+        _("归属域"), max_length=20, choices=KnowledgeScope.choices,
+        default=KnowledgeScope.PERSONAL, db_default=KnowledgeScope.PERSONAL,
+    )
+
     # ★ `created_at` / `updated_at` / `deleted_at` 由 `SoftDeleteModel` 提供，
     #   不要在这里重复声明——重复声明会遮蔽基类字段，
     #   并让 `hard_delete()` / `is_deleted` 的行为与字段定义脱节。
@@ -318,7 +422,8 @@ class Task(SoftDeleteModel):
             models.UniqueConstraint(
                 models.functions.Coalesce("org_id", models.Value(0)),
                 "code",
-                name="uq_task_org_code",
+                "created_by",
+                name="uq_task_org_code_owner",
                 condition=models.Q(deleted_at__isnull=True),
             ),
         ]
@@ -398,6 +503,20 @@ class KnowledgeNode(SoftDeleteModel):
     is_template = models.BooleanField(_("平台模板"), default=False)
     template_source_id = models.BigIntegerField(_("模板来源"), null=True, blank=True)
     status = models.CharField(_("状态"), max_length=20, default="ACTIVE")
+
+    # ── 归属（批次 B）★ 冗余跟随课程 ──
+    #   `KnowledgeNode` 要这一列不只是为了「显示」，而是为了**组卷取数**：
+    #   题目挂知识点，组卷按知识点抽题，必须能一条 SQL 把范围限死到
+    #   「自己的树」或「公共库」，否则就要 join 三层（node→task→chapter→course）。
+    created_by = models.ForeignKey(
+        "accounts.User", on_delete=models.PROTECT,
+        null=True, blank=True, related_name="owned_knowledge_nodes",
+        verbose_name=_("创建人"),
+    )
+    kind = models.CharField(
+        _("归属域"), max_length=20, choices=KnowledgeScope.choices,
+        default=KnowledgeScope.PERSONAL, db_default=KnowledgeScope.PERSONAL,
+    )
     #: ★ 21 文档任务五：「节点 id 稳定，不删除；废弃用 `deprecated_at`」。
     #:   `status=ARCHIVED` 是「已并入别处」，`deprecated_at` 是「这个考点
     #:   课标已删」——两者语义不同：前者还能查历史，后者不再参与组卷。
@@ -420,7 +539,8 @@ class KnowledgeNode(SoftDeleteModel):
             models.UniqueConstraint(
                 models.functions.Coalesce("org_id", models.Value(0)),
                 "code",
-                name="uq_knowledge_node_org_code",
+                "created_by",
+                name="uq_knowledge_node_org_code_owner",
                 condition=models.Q(deleted_at__isnull=True) & ~models.Q(code=""),
             ),
         ]
@@ -457,12 +577,13 @@ class KnowledgeNode(SoftDeleteModel):
 
     @property
     def is_kb_sufficient(self) -> bool:
-        """★ AI 生题门禁：知识库依据是否充足。
+        """知识库是否有参考依据 —— 2026-11-24 起**不再是生成门禁**（D7）。
 
-        不足时 AI 必须**拒绝生成**（`AI.KB_INSUFFICIENT`），
-        不允许凭空编造。
+        ★ 旧口径「≥ KB_MIN_ENTRIES 条才准生成」已取消：条目改六段结构后
+          数量不代表质量。这里保留为「至少 1 条」供前端软提示用；
+          AI 侧 `check_kb_gate` 恒放行，0 条也只给 warning。
         """
-        return self.active_entry_count() >= KB_MIN_ENTRIES
+        return self.active_entry_count() > 0
 
 
 # ══════════════════════════════════════════════════════════════
@@ -492,6 +613,11 @@ class KnowledgeEntry(SoftDeleteModel):
 
     title = models.CharField(_("标题"), max_length=300, blank=True, default="")
     content = models.TextField(_("内容"))
+    #: 六段结构（定义/分类/原理/解释/应用/细节要点[]）。存量条目从 content 回落，
+    #: 读取一律以 structure 为准、为空再读 content（双读期）。
+    structure = models.JSONField(_("六段结构"), default=dict)
+    #: 当前不可变版本号。v1 由迁移回填，之后每次编辑生成 v2+。
+    current_version_no = models.IntegerField(_("当前版本号"), default=0, db_default=0)
     entry_type = models.CharField(
         _("条目类型"), max_length=20, choices=KnowledgeEntryType.choices,
         default=KnowledgeEntryType.CONCEPT,
@@ -528,6 +654,33 @@ class KnowledgeEntry(SoftDeleteModel):
     #: 被 AI 生成采纳的次数（健康度「采纳率」用）
     adopted_count = models.IntegerField(_("被采纳次数"), default=0)
 
+    # ── 独立知识库（P0 加法；R22/R37/R54/R67）──
+    #: 可见范围：ORG / PERSONAL。知识卡取所有来源块文档的最严格值。
+    visibility = models.CharField(
+        _("可见范围"), max_length=10, default="ORG", db_default="ORG",
+    )
+    #: DERIVED（按来源推导，随文档切换级联）/ MANUAL（老师手改，不被级联）
+    visibility_source = models.CharField(
+        _("可见范围来源"), max_length=16, default="DERIVED", db_default="DERIVED",
+    )
+    #: 候选幂等三元组（document, origin_batch_ref, origin_candidate_seq）的持久化位置。
+    #: 手工录入的条目两字段留空/为 NULL，不参与唯一约束。
+    origin_batch_ref = models.CharField(
+        _("来源批次标识"), max_length=100, default="", db_default="",
+    )
+    origin_candidate_seq = models.IntegerField(
+        _("来源候选序号"), null=True, blank=True,
+    )
+    #: 主来源展示字段（SET_NULL, null，不参与校验）；真正的多块依据走 KnowledgeEntryBlockRef。
+    document = models.ForeignKey(
+        "KnowledgeDocument", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="entries", verbose_name=_("来源资料"),
+    )
+    source_block = models.ForeignKey(
+        "KnowledgeSourceBlock", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+", verbose_name=_("主来源原文块"),
+    )
+
     created_by = models.ForeignKey(
         "accounts.User", on_delete=models.SET_NULL, null=True, blank=True,
         related_name="+", verbose_name=_("创建人"),
@@ -547,6 +700,15 @@ class KnowledgeEntry(SoftDeleteModel):
                 fields=["org", "entry_type", "status"], name="idx_kb_entry_org_type"
             ),
             models.Index(fields=["chapter", "status"], name="idx_kb_entry_chapter"),
+        ]
+        constraints = [
+            # R67：三元组必须全进 fields——两字段写法下同 batch 第二条候选即撞键。
+            # 部分条件排除手工条目（origin_candidate_seq 为 NULL）。
+            models.UniqueConstraint(
+                fields=["document", "origin_batch_ref", "origin_candidate_seq"],
+                condition=Q(origin_candidate_seq__isnull=False),
+                name="uq_entry_candidate",
+            ),
         ]
         ordering = ["-created_at"]
 
@@ -917,3 +1079,692 @@ class KnowledgeMergeLog(models.Model):
 
     def __str__(self) -> str:
         return f"merge {self.source_node_id}→{self.target_node_id}"
+
+
+# ══════════════════════════════════════════════════════════════
+#  4.13 knowledge_tag — 知识点个性标签（批次 C · 第 4 条）
+# ══════════════════════════════════════════════════════════════
+
+
+class KnowledgeTag(SoftDeleteModel):
+    """教师**自己**的知识点标签（「重点」「易错」「实训必考」…）。
+
+    ★★ 为什么这是新模型，而不是复用 `KnowledgeAlias`：
+
+      `KnowledgeAlias` 解决的是「同一个考点有多个名字」（带传动 / 皮带传动）
+      —— 它的语义是**收敛**：把不同写法归到同一个节点，命中不同节点时要报冲突
+      让老师裁决。标签的语义是**分组**：一个节点可以同时是「重点」和「易错」，
+      一个标签也可以横跨多个章、多个任务，甚至跨课程。两者方向相反。
+
+    ★★ 为什么标签**必须**按人归属，而不是机构共享：
+
+      标签是教研口味，不是教材事实。甲老师把「公差配合」标成「必考」，
+      乙老师认为它只是「了解」—— 如果共享，乙老师的组卷范围会被甲老师
+      的口味悄悄改变，而界面上看不出来源。所以 `created_by` 是**硬边界**。
+
+    ★ 归属带来一个真实边界（必须写进界面，不能装作没有）：
+      标签挂在**你的**知识节点上。公共题库里那些题挂在**来源机构**的树上，
+      你的标签覆盖不到它们 —— 所以「按标签出题」只对「自己建的题 +
+      自己下载的题」生效。做成看起来全能、实际只覆盖一半，
+      比不做更糟（老师会以为题库缺题）。
+    """
+
+    org = models.ForeignKey(
+        "org.Org", on_delete=models.CASCADE, related_name="knowledge_tags",
+        null=True, blank=True, verbose_name=_("机构"),
+    )
+    #: ★ `PROTECT` 而非 `CASCADE`：账号被误删时标签跟着消失，
+    #:   会让「按标签组过的卷子」失去可解释性，也没法回溯是谁的口味。
+    #: ★ nullable：平台预置考纲标签 `created_by=NULL`（不属于任何老师），
+    #:   服务端据此强制其只读（见 tags.py 的三道闸）。
+    created_by = models.ForeignKey(
+        "accounts.User", on_delete=models.PROTECT,
+        related_name="knowledge_tags", verbose_name=_("创建人"),
+        null=True, blank=True,
+    )
+    name = models.CharField(_("标签名"), max_length=50)
+    #: 展示色（`#RRGGBB`）。空串 = 用界面默认色。
+    #: ★ 不让前端自己按名字哈希取色：同一批标签在不同页面颜色不同，
+    #:   老师会以为是两个不同的标签。
+    color = models.CharField(_("颜色"), max_length=20, blank=True, default="")
+    sort_order = models.IntegerField(_("排序"), default=0)
+    #: 标签来源：个人手打 / 考纲预置（平台维护、只读）/ 考纲个人副本。
+    origin = models.CharField(
+        _("标签来源"), max_length=24,
+        choices=[
+            ("PERSONAL", "个人标签"),
+            ("SYLLABUS_PUBLIC", "考纲预置标签"),
+            ("SYLLABUS_COPY", "考纲副本标签"),
+        ],
+        default="PERSONAL", db_default="PERSONAL",
+    )
+    #: 副本标签的血缘：指向被复制的预置标签 id。预置/个人标签为 NULL。
+    copy_from_id = models.BigIntegerField(_("副本来源标签ID"), null=True, blank=True)
+    #: 是否为预设标签（考纲模板标签）。
+    is_preset = models.BooleanField(_("预设标签"), default=False, db_default=False)
+
+    objects = OrgScopedManager()
+
+    class Meta:
+        db_table = "knowledge_tag"
+        verbose_name = _("知识点标签")
+        verbose_name_plural = _("知识点标签")
+        constraints = [
+            # ★ 唯一性按「机构 + 人 + 来源 + 名字」：副本与预置同名也不冲突，
+            #   同一人不同来源下可以有同名标签（组卷按具体 tag_id 解析，口径清晰）。
+            # ★★ PG 里 NULL 互不相等，created_by/org 为 NULL 时原 fields 约束失效：
+            #    故全部写成表达式并用 Coalesce 兜底，且 Django 5.1 规定
+            #    UniqueConstraint 的 fields 与表达式互斥，不能混用。
+            models.UniqueConstraint(
+                Coalesce("org", models.Value(0)),
+                Coalesce("created_by", models.Value(0)),
+                models.F("origin"),
+                models.F("name"),
+                condition=models.Q(deleted_at__isnull=True),
+                name="uq_kt_org_owner_origin_name",
+            ),
+        ]
+        ordering = ["sort_order", "id"]
+        indexes = [
+            models.Index(fields=["org", "created_by"],
+                         name="idx_knowledge_tag_owner"),
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class KnowledgeNodeTag(models.Model):
+    """知识点 ↔ 标签（多对多，带机构冗余）。"""
+
+    org = models.ForeignKey(
+        "org.Org", on_delete=models.CASCADE, related_name="+",
+        null=True, blank=True, verbose_name=_("机构"),
+    )
+    node = models.ForeignKey(
+        KnowledgeNode, on_delete=models.CASCADE, related_name="tag_links",
+        verbose_name=_("知识点"),
+    )
+    tag = models.ForeignKey(
+        KnowledgeTag, on_delete=models.CASCADE, related_name="node_links",
+        verbose_name=_("标签"),
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    objects = OrgScopedManager()
+
+    class Meta:
+        db_table = "knowledge_node_tag"
+        verbose_name = _("知识点标签关联")
+        verbose_name_plural = _("知识点标签关联")
+        constraints = [
+            models.UniqueConstraint(
+                fields=["node", "tag"], name="uq_knowledge_node_tag",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["tag", "node"], name="idx_knt_tag_node"),
+            models.Index(fields=["node"], name="idx_knt_node"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.node_id}·{self.tag_id}"
+
+
+# ══════════════════════════════════════════════════════════════
+#  4.15 考纲（一个考纲 = 一个标签，1:1）
+# ══════════════════════════════════════════════════════════════
+
+
+class SyllabusKind(models.TextChoices):
+    PUBLIC_PRESET = "PUBLIC_PRESET", "平台预置"
+    PERSONAL_COPY = "PERSONAL_COPY", "个人副本"
+
+
+class SyllabusStatus(models.TextChoices):
+    DRAFT = "DRAFT", "草稿"
+    PUBLISHED = "PUBLISHED", "已发布"
+
+
+class ExamSyllabus(SoftDeleteModel):
+    """考纲 = 一份知识点名单（成员写入 KnowledgeNodeTag），与 KnowledgeTag 1:1。
+
+    ★ 一个考纲对应一个标签对象：平台预置考纲的 tag 是共享标签（created_by=NULL），
+      个人复制后生成独立 tag（origin=SYLLABUS_COPY，带 copy_from_id 血缘），
+      两份考纲的成员清单互不影响；组卷按选中的具体 tag_id 解析，口径清晰。
+
+    ★ 考纲标签在知识点页只读：服务端强制（见 tags.py 三道闸），只能经考纲页改。
+    """
+
+    name = models.CharField(_("考纲名称"), max_length=100)
+    code = models.CharField(_("预置编码"), max_length=80, null=True, blank=True)
+    description = models.TextField(_("说明"), blank=True)
+    kind = models.CharField(
+        _("类型"), max_length=20,
+        choices=SyllabusKind.choices,
+        default=SyllabusKind.PERSONAL_COPY,
+        db_default=SyllabusKind.PERSONAL_COPY.value,
+    )
+    status = models.CharField(
+        _("状态"), max_length=20,
+        choices=SyllabusStatus.choices,
+        default=SyllabusStatus.DRAFT,
+        db_default=SyllabusStatus.DRAFT.value,
+    )
+    created_by = models.ForeignKey(
+        "accounts.User", on_delete=models.PROTECT,
+        related_name="exam_syllabi", verbose_name=_("创建人"),
+        null=True, blank=True,
+    )
+    org = models.ForeignKey(
+        "org.Org", on_delete=models.CASCADE,
+        related_name="exam_syllabi", verbose_name=_("机构"),
+        null=True, blank=True,
+    )
+    source = models.ForeignKey(
+        "self", on_delete=models.SET_NULL,
+        related_name="copies", verbose_name=_("副本来源考纲"),
+        null=True, blank=True,
+    )
+    tag = models.OneToOneField(
+        KnowledgeTag, on_delete=models.PROTECT,
+        related_name="syllabus", verbose_name=_("绑定标签"),
+    )
+
+    objects = OrgScopedManager()
+
+    class Meta:
+        db_table = "exam_syllabus"
+        verbose_name = _("考纲")
+        verbose_name_plural = _("考纲")
+        ordering = ["kind", "name", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=("org", "name"),
+                condition=models.Q(deleted_at__isnull=True),
+                name="uq_syllabus_org_name",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["org", "kind", "status"], name="idx_syllabus_scope"),
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+
+# ══════════════════════════════════════════════════════════════
+#  4.16 条目不可变版本快照（编辑生成 v2+，题目引用锁版本）
+# ══════════════════════════════════════════════════════════════
+
+
+class KnowledgeEntryVersion(models.Model):
+    """知识库条目的不可变版本快照。
+
+    ★ 一旦写入不再修改：题目经 QuestionEntryRef 指向具体版本，
+      条目改版生成 v2+ 时，老题仍指向 v1，依据不漂移。
+    """
+
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    version_no = models.IntegerField(_("版本号"))
+    title = models.CharField(_("条目标题"), max_length=300)
+    structure = models.JSONField(_("六段结构"), default=dict)
+    content_snapshot = models.TextField(_("纯文本快照"), blank=True)
+    embedding = models.JSONField(_("版本向量"), null=True, blank=True)
+    change_note = models.CharField(_("变更说明"), max_length=300, blank=True)
+    created_by = models.ForeignKey(
+        "accounts.User", on_delete=models.SET_NULL,
+        related_name="entry_versions", verbose_name=_("修改人"),
+        null=True, blank=True,
+    )
+    entry = models.ForeignKey(
+        KnowledgeEntry, on_delete=models.CASCADE,
+        related_name="versions", verbose_name=_("知识库条目"),
+    )
+
+    class Meta:
+        db_table = "knowledge_entry_version"
+        verbose_name = _("条目版本快照")
+        verbose_name_plural = _("条目版本快照")
+        ordering = ["entry", "-version_no"]
+        constraints = [
+            models.UniqueConstraint(fields=("entry", "version_no"), name="uq_entry_version_no"),
+        ]
+        indexes = [
+            models.Index(fields=["entry", "-version_no"], name="idx_entry_ver_latest"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.entry_id}·v{self.version_no}"
+
+
+# ══════════════════════════════════════════════════════════════
+#  4.17 题目 → 条目版本精确引用（锁定快照 + 定位到段）
+# ══════════════════════════════════════════════════════════════
+
+
+class EntryRefSection(models.TextChoices):
+    DEFINITION = "DEFINITION", "定义"
+    CLASSIFICATION = "CLASSIFICATION", "分类"
+    PRINCIPLE = "PRINCIPLE", "原理"
+    EXPLANATION = "EXPLANATION", "解释"
+    APPLICATION = "APPLICATION", "应用"
+    KEY_POINTS = "KEY_POINTS", "细节要点"
+
+
+class QuestionEntryRef(models.Model):
+    """一道题引用某个条目版本的某一段（细节要点用 section_index 定位到具体项）。
+
+    ★ on_delete=PROTECT：版本被题目引用时不可删除，保证历史题目依据可追溯。
+    """
+
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    section = models.CharField(
+        _("引用段落"), max_length=20,
+        choices=EntryRefSection.choices,
+        default=EntryRefSection.EXPLANATION,
+        db_default=EntryRefSection.EXPLANATION.value,
+    )
+    section_index = models.IntegerField(_("段内下标"), default=0, db_default=0)
+    weight = models.DecimalField(
+        _("相关性权重"), max_digits=3, decimal_places=2,
+        default=Decimal("1.0"), db_default=Decimal("1.0"),
+    )
+    source = models.CharField(_("来源"), max_length=20, default="AI", db_default="AI")
+    entry_version = models.ForeignKey(
+        KnowledgeEntryVersion, on_delete=models.PROTECT,
+        related_name="question_refs", verbose_name=_("条目版本"),
+    )
+    node = models.ForeignKey(
+        KnowledgeNode, on_delete=models.SET_NULL,
+        related_name="+", verbose_name=_("知识点"),
+        null=True, blank=True,
+    )
+    question = models.ForeignKey(
+        "questionbank.Question", on_delete=models.CASCADE,
+        related_name="entry_refs", verbose_name=_("题目"),
+    )
+
+    # ── 独立知识库引用生命周期（P0 加法；R38/R56/R69）──
+    #: 本地冗余字段，恒等于 entry_version.entry；供 uq_current_ref 使用
+    #: （Django 唯一约束的 fields 不接受跨关系路径）。save() 校验一致。
+    entry = models.ForeignKey(
+        KnowledgeEntry, on_delete=models.PROTECT,
+        related_name="question_refs", verbose_name=_("知识卡"),
+        null=True, blank=True,
+    )
+    #: 同一 (question, entry) 仅最新 ref 为 True；cited_count 只统计此为真者。
+    is_current = models.BooleanField(_("是否当前引用"), default=True, db_default=True)
+
+    class Meta:
+        db_table = "question_entry_ref"
+        verbose_name = _("题目条目引用")
+        verbose_name_plural = _("题目条目引用")
+        ordering = ["question", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=("question", "entry_version", "section", "section_index"),
+                name="uq_q_entry_ref",
+            ),
+            # R56：数据库兜底"同一 (question, entry) 最多一条 is_current=True"。
+            models.UniqueConstraint(
+                fields=["question", "entry"], condition=Q(is_current=True),
+                name="uq_current_ref",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["entry_version"], name="idx_qer_version"),
+            models.Index(fields=["question"], name="idx_qer_question"),
+        ]
+
+    def __str__(self) -> str:
+        return f"Q{self.question_id}·{self.section}[{self.section_index}]"
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        """R69：entry 必须等于 entry_version.entry，且创建后不可单独改。"""
+        if self.entry_version_id and self.entry_id is None:
+            self.entry_id = self.entry_version.entry_id
+        elif self.entry_version_id and self.entry_id != self.entry_version.entry_id:
+            from django.core.exceptions import ValidationError
+
+            raise ValidationError(
+                "QuestionEntryRef.entry 必须等于 entry_version.entry，禁止单独修改"
+            )
+        super().save(*args, **kwargs)
+
+
+# ══════════════════════════════════════════════════════════════
+#  4.18 独立知识库板块（P0 新建，v6.1a 冻结基线）
+#
+#  ★ 三层链路：KnowledgeDocument（资料）→ KnowledgeSourceBlock（原文块）
+#    → KnowledgeEntry（知识卡，多块 M2M）→ QuestionEntryRef（引用版本）
+#      → QuestionEvidenceRef（逐条引文证据）
+#
+#  ★ 本期只做加法：不删 KnowledgeEntry.structure / QuestionEntryRef.section，
+#    那些是 P0 的破坏性变更（牵动 13 处在用代码 + 1998 条存量数据）。
+# ══════════════════════════════════════════════════════════════
+
+
+class DocumentParseStatus(models.TextChoices):
+    """资料抽取/解析状态（R58：进行态与失败态分开）。"""
+
+    PENDING = "PENDING", "待抽取"
+    EXTRACTING = "EXTRACTING", "抽取中"
+    EXTRACTED = "EXTRACTED", "已抽取"
+    PARSING = "PARSING", "解析中"
+    PARSED = "PARSED", "已解析"
+    EXTRACT_FAILED = "EXTRACT_FAILED", "抽取失败"
+    PARSE_FAILED = "PARSE_FAILED", "解析失败"
+    RETRYING = "RETRYING", "重试中"
+    CANCELED = "CANCELED", "已取消"
+
+
+class KnowledgeAssetVisibility(models.TextChoices):
+    """资料可见范围（R22）。"""
+
+    ORG = "ORG", "机构可见"
+    PERSONAL = "PERSONAL", "仅创建人可见"
+
+
+class KnowledgeDocument(SoftDeleteModel):
+    """上传的教材/资料本体。
+
+    ★ 证据链起点：原文块、知识卡、题目引文都可回溯到这份资料。
+    """
+
+    org = models.ForeignKey(
+        "org.Org", on_delete=models.CASCADE,
+        related_name="knowledge_documents", verbose_name=_("机构"),
+    )
+    course = models.ForeignKey(
+        Course, on_delete=models.CASCADE, related_name="documents",
+        null=True, blank=True, verbose_name=_("课程"),
+    )
+    title = models.CharField(_("资料标题"), max_length=200)
+    asset = models.ForeignKey(
+        "media.Asset", on_delete=models.PROTECT,
+        related_name="knowledge_documents", verbose_name=_("媒体资产"),
+    )
+    source_filename = models.CharField(_("原始文件名"), max_length=255, default="")
+    page_count = models.IntegerField(_("页数"), default=0, db_default=0)
+    char_count = models.IntegerField(_("字数"), default=0, db_default=0)
+
+    parse_status = models.CharField(
+        _("解析状态"), max_length=20, default="PENDING", db_default="PENDING",
+        choices=DocumentParseStatus.choices,
+    )
+    needs_ocr = models.BooleanField(_("是否需要 OCR"), default=False, db_default=False)
+    ocr_page_numbers = models.JSONField(_("需 OCR 的页码"), default=list)
+    current_revision = models.IntegerField(
+        _("当前修订号"), default=1, db_default=1,
+    )  # R10：整份重建时 +1
+
+    visibility = models.CharField(
+        _("可见范围"), max_length=10, default="ORG", db_default="ORG",
+        choices=KnowledgeAssetVisibility.choices,
+    )
+    commit_batch_count = models.IntegerField(
+        _("提交批次数"), default=0, db_default=0,
+    )  # R59：一次成功 commit 请求 +1（成本核算）
+    commit_entry_count = models.IntegerField(
+        _("入库候选数"), default=0, db_default=0,
+    )  # R59：成功入库的不同候选数（判据 1 依据）
+    full_text_sha256 = models.CharField(
+        _("全文内容哈希"), max_length=64, default="", db_default="",
+    )  # R60：首次 extract 的 EXTRACTED 时即写入，reextract 重算
+    full_text = models.TextField(_("抽取全文"), default="")
+    analysis_batch_ref = models.CharField(
+        _("AI 解析批次"), max_length=100, default="", db_default="",
+    )
+    created_by = models.ForeignKey(
+        "accounts.User", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+", verbose_name=_("上传者"),
+    )
+
+    objects = OrgScopedManager()
+
+    class Meta:
+        db_table = "knowledge_document"
+        verbose_name = _("知识库资料")
+        verbose_name_plural = _("知识库资料")
+        indexes = [
+            models.Index(fields=["org", "parse_status"], name="idx_kdoc_org_status"),
+            models.Index(fields=["org", "created_by"], name="idx_kdoc_org_creator"),
+            models.Index(fields=["org", "visibility"], name="idx_kdoc_org_vis"),
+        ]
+
+    def __str__(self) -> str:
+        return self.title
+
+
+class KnowledgeSourceBlock(SoftDeleteModel):
+    """资料原文块：带页码、字符区间、内容哈希、修订号、生命周期。
+
+    ★ `text` 原文照抄不改写；引文校验就是拿 quote 去匹配它。
+    """
+
+    org = models.ForeignKey(
+        "org.Org", on_delete=models.CASCADE,
+        related_name="knowledge_source_blocks", verbose_name=_("机构"),
+    )
+    document = models.ForeignKey(
+        KnowledgeDocument, on_delete=models.CASCADE,
+        related_name="blocks", verbose_name=_("来源资料"),
+    )
+    seq = models.IntegerField(_("块序号"))
+    revision = models.IntegerField(_("修订号"), default=1, db_default=1)
+    occurrence = models.IntegerField(_("同页同 hash 的第几次出现"), default=0, db_default=0)
+    page_no = models.IntegerField(_("页码"), null=True, blank=True)
+    heading_path = models.CharField(_("标题路径"), max_length=500, default="")
+    text = models.TextField(_("原文"))
+    char_count = models.IntegerField(_("字符数"), default=0, db_default=0)
+    sha256 = models.CharField(_("内容哈希"), max_length=64)
+    stable_key = models.CharField(
+        _("同源标识"), max_length=200, default="",
+    )  # f"{document_id}:{page_no}:{sha256}:{occurrence}"，非唯一
+    start_offset = models.IntegerField(_("全文起始偏移"), default=0, db_default=0)
+    end_offset = models.IntegerField(_("全文结束偏移"), default=0, db_default=0)
+
+    lifecycle = models.CharField(
+        _("证据生命周期"), max_length=16, default="ACTIVE", db_default="ACTIVE",
+    )  # ACTIVE / FLAGGED / DEPRECATED
+    error_msg = models.TextField(_("最近标记原因"), default="")
+
+    objects = OrgScopedManager()
+
+    class Meta:
+        db_table = "knowledge_source_block"
+        verbose_name = _("资料原文块")
+        verbose_name_plural = _("资料原文块")
+        constraints = [
+            models.UniqueConstraint(
+                fields=["document", "seq", "revision"], name="uq_kblock_doc_seq_rev",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["org", "document"], name="idx_kblock_org_doc"),
+            models.Index(fields=["document", "page_no"], name="idx_kblock_doc_page"),
+            models.Index(fields=["stable_key"], name="idx_kblock_stable_key"),
+            models.Index(fields=["document", "revision"], name="idx_kblock_doc_rev"),
+            models.Index(fields=["lifecycle"], name="idx_kblock_lifecycle"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.document_id}·p{self.page_no}·#{self.seq}"
+
+
+class KnowledgeEntryBlockRef(models.Model):
+    """知识卡 ↔ 原文块 多对多中间表（R64 之前缺失的核心链路）。
+
+    ★ 一条知识卡可挂多块、一块可被多卡引用；校验与 prompt 注入只读此表。
+    """
+
+    org = models.ForeignKey(
+        "org.Org", on_delete=models.CASCADE,
+        related_name="knowledge_entry_block_refs", verbose_name=_("机构"),
+    )
+    entry = models.ForeignKey(
+        KnowledgeEntry, on_delete=models.CASCADE,
+        related_name="block_refs", verbose_name=_("知识卡"),
+    )
+    block = models.ForeignKey(
+        KnowledgeSourceBlock, on_delete=models.PROTECT,
+        related_name="entry_refs", verbose_name=_("原文块"),
+    )
+    weight = models.DecimalField(
+        _("权重"), max_digits=5, decimal_places=2,
+        default=Decimal("1.0"), db_default=Decimal("1.0"),
+    )
+    seq = models.IntegerField(_("来源顺序"), default=0, db_default=0)
+    info_points = models.JSONField(_("表述片段在块内的区间"), default=list)
+
+    objects = OrgScopedManager()
+
+    class Meta:
+        db_table = "knowledge_entry_block_ref"
+        verbose_name = _("知识卡原文块关联")
+        verbose_name_plural = _("知识卡原文块关联")
+        constraints = [
+            models.UniqueConstraint(fields=["entry", "block"], name="uq_entry_block"),
+        ]
+        indexes = [
+            models.Index(fields=["org", "entry"], name="idx_ebr_org_entry"),
+        ]
+
+    def __str__(self) -> str:
+        return f"E{self.entry_id}·B{self.block_id}"
+
+
+class KnowledgeDocumentNode(models.Model):
+    """资料 ↔ 知识点关联（R25 反向导航：知识点下有哪些资料）。"""
+
+    org = models.ForeignKey(
+        "org.Org", on_delete=models.CASCADE,
+        related_name="knowledge_document_nodes", verbose_name=_("机构"),
+    )
+    document = models.ForeignKey(
+        KnowledgeDocument, on_delete=models.CASCADE,
+        related_name="document_nodes", verbose_name=_("资料"),
+    )
+    node = models.ForeignKey(
+        KnowledgeNode, on_delete=models.CASCADE,
+        related_name="document_nodes", verbose_name=_("知识点"),
+    )
+    source = models.CharField(
+        _("标注来源"), max_length=20, default="TEACHER", db_default="TEACHER",
+    )  # AI / TEACHER
+    weight = models.DecimalField(
+        _("权重"), max_digits=5, decimal_places=2,
+        default=Decimal("1.0"), db_default=Decimal("1.0"),
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    objects = OrgScopedManager()
+
+    class Meta:
+        db_table = "knowledge_document_node"
+        verbose_name = _("资料知识点关联")
+        verbose_name_plural = _("资料知识点关联")
+        constraints = [
+            models.UniqueConstraint(fields=["document", "node"], name="uq_doc_node"),
+        ]
+        indexes = [
+            models.Index(fields=["org", "node"], name="idx_kdn_org_node"),
+        ]
+
+    def __str__(self) -> str:
+        return f"D{self.document_id}·N{self.node_id}"
+
+
+class KnowledgeBlockFlag(models.Model):
+    """切块错误标记历史（R64 独立表 + R70 org）。
+
+    ★ JSONField 的 append 不是原子操作，两个老师同时标记会丢一条；
+      独立表天然并发安全，且可加 `flagged_by`、按 reason 筛选。
+    """
+
+    org = models.ForeignKey(
+        "org.Org", on_delete=models.CASCADE,
+        related_name="knowledge_block_flags", verbose_name=_("机构"),
+    )
+    block = models.ForeignKey(
+        KnowledgeSourceBlock, on_delete=models.CASCADE,
+        related_name="flags", verbose_name=_("原文块"),
+    )
+    flagged_at = models.DateTimeField(_("标记时间"), default=timezone.now, db_index=True)
+    reason = models.TextField(_("标记原因"), default="")
+    flagged_by = models.ForeignKey(
+        "accounts.User", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+", verbose_name=_("标记人"),
+    )
+    resolved_by_revision = models.IntegerField(
+        _("由哪个修订号解决"), null=True, blank=True,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    objects = OrgScopedManager()
+
+    class Meta:
+        db_table = "knowledge_block_flag"
+        verbose_name = _("切块错误标记")
+        verbose_name_plural = _("切块错误标记")
+        indexes = [
+            models.Index(fields=["org", "block"], name="idx_kbf_org_block"),
+        ]
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        """R70：org 从 block.document.org 派生，禁止跨租户写标记。"""
+        if self.block_id and self.org_id is None:
+            self.org_id = self.block.document.org_id
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return f"B{self.block_id}@{self.flagged_at:%Y-%m-%d}"
+
+
+class QuestionEvidenceRef(models.Model):
+    """题目引用的逐条引文证据（R30 拆子表）。
+
+    ★ 一条 QuestionEntryRef 可挂 N 条独立校验的引文；这是"引文是否真的
+      存在于教材"的证据单元。`block` 用 PROTECT，资料软删后依据不丢。
+    """
+
+    org = models.ForeignKey(
+        "org.Org", on_delete=models.CASCADE,
+        related_name="question_evidence_refs", verbose_name=_("机构"),
+    )
+    question_ref = models.ForeignKey(
+        QuestionEntryRef, on_delete=models.CASCADE,
+        related_name="evidences", verbose_name=_("题目条目引用"),
+    )
+    block = models.ForeignKey(
+        KnowledgeSourceBlock, on_delete=models.PROTECT,
+        related_name="question_evidences", verbose_name=_("依据原文块"),
+    )
+    evidence_quote = models.TextField(_("引文"), default="")
+    verify_state = models.CharField(
+        _("校验状态"), max_length=24, default="UNVERIFIED", db_default="UNVERIFIED",
+    )  # QUOTE_FOUND / QUOTE_NOT_FOUND / UNVERIFIED
+    verified_at = models.DateTimeField(_("校验时间"), null=True, blank=True)
+    verify_method = models.CharField(_("校验方式"), max_length=40, default="")
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    objects = OrgScopedManager()
+
+    class Meta:
+        db_table = "question_evidence_ref"
+        verbose_name = _("题目引文证据")
+        verbose_name_plural = _("题目引文证据")
+        indexes = [
+            models.Index(fields=["org", "question_ref"], name="idx_qer_org_ref"),
+            models.Index(fields=["block"], name="idx_qer_block"),
+        ]
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        # ★ org 从依据块派生：QuestionEntryRef 不带 org，block 才是 tenant 锚点。
+        if self.block_id and self.org_id is None:
+            self.org_id = self.block.org_id
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return f"QR{self.question_ref_id}·{self.verify_state}"

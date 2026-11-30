@@ -1,0 +1,19 @@
+{
+  "case": "4392-q06-gate-blocked",
+  "desc": "同一张宽幅图，但字母只认出 A/B/C 三个 → 分几块不确定 → 闸门不通过，不自动拆",
+  "source": "D 组裁决 8 的闸门负例：不许在 N 未知时赌博式等分",
+  "item": {
+    "qtype": "SINGLE_CHOICE",
+    "options": []
+  },
+  "image": { "width": 840, "height": 400 },
+  "meta": {
+    "option_labels": [
+      { "page": 1, "text": "A", "bbox": [10, 290, 26, 305] },
+      { "page": 1, "text": "B", "bbox": [160, 290, 176, 305] },
+      { "page": 1, "text": "C", "bbox": [310, 290, 326, 305] }
+    ]
+  },
+  "img": { "page": 1, "bbox": [0, 0, 600, 300] },
+  "expect": { "n": 0 }
+}

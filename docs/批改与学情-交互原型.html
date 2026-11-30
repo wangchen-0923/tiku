@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>知否 · 批改与学情交互原型</title>
+<style>
+  :root {
+    --blue:#185FA5; --blue-50:#E6F1FB; --blue-border:#B5D4F4;
+    --ink:#1C1C1A; --ink-2:#6B6B66; --ink-3:#9C9C96;
+    --page:#F6F6F4; --card:#FFFFFF;
+    --line:rgba(28,28,26,.14); --line-soft:rgba(28,28,26,.08);
+    --easy-bg:#EAF3DE; --easy-fg:#3B6D11;
+    --mid-bg:#FAEEDA; --mid-fg:#854F0B;
+    --hard-bg:#FCEBEB; --hard-fg:#A32D2D;
+    --none-bg:#F1EFE8; --none-fg:#5F5E5A;
+    --pub-bg:#E1F5EE; --pub-fg:#0F6E56;
+    --r-md:8px; --r-lg:12px;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:"PingFang SC","Microsoft YaHei",system-ui,sans-serif;background:var(--page);color:var(--ink);font-size:14px;line-height:1.6}
+  .page{max-width:1320px;margin:0 auto;padding:24px 24px 80px}
+  .crumb{font-size:13px;color:var(--ink-2);margin-bottom:14px;display:flex;gap:6px;align-items:center}
+  .lnk{color:var(--blue);cursor:pointer}.lnk:hover{text-decoration:underline}
+  .pageseg{margin-left:auto;display:flex;border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden}
+  .pageseg button{padding:6px 14px;font-size:13px;background:var(--card);border:none;cursor:pointer;color:var(--ink-2)}
+  .pageseg button.on{background:var(--blue-50);color:var(--blue);font-weight:600}
+  .pageseg button+button{border-left:1px solid var(--line-soft)}
+  .btn{padding:6px 14px;border-radius:var(--r-md);font-size:13px;background:var(--card);border:1px solid var(--line);color:var(--ink);cursor:pointer}
+  .btn:hover{border-color:var(--blue);color:var(--blue)}
+  .btn.primary{background:var(--blue);border-color:var(--blue);color:#fff}
+  .btn.primary:hover{background:#12497F}
+  .btn.sm{padding:3px 10px;font-size:12px}
+  .pill{display:inline-block;font-size:12px;padding:2px 10px;border-radius:999px}
+  .pill.blue{background:var(--blue-50);color:var(--blue)}
+  .pill.pub{background:var(--pub-bg);color:var(--pub-fg)}
+  .pill.mid{background:var(--mid-bg);color:var(--mid-fg)}
+  .pill.hard{background:var(--hard-bg);color:var(--hard-fg)}
+  .pill.none{background:var(--none-bg);color:var(--none-fg)}
+  .tag{font-size:12px;padding:1px 8px;border-radius:4px;background:var(--blue-50);color:var(--blue)}
+  .tag.dim{background:var(--none-bg);color:var(--none-fg)}
+  .card{background:var(--card);border:1px solid var(--line-soft);border-radius:var(--r-lg)}
+  .fin,.fsel{width:100%;padding:7px 12px;border-radius:var(--r-md);border:1px solid var(--line);font-size:13px;font-family:inherit;background:var(--card);color:var(--ink);outline:none}
+  .fin:focus,.fsel:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(24,95,165,.12)}
+  .pgview{display:none}.pgview.on{display:block}
+  .pt{font-size:22px;font-weight:600}
+  .hint{font-size:12px;color:var(--ink-2)}
+  .sp{flex:1}
+  .head{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
+  .head .sub{font-size:12px;color:var(--ink-2);margin-top:2px}
+
+  /* ══ 批改 ══ */
+  .gw-bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--line-soft)}
+  .gw-table{width:100%;border-collapse:collapse;font-size:13px}
+  .gw-table th{text-align:left;font-weight:500;font-size:12px;color:var(--ink-2);padding:9px 14px;border-bottom:1px solid var(--line-soft);white-space:nowrap}
+  .gw-table td{padding:10px 14px;border-bottom:1px solid var(--line-soft);vertical-align:middle}
+  .gw-table tr:hover td{background:#FAFAF8}
+  .gw-table .num{font-variant-numeric:tabular-nums}
+  .scan{width:42px;height:32px;border-radius:4px;border:1px solid var(--line-soft);background:repeating-linear-gradient(90deg,#EDF4FB 0 8px,#fff 8px 9px);display:inline-block}
+  .gw-acts{display:flex;gap:10px;white-space:nowrap}
+  .gw-acts .lnk{font-size:13px}
+  .emptycell{color:var(--hard-fg);font-size:12px}
+
+  /* 抽屉 */
+  .mask{position:fixed;inset:0;background:rgba(28,28,26,.4);display:none;z-index:40}
+  .mask.show{display:block}
+  .drawer{position:fixed;top:0;right:0;bottom:0;width:720px;max-width:94vw;background:var(--card);z-index:41;display:none;flex-direction:column;box-shadow:-10px 0 30px rgba(0,0,0,.12)}
+  .drawer.show{display:flex}
+  .drawer-head{display:flex;align-items:center;gap:10px;padding:14px 18px;border-bottom:1px solid var(--line-soft)}
+  .drawer-head .x{margin-left:auto;border:none;background:none;font-size:20px;color:var(--ink-2);cursor:pointer}
+  .drawer-body{flex:1;overflow:auto;padding:16px 18px}
+  .drawer-foot{display:flex;gap:8px;justify-content:flex-end;padding:12px 18px;border-top:1px solid var(--line-soft)}
+  .stu-sum{display:flex;gap:18px;align-items:center;padding:12px 14px;background:var(--none-bg);border-radius:var(--r-md);margin-bottom:14px;font-size:13px}
+  .stu-sum b{font-size:20px}
+  .qcard{border:1px solid var(--line-soft);border-radius:var(--r-md);margin-bottom:10px;overflow:hidden}
+  .qcard-head{display:flex;align-items:center;gap:8px;padding:9px 12px;background:#FAFAF8;font-size:13px}
+  .qcard-head .sc{margin-left:auto;font-variant-numeric:tabular-nums;font-weight:600}
+  .subrow{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-top:1px dashed var(--line-soft);font-size:13px}
+  .subrow .no{min-width:64px;color:var(--ink-3);font-size:12px;flex:none;white-space:nowrap}
+  .subrow .body{flex:1;min-width:0}
+  .subrow .ans{margin-top:3px;font-size:12px;color:var(--ink-2)}
+  .subrow .detail{margin-top:4px;font-size:12px;color:var(--none-fg);background:var(--none-bg);border-radius:4px;padding:4px 8px}
+  .subrow .score{width:96px;flex:none;display:flex;align-items:center;gap:4px}
+  .subrow .score input{width:44px;padding:3px 6px;border:1px solid var(--line);border-radius:4px;font:inherit;font-size:12px;text-align:center}
+  .subrow .score span{font-size:12px;color:var(--ink-3)}
+
+  /* ══ 学情 ══ */
+  .tabs{display:inline-flex;border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden;margin-bottom:14px}
+  .tabs button{padding:6px 16px;font-size:13px;background:var(--card);border:none;cursor:pointer;color:var(--ink-2)}
+  .tabs button.on{background:var(--blue-50);color:var(--blue);font-weight:600}
+  .tabs button+button{border-left:1px solid var(--line-soft)}
+  .grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:12px}
+  @media(max-width:900px){.grid3{grid-template-columns:1fr}}
+  .mcard{padding:14px 16px}
+  .mcard .lb{font-size:12px;color:var(--ink-2)}
+  .mcard .v{font-size:26px;font-weight:600;margin:2px 0;font-variant-numeric:tabular-nums}
+  .mcard .note{font-size:12px;color:var(--ink-3);margin-top:4px}
+  .pane{padding:14px 16px;margin-bottom:12px}
+  .pane h2{font-size:14px;font-weight:600;margin-bottom:10px;display:flex;align-items:center;gap:8px}
+  .hist{display:flex;align-items:flex-end;gap:8px;height:150px;padding-top:8px}
+  .hist .col{flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;height:100%;justify-content:flex-end}
+  .hist .bar{width:100%;background:var(--blue-50);border:1px solid var(--blue-border);border-radius:4px 4px 0 0;position:relative}
+  .hist .bar b{position:absolute;top:-18px;left:0;right:0;text-align:center;font-size:11px;color:var(--ink-2);font-weight:500}
+  .hist .lb{font-size:11px;color:var(--ink-3)}
+  .heat{display:grid;grid-template-columns:180px repeat(8,minmax(0,1fr));gap:4px;font-size:11px;align-items:center}
+  .heat .h{color:var(--ink-2);text-align:center;padding:2px 0}
+  .heat .rh{color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .heat .c{height:26px;border-radius:3px;display:flex;align-items:center;justify-content:center;color:#fff;font-size:10px}
+  .errlist{list-style:none}
+  .errlist li{display:flex;gap:10px;align-items:center;padding:8px 0;border-top:1px solid var(--line-soft);font-size:13px}
+  .errlist li:first-child{border-top:none}
+  .errlist .rate{width:96px;text-align:right;color:var(--hard-fg);font-variant-numeric:tabular-nums;white-space:nowrap}
+  .summary{font-size:13px;line-height:1.9}
+  .summary b{color:var(--blue)}
+  .itemrow{display:flex;gap:10px;align-items:center;padding:9px 0;border-top:1px solid var(--line-soft);font-size:13px}
+  .itemrow:first-of-type{border-top:none}
+  .itemrow .bar{width:120px;height:6px;border-radius:999px;background:var(--none-bg);overflow:hidden}
+  .itemrow .bar i{display:block;height:100%;background:var(--blue)}
+  .toast{position:fixed;top:24px;left:50%;transform:translateX(-50%);background:var(--ink);color:#fff;font-size:13px;padding:9px 18px;border-radius:var(--r-md);z-index:60;opacity:0;pointer-events:none;transition:opacity 200ms}
+  .toast.show{opacity:1}
+</style>
+</head>
+<body>
+<div class="page">
+
+  <div class="crumb">
+    <a class="lnk" onclick="toast('演示：返回作业列表')">作业</a><span>/</span>
+    <span id="crumbCur">批改 · 齿轮传动随堂练</span>
+    <div class="pageseg">
+      <button id="pg-gw" class="on" onclick="switchPage('gw')">批改工作台</button>
+      <button id="pg-an" onclick="switchPage('an')">学情统计</button>
+    </div>
+  </div>
+
+  <!-- ═══════════ 批改工作台 ═══════════ -->
+  <div class="pgview on" id="view-gw">
+    <div class="head">
+      <div>
+        <h1 class="pt">批改 · 齿轮传动随堂练</h1>
+        <div class="sub">机械基础 1 班 · 机械基础 · 齿轮传动专项卷</div>
+      </div>
+      <div class="sp"></div>
+      <button class="btn" onclick="toast('演示：返回作业详情')">返回详情</button>
+      <button class="btn" onclick="toast('已刷新')">刷新</button>
+      <button class="btn primary" onclick="autoGradeAll()">批改全班（6 人待自动批改）</button>
+      <button class="btn" onclick="confirmAll()">批量确认（18）</button>
+      <button class="btn" onclick="toast('演示：进入主观题按题阅卷')">主观题阅卷</button>
+    </div>
+
+    <div class="card">
+      <div class="gw-bar">
+        <span class="pill pub">已交卷 42</span>
+        <span class="pill none">未交 3</span>
+        <span class="pill pub">已批改 36</span>
+        <span class="pill mid">待批改 4</span>
+        <span class="pill hard">待人工确认 9</span>
+        <div class="sp"></div>
+        <select class="fsel" style="width:170px" onchange="gwFilter=this.value;renderRoster()">
+          <option value="">按批改状态筛选</option>
+          <option value="NEEDS_REVIEW">待人工确认</option>
+          <option value="PENDING">待批改</option>
+          <option value="GRADED">已批改</option>
+        </select>
+        <span class="hint" id="gwCount"></span>
+      </div>
+      <table class="gw-table">
+        <thead><tr>
+          <th style="width:100px">学号</th><th style="width:90px">姓名</th><th style="width:70px">扫描图</th>
+          <th>状态</th><th>客观题</th><th>待人工</th><th>得分</th><th style="width:150px">操作</th>
+        </tr></thead>
+        <tbody id="gwBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- ═══════════ 学情统计 ═══════════ -->
+  <div class="pgview" id="view-an">
+    <div class="head">
+      <div>
+        <h1 class="pt">学情 · 齿轮传动随堂练</h1>
+        <div class="sub">机械基础 1 班 · 机械基础 · 齿轮传动专项卷</div>
+      </div>
+      <div class="sp"></div>
+      <button class="btn" onclick="toast('演示：返回作业详情')">返回详情</button>
+      <button class="btn" onclick="switchPage('gw')">去批改</button>
+      <button class="btn primary" onclick="toast('演示：按弱项生成精准练习')">去生成练习</button>
+    </div>
+
+    <div class="tabs">
+      <button id="an-ov" class="on" onclick="anTab('ov')">总览</button>
+      <button id="an-it" onclick="anTab('it')">题目分析（18）</button>
+    </div>
+
+    <div id="anOverview">
+      <div class="grid3">
+        <div class="card mcard"><div class="lb">全卷难度（得分率）</div><div class="v">72%</div><span class="pill mid">中等偏易</span><div class="note">越大越容易；50% 左右为中等难度</div></div>
+        <div class="card mcard"><div class="lb">信度（Cronbach's α）</div><div class="v">0.83</div><span class="pill pub">好</span><div class="note">≥0.9 优 / 0.8–0.9 好 / 0.7–0.8 可接受</div></div>
+        <div class="card mcard"><div class="lb">效度（区分度）</div><div class="v">0.41</div><span class="pill pub">可接受</span><div class="note">≥0.4 表示能区分高低分学生</div></div>
+      </div>
+
+      <div class="card pane">
+        <h2>分数分布 <span class="hint">42 人 · 平均 72.4 · 最高 96 · 最低 38</span></h2>
+        <div class="hist">
+          <div class="col"><div class="bar" style="height:8%"><b>1</b></div><span class="lb">0–9</span></div>
+          <div class="col"><div class="bar" style="height:0%"><b></b></div><span class="lb">10–19</span></div>
+          <div class="col"><div class="bar" style="height:16%"><b>2</b></div><span class="lb">20–29</span></div>
+          <div class="col"><div class="bar" style="height:16%"><b>2</b></div><span class="lb">30–39</span></div>
+          <div class="col"><div class="bar" style="height:8%"><b>1</b></div><span class="lb">40–49</span></div>
+          <div class="col"><div class="bar" style="height:24%"><b>3</b></div><span class="lb">50–59</span></div>
+          <div class="col"><div class="bar" style="height:48%"><b>6</b></div><span class="lb">60–69</span></div>
+          <div class="col"><div class="bar" style="height:80%"><b>10</b></div><span class="lb">70–79</span></div>
+          <div class="col"><div class="bar" style="height:64%"><b>8</b></div><span class="lb">80–89</span></div>
+          <div class="col"><div class="bar" style="height:72%"><b>9</b></div><span class="lb">90–100</span></div>
+        </div>
+      </div>
+
+      <div class="card pane">
+        <h2>班级热力图 <span class="hint">知识点 × 学生（颜色越深掌握越低）</span></h2>
+        <div class="heat" id="heat"></div>
+      </div>
+
+      <div class="card pane">
+        <h2>高频错题</h2>
+        <ul class="errlist" id="errList"></ul>
+      </div>
+
+      <div class="card pane">
+        <h2>错因分布 <span class="hint">依据主观题批改原因</span></h2>
+        <div class="hint">概念混淆 12 · 计算失误 9 · 读图错误 6 · 单位漏写 3</div>
+      </div>
+
+      <div class="card pane">
+        <h2>学情摘要</h2>
+        <div class="summary">
+          本卷整体<b>中等偏易</b>。薄弱点在<b>轴系结构（K41）</b>：42 人中 27 人失分，
+          其中 11 人把「一端固定、一端游动」判成「两端固定」。
+          <b>齿轮传动（K02）</b>掌握稳定（得分率 84%）。
+          建议下一步针对 K41 生成 10 道专项练习，并在课堂上补讲轴承配置的判定方法。
+        </div>
+      </div>
+    </div>
+
+    <div id="anItems" style="display:none">
+      <div class="card pane">
+        <h2>题目分析 <span class="hint">按得分率升序 · 点击查看逐项评分明细</span></h2>
+        <div id="itemList"></div>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<!-- 学生逐题核对抽屉 -->
+<div class="mask" id="mask" onclick="closeDrawer()"></div>
+<div class="drawer" id="drawer">
+  <div class="drawer-head">
+    <b id="dwTitle">王小明 · 机械基础 1 班</b>
+    <span class="pill mid" id="dwState">待人工确认</span>
+    <button class="x" onclick="closeDrawer()">×</button>
+  </div>
+  <div class="drawer-body" id="dwBody"></div>
+  <div class="drawer-foot">
+    <button class="btn" onclick="toast('演示：作废某题评分')">作废评分</button>
+    <button class="btn" onclick="toast('已保存，批改状态已更新');closeDrawer()">保存</button>
+    <button class="btn primary" onclick="toast('已确认该生全部评分');closeDrawer()">确认全部</button>
+  </div>
+</div>
+
+<div class="toast" id="toastEl"></div>
+
+<script>
+function toast(msg){const el=document.getElementById('toastEl');el.textContent=msg;el.classList.add('show');clearTimeout(window.__t);window.__t=setTimeout(()=>el.classList.remove('show'),1800)}
+function switchPage(p){
+  document.querySelectorAll('.pgview').forEach(v=>v.classList.remove('on'));
+  document.getElementById('view-'+p).classList.add('on');
+  document.getElementById('pg-gw').classList.toggle('on',p==='gw');
+  document.getElementById('pg-an').classList.toggle('on',p==='an');
+  document.getElementById('crumbCur').textContent=p==='gw'?'批改 · 齿轮传动随堂练':'学情 · 齿轮传动随堂练';
+}
+function anTab(t){
+  document.getElementById('anOverview').style.display=t==='ov'?'block':'none';
+  document.getElementById('anItems').style.display=t==='it'?'block':'none';
+  document.getElementById('an-ov').classList.toggle('on',t==='ov');
+  document.getElementById('an-it').classList.toggle('on',t==='it');
+}
+
+/* ════ 名单 ════ */
+const STU=[
+  {no:'20260101',name:'王小明',st:'NEEDS_REVIEW',obj:'12/14',manual:2,score:null,scan:true},
+  {no:'20260102',name:'李思远',st:'GRADED',obj:'14/14',manual:0,score:88,scan:true},
+  {no:'20260103',name:'张雨欣',st:'PENDING',obj:'0/14',manual:4,score:null,scan:true},
+  {no:'20260104',name:'陈浩然',st:'NEEDS_REVIEW',obj:'11/14',manual:1,score:null,scan:true},
+  {no:'20260105',name:'刘子涵',st:'GRADED',obj:'13/14',manual:0,score:92,scan:true},
+  {no:'20260106',name:'赵一鸣',st:'PENDING',obj:'0/14',manual:4,score:null,scan:false},
+  {no:'20260107',name:'孙可欣',st:'GRADED',obj:'14/14',manual:0,score:96,scan:true},
+  {no:'20260108',name:'周明轩',st:'NEEDS_REVIEW',obj:'9/14',manual:3,score:null,scan:true},
+];
+const ST_L={NEEDS_REVIEW:'待人工确认',GRADED:'已批改',PENDING:'待批改'};
+const ST_C={NEEDS_REVIEW:'hard',GRADED:'pub',PENDING:'mid'};
+let gwFilter='';
+function renderRoster(){
+  const rows=STU.filter(s=>!gwFilter||s.st===gwFilter);
+  document.getElementById('gwCount').textContent=`共 ${rows.length} 人`;
+  document.getElementById('gwBody').innerHTML=rows.map((s,i)=>`
+    <tr>
+      <td class="num">${s.no}</td>
+      <td>${s.name}</td>
+      <td>${s.scan?'<span class="scan"></span>':'<span class="hint">未扫描</span>'}</td>
+      <td><span class="pill ${ST_C[s.st]}">${ST_L[s.st]}</span></td>
+      <td class="num">${s.obj}</td>
+      <td class="num">${s.manual?`<span class="emptycell">${s.manual} 题</span>`:'—'}</td>
+      <td class="num">${s.score===null?'—':s.score}</td>
+      <td><div class="gw-acts">
+        ${s.st==='PENDING'?`<a class="lnk" onclick="toast('已批改 ${s.name}：14 题')">批改</a>`:''}
+        ${s.manual?`<a class="lnk" onclick="openDrawer(${i})">录分</a>`:''}
+        <a class="lnk" onclick="openDrawer(${i})">查看详情</a>
+      </div></td>
+    </tr>`).join('');
+}
+function autoGradeAll(){
+  toast('已对 6 名已交卷学生执行自动批改（逐生提交，单生失败不影响其他人）');
+  STU.forEach(s=>{if(s.st==='PENDING'){s.st='NEEDS_REVIEW';s.obj='13/14'}});
+  renderRoster();
+}
+function confirmAll(){toast('已批量确认 18 条自动批改结果');renderRoster()}
+
+/* ════ 逐题核对抽屉（评分明细）════ */
+const DW=[
+  {no:1,type:'单选题',stem:'平带传动中，带的速度过快会导致以下哪种后果？',score:'3 / 3',subs:[
+    {label:'答案 B',got:3,full:3,by:'自动',detail:'作答 B，标准答案 B'},
+  ]},
+  {no:7,type:'单选题',stem:'图中轴系结构采用的是哪种支承方式？',score:'0 / 3',subs:[
+    {label:'答案 A',got:0,full:3,by:'自动',detail:'作答 A，标准答案 B；该题含配图，图示为一端固定一端游动'},
+  ]},
+  {no:11,type:'判断题',stem:'凸缘联轴器能补偿两轴的相对位移。',score:'2 / 2',subs:[
+    {label:'答案 错误',got:2,full:2,by:'自动',detail:'作答 错误，标准答案 错误'},
+  ]},
+  {no:16,type:'分析题（整题 3 问）',stem:'某减速器采用斜齿轮-锥齿轮二级传动，试分析锥齿轮应布置在高速级还是低速级。',score:'6 / 12',subs:[
+    {label:'第 1 问',got:4,full:4,by:'人工',detail:'答出「高速级」并说明锥齿轮尺寸小、便于布置'},
+    {label:'第 2 问',got:2,full:4,by:'人工',detail:'只写了「转矩小」，未提「轴向力由低速级承担」'},
+    {label:'第 3 问',got:0,full:4,by:'待录分',detail:'未作答'},
+  ]},
+];
+function openDrawer(i){
+  const s=STU[i];
+  document.getElementById('dwTitle').textContent=`${s.name} · 机械基础 1 班`;
+  document.getElementById('dwState').textContent=ST_L[s.st];
+  document.getElementById('dwState').className='pill '+ST_C[s.st];
+  document.getElementById('dwBody').innerHTML=`
+    <div class="stu-sum">
+      <div>得分 <b>${s.score===null?'—':s.score}</b> / 100</div>
+      <div>客观题 ${s.obj}</div>
+      <div>待人工 <b style="color:var(--hard-fg)">${s.manual}</b> 题</div>
+      <div class="sp"></div>
+      <button class="btn sm" onclick="toast('演示：查看扫描原图')">扫描原图</button>
+    </div>
+    ${DW.map(q=>`
+      <div class="qcard">
+        <div class="qcard-head">
+          <b>第 ${q.no} 题</b><span class="tag dim">${q.type}</span>
+          <span class="sp"></span><span class="sc">${q.score}</span>
+        </div>
+        <div style="padding:10px 12px 2px;font-size:13px">${q.stem}</div>
+        ${q.subs.map(su=>`
+          <div class="subrow">
+            <span class="no">${su.label}</span>
+            <div class="body">
+              <div>${su.by==='自动'?'自动判定':'人工评分'}</div>
+              <div class="ans">${su.detail}</div>
+              <div class="detail">评分依据：${su.by==='自动'?'客观题比对标准答案':'按评分要点逐项核对，遗漏要点不给分'}</div>
+            </div>
+            <div class="score">
+              <input value="${su.got}" onchange="toast('已改分，保存后生效')">
+              <span>/ ${su.full}</span>
+            </div>
+          </div>`).join('')}
+      </div>`).join('')}`;
+  document.getElementById('mask').classList.add('show');
+  document.getElementById('drawer').classList.add('show');
+}
+function closeDrawer(){
+  document.getElementById('mask').classList.remove('show');
+  document.getElementById('drawer').classList.remove('show');
+}
+
+/* ════ 热力图 / 错题 / 题目分析 ════ */
+const KPS=['K02 齿轮传动','K03 带传动','K34 轴承','K41 轴系结构','K05 链传动','K12 联轴器'];
+const HEAT=[[1,1,1,3,1,1],[1,1,1,4,1,2],[1,1,2,4,1,1],[1,2,1,3,1,1],[1,1,1,4,1,2],[1,1,2,3,1,1]];
+function renderHeat(){
+  const colors={1:'#C7DDF3',2:'#8FB8DD',3:'#4C86B8',4:'#185FA5'};
+  let html='<div></div>'+Array.from({length:8},(_,i)=>`<div class="h">S${i+1}</div>`).join('');
+  KPS.forEach((k,ri)=>{
+    html+=`<div class="rh">${k}</div>`;
+    for(let ci=0;ci<8;ci++){
+      const lv=HEAT[ri%HEAT.length][ci%6];
+      html+=`<div class="c" style="background:${colors[lv]}">${lv>=3?'低':'—'}</div>`;
+    }
+  });
+  document.getElementById('heat').innerHTML=html;
+}
+const ERRS=[
+  {t:'第 7 题 · 轴系支承方式判定',rate:'41% 得分率'},
+  {t:'第 16 题(2) · 锥齿轮布置理由',rate:'48% 得分率'},
+  {t:'第 9 题 · 滚动轴承失效形式',rate:'55% 得分率'},
+  {t:'第 14 题 · 带传动弹性滑动',rate:'62% 得分率'},
+];
+function renderErrs(){
+  document.getElementById('errList').innerHTML=ERRS.map(e=>
+    `<li><span>${e.t}</span><span class="sp"></span><span class="rate">${e.rate}</span>
+      <a class="lnk" onclick="toast('演示：跳转到该题分析')">看题 →</a></li>`).join('');
+}
+const ITEMS=[
+  {no:7,t:'单选题',rate:41,kp:'K41 轴系结构'},
+  {no:16,t:'分析题',rate:48,kp:'K02 齿轮传动'},
+  {no:9,t:'多选题',rate:55,kp:'K34 轴承'},
+  {no:14,t:'判断题',rate:62,kp:'K03 带传动'},
+  {no:3,t:'单选题',rate:78,kp:'K02 齿轮传动'},
+  {no:1,t:'单选题',rate:86,kp:'K03 带传动'},
+];
+function renderItems(){
+  document.getElementById('itemList').innerHTML=ITEMS.map(it=>`
+    <div class="itemrow">
+      <b>第 ${it.no} 题</b><span class="tag dim">${it.t}</span>
+      <span class="hint">${it.kp}</span>
+      <div class="sp"></div>
+      <div class="bar"><i style="width:${it.rate}%"></i></div>
+      <span class="num" style="width:52px;text-align:right">${it.rate}%</span>
+      <a class="lnk" onclick="openItemDetail(${it.no})">逐项明细 →</a>
+    </div>`).join('');
+}
+function openItemDetail(no){
+  toast('演示：第 '+no+' 题逐项评分明细（按选项/小问拆分得分率）');
+}
+
+renderRoster();renderHeat();renderErrs();renderItems();
+</script>
+</body>
+</html>

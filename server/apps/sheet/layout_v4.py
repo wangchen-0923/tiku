@@ -20,6 +20,7 @@ from apps.sheet.constants import (
     ESSAY_GAP_DEFAULT_MM,
     ESSAY_MARKER_GAP_MM,
     FIELD_GAP_MM,
+    FILL_BOX_DESCENT_MM,
     FILL_CROP_LINE_MM,
     FOOTER_BAND_MM,
     HEADER_FIELD_MIN_W_MM,
@@ -961,6 +962,19 @@ def _fill(writer: _SectionWriter, sec: dict[str, Any],
         return broke
 
     for it in items:
+        # ★ P0.5 封闭小方框：逐题可选，缺省不写 box 键——
+        #   存量 sections 排出来的 layout_json 必须逐字段不变。
+        box_cfg = it.get("box")
+        box_h: float | None = None
+        if box_cfg is not None:
+            raw_h = box_cfg.get("h_mm") if isinstance(box_cfg, dict) else None
+            if (isinstance(raw_h, bool) or not isinstance(raw_h, (int, float))):
+                raise ValueError(
+                    f"填空第 {int(it.get('seq', 0))} 题 box 必须是 {{\"h_mm\": 数字}}")
+            box_h = float(raw_h)
+            if not (3.0 <= box_h <= 20.0):
+                raise ValueError(
+                    f"填空第 {int(it.get('seq', 0))} 题 box.h_mm 越界：{box_h}")
         qno = f"{int(it.get('seq', 0))}. "
         chars = int(it.get("chars", BLANK_CHARS_DEFAULT) or BLANK_CHARS_DEFAULT)
         blanks = int(it.get("blanks", 1) or 1)
@@ -1015,12 +1029,22 @@ def _fill(writer: _SectionWriter, sec: dict[str, Any],
             for k, bi in enumerate(idxs):
                 if k:
                     line_x += sep_w
-                segs.append({
+                seg: dict[str, Any] = {
                     "blank_index": bi + 1,
                     "x1_mm": round(line_x, 2),
                     "x2_mm": round(line_x + blank_w, 2),
                     "y_mm": round(line_y + line_h - 2.0, 2),
-                })
+                }
+                if box_h is not None:
+                    # box.y 是上边；底边与原来的下划线 +0.4mm 对齐。
+                    bottom = line_y + line_h - 2.0 + FILL_BOX_DESCENT_MM
+                    seg["box"] = {
+                        "x_mm": round(line_x, 2),
+                        "y_mm": round(bottom - box_h, 2),
+                        "w_mm": round(blank_w, 2),
+                        "h_mm": round(box_h, 2),
+                    }
+                segs.append(seg)
                 line_x += blank_w
             entry["lines"].append({
                 "y_mm": round(line_y + line_h - 2.0, 2),

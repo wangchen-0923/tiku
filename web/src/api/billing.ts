@@ -12,7 +12,9 @@
  *     GET    org/accounts/       全校账户概览（★ 学校平台账户）
  *     GET    reconcile/          对账结果（★ 学校平台账户）
  *     GET    keys/               我的 Key（★ 教师及以上）
+ *     GET    providers/          供应商目录（下拉的唯一数据源）
  *     POST   keys/               新增/覆盖 Key
+ *     POST   keys/probe/         前置探测（先测后存，不落库）
  *     PATCH  keys/{id}/          启用 / 停用
  *     DELETE keys/{id}/          删除
  *     POST   keys/{id}/test/     真发一次最小请求
@@ -231,15 +233,61 @@ export interface OrgAccountRow {
   balance: string
   frozen: string
   status: 'ACTIVE' | 'FROZEN'
+  // ── 批次 D：配额四件套 ──
+  /** 显式设过的配额；`null` = 跟随角色默认 */
+  monthly_quota: string | null
+  /** 当前生效的配额（显式值或角色默认）；机构池为 `null` */
+  effective_quota: string | null
+  /** `CUSTOM` = 手动设过，`ROLE` = 按角色默认，池账户为 `null` */
+  quota_source: 'CUSTOM' | 'ROLE' | null
+  /** 本月已用（AI 消耗，正数） */
+  month_used: string
+  /** 上面三个数字对应的账期 `YYYY-MM` */
+  period: string
 }
 
-export async function getOrgAccounts(): Promise<{
+export async function getOrgAccounts(period?: string): Promise<{
   items: OrgAccountRow[]
   total: number
 }> {
   return http.get<{ items: OrgAccountRow[]; total: number }>(
     '/api/v1/billing/org/accounts/',
+    period ? { period } : undefined,
   )
+}
+
+/**
+ * 给**一个**教师设月配额（批次 D）。
+ *
+ * ★ `quota = null` 是「恢复按角色默认」，不是「清空」：
+ *   以后管理员改积分规则，这个账号会跟着变。
+ *   传 `"0"` 才是「这个账号不发放」，改规则也不变。
+ */
+export async function setAccountQuota(
+  userId: number,
+  quota: string | null,
+): Promise<OrgAccountRow> {
+  return http.patch<OrgAccountRow>(
+    `/api/v1/billing/org/accounts/${userId}/`,
+    { monthly_quota: quota },
+  )
+}
+
+/** 批量设月配额。`applyAllTeachers=true` 时忽略 `userIds`。 */
+export async function bulkSetQuota(payload: {
+  monthly_quota: string | null
+  userIds?: number[]
+  applyAllTeachers?: boolean
+}): Promise<{
+  monthly_quota: string | null
+  updated: number[]
+  skipped: number[]
+  updated_count: number
+}> {
+  const body: Record<string, unknown> = { monthly_quota: payload.monthly_quota }
+  if (payload.applyAllTeachers) body.apply_all_teachers = true
+  else if (payload.userIds?.length) body.user_ids = payload.userIds
+  return http.patch('/api/v1/billing/org/accounts/', body)
 }
 
 /**
@@ -293,10 +341,45 @@ export async function getReconcile(): Promise<ReconcileResult> {
 export type CredentialScope = 'PERSONAL' | 'ORG'
 export type CredentialStatus = 'ACTIVE' | 'DISABLED'
 
+/**
+ * 供应商目录项。
+ *
+ * ★★ 目录只有后端一份（apps/ai/providers/catalog.py），前端通过
+ *   `GET /billing/providers/` 读取，**不许硬编码第二份** ——
+ *   写两份必然漂移：后端加了百炼、前端没有，老师就永远选不到。
+ */
+export interface ProviderItem {
+  vendor: string
+  display_name: string
+  /** 「查看文档 ↗」跳转地址；自建项为空 → 不渲染链接 */
+  doc_url: string
+  /** Auto（model 为空）时实际使用的推荐模型 */
+  default_model: string
+  /** 下拉候选；自建项为空数组（模型名由老师自填） */
+  models: string[]
+  /** 仅自建 / 其他为 true：需要且必须填写 Base URL */
+  allow_custom_base_url: boolean
+}
+
+export async function getProviders(): Promise<{
+  items: ProviderItem[]
+  total: number
+}> {
+  return http.get<{ items: ProviderItem[]; total: number }>(
+    '/api/v1/billing/providers/',
+  )
+}
+
 export interface ApiKeyRow {
   id: number
   scope: CredentialScope
+  /** 品牌 key（deepseek / bailian / …）；空串 = 存量未回填，界面提示失效 */
+  vendor: string
+  /** 品牌中文名，后端从目录取 —— 前端不做第二份映射 */
+  vendor_display: string
   provider: string
+  /** 空 = Auto（调用时用该供应商的推荐模型） */
+  model: string
   base_url: string
   /** `****末四位` —— ★ 永远拿不到明文 */
   key_masked: string
@@ -325,9 +408,10 @@ export async function listKeys(): Promise<KeyListResult> {
 
 export async function createKey(payload: {
   scope: CredentialScope
-  provider?: string
+  vendor: string
   api_key: string
   base_url?: string
+  model?: string
 }): Promise<ApiKeyRow> {
   return http.post<ApiKeyRow>('/api/v1/billing/keys/', payload)
 }
@@ -345,15 +429,44 @@ export async function deleteKey(id: number): Promise<{ deleted: boolean }> {
 
 export interface KeyTestResult {
   ok: boolean
+  reason: string
+  /** 给老师看的一句人话（后端唯一来源，前端不再做第二套映射） */
   message: string
+  model: string
   tested_at: string
 }
 
 /**
- * 连通测试。
+ * 连通测试（已落库的 Key）。
  *
  * ★ 后端**不走**编排器：测 Key 不该扣积分，也不该因为余额不足失败。
+ * ★ 判定实现与前置 probe 共用同一份（apps/billing/probe.py）。
  */
 export async function testKey(id: number): Promise<KeyTestResult> {
   return http.post<KeyTestResult>(`/api/v1/billing/keys/${id}/test/`)
+}
+
+/**
+ * 前置探测（先测后存）：拿**还没保存**的凭据试连。
+ *
+ * ★ 不落库、不写测试结论、不扣积分。
+ * ★ 429 = 探测太频繁（每分钟 10 次上限）；400 = 供应商 / 地址 / 模型
+ *   不合规 —— 后端消息已是人话，直接显示。
+ */
+export interface ProbeResult {
+  ok: boolean
+  reason: string
+  message: string
+  model: string
+  latency_ms: number
+  detail: string
+}
+
+export async function probeKey(payload: {
+  vendor: string
+  api_key: string
+  base_url?: string
+  model?: string
+}): Promise<ProbeResult> {
+  return http.post<ProbeResult>('/api/v1/billing/keys/probe/', payload)
 }

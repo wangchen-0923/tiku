@@ -112,6 +112,12 @@ class Response(models.Model):
     )
 
     answered_at = models.DateTimeField(_("作答时间"), null=True, blank=True)
+    #: ★ 每题作答用时（毫秒）。前端分段计时上报；草稿阶段不计入正式作答。
+    #:   `db_default=0` 是硬要求：runserver --noreload 下迁移与重启之间有窗口，
+    #:   老进程仍按旧列清单 INSERT，没有默认值会整事务回滚（见 V-84）。
+    elapsed_ms = models.PositiveIntegerField(
+        _("作答用时(毫秒)"), db_default=0, default=0,
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -161,6 +167,58 @@ class Response(models.Model):
         self.superseded_by = new_response
         self.supersede_reason = reason
         self.save(update_fields=["superseded_by", "supersede_reason", "updated_at"])
+
+
+class ResponseDraft(models.Model):
+    """学生在线作答草稿（单份、覆盖写）。
+
+    ★★ 为什么独立成表而不是复用 `Response` 的 `superseded_by` 版本链：
+       自动保存频率高（几十秒一次），写进 `Response` 会制造海量历史行，
+       污染 `answered_at` 与学情统计，还让「是否交卷」语义不清。
+       草稿只服务「断点续答」，**不参与判分、不进学情**。
+
+    ★ 每个学生每题只有一份草稿（`update_or_create` 覆盖写），交卷后删除。
+    """
+
+    org = models.ForeignKey(
+        "org.Org", on_delete=models.PROTECT, related_name="+", verbose_name=_("机构")
+    )
+    assignment = models.ForeignKey(
+        "assignment.Assignment", on_delete=models.CASCADE, related_name="drafts",
+        verbose_name=_("发布任务"),
+    )
+    student = models.ForeignKey(
+        "accounts.User", on_delete=models.CASCADE, related_name="response_drafts",
+        verbose_name=_("学生"),
+    )
+    paper_item = models.ForeignKey(
+        "paper.PaperItem", on_delete=models.CASCADE, related_name="drafts",
+        verbose_name=_("卷面题"),
+    )
+    #: 作答内容，与提交载荷同构：{"labels": [...], "blanks": [...], "subs": {...}}
+    payload = models.JSONField(_("草稿作答"), default=dict, blank=True)
+    elapsed_ms = models.PositiveIntegerField(_("累计用时(毫秒)"), db_default=0, default=0)
+    version = models.PositiveIntegerField(_("保存版本号"), db_default=1, default=1)
+    saved_at = models.DateTimeField(_("保存时间"), auto_now=True)
+
+    objects = OrgScopedManager()
+
+    class Meta:
+        db_table = "response_draft"
+        verbose_name = _("作答草稿")
+        verbose_name_plural = _("作答草稿")
+        constraints = [
+            models.UniqueConstraint(
+                "assignment", "student", "paper_item",
+                name="uq_response_draft_active",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["assignment", "student"], name="idx_draft_assign_stu"),
+        ]
+
+    def __str__(self) -> str:
+        return f"draft {self.student_id}@{self.paper_item_id}"
 
 
 class StudentTotalScore(models.Model):

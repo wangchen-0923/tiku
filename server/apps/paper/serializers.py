@@ -24,6 +24,7 @@ from decimal import Decimal
 from rest_framework import serializers
 
 from apps.common.mathtext import truncate_keep_math
+from apps.common.serializers import ContentPermissionMixin
 from apps.paper.models import Paper, PaperEquivalence, PaperItem
 from apps.questionbank.figures import resolve_option_images, snapshot_images
 
@@ -33,7 +34,7 @@ from apps.questionbank.figures import resolve_option_images, snapshot_images
 # ══════════════════════════════════════════════════════════════
 
 
-class PaperListSerializer(serializers.ModelSerializer):
+class PaperListSerializer(ContentPermissionMixin, serializers.ModelSerializer):
     """试卷列表（轻量）。"""
 
     item_count = serializers.IntegerField(read_only=True)
@@ -50,6 +51,8 @@ class PaperListSerializer(serializers.ModelSerializer):
             "compose_mode", "is_personalized", "owner_student_id",
             "variant_label", "paper_group_id",
             "finalized_at", "created_at", "updated_at",
+            # ★ 列表卡片上的「编辑」按钮认这个字段
+            "can_edit",
         ]
 
 
@@ -97,7 +100,7 @@ class PaperItemSerializer(serializers.ModelSerializer):
         return float(v) if v is not None else None
 
 
-class PaperDetailSerializer(serializers.ModelSerializer):
+class PaperDetailSerializer(ContentPermissionMixin, serializers.ModelSerializer):
     """试卷详情（含卷面题）。"""
 
     items = serializers.SerializerMethodField()
@@ -118,6 +121,8 @@ class PaperDetailSerializer(serializers.ModelSerializer):
             "variant_label", "paper_group_id",
             "finalized_at", "created_at", "updated_at",
             "items",
+            # ★ 详情页的「编辑 / 定稿 / 删除」按钮都认这个字段
+            "can_edit",
         ]
 
     def get_items(self, obj) -> list[dict]:

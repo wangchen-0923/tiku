@@ -58,18 +58,30 @@ class _StrictFieldsMixin:
 
       所以这里的口径是：**多传的键就是 400**，让调用方当场知道
       「这个字段我改不了」，而不是回去发现数据没变。
+
+    ★ `_verb` / `_unknown_hint` 是为了让这句话说对：
+      同一个 mixin 服务「建」和「改」两种动作，文案里若写死
+      「不支持修改」，新建课程时老师看到的是
+      「不支持**修改**这些字段：status」——他在新建，没在修改。
+      （V-94 验收真机反馈，2026-10-31）
     """
+
+    #: 报错里的动作词。子类按自己的语义覆盖（"修改" / "新建时传入"）。
+    _verb = "修改"
+    #: 附在报错末尾的「为什么 / 怎么办」。空串表示不加。
+    _unknown_hint = ""
 
     def to_internal_value(self, data):
         if isinstance(data, dict):
             unknown = sorted(set(data) - set(self.fields))
             if unknown:
-                raise serializers.ValidationError({
-                    "detail": (
-                        f"不支持修改这些字段：{'、'.join(unknown)}。"
-                        f"可用字段：{'、'.join(sorted(self.fields))}"
-                    ),
-                })
+                detail = (
+                    f"不支持{self._verb}这些字段：{'、'.join(unknown)}。"
+                    f"可用字段：{'、'.join(sorted(self.fields))}"
+                )
+                if self._unknown_hint:
+                    detail = f"{detail}。{self._unknown_hint}"
+                raise serializers.ValidationError({"detail": detail})
         return super().to_internal_value(data)
 
 
@@ -82,6 +94,15 @@ class CourseSerializer(serializers.ModelSerializer):
     task_count = serializers.IntegerField(read_only=True, default=0)
     node_count = serializers.IntegerField(read_only=True, default=0)
 
+    # ── 归属与共享（批次 B）──
+    created_by = serializers.IntegerField(
+        source="created_by_id", read_only=True, default=None)
+    creator_name = serializers.SerializerMethodField()
+    #: ★ 前端据此决定「显示编辑按钮还是显示挂载按钮」。
+    #:   不能在前端按 `kind` 自己算 —— 那样「创建的公共课」与
+    #:   「别人的课」会被判成同一种，而它们的按钮完全不同。
+    can_edit = serializers.SerializerMethodField()
+
     class Meta:
         model = Course
         fields = [
@@ -89,8 +110,27 @@ class CourseSerializer(serializers.ModelSerializer):
             "textbook", "total_hours", "sort_order", "is_template",
             "status", "major_id", "major_name",
             "chapter_count", "task_count", "node_count",
+            # 归属与共享
+            "created_by", "creator_name", "kind", "review_status",
+            "source_id", "source_name", "review_note", "can_edit",
             "created_at", "updated_at",
         ]
+
+    def get_creator_name(self, obj) -> str:
+        u = obj.created_by
+        if u is None:
+            return ""
+        return getattr(u, "real_name", "") or getattr(u, "username", "")
+
+    def get_can_edit(self, obj) -> bool:
+        from apps.knowledge.scoping import can_write_course
+
+        req = self.context.get("request")
+        if req is None:
+            # ★ 没有 request 就返回 False 而不是 True：
+            #   宁可少显示一个按钮，也不能给不该改的人显示「保存」。
+            return False
+        return can_write_course(req.user, obj)
 
 
 class ChapterSerializer(serializers.ModelSerializer):
@@ -138,6 +178,8 @@ class KnowledgeNodeSerializer(serializers.ModelSerializer):
     entry_count = serializers.IntegerField(read_only=True, default=0)
     kb_sufficient = serializers.SerializerMethodField()
     question_count = serializers.IntegerField(read_only=True, default=0)
+    #: 当前用户给这颗知识点打的个性标签（批次 C）
+    tags = serializers.SerializerMethodField()
 
     class Meta:
         model = KnowledgeNode
@@ -145,9 +187,28 @@ class KnowledgeNodeSerializer(serializers.ModelSerializer):
             "id", "name", "code", "path", "level", "seq_in_task",
             "sort_order", "course_id", "task_id", "task_name",
             "exam_weight", "is_template", "status",
-            "entry_count", "kb_sufficient", "question_count",
+            "entry_count", "kb_sufficient", "question_count", "tags",
             "created_at", "updated_at",
         ]
+
+    def get_tags(self, obj) -> list:
+        """★ 必须由调用方在 `context["tags_map"]` 里批量喂进来。
+
+        ★★ 为什么不在序列化器里自己查：
+
+          一个接口返回 262 个知识点，逐个查标签就是 262 次 SQL。
+          列表入口（课程树 / 扁平列表）都是先 `tags_of_nodes()` 一次查完
+          再塞进 dict 传进来。
+
+        ★ 没有 `tags_map` 时返回空列表，**不是**静默降级：
+          本字段只对「展示标签」的入口有意义（详情 / 列表 / 树），
+          而这三处都已填。其余入口（导入、内部脚本）不需要标签，
+          返回空列表是正确值，不是掩盖缺失。
+        """
+        m = (self.context or {}).get("tags_map")
+        if m is None:
+            return []
+        return m.get(obj.pk, [])
 
     def get_kb_sufficient(self, obj) -> bool:
         """知识库条数是否够 AI 生题。
@@ -160,17 +221,13 @@ class KnowledgeNodeSerializer(serializers.ModelSerializer):
           让它静默返回 `False`。于是每个知识点都显示「知识库不足」，
           而老师会去补一堆本来已经够的内容。
         """
-        from apps.common.config import get_config
-
-        # ★★ 键名是 `ai.kb_min_hits_for_generate`，**不是**
-        #   `ai.kb_min_entries`——后者未注册，`get_config` 会
-        #   直接抛 `ConfigError`，把「打开知识点列表」变成 500。
+        # ★★ 2026-11-24 数量门禁取消（决策 D7）：不再按「≥ N 条」判定。
+        #   字段名保留（`kb_sufficient` 被多处序列化契约引用），语义改为
+        #   「是否至少有一条参考依据」——0 条时前端显示黄条软提示，但不拦截。
         #
-        #   `get_config` 对未注册键**抛错**是刻意的（静默用默认值
-        #   会让「配置没生效」永远发现不了），代价是键名写错时
-        #   报错位置离出错点很远。
-        need = int(get_config("ai.kb_min_hits_for_generate"))
-        return int(getattr(obj, "entry_count", 0) or 0) >= need
+        #   旧实现读 `get_config("ai.kb_min_hits_for_generate")` 做数量门槛，
+        #   会把「1 条结构完备的条目」误判为不足，与六段结构化改造冲突。
+        return int(getattr(obj, "entry_count", 0) or 0) > 0
 
 
 class KnowledgeEntrySerializer(serializers.ModelSerializer):
@@ -195,6 +252,8 @@ class KnowledgeEntrySerializer(serializers.ModelSerializer):
     owner = serializers.SerializerMethodField()
     editable = serializers.SerializerMethodField()
     blocking_nodes = serializers.SerializerMethodField()
+    # ★ P3「单段知识卡 + 多块对照」：读回绑定的原文块（含页码/正文/标记态）。
+    block_refs = serializers.SerializerMethodField()
 
     class Meta:
         model = KnowledgeEntry
@@ -202,9 +261,40 @@ class KnowledgeEntrySerializer(serializers.ModelSerializer):
             "id", "title", "content", "entry_type", "source_type",
             "source_ref", "course_id", "chapter_id",
             "node_ids", "status", "cited_count", "adopted_count",
+            # ★ 六段结构 + 版本（2026-11-24）：前端结构化编辑器读这两个字段。
+            "structure", "current_version_no",
             "created_at", "updated_at",
-            "owner", "editable", "blocking_nodes",
+            "owner", "editable", "blocking_nodes", "block_refs",
         ]
+
+    def get_block_refs(self, obj) -> list[dict[str, Any]]:
+        """多块对照：条目绑定的原文块（P3）。
+
+        ★ 直接属性访问（不用 `getattr(..., "")` 兜底——那类静默空串是本项目
+          反复踩的坑）。`block` 是 PROTECT，资料软删后仍可读，审计不丢。
+        """
+        out: list[dict[str, Any]] = []
+        for ref in obj.block_refs.select_related("block__document").all():
+            block = ref.block
+            out.append({
+                "id": ref.pk,
+                "block_id": block.pk,
+                "document_id": block.document_id,
+                "document_title": block.document.title,
+                "seq": ref.seq,
+                "weight": str(ref.weight),
+                "info_points": ref.info_points or [],
+                "page_no": block.page_no,
+                "heading_path": block.heading_path,
+                "text": block.text,
+                "start_offset": block.start_offset,
+                "end_offset": block.end_offset,
+                "revision": block.revision,
+                "lifecycle": block.lifecycle,
+                "error_msg": block.error_msg,
+                "sha256": block.sha256,
+            })
+        return out
 
     def get_node_ids(self, obj) -> list[int]:
         """本条链到的知识点 id 列表。"""
@@ -249,14 +339,15 @@ class KnowledgeEntrySerializer(serializers.ModelSerializer):
     def get_editable(self, obj) -> bool:
         """当前请求者能否改 / 删 / 归档这一条。
 
-        三个条件全部满足才为 True（与后端两道闸门一一对应）：
+        ★★ 2026-11-24 数量/依赖闸门取消（决策 D7）：**不再**用
+          `blocking_nodes`（关联知识点下有题）否定可编辑性。
+          编辑走不可变版本快照，有题的题目锁在旧版本，依据不漂移。
 
-            ① 归属：本人（教师）或学校平台账户
-            ② 不是公共条目（`created_by IS NULL` 只有学校账户能动）
-            ③ 关联的知识点**都没题**（Q7：知识库是 AI 生题依据）
+          现在只看归属：本人（或平台账户）且不是公共条目。
+          与后端 `assert_entry_writable()` 对齐 —— 界面不能说「不能改」
+          而后端实际放行（那会让老师以为功能坏了）。
 
-        ★ 没有 request 上下文时返回 False（保守）：宁可按钮不亮，
-          也不要让界面承诺一个后端会拒绝的动作。
+        ★ 没有 request 上下文时返回 False（保守）。
         """
         user = self.context.get("user")
         if user is None:
@@ -267,7 +358,7 @@ class KnowledgeEntrySerializer(serializers.ModelSerializer):
                 return False
             if obj.created_by_id != getattr(user, "pk", None):
                 return False
-        return not self.get_blocking_nodes(obj)
+        return True
 
 
 # ══════════════════════════════════════════════════════════════
@@ -341,7 +432,14 @@ class CourseCreateSerializer(_StrictFieldsMixin, serializers.Serializer):
 
     ★ `code` 必填：它是全部知识点编码的前缀，不能从中文课程名猜拼音。
     ★ `major_id` 传 0 或 null 表示不挂专业（K12 场景）。
+    ★★ **没有 `status`**：`create_course()` 把新课程恒建为 `ACTIVE`。
+      带 `status` 就是 400，并在报错里说清「建完再 PATCH」。
+      这里不收它，而不是收下后忽略 —— 收下再忽略会让调用方
+      以为「建成了归档状态」，而列表里显示的是「启用」。
     """
+
+    _verb = "新建时传入"
+    _unknown_hint = "新建课程恒为「启用」，要归档请在建完后修改状态"
 
     name = serializers.CharField(max_length=200)
     code = serializers.CharField(max_length=80)
@@ -485,7 +583,10 @@ class EntryCreateSerializer(serializers.Serializer):
         help_text="★ 不接受：章节归属由知识点反推",
     )
     title = serializers.CharField(max_length=200)
-    content = serializers.CharField()
+    # ★ 2026-11-24 六段结构化：`content` 可空，改由 `structure` 承载内容。
+    #   两者都空会被 service 层拒绝（不静默建空条目）。
+    content = serializers.CharField(required=False, allow_blank=True, default="")
+    structure = serializers.JSONField(required=False, default=dict)
     entry_type = serializers.CharField(
         required=False, allow_blank=True, default="CONCEPT", max_length=30)
     source_type = serializers.CharField(
@@ -501,6 +602,11 @@ class EntryCreateSerializer(serializers.Serializer):
     #     同一字段两种行为，比两处都丢更难发现。
     source_ref = serializers.CharField(
         required=False, allow_blank=True, default="", max_length=300)
+    #: ★ P3 多块对照：可空列表（不挂块 = 纯手输卡）；块有效性由服务层校验。
+    block_ids = serializers.ListField(
+        child=serializers.IntegerField(), required=False, allow_empty=True,
+        default=list,
+    )
 
     def validate(self, attrs: dict) -> dict:
         """归一化成**去重后的 `node_ids`**，并拒绝上面那两种写法。
@@ -594,7 +700,11 @@ class EntryUpdateSerializer(serializers.Serializer):
 
     title = serializers.CharField(
         required=False, allow_blank=True, max_length=300)
-    content = serializers.CharField(required=False, allow_blank=False)
+    content = serializers.CharField(required=False, allow_blank=True)
+    # ★ 六段结构 + 变更说明（2026-11-24）：不声明会被 DRF 静默丢弃。
+    structure = serializers.JSONField(required=False)
+    change_note = serializers.CharField(
+        required=False, allow_blank=True, max_length=300)
     entry_type = serializers.CharField(required=False, max_length=20)
     source_type = serializers.CharField(required=False, max_length=20)
     source_ref = serializers.CharField(
@@ -609,6 +719,9 @@ class EntryUpdateSerializer(serializers.Serializer):
     #: 整体替换知识点关联
     node_ids = serializers.ListField(
         child=serializers.IntegerField(), required=False, allow_empty=False)
+    #: ★ P3 多块对照：整体替换来源块绑定；`[]` = 清空（不是「不变」）。
+    block_ids = serializers.ListField(
+        child=serializers.IntegerField(), required=False, allow_empty=True)
 
     def to_internal_value(self, data):
         """★ 未声明字段**报错**，不静默丢弃。
@@ -818,3 +931,81 @@ class KnowledgeImportCommitSerializer(serializers.Serializer):
             "max_length": "batch_ref 最长 200 个字符",
         },
     )
+
+
+# ══════════════════════════════════════════════════════════════
+#  独立知识库 · 资料域端点输入（P1 HTTP 闭环）
+#  ★ 纯追加：不改动上面任何既有序列化器。
+# ══════════════════════════════════════════════════════════════
+
+
+class KnowledgeDocumentCreateSerializer(serializers.Serializer):
+    """`POST /documents/` 上传资料。
+
+    ★ 与 `KnowledgeImportExtractSerializer` 同源：文件后缀/魔数/大小的
+      判定留在抽取层（唯一真源），这里只管字段在不在、visibility 取值。
+    """
+
+    file = serializers.FileField(
+        allow_empty_file=True,
+        error_messages={
+            "required": "缺少 file 字段：请用 multipart/form-data 上传一个文件",
+            "invalid": "file 字段不是一个文件",
+        },
+    )
+    title = serializers.CharField(
+        required=False, allow_blank=True, default="", max_length=200,
+    )
+    visibility = serializers.ChoiceField(
+        choices=["ORG", "PERSONAL"], required=False, default="ORG",
+        error_messages={"invalid_choice": "visibility 只能是 ORG 或 PERSONAL"},
+    )
+
+
+class KnowledgeDocumentExtractSerializer(serializers.Serializer):
+    """`POST /documents/{id}/extract/` / reextract/ 的输入。
+
+    ★ file 与 text 二选一：传 file 则重新抽取文本；传 text 则直接用之
+      （reextract 的典型路径）。都不传时视图层回落到资料已存的 full_text。
+    """
+
+    file = serializers.FileField(required=False, allow_empty_file=True)
+    text = serializers.CharField(
+        required=False, allow_blank=True, default="", trim_whitespace=False,
+    )
+
+
+class KnowledgeDocumentNodesSerializer(serializers.Serializer):
+    """`PUT /documents/{id}/nodes/` 覆盖式维护资料↔知识点。"""
+
+    node_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1),
+        allow_empty=True,
+        error_messages={
+            "required": "缺少 node_ids 字段：传知识点 id 数组（空数组表示清空）",
+            "not_a_list": "node_ids 必须是知识点 id 的数组",
+        },
+    )
+
+
+class KnowledgeDocumentVisibilitySerializer(serializers.Serializer):
+    """`PUT /documents/{id}/visibility/` 共享范围切换。"""
+
+    visibility = serializers.ChoiceField(
+        choices=["ORG", "PERSONAL"],
+        error_messages={"invalid_choice": "visibility 只能是 ORG 或 PERSONAL"},
+    )
+
+
+class KnowledgeSegmentErrorSerializer(serializers.Serializer):
+    """`POST /blocks/{id}/mark-segment-error/` 切块错误标记。"""
+
+    reason = serializers.CharField(
+        required=False, allow_blank=True, default="", max_length=1000,
+    )
+
+
+class KnowledgeEvidenceTraceSerializer(serializers.Serializer):
+    """`GET /evidence/{ref_id}/trace/` 的查询参数（保留占位，契约显式）。"""
+
+    question_ref_id = serializers.IntegerField(required=False, min_value=1)

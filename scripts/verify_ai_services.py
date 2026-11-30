@@ -138,33 +138,31 @@ def _run(org_id: int) -> int:
 
     g = KnowledgeGateService.check(
         org_id=org_id, node_ids=[node.id], node_names=[node.name])
-    check("★ 0 条 → KB_EMPTY", g["code"] == "AI.KB_EMPTY", str(g["code"]))
-    check("★ KB_EMPTY 的文案引导「新建」",
-          "补充知识库条目" in g["message"], g["message"][:60])
-    check("KB_EMPTY 时 hit_count=0", g["kb_hit_count"] == 0)
+    check("★ 0 条 → 放行（D7 数量门禁取消）", g["passed"] is True, str(g))
+    check("★ 0 条 → code 为空（不再 KB_EMPTY）", g["code"] == "", str(g["code"]))
+    check("★ 0 条文案引导「补充依据」",
+          "暂无知识库参考依据" in g["warning"], g["warning"][:80])
+    check("0 条时 hit_count=0", g["kb_hit_count"] == 0)
 
-    # 加 1 条 → KB_INSUFFICIENT（阈值 2）
+    # 加 1 条 → 仍放行，只给软提示（阈值用入参抬高，避免依赖真实库条数）
     e1 = KnowledgeEntryService.create_entry(
         org_id=org_id, node_ids=[node.id], title="TESTAISVC 条目一",
-        content="这是第一条够长的知识库内容，用于测试闸门判据。",
+        content="这是第一条够长的知识库内容，用于测试软提示判据。",
         entry_type=KnowledgeEntryType.CONCEPT)
-    # ★ 用**提高阈值**的方式造「不足」场景，而不是依赖「库里只有 1 条」：
-    #   该知识点在真实数据里可能已经有条目，写死条数会让断言依赖数据状态。
     g = KnowledgeGateService.check(
         org_id=org_id, node_ids=[node.id], node_names=[node.name],
         min_entries=9999)
-    check("★ 命中数 < 阈值 → KB_INSUFFICIENT",
-          g["code"] == "AI.KB_INSUFFICIENT", str(g["code"]))
-    check("★ 与 KB_EMPTY 是**不同**的码",
-          g["code"] != "AI.KB_EMPTY",
-          "合并会让「去补一条」和「从零写」变成同一句话")
-    check("★ 文案说清「当前几条、至少要几条」",
-          "当前" in g["message"] and "至少需要 9999 条" in g["message"],
-          g["message"][:90])
+    check("★ 命中数 < 阈值 → 仍放行",
+          g["passed"] is True and g["code"] == "", str(g))
+    check("★ 软提示与空召回文案不同",
+          "暂无知识库参考依据" not in g["warning"], g["warning"][:80])
+    check("★ 软提示说清「当前几条、至少要几条」",
+          "当前" in g["warning"] and "至少需要 9999 条" in g["warning"],
+          g["warning"][:110])
     check("★ 返回已命中的条目 id（老师能直接点进去）",
           e1.id in g["kb_entry_ids"], str(g["kb_entry_ids"]))
 
-    # 加第 2 条 → 阈值 2 时应通过
+    # 加第 2 条 → 阈值 2 时应放行且无软提示
     KnowledgeEntryService.create_entry(
         org_id=org_id, node_ids=[node.id], title="TESTAISVC 条目二",
         content="这是第二条够长的知识库内容，加上第一条就满足阈值了。",
@@ -172,8 +170,9 @@ def _run(org_id: int) -> int:
     g = KnowledgeGateService.check(
         org_id=org_id, node_ids=[node.id], node_names=[node.name],
         min_entries=2)
-    check("★ 条数达阈值 → 闸门通过", g["passed"] is True, str(g))
+    check("★ 条数达阈值 → 放行", g["passed"] is True, str(g))
     check("通过时 code 为空", g["code"] == "")
+    check("★ 达阈值后无软提示", g["warning"] == "", g["warning"][:80])
     check("★ 返回注入用的条目 id 列表", len(g["kb_entry_ids"]) >= 2,
           str(g["kb_entry_ids"]))
     check("★ hit_count >= min_entries",

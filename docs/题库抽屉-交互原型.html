@@ -1,0 +1,637 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>知否题库 · 新建题目与 AI 生题交互原型</title>
+<style>
+  :root {
+    --blue: #185FA5;
+    --blue-50: #E6F1FB;
+    --blue-border: #B5D4F4;
+    --ink: #1C1C1A;
+    --ink-2: #6B6B66;
+    --ink-3: #9C9C96;
+    --page: #F6F6F4;
+    --card: #FFFFFF;
+    --line: rgba(28, 28, 26, 0.14);
+    --line-soft: rgba(28, 28, 26, 0.08);
+    --easy-bg: #EAF3DE;  --easy-fg: #3B6D11;
+    --mid-bg: #FAEEDA;   --mid-fg: #854F0B;
+    --hard-bg: #FCEBEB;  --hard-fg: #A32D2D;
+    --none-bg: #F1EFE8;  --none-fg: #5F5E5A;
+    --pub-bg: #E1F5EE;   --pub-fg: #0F6E56;
+    --r-md: 8px;
+    --r-lg: 12px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    background: var(--page); color: var(--ink); font-size: 14px; line-height: 1.6;
+  }
+  .page { max-width: 1200px; margin: 0 auto; padding: 28px 24px 80px; }
+  h1.pt { font-size: 22px; font-weight: 600; }
+  .btn {
+    padding: 7px 14px; border-radius: var(--r-md); font-size: 13px;
+    background: var(--card); border: 1px solid var(--line); color: var(--ink);
+    cursor: pointer; transition: border-color 120ms;
+  }
+  .btn:hover { border-color: var(--blue); color: var(--blue); }
+  .btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .btn.primary:hover { background: #12497F; color: #fff; }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
+  .pill { display: inline-block; font-size: 12px; padding: 2px 10px; border-radius: 999px; }
+  .pill.pub { background: var(--pub-bg); color: var(--pub-fg); }
+  .pill.blue { background: var(--blue-50); color: var(--blue); }
+  .pill.mid { background: var(--mid-bg); color: var(--mid-fg); }
+  .pill.warn { background: var(--mid-bg); color: var(--mid-fg); }
+  .pill.none { background: var(--none-bg); color: var(--none-fg); }
+  .tag { font-size: 12px; padding: 1px 8px; border-radius: 4px; background: var(--blue-50); color: var(--blue); }
+  .tag.dim { background: var(--none-bg); color: var(--none-fg); }
+
+  .mask { display: none; position: fixed; inset: 0; background: rgba(28,28,26,.35); z-index: 50; }
+  .mask.show { display: block; }
+  .drawer {
+    position: fixed; top: 0; right: -740px; width: 720px; max-width: 96vw; height: 100vh;
+    background: var(--card); z-index: 51; transition: right 220ms ease;
+    display: flex; flex-direction: column;
+  }
+  .drawer.narrow { width: 560px; right: -580px; }
+  .drawer.show { right: 0; }
+  .dhead { padding: 16px 24px; border-bottom: 1px solid var(--line-soft); display: flex; align-items: center; }
+  .dhead .t { font-size: 16px; font-weight: 600; }
+  .dhead .x { margin-left: auto; cursor: pointer; color: var(--ink-2); font-size: 20px; line-height: 1; }
+  .dbody { flex: 1; overflow-y: auto; padding: 18px 24px; }
+  .dfoot { padding: 12px 24px; border-top: 1px solid var(--line-soft); display: flex; gap: 10px; align-items: center; }
+  .flb { font-size: 12px; color: var(--ink-2); margin-bottom: 5px; display: flex; align-items: center; gap: 8px; }
+  .frow { margin-bottom: 16px; }
+  .fin, .fsel {
+    width: 100%; padding: 8px 12px; border-radius: var(--r-md); border: 1px solid var(--line);
+    font-size: 13px; color: var(--ink); outline: none; font-family: inherit; background: var(--card);
+  }
+  .fin:focus, .fsel:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(24,95,165,.12); }
+  textarea.fin { resize: vertical; line-height: 1.7; }
+  .seg { display: flex; gap: 6px; flex-wrap: wrap; }
+  .segbtn {
+    padding: 6px 14px; border-radius: var(--r-md); font-size: 13px; cursor: pointer;
+    background: var(--card); border: 1px solid var(--line); color: var(--ink-2);
+  }
+  .segbtn.on { background: var(--blue-50); border-color: var(--blue); color: var(--blue); font-weight: 600; }
+  .segbtn:disabled { opacity: .45; cursor: not-allowed; }
+  .optgrid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .optcard {
+    border: 1px solid var(--line-soft); border-radius: var(--r-md); padding: 10px;
+    background: var(--card); transition: border-color 120ms;
+  }
+  .optcard.ok { border-color: var(--pub-fg); background: #FBFEFD; }
+  .optcard .ohead { display: flex; gap: 6px; align-items: center; margin-bottom: 8px; }
+  .optcard .ohead .ol { font-weight: 600; font-size: 13px; }
+  .optcard .oph {
+    height: 84px; border-radius: 6px; border: 1px dashed var(--line); background: var(--none-bg);
+    color: var(--ink-3); font-size: 12px; display: flex; align-items: center; justify-content: center;
+    cursor: pointer; margin-bottom: 8px; overflow: hidden;
+  }
+  .optcard .oph.set { border-style: solid; background: var(--pub-bg); border-color: rgba(15,110,86,.35); color: var(--pub-fg); }
+  .fmtbar { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 8px; }
+  .fmtbar button {
+    padding: 3px 10px; border-radius: 6px; border: 1px solid var(--line);
+    background: var(--card); font-size: 12px; cursor: pointer; color: var(--ink-2);
+    font-family: ui-monospace, monospace;
+  }
+  .fmtbar button:hover { border-color: var(--blue); color: var(--blue); }
+  .blankrow { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+  .blankrow .bl { width: 44px; font-size: 13px; font-weight: 600; flex-shrink: 0; }
+  .blankrow .fin { flex: 1; }
+  .diffpick { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .diffpick .dbtn {
+    display: flex; align-items: center; gap: 6px; padding: 6px 13px; border-radius: var(--r-md);
+    border: 1px solid var(--line); background: var(--card); font-size: 13px; cursor: pointer; color: var(--ink-2);
+  }
+  .diffpick .dbtn.on { background: var(--blue-50); border-color: var(--blue); color: var(--blue); font-weight: 600; }
+  .diffpick .dot { width: 10px; height: 10px; border-radius: 50%; }
+  .addrow { font-size: 13px; color: var(--blue); cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
+  .addrow:hover { text-decoration: underline; }
+  .subq { border: 1px solid var(--line-soft); border-radius: var(--r-md); padding: 10px 12px; margin-bottom: 10px; background: var(--page); }
+  .subq .row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+  .subq .row .fin { flex: 1; }
+  .subq .row .w1 { width: 110px; flex: none; }
+  .subq .row .w2 { width: 70px; flex: none; }
+  .xdel { color: var(--ink-3); cursor: pointer; font-size: 15px; padding: 0 4px; }
+  .xdel:hover { color: var(--hard-fg); }
+  .nodes { display: flex; gap: 8px; flex-wrap: wrap; }
+  .nchip {
+    padding: 5px 13px; border-radius: 999px; font-size: 13px; cursor: pointer;
+    background: var(--card); border: 1px solid var(--line); color: var(--ink-2);
+  }
+  .nchip.on { background: var(--blue-50); border-color: var(--blue-border); color: var(--blue); }
+  .nchip:disabled { opacity: .4; cursor: not-allowed; text-decoration: line-through; }
+  .nchip.warnchip { border-style: dashed; }
+  .alert { border-radius: var(--r-md); padding: 10px 14px; font-size: 13px; margin-bottom: 14px; }
+  .alert.err { background: var(--hard-bg); border: 1px solid rgba(163,45,45,.35); color: var(--hard-fg); }
+  .alert.ok { background: var(--pub-bg); border: 1px solid rgba(15,110,86,.3); color: var(--pub-fg); }
+  .alert.warn { background: var(--mid-bg); border: 1px solid rgba(133,79,11,.35); color: var(--mid-fg); }
+  .stepper { display: flex; align-items: center; gap: 0; }
+  .stepper button { width: 34px; height: 34px; border: 1px solid var(--line); background: var(--card); cursor: pointer; font-size: 16px; color: var(--ink-2); }
+  .stepper button:first-child { border-radius: var(--r-md) 0 0 var(--r-md); }
+  .stepper button:last-child { border-radius: 0 var(--r-md) var(--r-md) 0; }
+  .stepper .num { width: 56px; height: 34px; display: flex; align-items: center; justify-content: center; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: 14px; font-weight: 600; }
+  .radioseg { display: flex; gap: 8px; }
+  .radioseg .segbtn { flex: 1; text-align: center; }
+  .reslist { border: 1px solid var(--line-soft); border-radius: var(--r-md); overflow: hidden; }
+  .resitem { padding: 10px 14px; border-top: 1px solid var(--line-soft); font-size: 13px; }
+  .resitem:first-child { border-top: none; }
+  .resitem .rhead { display: flex; gap: 6px; align-items: center; margin-bottom: 4px; }
+  .resitem .stem { color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .toast {
+    position: fixed; top: 24px; left: 50%; transform: translateX(-50%);
+    background: var(--ink); color: #fff; font-size: 13px; padding: 9px 18px;
+    border-radius: var(--r-md); z-index: 60; opacity: 0; pointer-events: none; transition: opacity 200ms;
+  }
+  .toast.show { opacity: 1; }
+  .spinner {
+    display: inline-block; width: 14px; height: 14px; border-radius: 50%;
+    border: 2px solid var(--blue-border); border-top-color: var(--blue);
+    animation: spin 800ms linear infinite; vertical-align: -2px; margin-right: 8px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="page">
+  <h1 class="pt">题库 · 抽屉原型</h1>
+  <div style="display:flex;gap:10px;margin-top:16px">
+    <button class="btn primary" onclick="openCreate()">＋ 新建题目</button>
+    <button class="btn" style="background:var(--pub-bg);border-color:rgba(15,110,86,.35);color:var(--pub-fg)" onclick="openAI()">AI 生题</button>
+  </div>
+</div>
+
+<div class="mask" id="mask" onclick="closeDrawer()"></div>
+
+<!-- ══════════ 新建题目 ══════════ -->
+<div class="drawer" id="dr-create">
+  <div class="dhead">
+    <div class="t">新建题目</div>
+    <div class="x" onclick="closeDrawer()">×</div>
+  </div>
+  <div class="dbody" id="crBody"></div>
+  <div class="dfoot">
+    <button class="btn primary" onclick="saveQuestion()">保存草稿</button>
+    <button class="btn" onclick="closeDrawer()">取消</button>
+  </div>
+</div>
+
+<!-- ══════════ AI 生题 ══════════ -->
+<div class="drawer narrow" id="dr-ai">
+  <div class="dhead">
+    <div class="t">AI 生题</div>
+    <div class="x" onclick="closeDrawer()">×</div>
+  </div>
+  <div class="dbody" id="aiBody"></div>
+  <div class="dfoot" id="aiFoot"></div>
+</div>
+
+<div class="toast" id="toastEl"></div>
+
+<script>
+function toast(msg) {
+  const el = document.getElementById("toastEl");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(window.__tt);
+  window.__tt = setTimeout(() => el.classList.remove("show"), 1800);
+}
+function closeDrawer() {
+  document.querySelectorAll(".drawer").forEach(d => d.classList.remove("show"));
+  document.getElementById("mask").classList.remove("show");
+}
+function showDrawer(id) {
+  document.getElementById("mask").classList.add("show");
+  document.getElementById(id).classList.add("show");
+}
+document.addEventListener("keydown", e => { if (e.key === "Escape") closeDrawer(); });
+
+/* ══════════════ 新建题目 ══════════════ */
+const CTYPES = [
+  { v: "SINGLE", l: "单选题", host: false },
+  { v: "MULTI", l: "多选题", host: false },
+  { v: "JUDGE", l: "判断题", host: false },
+  { v: "FILL", l: "填空题", host: false },
+  { v: "SHORT", l: "简答题", host: false },
+  { v: "ANALYZE", l: "分析题", host: true },
+  { v: "CALC", l: "计算题", host: true },
+  { v: "DRAWING", l: "画图题", host: true, manual: true },
+];
+const DIFF_DOT = { 1: "#639922", 2: "#97C459", 3: "#EF9F27", 4: "#D85A30", 5: "#A32D2D" };
+const DIFF_WORDS = { 1: "很容易", 2: "容易", 3: "一般", 4: "较难", 5: "难" };
+const LETTERS = ["A", "B", "C", "D", "E", "F"];
+const NODES = ["K03 带传动", "K09 螺纹连接", "K15 铰链四杆机构", "K21 齿轮传动", "K27 蜗杆传动", "K34 轴承", "K41 轴系结构", "K48 联轴器", "K55 轴的强度计算"];
+
+let cr = {
+  type: "SINGLE",
+  stem: "",
+  stemImg: false,
+  options: [
+    { label: "A", text: "", img: false, correct: false },
+    { label: "B", text: "", img: false, correct: false },
+    { label: "C", text: "", img: false, correct: false },
+    { label: "D", text: "", img: false, correct: false },
+  ],
+  tfAnswer: "",
+  blanks: [],
+  refAnswer: "",
+  subs: [],
+  explanation: "",
+  nodes: new Set(),
+  difficulty: 0,
+};
+let crErr = "";
+
+function crType() { return CTYPES.find(t => t.v === cr.type); }
+function isChoice() { return cr.type === "SINGLE" || cr.type === "MULTI"; }
+function hasSubs() { return cr.subs.length > 0; }
+
+function openCreate() { crErr = ""; renderCreate(); showDrawer("dr-create"); }
+
+function setType(v) {
+  cr.type = v;
+  crErr = "";
+  if (!isChoice()) cr.options.forEach(o => o.correct = false);
+  if (!crType().host) cr.subs = [];
+  renderCreate();
+}
+function addOption() {
+  if (cr.options.length >= 6) return;
+  cr.options.push({ label: LETTERS[cr.options.length], text: "", correct: false });
+  renderCreate();
+}
+function delOption(i) {
+  cr.options.splice(i, 1);
+  cr.options.forEach((o, j) => o.label = LETTERS[j]);
+  renderCreate();
+}
+function addSub() {
+  cr.subs.push({ stem: "", type: "SHORT", score: "" });
+  renderCreate();
+}
+function delSub(i) { cr.subs.splice(i, 1); renderCreate(); }
+function toggleNode(n) {
+  cr.nodes.has(n) ? cr.nodes.delete(n) : cr.nodes.add(n);
+  renderCreate();
+}
+
+/* 公式组件：before/after 包住选中文本；plain 直接插入 */
+const FMT_SNIPPETS = [
+  { l: "x²", before: "^{", after: "}" },
+  { l: "x₂", before: "_{", after: "}" },
+  { l: "a/b", before: "$\\frac{", after: "}{b}$" },
+  { l: "√", before: "$\\sqrt{", after: "}$" },
+  { l: "×", plain: "×" },
+  { l: "÷", plain: "÷" },
+  { l: "±", plain: "±" },
+  { l: "≤", plain: "≤" },
+  { l: "≥", plain: "≥" },
+  { l: "°", plain: "°" },
+  { l: "α", plain: "α" },
+  { l: "β", plain: "β" },
+  { l: "θ", plain: "θ" },
+  { l: "φ", plain: "φ" },
+  { l: "ω", plain: "ω" },
+];
+function insStem(sn) {
+  const ta = document.getElementById("stemTa");
+  const s = ta.selectionStart ?? cr.stem.length;
+  const e = ta.selectionEnd ?? cr.stem.length;
+  const sel = cr.stem.slice(s, e);
+  let txt, cur;
+  if (sn.plain !== undefined) { txt = sn.plain; cur = s + txt.length; }
+  else { txt = sn.before + sel + sn.after; cur = s + sn.before.length + sel.length; }
+  cr.stem = cr.stem.slice(0, s) + txt + cr.stem.slice(e);
+  renderCreate();
+  const ta2 = document.getElementById("stemTa");
+  ta2.focus();
+  ta2.setSelectionRange(cur, cur);
+}
+function parseBlanks() {
+  const n = (cr.stem.match(/_{8,}/g) || []).length;
+  while (cr.blanks.length < n) cr.blanks.push("");
+  if (cr.blanks.length > n) cr.blanks.length = n;
+}
+function onStemInput(el) {
+  cr.stem = el.value;
+  if (cr.type === "FILL") {
+    parseBlanks();
+    const box = document.getElementById("blanksBox");
+    if (box) box.innerHTML = blanksHtml();
+  }
+}
+function blanksHtml() {
+  if (!cr.blanks.length) return `<span style="font-size:13px;color:var(--ink-2)">在题干里用 ________ 标出空位，答案框会按空位出现</span>`;
+  return cr.blanks.map((b, i) =>
+    `<div class="blankrow"><span class="bl">空 ${i + 1}</span>
+     <input class="fin" value="${b}" placeholder="多个可接受答案用 / 分隔" oninput="cr.blanks[${i}]=this.value"></div>`).join("");
+}
+function setDiff(n) { cr.difficulty = n; renderCreate(); }
+function toggleStemImg() { cr.stemImg = !cr.stemImg; renderCreate(); }
+function toggleOptImg(i) { cr.options[i].img = !cr.options[i].img; renderCreate(); }
+
+function renderCreate() {
+  const t = crType();
+  let html = "";
+  if (crErr) html += `<div class="alert err">${crErr}</div>`;
+
+  html += `<div class="frow"><span class="flb">课程</span>
+    <select class="fsel"><option>机械基础（JXJC）</option></select></div>`;
+
+  html += `<div class="frow"><span class="flb">题型</span><div class="seg">` +
+    CTYPES.map(x => `<span class="segbtn ${cr.type === x.v ? "on" : ""}" onclick="setType('${x.v}')">${x.l}</span>`).join("") +
+    `</div></div>`;
+
+  const ph = cr.type === "FILL"
+    ? "题干。空位用 8 个下划线 ________ 标记；公式用 $…$ 包起来"
+    : "题干。公式用 $…$ 包起来（如 $\\frac{1}{2}$）";
+  html += `<div class="frow"><span class="flb">题干</span>
+    <div class="fmtbar">` + FMT_SNIPPETS.map((sn, i) =>
+      `<button onclick="insStem(FMT_SNIPPETS[${i}])" title="${sn.plain !== undefined ? "插入符号" : "包住选中内容"}">${sn.l}</button>`).join("") +
+    `</div>
+    <textarea class="fin" id="stemTa" rows="3" oninput="onStemInput(this)" placeholder="${ph}">${cr.stem}</textarea>
+    <div class="optcard" style="margin-top:10px">
+      <div class="ohead"><span class="ol" style="color:var(--ink-2)">题干配图</span></div>
+      <div class="oph ${cr.stemImg ? "set" : ""}" onclick="toggleStemImg()">${cr.stemImg ? "已选图 · 点击更换" : "＋ 从图库 / 图族选图"}</div>
+    </div>
+  </div>`;
+
+  if (cr.type === "FILL") {
+    parseBlanks();
+    html += `<div class="frow"><span class="flb">空位答案</span><div id="blanksBox">${blanksHtml()}</div></div>`;
+  }
+
+  if (t.host) {
+    html += `<div class="frow"><span class="flb">小问` +
+      (hasSubs() ? `<span class="pill blue">父题答案由小问派生</span>` : ``) +
+      `</span>`;
+    html += cr.subs.map((s, i) =>
+      `<div class="subq">
+        <textarea class="fin" rows="2" placeholder="第 ${i + 1} 问题干" oninput="cr.subs[${i}].stem=this.value">${s.stem}</textarea>
+        <div class="row">
+          <select class="fin w1" onchange="cr.subs[${i}].type=this.value">
+            <option value="SHORT" ${s.type === "SHORT" ? "selected" : ""}>简答</option>
+            <option value="FILL" ${s.type === "FILL" ? "selected" : ""}>填空</option>
+            <option value="CALC" ${s.type === "CALC" ? "selected" : ""}>计算</option>
+          </select>
+          <input class="fin w2" placeholder="配分" value="${s.score}" oninput="cr.subs[${i}].score=this.value">
+          <span class="xdel" onclick="delSub(${i})">×</span>
+        </div>
+      </div>`).join("");
+    html += `<span class="addrow" onclick="addSub()">＋ 添加小问</span></div>`;
+  }
+
+  if (isChoice()) {
+    html += `<div class="frow"><span class="flb">选项` +
+      (cr.type === "MULTI" ? `<span class="tag dim">可多选正确项</span>` : ``) +
+      `<span class="tag dim">有图的选项点「＋ 图」</span></span><div class="optgrid">`;
+    html += cr.options.map((o, i) =>
+      `<div class="optcard ${o.correct ? "ok" : ""}">
+        <div class="ohead">
+          <input type="checkbox" ${o.correct ? "checked" : ""} onchange="cr.options[${i}].correct=this.checked" title="正确答案">
+          <span class="ol">${o.label}.</span>
+          ${cr.options.length > 2 ? `<span class="xdel" style="margin-left:auto" onclick="delOption(${i})">×</span>` : ``}
+        </div>
+        <div class="oph ${o.img ? "set" : ""}" onclick="toggleOptImg(${i})">${o.img ? "已选图 · 点击更换" : "＋ 图"}</div>
+        <input class="fin" value="${o.text}" placeholder="选项文字（纯图选项可留空）" oninput="cr.options[${i}].text=this.value">
+      </div>`).join("");
+    html += `</div>`;
+    if (cr.options.length < 6) html += `<span class="addrow" style="margin-top:8px" onclick="addOption()">＋ 添加选项</span>`;
+    html += `</div>`;
+  }
+
+  if (cr.type === "JUDGE") {
+    html += `<div class="frow"><span class="flb">标准答案</span><div class="radioseg">
+      <span class="segbtn ${cr.tfAnswer === "正确" ? "on" : ""}" onclick="cr.tfAnswer='正确';renderCreate()">正确</span>
+      <span class="segbtn ${cr.tfAnswer === "错误" ? "on" : ""}" onclick="cr.tfAnswer='错误';renderCreate()">错误</span>
+    </div></div>`;
+  }
+
+  if ((cr.type === "SHORT" || cr.type === "DRAWING" || (t.host && !hasSubs()))) {
+    const lb = cr.type === "DRAWING" ? "参考答案（画法与评分要点）" : "参考答案";
+    html += `<div class="frow"><span class="flb">${lb}</span>
+      <textarea class="fin" rows="2" oninput="cr.refAnswer=this.value">${cr.refAnswer}</textarea></div>`;
+  }
+
+  html += `<div class="frow"><span class="flb">难度 <span class="tag dim">可不标，入库后打标</span></span>
+    <div class="diffpick">
+      <span class="dbtn ${cr.difficulty === 0 ? "on" : ""}" onclick="setDiff(0)">不标注</span>` +
+    [1, 2, 3, 4, 5].map(lv =>
+      `<span class="dbtn ${cr.difficulty === lv ? "on" : ""}" onclick="setDiff(${lv})">
+        <span class="dot" style="background:${DIFF_DOT[lv]}"></span>${DIFF_WORDS[lv]}</span>`).join("") +
+    `</div></div>`;
+
+  html += `<div class="frow"><span class="flb">解析</span>
+    <textarea class="fin" rows="2" oninput="cr.explanation=this.value">${cr.explanation}</textarea></div>`;
+
+  html += `<div class="frow"><span class="flb">知识点</span><div class="nodes">` +
+    NODES.map(n => `<span class="nchip ${cr.nodes.has(n) ? "on" : ""}" onclick="toggleNode('${n}')">${n}</span>`).join("") +
+    `</div></div>`;
+
+  document.getElementById("crBody").innerHTML = html;
+}
+
+function saveQuestion() {
+  crErr = "";
+  if (!cr.stem.trim()) crErr = "题干不能为空";
+  else if (cr.type === "JUDGE" && !cr.tfAnswer) crErr = "请选择判断题的标准答案";
+  else if (isChoice() && !cr.options.some(o => o.correct)) crErr = "请勾选正确答案";
+  else if (isChoice() && cr.options.some(o => !o.text.trim())) crErr = "每个选项要有文字或一张图";
+  else if (cr.type === "FILL") {
+    parseBlanks();
+    if (!cr.blanks.length) crErr = "在题干里用 ________ 标出空位";
+    else {
+      const bi = cr.blanks.findIndex(b => !b.trim());
+      if (bi >= 0) crErr = `第 ${bi + 1} 空缺答案`;
+    }
+  }
+  else if (hasSubs()) {
+    const bad = [];
+    cr.subs.forEach((s, i) => {
+      if (!s.stem.trim()) bad.push(`第 ${i + 1} 问缺题干`);
+      if (!String(s.score).trim()) bad.push(`第 ${i + 1} 问缺配分`);
+    });
+    if (bad.length) crErr = `小问没填完：${bad.join("；")}`;
+  } else if ((cr.type === "SHORT" || crType().host) && !cr.refAnswer.trim()) {
+    crErr = "请填参考答案，或改成按小问录入";
+  }
+  if (crErr) { renderCreate(); document.getElementById("crBody").scrollTop = 0; return; }
+  toast("演示：已保存草稿，回到题库列表");
+  closeDrawer();
+}
+
+/* ══════════════ AI 生题 ══════════════ */
+const AI_NODES = [
+  { n: "K03 带传动", kb: true },
+  { n: "K09 螺纹连接", kb: true },
+  { n: "K15 铰链四杆机构", kb: true },
+  { n: "K21 齿轮传动", kb: true },
+  { n: "K34 轴承", kb: true },
+  { n: "K41 轴系结构", kb: true },
+  { n: "K48 联轴器", kb: false },
+  { n: "K99 齿轮失效", kb: "example" },
+];
+const AI_TYPES = [
+  { v: "SINGLE", l: "单选题" },
+  { v: "MULTI", l: "多选题" },
+  { v: "JUDGE", l: "判断题" },
+  { v: "FILL", l: "填空题" },
+  { v: "ANALYZE", l: "分析题", whole: true },
+  { v: "CALC", l: "计算题", whole: true, manual: true },
+  { v: "SHORT", l: "简答题", manual: true },
+];
+const NODE_LIMIT = 5;
+
+let ai = { nodes: new Set(), type: "SINGLE", count: 3, diff: "", req: "" };
+let aiBusy = false, aiOutcome = null;
+
+function openAI() { aiOutcome = null; aiBusy = false; renderAI(); showDrawer("dr-ai"); }
+
+function aiToggle(n) {
+  if (ai.nodes.has(n)) ai.nodes.delete(n);
+  else if (ai.nodes.size >= NODE_LIMIT) { toast(`一次最多选 ${NODE_LIMIT} 个知识点`); return; }
+  else ai.nodes.add(n);
+  renderAI();
+}
+function aiCount(d) {
+  ai.count = Math.min(10, Math.max(1, ai.count + d));
+  renderAI();
+}
+
+function renderAI() {
+  let html = "";
+  const cur = AI_TYPES.find(t => t.v === ai.type);
+
+  if (aiBusy) {
+    html = `<div style="text-align:center;padding:90px 0;color:var(--ink-2)">
+      <span class="spinner"></span>正在生成…</div>`;
+    document.getElementById("aiBody").innerHTML = html;
+    document.getElementById("aiFoot").innerHTML = "";
+    return;
+  }
+
+  if (aiOutcome) {
+    const o = aiOutcome;
+    if (o.gate) {
+      html += `<div class="alert warn"><b>知识库依据不足，未生成</b><br>
+        没有依据生成的题一定是编的。给「${o.node}」补定义、定理、公式类内容后，回来再点生成。</div>
+        <div class="dfoot" style="border:none;padding:0;margin-top:10px">
+          <button class="btn primary" onclick="toast('演示：跳转知识库，定位到 ${o.node}')">去补知识库</button>
+          <button class="btn" onclick="aiOutcome=null;renderAI()">返回调整</button>
+        </div>`;
+      document.getElementById("aiBody").innerHTML = html;
+      document.getElementById("aiFoot").innerHTML = "";
+      return;
+    }
+    html += `<div class="alert ${o.failedCount ? "warn" : "ok"}">` +
+      (o.failedCount
+        ? `生成 ${o.createdCount} 道，${o.failedCount} 道未成`
+        : `已生成 ${o.createdCount} 道草稿` +
+          (o.answerSuspect ? `，${o.answerSuspect} 道答案待复核` : "")) +
+      `</div>`;
+    html += `<div class="frow"><span class="flb">已生成的草稿（${o.created.length}）</span>
+      <div class="reslist">` + o.created.map((c, i) =>
+      `<div class="resitem">
+        <div class="rhead"><span class="tag">${c.type}</span>
+          ${c.suspect ? `<span class="pill warn">答案待复核</span>` : ``}
+          ${c.figure ? `<span class="pill warn">需配图</span>` : ``}
+        </div>
+        <div class="stem">${c.stem}</div>
+      </div>`).join("") + `</div></div>`;
+    if (o.failed.length) {
+      html += `<div class="frow"><span class="flb">未生成（${o.failed.length}）</span>
+        <div class="reslist">` + o.failed.map(f =>
+        `<div class="resitem"><div class="stem">${f}</div></div>`).join("") + `</div></div>`;
+    }
+    document.getElementById("aiBody").innerHTML = html;
+    document.getElementById("aiFoot").innerHTML =
+      `<button class="btn primary" onclick="toast('演示：回到题库，筛选草稿');closeDrawer()">去题库看草稿</button>
+       <button class="btn" onclick="aiOutcome=null;renderAI()">再生成一批</button>`;
+    return;
+  }
+
+  html += `<div class="frow"><span class="flb">课程</span>
+    <select class="fsel"><option>机械基础（JXJC）</option></select></div>`;
+
+  html += `<div class="frow"><span class="flb">知识点 <span class="pill none">${ai.nodes.size}/${NODE_LIMIT}</span></span><div class="nodes">` +
+    AI_NODES.map(x => {
+      const disabled = x.kb === false;
+      const sel = ai.nodes.has(x.n);
+      const cls = sel ? "on" : (x.kb === "example" ? "warnchip" : "");
+      return `<span class="nchip ${cls}" ${disabled ? "disabled" : ""} onclick="${disabled ? "" : `aiToggle('${x.n}')`}">${x.n}</span>`;
+    }).join("") + `</div></div>`;
+
+  html += `<div class="frow"><span class="flb">题型
+    ${cur.whole ? `<span class="tag dim">按整题生成</span>` : ``}
+    ${cur.manual ? `<span class="tag dim">需人工判分</span>` : ``}
+  </span><div class="seg">` +
+    AI_TYPES.map(t => `<span class="segbtn ${ai.type === t.v ? "on" : ""}" onclick="ai.type='${t.v}';renderAI()">${t.l}</span>`).join("") +
+    `</div></div>`;
+
+  html += `<div class="frow"><span class="flb">数量</span><div class="stepper">
+    <button onclick="aiCount(-1)">−</button>
+    <span class="num">${ai.count}</span>
+    <button onclick="aiCount(1)">＋</button>
+  </div></div>`;
+
+  html += `<div class="frow"><span class="flb">难度</span>
+    <select class="fsel" onchange="ai.diff=this.value">
+      <option value="">由 AI 判断</option>
+      <option value="1">很容易</option><option value="2">容易</option>
+      <option value="3">一般</option><option value="4">较难</option><option value="5">难</option>
+    </select></div>`;
+
+  html += `<div class="frow"><span class="flb">题目要求</span>
+    <textarea class="fin" rows="2" placeholder="可选。例如：结合车床加工的实际场景，考螺纹自锁条件" oninput="ai.req=this.value"></textarea></div>`;
+
+  document.getElementById("aiBody").innerHTML = html;
+  document.getElementById("aiFoot").innerHTML =
+    `<button class="btn primary" onclick="aiGenerate()" ${aiBusy ? "disabled" : ""}>生成</button>
+     <button class="btn" onclick="closeDrawer()">取消</button>`;
+}
+
+function aiGenerate() {
+  if (!ai.nodes.size) { toast("请先选择至少一个知识点"); return; }
+  const exampleOnly = [...ai.nodes].every(n => {
+    const x = AI_NODES.find(y => y.n === n);
+    return x && x.kb === "example";
+  });
+  if (exampleOnly) {
+    aiOutcome = { gate: true, node: [...ai.nodes].join("、") };
+    renderAI();
+    return;
+  }
+  aiBusy = true;
+  renderAI();
+  setTimeout(() => {
+    aiBusy = false;
+    aiOutcome = {
+      created: [
+        { type: "单选题", stem: "V 带传动中，小带轮包角一般不应小于多少度？", suspect: false, figure: false },
+        { type: "单选题", stem: "带传动弹性滑动与打滑的根本区别是什么？", suspect: true, figure: false },
+        { type: "填空题", stem: "V 带的横截面角为 40°，对应轮槽角应 ______ 40°。", suspect: false, figure: false },
+        { type: "判断题", stem: "带传动的中心距过大时，会引起带的抖动。", suspect: false, figure: false },
+        { type: "单选题", stem: "下列哪种情形应增设张紧轮？", suspect: false, figure: true },
+      ],
+      failed: ["计算题 × 1：模型返回内容与知识库依据不符，已丢弃"],
+      createdCount: 5, failedCount: 1, answerSuspect: 1,
+    };
+    renderAI();
+  }, 1600);
+}
+
+/* init: 预填演示数据 */
+cr.stem = "平带传动中，带的速度过快会导致以下哪种后果？";
+cr.options[1].text = "离心力增大，带与轮面压力减小";
+cr.options[1].correct = true;
+cr.options[0].text = "打滑加剧，传动能力下降";
+cr.options[2].text = "包角增大，传动更平稳";
+cr.options[3].text = "带的弹性滑动消失";
+ai.nodes.add("K03 带传动");
+</script>
+</body>
+</html>

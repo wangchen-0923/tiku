@@ -288,6 +288,7 @@ def test_cited_count_not_bumped_when_question_fails(world, echo):
             {"label": "D", "content": "取决于螺母材料"},
         ],
         check_duplicate=False,
+        created_by_id=world["teacher"].id,
     )
     e0 = world["entry_ids"][0]
     echo([{"questions": [

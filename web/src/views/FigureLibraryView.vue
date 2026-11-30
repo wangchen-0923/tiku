@@ -65,13 +65,7 @@ function reload(): void {
 <template>
   <div class="fl">
     <div class="fl__head">
-      <div class="fl__title-wrap">
-        <h1 class="fl__title">图库</h1>
-        <p class="zf-muted fl__sub">
-          配图统一在这里管理、打标、挂知识点。成组出题（一道题四个选项都是图）
-          需要先在「图族」里凑齐 1 张正确画法与 3 张干扰画法。
-        </p>
-      </div>
+      <h1 class="fl__title">图库</h1>
       <div class="fl__right">
         <el-select
           v-model="courseId"
@@ -123,26 +117,15 @@ function reload(): void {
 .fl__head {
   display: flex;
   gap: var(--zf-space-4);
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-}
-
-.fl__title-wrap {
-  min-width: 0;
 }
 
 .fl__title {
   margin: 0;
-  font-size: 20px;
-  font-weight: 600;
+  font-size: var(--zf-text-2xl);
+  font-weight: var(--zf-weight-semibold);
   color: var(--zf-text-primary);
-}
-
-.fl__sub {
-  max-width: 720px;
-  margin: var(--zf-space-1) 0 0;
-  font-size: 13px;
-  line-height: 1.6;
 }
 
 .fl__right {

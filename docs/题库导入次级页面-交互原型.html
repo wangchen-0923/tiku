@@ -1,0 +1,849 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>知否题库 · 导入次级页面交互原型</title>
+<style>
+  :root {
+    --blue: #185FA5;
+    --blue-50: #E6F1FB;
+    --blue-border: #B5D4F4;
+    --ink: #1C1C1A;
+    --ink-2: #6B6B66;
+    --ink-3: #9C9C96;
+    --page: #F6F6F4;
+    --card: #FFFFFF;
+    --line: rgba(28, 28, 26, 0.14);
+    --line-soft: rgba(28, 28, 26, 0.08);
+    --easy-bg: #EAF3DE;  --easy-fg: #3B6D11;
+    --mid-bg: #FAEEDA;   --mid-fg: #854F0B;
+    --hard-bg: #FCEBEB;  --hard-fg: #A32D2D;
+    --none-bg: #F1EFE8;  --none-fg: #5F5E5A;
+    --pub-bg: #E1F5EE;   --pub-fg: #0F6E56;
+    --r-md: 8px;
+    --r-lg: 12px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    background: var(--page); color: var(--ink); font-size: 14px; line-height: 1.6;
+  }
+  .page { max-width: 1240px; margin: 0 auto; padding: 24px 24px 80px; }
+  .crumb { font-size: 13px; color: var(--ink-2); margin-bottom: 14px; display: flex; gap: 6px; align-items: center; }
+  .crumb .lnk { color: var(--blue); cursor: pointer; }
+  .crumb .lnk:hover { text-decoration: underline; }
+  .pageseg { margin-left: auto; display: flex; border: 1px solid var(--line); border-radius: var(--r-md); overflow: hidden; }
+  .pageseg button { padding: 6px 14px; font-size: 13px; background: var(--card); border: none; cursor: pointer; color: var(--ink-2); }
+  .pageseg button.on { background: var(--blue-50); color: var(--blue); font-weight: 600; }
+  .pageseg button + button { border-left: 1px solid var(--line-soft); }
+  .btn {
+    padding: 6px 14px; border-radius: var(--r-md); font-size: 13px;
+    background: var(--card); border: 1px solid var(--line); color: var(--ink);
+    cursor: pointer; transition: border-color 120ms;
+  }
+  .btn:hover { border-color: var(--blue); color: var(--blue); }
+  .btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .btn.primary:hover { background: #12497F; color: #fff; }
+  .btn.danger { color: var(--hard-fg); }
+  .btn.danger:hover { border-color: var(--hard-fg); }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
+  .pill { display: inline-block; font-size: 12px; padding: 2px 10px; border-radius: 999px; }
+  .pill.pub { background: var(--pub-bg); color: var(--pub-fg); }
+  .pill.blue { background: var(--blue-50); color: var(--blue); }
+  .pill.mid { background: var(--mid-bg); color: var(--mid-fg); }
+  .pill.hard { background: var(--hard-bg); color: var(--hard-fg); }
+  .pill.none { background: var(--none-bg); color: var(--none-fg); }
+  .tag { font-size: 12px; padding: 1px 8px; border-radius: 4px; background: var(--blue-50); color: var(--blue); }
+  .tag.dim { background: var(--none-bg); color: var(--none-fg); }
+  .card { background: var(--card); border: 1px solid var(--line-soft); border-radius: var(--r-lg); }
+  .lnk { color: var(--blue); cursor: pointer; }
+  .lnk:hover { text-decoration: underline; }
+  kbd {
+    display: inline-block; padding: 0 6px; border: 1px solid var(--line);
+    border-bottom-width: 2px; border-radius: 4px; background: var(--none-bg);
+    font-family: ui-monospace, monospace; font-size: 12px; line-height: 18px;
+  }
+  .bar { height: 8px; border-radius: 999px; background: var(--none-bg); overflow: hidden; }
+  .bar > i { display: block; height: 100%; background: var(--blue); border-radius: 999px; transition: width 300ms; }
+  .fin, .fsel {
+    width: 100%; padding: 7px 12px; border-radius: var(--r-md); border: 1px solid var(--line);
+    font-size: 13px; color: var(--ink); outline: none; font-family: inherit; background: var(--card);
+  }
+  .fin:focus, .fsel:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(24,95,165,.12); }
+  textarea.fin { resize: vertical; line-height: 1.7; }
+  .pgview { display: none; }
+  .pgview.on { display: block; }
+
+  /* ════ 批次工作台 ════ */
+  .wk-top { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+  .wk-top h1 { font-size: 20px; font-weight: 600; }
+  .filters { display: flex; gap: 6px; }
+  .filters button {
+    padding: 5px 12px; border-radius: 999px; font-size: 13px; cursor: pointer;
+    background: var(--card); border: 1px solid var(--line); color: var(--ink-2);
+  }
+  .filters button.on { background: var(--blue-50); border-color: var(--blue-border); color: var(--blue); font-weight: 600; }
+  .filters button.abn.on { background: var(--hard-bg); border-color: rgba(163,45,45,.4); color: var(--hard-fg); }
+  .infobar {
+    display: flex; gap: 12px; align-items: center; flex-wrap: wrap;
+    border-radius: var(--r-md); padding: 8px 14px; font-size: 13px; margin-bottom: 8px;
+  }
+  .infobar.ans { background: var(--blue-50); border: 1px solid var(--blue-border); color: var(--blue); }
+  .infobar.ai { background: var(--pub-bg); border: 1px solid rgba(15,110,86,.3); color: var(--pub-fg); }
+  .infobar .bar { width: 160px; background: rgba(255,255,255,.6); }
+  .ctxbar {
+    position: sticky; top: 0; z-index: 20;
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+    background: var(--card); border: 1px solid var(--line-soft); border-radius: var(--r-md);
+    padding: 8px 14px; margin-bottom: 12px;
+  }
+  .ctxbar .prog { font-size: 13px; color: var(--ink-2); }
+  .ctxbar .prog b { color: var(--ink); }
+  .ctxbar .sp { flex: 1; }
+  .ctxpanel {
+    display: none; margin-top: 8px; padding-top: 10px; border-top: 1px dashed var(--line-soft);
+    font-size: 13px; color: var(--ink-2); flex-basis: 100%; gap: 8px; align-items: center; flex-wrap: wrap;
+  }
+  .ctxpanel.open { display: flex; }
+  .typechip { font-size: 12px; padding: 3px 10px; border-radius: 999px; background: var(--none-bg); color: var(--ink-2); }
+  .typechip b { color: var(--ink); }
+  .wk { display: flex; gap: 12px; align-items: flex-start; }
+  .listpane { width: 380px; flex-shrink: 0; }
+  .pane-head {
+    display: flex; gap: 10px; align-items: center; padding: 10px 14px;
+    border-bottom: 1px solid var(--line-soft); font-size: 13px;
+  }
+  .pane-head .hint { font-size: 12px; color: var(--ink-2); }
+  .pane-head .sp { flex: 1; }
+  .rows { max-height: 640px; overflow-y: auto; }
+  .row {
+    display: flex; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line-soft);
+    cursor: pointer; align-items: flex-start;
+  }
+  .row:hover { background: #FAFAF8; }
+  .row.sel { background: var(--blue-50); }
+  .row.done { background: #FBFEFD; }
+  .row.disc { opacity: .45; }
+  .row .seq { font-weight: 600; font-size: 13px; width: 34px; flex-shrink: 0; padding-top: 2px; }
+  .row .body { flex: 1; min-width: 0; }
+  .row .top { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 3px; }
+  .row .stem { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .meta { font-size: 12px; color: var(--ink-2); margin-top: 2px; }
+  .row .subs { display: flex; gap: 4px; margin-top: 4px; flex-wrap: wrap; }
+  .subchip {
+    font-size: 11px; padding: 0 7px; border-radius: 4px; border: 1px solid var(--line);
+    color: var(--ink-2); line-height: 18px;
+  }
+  .subchip.done { background: var(--pub-bg); border-color: rgba(15,110,86,.4); color: var(--pub-fg); }
+  .row .note { font-size: 12px; margin-top: 3px; color: var(--mid-fg); }
+  .row .note.err { color: var(--hard-fg); }
+  .row .thumb { width: 42px; height: 32px; border-radius: 6px; background: var(--pub-bg); border: 1px solid var(--line-soft); color: var(--pub-fg); font-size: 11px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .detailpane { flex: 1; min-width: 0; display: flex; gap: 12px; align-items: flex-start; }
+  .detail { flex: 1; min-width: 0; }
+  .dhead { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 12px 16px; border-bottom: 1px solid var(--line-soft); }
+  .dhead .seq { font-size: 15px; font-weight: 600; }
+  .dhead .sp { flex: 1; }
+  .dbody { padding: 14px 16px; }
+  .flb { font-size: 12px; color: var(--ink-2); margin-bottom: 5px; display: flex; align-items: center; gap: 8px; }
+  .frow { margin-bottom: 14px; }
+  .mathprev {
+    margin-top: 6px; padding: 7px 12px; border-radius: var(--r-md); background: var(--none-bg);
+    font-size: 13px; color: var(--ink); font-style: italic; display: none;
+  }
+  .mathprev.show { display: block; }
+  .mathprev::before { content: "渲染"; font-style: normal; font-size: 11px; color: var(--ink-3); margin-right: 8px; }
+  .fmtbar { display: none; gap: 4px; flex-wrap: wrap; margin-bottom: 8px; }
+  .fmtbar.open { display: flex; }
+  .fmtbar button {
+    padding: 3px 10px; border-radius: 6px; border: 1px solid var(--line);
+    background: var(--card); font-size: 12px; cursor: pointer; color: var(--ink-2);
+    font-family: ui-monospace, monospace;
+  }
+  .fmtbar button:hover { border-color: var(--blue); color: var(--blue); }
+  .side { width: 280px; flex-shrink: 0; display: flex; flex-direction: column; gap: 12px; }
+  .sidecard { padding: 14px 16px; }
+  .sidecard .tt { font-size: 13px; font-weight: 600; margin-bottom: 10px; }
+  .nchip {
+    padding: 4px 12px; border-radius: 999px; font-size: 12px; cursor: pointer; display: inline-block;
+    background: var(--card); border: 1px solid var(--line); color: var(--ink-2); margin: 0 6px 6px 0;
+  }
+  .nchip.on { background: var(--blue-50); border-color: var(--blue-border); color: var(--blue); }
+  .vchip { font-size: 12px; padding: 4px 12px; border-radius: 999px; cursor: pointer; display: inline-block; margin: 0 6px 6px 0; }
+  .vchip.err { background: var(--hard-bg); border: 1px solid rgba(163,45,45,.4); color: var(--hard-fg); }
+  .vchip.warn { background: var(--mid-bg); border: 1px solid rgba(133,79,11,.4); color: var(--mid-fg); }
+  /* ════ 选项行：一行三段（字母 + 文本 + 右上红点）════ */
+  .opt-hint { font-size: 12px; color: var(--ink-3); font-weight: 400; }
+  .optrow {
+    position: relative; display: flex; gap: 8px; align-items: flex-start;
+    border: 1px solid var(--line-soft); border-radius: var(--r-md);
+    padding: 8px 26px 8px 10px; margin-bottom: 8px; cursor: pointer; background: var(--card);
+  }
+  .optrow:hover { border-color: var(--line); }
+  .optrow.is-picked { background: var(--blue-50); border-color: var(--blue-border); }
+  .optrow.is-picked .ol { color: var(--blue); }
+  .optrow .ol { width: 20px; font-weight: 600; font-size: 13px; text-align: center; flex-shrink: 0; padding-top: 6px; }
+  .optrow .fin { flex: 1; }
+  .optdot { position: absolute; top: 7px; right: 7px; width: 16px; height: 16px; border: none; background: none; cursor: pointer; padding: 0; }
+  .optdot .dot { display: block; width: 7px; height: 7px; border-radius: 50%; background: var(--hard-fg); opacity: .5; margin: 4px auto 0; }
+  .optdot .txt { display: none; font-size: 11px; color: var(--hard-fg); line-height: 16px; font-weight: 600; }
+  .optrow:hover .optdot .dot { display: none; }
+  .optrow:hover .optdot .txt { display: block; }
+  .optfig { flex: 0 0 100%; margin-top: 2px; }
+  .figph {
+    height: 62px; border-radius: 8px;
+    background: linear-gradient(135deg, #EDF4FB, #DCE9F5);
+    border: 1px solid var(--blue-border);
+    display: flex; align-items: center; justify-content: center;
+    color: var(--blue); font-size: 12px; cursor: zoom-in;
+  }
+  .figph.wide { height: 120px; background: repeating-linear-gradient(90deg, #EDF4FB 0 120px, #E2EDF8 120px 122px); }
+  .opt-acts { display: flex; gap: 12px; align-items: center; font-size: 12px; color: var(--ink-2); margin-top: 4px; flex-wrap: wrap; }
+  .opt-acts .warn { color: var(--mid-fg); }
+
+  /* ════ 配图与素材面板 ════ */
+  .figcard { border: 1px solid var(--line-soft); border-radius: 10px; padding: 10px; }
+  .figmain {
+    height: 150px; border-radius: 8px; margin-bottom: 8px;
+    background: linear-gradient(135deg, #EDF4FB, #D6E5F4);
+    border: 1px solid var(--blue-border);
+    display: flex; align-items: center; justify-content: center;
+    color: var(--blue); font-size: 12px; cursor: zoom-in;
+  }
+  .figmain.wide { background: repeating-linear-gradient(90deg, #EDF4FB 0 150px, #E2EDF8 150px 152px); }
+  .figtags { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+  .figmount, .figscale { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--ink-2); margin-bottom: 8px; }
+  .figmount .fsel { flex: 1; padding: 5px 10px; font-size: 12px; }
+  .figscale input[type=range] { flex: 1; accent-color: var(--blue); }
+  .figscale .val { width: 40px; text-align: right; font-variant-numeric: tabular-nums; }
+  .figscale .rst { font-size: 12px; }
+  .figacts { display: flex; gap: 6px; flex-wrap: wrap; }
+  .figacts .btn { padding: 3px 10px; font-size: 12px; }
+  .figstrip { display: flex; gap: 6px; margin-top: 8px; }
+  .figmini {
+    width: 52px; height: 40px; border-radius: 6px; border: 1px solid var(--line-soft);
+    background: var(--none-bg); cursor: pointer; font-size: 11px; color: var(--ink-2);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .figmini.on { border-color: var(--blue); box-shadow: 0 0 0 2px var(--blue-border); color: var(--blue); background: var(--blue-50); }
+  .figempty { border: 1px dashed var(--line); border-radius: 10px; padding: 22px 0; text-align: center; font-size: 12px; color: var(--ink-3); }
+  .subq { border: 1px solid var(--line-soft); border-radius: var(--r-md); padding: 8px 12px; margin-bottom: 8px; background: var(--page); font-size: 13px; }
+  .paper { display: none; padding: 14px; background: #FFFDF8; }
+  .paper.show { display: block; }
+  .paper .pitem { border-bottom: 1px dashed var(--line); padding: 10px 6px; font-size: 13px; cursor: pointer; }
+  .paper .pitem:hover, .paper .pitem.sel { background: var(--blue-50); }
+  .resultcard { background: var(--pub-bg); border: 1px solid rgba(15,110,86,.3); border-radius: var(--r-lg); padding: 12px 16px; margin-bottom: 12px; font-size: 13px; color: var(--pub-fg); }
+  .resultcard .ritem { color: var(--mid-fg); margin-top: 4px; }
+
+  /* ════ 切题训练 ════ */
+  .pend-list { list-style: none; }
+  .pend-list li { display: flex; gap: 10px; align-items: center; padding: 9px 14px; border-top: 1px solid var(--line-soft); font-size: 13px; }
+  .pend-list li:first-child { border-top: none; }
+  .pend-list .diff { color: var(--mid-fg); }
+  .pend-list .sp { flex: 1; }
+  .trn-flow { display: flex; gap: 12px; align-items: stretch; }
+  .origimg {
+    flex: 1.1; position: relative; background: var(--card); border: 1px solid var(--line-soft);
+    border-radius: var(--r-lg); min-height: 380px; padding: 18px;
+    font-size: 13px; color: var(--ink-2);
+  }
+  .scanline { border-bottom: 1px solid var(--line-soft); padding: 10px 4px; color: var(--ink-3); font-size: 12px; }
+  .bbox {
+    position: absolute; border: 1.5px solid var(--blue); border-radius: 4px;
+    background: rgba(24,95,165,.08); cursor: pointer; font-size: 11px; color: var(--blue);
+    padding: 1px 6px;
+  }
+  .bbox.sel { border-color: var(--blue); background: rgba(24,95,165,.18); box-shadow: 0 0 0 2px var(--blue-border); }
+  .trn-res { flex: 1; }
+  .crop { display: flex; gap: 10px; padding: 10px 14px; border-top: 1px solid var(--line-soft); align-items: center; font-size: 13px; }
+  .crop:first-child { border-top: none; }
+  .crop .cthumb { width: 64px; height: 44px; border-radius: 6px; background: var(--none-bg); border: 1px solid var(--line-soft); display: flex; align-items: center; justify-content: center; font-size: 11px; color: var(--ink-2); flex-shrink: 0; }
+  .crop .cr { flex: 1; }
+  .crop select { padding: 4px 10px; border-radius: 6px; border: 1px solid var(--line); font-size: 12px; background: var(--card); color: var(--ink); }
+  .toast {
+    position: fixed; top: 24px; left: 50%; transform: translateX(-50%);
+    background: var(--ink); color: #fff; font-size: 13px; padding: 9px 18px;
+    border-radius: var(--r-md); z-index: 60; opacity: 0; pointer-events: none; transition: opacity 200ms;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <div class="crumb">
+    <a class="lnk" onclick="toast('演示：返回题库')">题库</a><span>/</span>
+    <a class="lnk" onclick="toast('演示：返回导入题库')">导入题库</a><span>/</span>
+    <span id="crumbCur">批次 #10033</span>
+    <div class="pageseg">
+      <button id="pg-review" class="on" onclick="switchPage('review')">批次详情</button>
+      <button id="pg-train" onclick="switchPage('train')">切题训练</button>
+    </div>
+  </div>
+
+  <!-- ══════════════ 批次详情工作台 ══════════════ -->
+  <div class="pgview on" id="view-review">
+
+    <div class="wk-top">
+      <h1>批次 #10033</h1>
+      <span class="pill blue" id="batchStatus">待复核</span>
+      <div class="filters">
+        <button class="on" data-f="all" onclick="setFilter('all')">全部 <span id="cAll"></span></button>
+        <button class="abn" data-f="abn" onclick="setFilter('abn')">仅看异常 <span id="cAbn"></span></button>
+        <button data-f="pend" onclick="setFilter('pend')">待确认 <span id="cPend"></span></button>
+        <button data-f="done" onclick="setFilter('done')">已确认 <span id="cDone"></span></button>
+      </div>
+      <div style="flex:1"></div>
+      <button class="btn" onclick="toast('演示：重新上传')">重新上传</button>
+    </div>
+
+    <div class="infobar ans">
+      <b>答案匹配 24/25</b>
+      <span>1 条与题型不符</span>
+      <span class="lnk" onclick="toast('演示：展开答案匹配明细')">明细</span>
+      <div style="flex:1"></div>
+      <span class="lnk" onclick="selectSeq(7)">看第 7 题</span>
+    </div>
+
+    <div class="infobar ai">
+      <div class="bar"><i style="width:87%"></i></div>
+      <span>AI 知识点推荐 · 已处理 7/8 · 1 道没成功</span>
+      <div style="flex:1"></div>
+      <span class="lnk" onclick="toast('演示：补跑 AI 未成功项')">补跑没成功的</span>
+    </div>
+
+    <div class="resultcard" id="resultCard" style="display:none"></div>
+
+    <div class="ctxbar">
+      <span class="lnk" onclick="toggleCtx()">校验 3 处 ▾</span>
+      <span class="prog">已确认 <b id="ctxDone"></b>/<span id="ctxTotal"></span> · 小问 3</span>
+      <div class="sp"></div>
+      <button class="btn" onclick="toast('演示：打开手动切题')">手动切题</button>
+      <button class="btn" onclick="toast('演示：打开批量操作')">批量操作</button>
+      <button class="btn primary" onclick="applyBatch()">确认导入</button>
+      <div class="ctxpanel" id="ctxPanel">
+        <span class="typechip">单选题 <b>4</b></span>
+        <span class="typechip">多选题 <b>1</b></span>
+        <span class="typechip">判断题 <b>1</b></span>
+        <span class="typechip">填空题 <b>1</b></span>
+        <span class="typechip">分析题 <b>1</b></span>
+        <span class="typechip">整题 <b>1</b></span>
+        <span style="margin-left:auto">图 6 · 自动 4 / 待确认 2</span>
+      </div>
+    </div>
+
+    <div class="wk">
+      <div class="card listpane">
+        <div class="pane-head">
+          <label style="display:flex;gap:6px;align-items:center;cursor:pointer">
+            <input type="checkbox" id="chkAll" onchange="toggleAll(this)"><span class="hint">全选</span>
+          </label>
+          <span id="listTitle">题目列表</span>
+          <span class="hint" id="listCount"></span>
+          <div class="sp"></div>
+          <button class="btn" style="padding:3px 10px;font-size:12px" onclick="toggleListMode()">卷面</button>
+        </div>
+        <div class="rows" id="listRows"></div>
+        <div class="paper" id="paperList"></div>
+      </div>
+
+      <div class="detailpane" id="detailPane"></div>
+    </div>
+  </div>
+
+  <!-- ══════════════ 切题训练 ══════════════ -->
+  <div class="pgview" id="view-train">
+    <h1 style="font-size:20px;font-weight:600;margin-bottom:14px">切题训练</h1>
+
+    <div class="card" style="margin-bottom:14px;overflow:hidden" id="pendCard">
+      <div style="display:flex;gap:10px;align-items:center;padding:10px 14px">
+        <span style="font-size:13px;font-weight:600">待复核（系统自动记录）</span>
+        <span class="pill blue" id="pendCount"></span>
+      </div>
+      <ul class="pend-list" id="pendList"></ul>
+    </div>
+
+    <div class="card" style="padding:14px 16px;margin-bottom:14px">
+      <div style="display:flex;gap:12px;align-items:center;margin-bottom:12px">
+        <span style="font-size:13px;font-weight:600">训练样本</span>
+        <select class="fsel" style="width:220px">
+          <option>机械基础 · 期中卷第 3 页</option>
+        </select>
+        <div style="flex:1"></div>
+        <span style="font-size:12px;color:var(--ink-2)">点框选中，右侧逐块判定</span>
+      </div>
+      <div class="trn-flow">
+        <div class="origimg" id="origImg">
+          <div class="scanline">三、简答题（本大题共 2 小题，共 20 分）……</div>
+          <div class="scanline">36. 某减速器低速轴……（题干正文若干行）……</div>
+          <div class="scanline">图 36　轴系结构简图</div>
+          <div class="scanline">37. 说明滚动轴承的失效形式……</div>
+          <div class="scanline">38.（计算）一对斜齿轮……</div>
+          <div class="bbox sel" style="left:8%;top:24%;width:82%;height:26%" onclick="pickBox(this,0)">块 1 · 第 36 题</div>
+          <div class="bbox" style="left:8%;top:56%;width:82%;height:14%" onclick="pickBox(this,1)">块 2 · 第 37 题</div>
+          <div class="bbox" style="left:8%;top:74%;width:82%;height:20%" onclick="pickBox(this,2)">块 3 · 第 38 题</div>
+        </div>
+        <div class="card trn-res" style="overflow:hidden">
+          <div style="padding:10px 14px;font-size:13px;font-weight:600">切题结果与判定</div>
+          <div id="cropList"></div>
+          <div style="padding:12px 14px;border-top:1px solid var(--line-soft)">
+            <button class="btn primary" onclick="submitVerdict()">提交判定</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="padding:14px 16px;display:flex;gap:14px;align-items:center">
+      <span style="font-size:13px;font-weight:600">切题版本</span>
+      <span class="pill pub">v2 · 使用中</span>
+      <span class="pill none">v3 · 草稿（本页判定累计 12 条）</span>
+      <div style="flex:1"></div>
+      <button class="btn primary" onclick="publishV()">发布 v3</button>
+    </div>
+  </div>
+
+</div>
+
+<div class="toast" id="toastEl"></div>
+
+<script>
+function toast(msg) {
+  const el = document.getElementById("toastEl");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(window.__tt);
+  window.__tt = setTimeout(() => el.classList.remove("show"), 1800);
+}
+function switchPage(p) {
+  document.querySelectorAll(".pgview").forEach(v => v.classList.remove("on"));
+  document.getElementById("view-" + p).classList.add("on");
+  document.getElementById("pg-review").classList.toggle("on", p === "review");
+  document.getElementById("pg-train").classList.toggle("on", p === "train");
+  document.getElementById("crumbCur").textContent = p === "review" ? "批次 #10033" : "切题训练";
+}
+
+/* ════ 批次详情工作台 ════ */
+const TYPE_L = { SINGLE: "单选题", MULTI: "多选题", JUDGE: "判断题", FILL: "填空题", ANALYZE: "分析题", GROUP: "题组材料" };
+const ST_L = { PENDING: "待确认", CONFIRMED: "已确认", EDITED: "已编辑", DISCARDED: "已丢弃" };
+const ST_C = { PENDING: "blue", CONFIRMED: "pub", EDITED: "pub", DISCARDED: "none" };
+
+let items = [
+  { id: 1, seq: 1, kind: "q", type: "SINGLE", status: "CONFIRMED", abnormal: false, stem: "平带传动中，带的速度过快会导致以下哪种后果？", answer: "B", opts: 4, figs: 0, subs: [], notes: [] },
+  { id: 2, seq: 2, kind: "q", type: "SINGLE", status: "PENDING", abnormal: false, stem: "V 带传动中，小带轮包角一般不应小于多少度？", answer: "B", opts: 4, figs: 0, subs: [], notes: [] },
+  { id: 3, seq: 3, kind: "q", type: "FILL", status: "PENDING", abnormal: true, stem: "滚动轴承的基本额定寿命是指一批相同轴承中 ________ 的轴承能达到的寿命。", answer: "", opts: 0, figs: 0, subs: [], notes: [{ tone: "err", text: "缺答案" }] },
+  { id: 4, seq: 4, kind: "q", type: "JUDGE", status: "CONFIRMED", abnormal: false, stem: "凸缘联轴器能补偿两轴的相对位移。", answer: "错误", opts: 0, figs: 0, subs: [], notes: [] },
+  { id: 5, seq: 5, kind: "q", type: "ANALYZE", status: "PENDING", abnormal: true, stem: "某减速器采用斜齿轮-锥齿轮二级传动，试分析锥齿轮应布置在高速级还是低速级。", answer: "", opts: 0, figs: 0, subs: [{ n: 1, done: true }, { n: 2, done: false }, { n: 3, done: false }], notes: [{ tone: "err", text: "第 2、3 问缺答案" }] },
+  { id: 6, seq: 6, kind: "q", type: "MULTI", status: "EDITED", abnormal: false, stem: "关于蜗杆传动的特点，下列说法正确的有哪些？", answer: "AC", opts: 4, figs: 0, subs: [], notes: [] },
+  { id: 7, seq: 7, kind: "q", type: "SINGLE", status: "PENDING", abnormal: true, stem: "图中轴系结构采用的是哪种支承方式？", answer: "B", opts: 4, figs: 2, subs: [], notes: [{ tone: "warn", text: "图待确认" }],
+    optfig: true,
+    figdet: [
+      { point: "STEM", plabel: "题干图", review: true, scale: 100, shared: false, montage: false },
+      { point: "OPT_A", plabel: "选项图 A", review: true, scale: null, shared: false, montage: true },
+    ] },
+  { id: 8, seq: 8, kind: "q", type: "SINGLE", status: "DISCARDED", abnormal: false, stem: "（重复题）带传动中弹性滑动不可避免。", answer: "正确", opts: 0, figs: 0, subs: [], notes: [] },
+];
+let filterMode = "all";
+let selId = 3;
+let checkedIds = new Set();
+let listMode = "list";
+let mathOn = false;
+let aiOpen = false;
+
+function visible() {
+  if (filterMode === "abn") return items.filter(i => i.abnormal && i.status !== "DISCARDED");
+  if (filterMode === "pend") return items.filter(i => i.status === "PENDING");
+  if (filterMode === "done") return items.filter(i => i.status === "CONFIRMED" || i.status === "EDITED");
+  return items;
+}
+function counts() {
+  return {
+    all: items.length,
+    abn: items.filter(i => i.abnormal && i.status !== "DISCARDED").length,
+    pend: items.filter(i => i.status === "PENDING").length,
+    done: items.filter(i => i.status === "CONFIRMED" || i.status === "EDITED").length,
+  };
+}
+function setFilter(f) {
+  filterMode = f;
+  document.querySelectorAll(".filters button").forEach(b => b.classList.toggle("on", b.dataset.f === f));
+  renderList();
+}
+function selectSeq(n) {
+  const it = items.find(i => i.seq === n);
+  if (it) { selId = it.id; filterMode = "all"; setFilter("all"); }
+}
+function toggleAll(el) {
+  const vis = visible().filter(i => i.status !== "DISCARDED");
+  if (el.checked) vis.forEach(i => checkedIds.add(i.id)); else checkedIds.clear();
+  renderList();
+}
+function toggleListMode() {
+  listMode = listMode === "list" ? "paper" : "list";
+  renderList();
+}
+function toggleCtx() { document.getElementById("ctxPanel").classList.toggle("open"); }
+
+function renderCounts() {
+  const c = counts();
+  document.getElementById("cAll").textContent = c.all;
+  document.getElementById("cAbn").textContent = c.abn;
+  document.getElementById("cPend").textContent = c.pend;
+  document.getElementById("cDone").textContent = c.done;
+  const done = c.done, total = c.all;
+  document.getElementById("ctxDone").textContent = done;
+  document.getElementById("ctxTotal").textContent = total;
+}
+
+function renderList() {
+  const vis = visible();
+  document.getElementById("listCount").textContent = `${vis.length} / ${items.length}`;
+  document.getElementById("listTitle").textContent = listMode === "paper" ? "卷面预览" : "题目列表";
+  document.getElementById("listRows").style.display = listMode === "list" ? "block" : "none";
+  document.getElementById("paperList").classList.toggle("show", listMode === "paper");
+  document.getElementById("chkAll").checked = vis.length > 0 && vis.every(i => checkedIds.has(i.id) || i.status === "DISCARDED");
+
+  document.getElementById("listRows").innerHTML = vis.map(it => {
+    const sel = it.id === selId;
+    const cls = it.status === "DISCARDED" ? "disc" : (it.status === "CONFIRMED" || it.status === "EDITED") ? "done" : "";
+    const subs = it.subs.length ? `<div class="subs">` + it.subs.map(s =>
+      `<span class="subchip ${s.done ? "done" : ""}" title="第 ${s.n} 问${s.done ? "已填答案" : "缺答案"}">问 ${s.n}</span>`).join("") + `</div>` : "";
+    const note = it.notes.length ? `<div class="note ${it.notes[0].tone}">${it.notes[0].text}</div>` : "";
+    const thumb = it.figs ? `<span class="thumb">图${it.figs}</span>` : "";
+    const meta = [it.answer ? `答案 ${it.answer}` : "无答案", it.opts ? `${it.opts} 选项` : "", it.figs ? `图 ${it.figs}` : ""].filter(Boolean).join(" · ");
+    return `<div class="row ${sel ? "sel" : ""} ${cls}" onclick="selectItem(${it.id})">
+      <span onclick="event.stopPropagation()"><input type="checkbox" ${checkedIds.has(it.id) ? "checked" : ""} ${it.status === "DISCARDED" ? "disabled" : ""} onchange="tgChk(${it.id},this)"></span>
+      <span class="seq">#${it.seq}</span>
+      <div class="body">
+        <div class="top"><span class="tag">${TYPE_L[it.type]}</span><span class="pill ${ST_C[it.status]}">${ST_L[it.status]}</span>${it.abnormal ? `<span class="pill hard">异常</span>` : ``}</div>
+        <div class="stem">${it.stem}</div>
+        <div class="meta">${meta}</div>
+        ${subs}${note}
+      </div>
+      ${thumb}
+    </div>`;
+  }).join("");
+
+  document.getElementById("paperList").innerHTML =
+    `<div style="padding:10px 6px;font-size:13px;color:var(--ink-2)">期末试卷 A · 第 2 页（单击切换右侧校对）</div>` +
+    vis.filter(i => i.status !== "DISCARDED").map(it =>
+      `<div class="pitem ${it.id === selId ? "sel" : ""}" onclick="selectItem(${it.id})" ondblclick="toast('演示：放大预览第 ${it.seq} 题')">
+        <b>${it.seq}.</b> ${it.stem}${it.figs ? `　<span class="thumb" style="display:inline-flex;width:34px;height:24px;font-size:10px">图</span>` : ``}
+      </div>`).join("");
+}
+
+function tgChk(id, el) { el.checked ? checkedIds.add(id) : checkedIds.delete(id); renderList(); }
+function selectItem(id) { selId = id; mathOn = false; aiOpen = false; figSel = 0; renderList(); renderDetail(); }
+
+function renderDetail() {
+  const it = items.find(i => i.id === selId);
+  const pane = document.getElementById("detailPane");
+  if (!it || it.status === "DISCARDED") {
+    pane.innerHTML = `<div class="card" style="flex:1;text-align:center;padding:70px 0;color:var(--ink-2)">该题已丢弃，从左侧另选一题</div>`;
+    return;
+  }
+  const labels = ["A", "B", "C", "D"];
+  const fmt = [
+    { l: "x²", b: "^{", a: "}" }, { l: "x₂", b: "_{", a: "}" },
+    { l: "a/b", b: "$\\frac{", a: "}{b}$" }, { l: "√", b: "$\\sqrt{", a: "}$" },
+    { l: "°", p: "°" }, { l: "φ", p: "φ" }, { l: "±", p: "±" }, { l: "≤", p: "≤" },
+  ];
+  let html = `<div class="card detail" style="overflow:hidden">
+    <div class="dhead">
+      <span class="seq">第 ${it.seq} 题</span>
+      <button class="btn primary" style="padding:4px 12px;font-size:12px" onclick="askAI(${it.id})">AI 优化</button>
+      <button class="btn ${mathOn ? "primary" : ""}" style="padding:4px 12px;font-size:12px" onclick="mathOn=!mathOn;renderDetail()">Σ 公式</button>
+      <button class="btn" style="padding:4px 12px;font-size:12px" onclick="toast('演示：原题预览浮层')">原题预览</button>
+      <span class="tag">${TYPE_L[it.type]}</span>
+      <span class="pill ${ST_C[it.status]}">${ST_L[it.status]}</span>
+      <span class="hint" style="font-size:12px;color:var(--ink-2);margin-left:2px" id="saveFlash"></span>
+      <div class="sp"></div>
+      <button class="btn" style="padding:4px 12px;font-size:12px" onclick="toast('演示：符号标记')">符号标记</button>
+      <button class="btn" style="padding:4px 12px;font-size:12px" onclick="toast('演示：重新框选本题')">重新切题</button>
+      <button class="btn" style="padding:4px 12px;font-size:12px" onclick="saveItem(${it.id})">保存</button>
+      <button class="btn primary" style="padding:4px 12px;font-size:12px" onclick="confirmItem(${it.id})">确认本题</button>
+      <button class="btn danger" style="padding:4px 12px;font-size:12px" onclick="discardItem(${it.id})">丢弃</button>
+    </div>
+    <div class="dbody">
+      <div class="fmtbar ${mathOn ? "open" : ""}">` +
+      fmt.map((f, i) => `<button onclick="insDetail(${it.id},${i})">${f.l}</button>`).join("") + `</div>
+      <div class="frow"><span class="flb">题干</span>
+        <textarea class="fin" id="dStem" rows="3" oninput="onDetailStem(${it.id},this)">${it.stem}</textarea>
+        <div class="mathprev ${it.stem.includes("$") ? "show" : ""}" id="mathPrev">${it.stem.includes("$") ? it.stem.replace(/\$[^$]*\$/g, "〔公式〕") : ""}</div>
+      </div>`;
+  const picked = (it.answer || "").split("");
+  if (it.opts) {
+    const hint = it.type === "JUDGE" ? `<span class="opt-hint">判断题：A. 正确 / B. 错误</span>`
+      : it.type === "MULTI" ? `<span class="opt-hint">可多选</span>` : ``;
+    html += `<div class="frow"><span class="flb">选项${hint}</span>` +
+      labels.slice(0, it.opts).map(L => {
+        const hasFig = it.optfig && L === "A";
+        return `<div class="optrow ${picked.includes(L) ? "is-picked" : ""}" onclick="pickOpt(${it.id},'${L}')">
+          <span class="ol">${L}</span>
+          <input class="fin" value="${hasFig ? "" : "选项 " + L + " 的内容"}" placeholder="${hasFig ? "图片选项（可补充文字）" : "选项内容"}" onclick="event.stopPropagation()">
+          ${it.type !== "JUDGE" ? `<button class="optdot" title="删除这个选项" onclick="event.stopPropagation();toast('演示：删除选项 ${L}')"><span class="dot"></span><span class="txt">删除</span></button>` : ``}
+          ${hasFig ? `<div class="optfig" onclick="event.stopPropagation()"><div class="figph wide" onclick="toast('演示：点击看原图')">选项图 A</div></div>` : ``}
+        </div>`;
+      }).join("") +
+      `<div class="opt-acts">
+        <span class="lnk" onclick="toast('演示：添加选项')">＋ 添加选项</span>
+        <span>本题答案：<b>${it.answer || "未选"}</b></span>
+        ${it.type === "SINGLE" && it.opts !== 4 ? `<span class="warn">选项数 ${it.opts}（选择题应为 4）</span>` : ``}
+      </div></div>`;
+  }
+  if (it.subs.length) {
+    html += `<div class="frow"><span class="flb">小问（${it.subs.filter(s => s.done).length}/${it.subs.length} 已填答案）</span>` +
+      it.subs.map(s =>
+        `<div class="subq">
+          <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px">
+            <span class="ol" style="width:auto">第 ${s.n} 问</span>
+            <span class="pill ${s.done ? "pub" : "hard"}">${s.done ? "答案已填" : "缺答案"}</span>
+          </div>
+          <textarea class="fin" rows="1" placeholder="小问参考答案">${s.done ? "低速级" : ""}</textarea>
+        </div>`).join("") + `</div>`;
+  } else if (it.type === "FILL") {
+    html += `<div class="frow"><span class="flb">填空答案</span>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px">
+        <span class="opt-hint">空数</span>
+        <select class="fsel" style="width:76px"><option>1</option></select>
+      </div>
+      <textarea class="fin" rows="3" placeholder="每行一个空的答案；同一空多个可接受答案用 / 分隔">${it.answer}</textarea></div>`;
+  } else if (!it.opts) {
+    html += `<div class="frow"><span class="flb">参考答案 / 作答要点</span>
+      <textarea class="fin" rows="3" placeholder="主观题无 ABCD 选项；这里填写参考答案或评分要点（入库前必须填）">${it.answer}</textarea></div>`;
+  }
+  html += `<div class="frow"><span class="flb">解析</span><textarea class="fin" rows="2"></textarea></div>
+    </div>
+  </div>
+  <div class="side">
+    <div class="card sidecard">
+      <div class="tt">判定</div>
+      <div class="frow"><span class="flb">课程</span><select class="fsel"><option>机械基础（JXJC）</option></select></div>
+      <div class="frow"><span class="flb">知识点</span><div>
+        <span class="nchip on">K03 带传动</span><span class="nchip">K41 轴系结构</span><span class="nchip">K34 轴承</span>
+      </div></div>
+      <div class="frow" style="margin-bottom:0"><span class="flb">难度</span>
+        <select class="fsel"><option>由 AI 判断</option><option>易</option><option>中</option><option>难</option></select></div>
+    </div>
+    ${it.figs ? figPanel(it) : `<div class="card sidecard"><div class="tt">配图与素材</div><div class="figempty">还没有素材</div></div>`}
+    <div class="card sidecard">
+      <div class="tt">校验与提示</div>` +
+      (it.notes.length
+        ? it.notes.map(n => `<span class="vchip ${n.tone === "err" ? "err" : "warn"}" onclick="toast('演示：定位到问题字段')">${n.text}</span>`).join("")
+        : `<span style="font-size:12px;color:var(--ink-3)">本题无校验提示</span>`) + `
+    </div>
+  </div>`;
+  pane.innerHTML = html;
+}
+
+/* ════ 配图与素材面板 ════ */
+const PT_L = { STEM: "题干图", MATERIAL: "材料图", OPT_A: "选项图 A", OPT_B: "选项图 B", OPT_C: "选项图 C", OPT_D: "选项图 D" };
+function pointLabel(p) { return PT_L[p] || p; }
+let figSel = 0;
+function figPanel(it) {
+  const f = it.figdet[figSel];
+  const pts = [["STEM", "题干图"], ["MATERIAL", "材料图"], ["OPT_A", "选项 A"], ["OPT_B", "选项 B"], ["OPT_C", "选项 C"], ["OPT_D", "选项 D"]];
+  const mountedElsewhere = it.figdet.filter((x, i) => i !== figSel).map(x => x.point);
+  let h = `<div class="card sidecard">
+    <div class="tt">配图与素材<span class="pill blue" style="margin-left:6px">${it.figs} 张</span></div>
+    <div class="figcard">
+      <div class="figmain ${f.montage ? "wide" : ""}" onclick="toast('演示：点击看原图')">${f.montage ? "A　B　C　D" : f.plabel}</div>
+      <div class="figtags">
+        <span class="tag">${pointLabel(f.point)}</span>
+        ${f.review ? `<span class="pill mid">待确认</span>` : ``}
+        ${f.montage ? `<span class="pill pub">自动拆分（按顺序）</span>` : ``}
+        ${f.shared ? `<span class="pill blue">共用</span>` : ``}
+      </div>
+      <div class="figmount"><span>挂到</span>
+        <select class="fsel" onchange="setAttach(${it.id}, this.value)">
+          ${pts.map(p => `<option value="${p[0]}" ${f.point === p[0] ? "selected" : ""} ${mountedElsewhere.includes(p[0]) ? "disabled" : ""}>${p[1]}</option>`).join("")}
+        </select>
+      </div>
+      ${f.scale !== null ? `<div class="figscale"><span>大小</span>
+        <input type="range" min="20" max="200" step="10" value="${f.scale}" oninput="setScale(${it.id}, this.value)">
+        <span class="val" id="figScaleVal">${f.scale}%</span>
+        ${f.scale !== 100 ? `<button class="btn rst" onclick="setScale(${it.id}, 100)">原尺寸</button>` : ``}
+      </div>` : ``}
+      <div class="figacts">
+        ${f.review ? `<button class="btn primary" onclick="confirmFig(${it.id})">确认</button>` : ``}
+        <button class="btn" onclick="toast('演示：调整（框选裁剪 / 重新切框）')">调整</button>
+        <button class="btn" onclick="toast('演示：共用给连续几道题')">共用</button>
+        ${f.montage ? `<button class="btn primary" onclick="toast('演示：一键分割 → A/B/C/D 四张选项图')">一键分割</button>` : ``}
+        <button class="btn danger" onclick="delFig(${it.id})">删除</button>
+      </div>
+    </div>
+    ${it.figs > 1 ? `<div class="figstrip">${it.figdet.map((x, i) =>
+      `<button class="figmini ${i === figSel ? "on" : ""}" title="${pointLabel(x.point)}" onclick="figSel = ${i}; renderDetail()">${x.montage ? "拼图" : (x.point === "STEM" ? "题干" : "选项")}</button>`).join("")}</div>` : ``}
+  </div>`;
+  return h;
+}
+function pickOpt(id, L) {
+  const it = items.find(i => i.id === id);
+  if (it.type === "MULTI") {
+    const arr = (it.answer || "").split("").filter(Boolean);
+    const ix = arr.indexOf(L);
+    if (ix >= 0) arr.splice(ix, 1); else arr.push(L);
+    it.answer = arr.sort().join("");
+  } else {
+    it.answer = it.answer === L ? "" : L;
+  }
+  renderDetail();
+}
+function setAttach(id, v) {
+  const it = items.find(i => i.id === id);
+  it.figdet[figSel].point = v;
+  it.figdet[figSel].plabel = pointLabel(v);
+  if (v.startsWith("OPT")) it.figdet[figSel].scale = null;
+  renderDetail();
+  toast("挂载点已改为 " + pointLabel(v));
+}
+function setScale(id, v) {
+  const it = items.find(i => i.id === id);
+  it.figdet[figSel].scale = Number(v);
+  const val = document.getElementById("figScaleVal");
+  if (val && !v) return;
+  renderDetail();
+}
+function confirmFig(id) {
+  const it = items.find(i => i.id === id);
+  it.figdet[figSel].review = false;
+  if (!it.figdet.some(f => f.review)) {
+    it.notes = it.notes.filter(n => n.text !== "图待确认");
+    if (!it.notes.length) it.abnormal = false;
+  }
+  renderCounts(); renderList(); renderDetail();
+  toast("素材已确认");
+}
+function delFig(id) {
+  const it = items.find(i => i.id === id);
+  it.figdet.splice(figSel, 1);
+  it.figs = it.figdet.length;
+  figSel = 0;
+  renderCounts(); renderList(); renderDetail();
+  toast("已删除（资源本身保留）");
+}
+
+function onDetailStem(id, el) {
+  const it = items.find(i => i.id === id);
+  it.stem = el.value;
+  const prev = document.getElementById("mathPrev");
+  if (prev) {
+    const has = it.stem.includes("$");
+    prev.classList.toggle("show", has);
+    prev.textContent = has ? it.stem.replace(/\$[^$]*\$/g, "〔公式〕") : "";
+  }
+}
+function insDetail(id, i) {
+  const ta = document.getElementById("dStem");
+  if (!ta) return;
+  const fmt = [
+    { b: "^{", a: "}" }, { b: "_{", a: "}" },
+    { b: "$\\frac{", a: "}{b}$" }, { b: "$\\sqrt{", a: "}$" },
+    { p: "°" }, { p: "φ" }, { p: "±" }, { p: "≤" },
+  ][i];
+  const s = ta.selectionStart ?? 0, e = ta.selectionEnd ?? 0;
+  const it = items.find(x => x.id === id);
+  const sel = it.stem.slice(s, e);
+  const txt = fmt.p !== undefined ? fmt.p : fmt.b + sel + fmt.a;
+  it.stem = it.stem.slice(0, s) + txt + it.stem.slice(e);
+  renderDetail();
+}
+function askAI(id) {
+  toast("演示：AI 优化弹层（题干/选项/答案/解析 四段建议，逐段采纳或全部采纳）");
+}
+function flashSave(id, ok) {
+  const el = document.getElementById("saveFlash");
+  if (el) { el.textContent = ok ? "✓ 已自动保存" : "保存中…"; }
+}
+function saveItem(id) {
+  flashSave(id, false);
+  setTimeout(() => { flashSave(id, true); }, 400);
+}
+function confirmItem(id) {
+  const it = items.find(i => i.id === id);
+  const blocker = it.notes.find(n => n.tone === "err");
+  if (blocker) { toast(`不能确认：${blocker.text}`); return; }
+  it.status = "CONFIRMED";
+  renderCounts(); renderList(); renderDetail();
+  toast(`第 ${it.seq} 题已确认`);
+}
+function discardItem(id) {
+  const it = items.find(i => i.id === id);
+  it.status = "DISCARDED";
+  renderCounts(); renderList(); renderDetail();
+  toast(`第 ${it.seq} 题已丢弃`);
+}
+function applyBatch() {
+  const pend = items.filter(i => i.status === "PENDING");
+  if (pend.length) { toast(`还有 ${pend.length} 题待确认（第 ${pend.map(i => i.seq).join("、")} 题）`); return; }
+  const skip = items.filter(i => i.status === "DISCARDED");
+  const ok = items.filter(i => i.status !== "DISCARDED");
+  document.getElementById("batchStatus").textContent = "已入库";
+  document.getElementById("batchStatus").className = "pill pub";
+  const rc = document.getElementById("resultCard");
+  rc.style.display = "block";
+  rc.innerHTML = `<b>入库 ${ok.length}</b> · 跳过 ${skip.length} · 失败 0` +
+    (skip.length ? skip.map(s => `<div class="ritem">第 ${s.seq} 题：已丢弃（重复题）</div>`).join("") : "");
+  toast("演示：批次已入库");
+}
+
+/* ════ 切题训练 ════ */
+let pendRows = [
+  { id: 1, seq: "批次 #10033 · 第 7 题", diff: "与 v2 版本切分差 1 处", note: "系统框比老师手工框多含了图注" },
+  { id: 2, seq: "批次 #10031 · 第 3 题", diff: "与 v2 版本切分差 1 处", note: "系统框少切了选项 D" },
+  { id: 3, seq: "批次 #10029 · 第 12 题", diff: "与 v2 版本切分差 1 处", note: "系统框把两道判断题切在了一起" },
+];
+function renderPend() {
+  document.getElementById("pendCount").textContent = pendRows.length + " 条";
+  document.getElementById("pendList").innerHTML = pendRows.length
+    ? pendRows.map(r =>
+      `<li><span>${r.seq}</span><span class="diff">${r.diff}</span><span style="color:var(--ink-2)">${r.note}</span>
+        <div class="sp"></div>
+        <button class="btn" style="padding:3px 12px;font-size:12px" onclick="reviewPend(${r.id},true)">采纳</button>
+        <button class="btn danger" style="padding:3px 12px;font-size:12px" onclick="reviewPend(${r.id},false)">放弃</button></li>`).join("")
+    : `<li style="color:var(--ink-3)">没有待复核的切分差异</li>`;
+  document.getElementById("pendCard").style.display = pendRows.length ? "block" : "none";
+}
+function reviewPend(id, ok) {
+  const r = pendRows.find(x => x.id === id);
+  pendRows = pendRows.filter(x => x.id !== id);
+  renderPend();
+  toast(ok ? `已采纳系统切分（${r.seq}）` : `已按老师手工框为准（${r.seq}）`);
+}
+
+const VERDICTS = ["正确", "偏移", "漏切", "多切"];
+let crops = [
+  { n: 1, label: "第 36 题（含图注）", v: "正确" },
+  { n: 2, label: "第 37 题", v: "偏移" },
+  { n: 3, label: "第 38 题", v: "正确" },
+];
+function renderCrops() {
+  document.getElementById("cropList").innerHTML = crops.map(c =>
+    `<div class="crop">
+      <span class="cthumb">块 ${c.n}</span>
+      <div class="cr">${c.label}</div>
+      <select onchange="crops[${c.n - 1}].v=this.value">` +
+      VERDICTS.map(v => `<option ${c.v === v ? "selected" : ""}>${v}</option>`).join("") +
+      `</select></div>`).join("");
+}
+function pickBox(el, i) {
+  document.querySelectorAll(".bbox").forEach(b => b.classList.remove("sel"));
+  el.classList.add("sel");
+  toast(`已选中块 ${i + 1}，在右侧调整判定`);
+}
+function submitVerdict() {
+  const bad = crops.filter(c => c.v !== "正确").length;
+  toast(bad ? `已提交：${crops.length - bad} 正确 · ${bad} 处待修正，计入 v3` : "已提交：全部判定正确，计入 v3");
+}
+function publishV() {
+  toast("演示：v3 已发布，本机构下一次导入切题即用 v3，v2 归档");
+}
+
+/* init */
+renderCounts();
+renderList();
+renderDetail();
+renderPend();
+renderCrops();
+</script>
+</body>
+</html>

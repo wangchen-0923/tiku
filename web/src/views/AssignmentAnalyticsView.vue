@@ -200,6 +200,19 @@ const tab = ref<'overview' | 'items'>('overview')
 const itemAnalysis = ref<A.ItemAnalysisResult | null>(null)
 const itemLoading = ref(false)
 
+// ★ 学情摘要（3 条结论 + 3 条建议 + 干扰项错因）：
+//   只做展示，不参与判分；每条结论都带依据，教师可核对。
+const summary = ref<A.StudySummary | null>(null)
+
+async function loadSummary(): Promise<void> {
+  try {
+    summary.value = await A.getStudySummary(id.value)
+  } catch {
+    // 摘要失败不影响主报告（成绩可能还没出来）
+    summary.value = null
+  }
+}
+
 /**
  * 逐题指标。
  *
@@ -234,6 +247,17 @@ function itemRowClass({ row }: { row: A.ItemStatRow }): string {
   if (!row.sample_sufficient) return 'row-muted'
   if (row.d !== null && row.d < 0.2) return 'row-bad'
   return ''
+}
+
+/**
+ * 这道整题的小问里，有没有「缺明细」的份。
+ *
+ * ★ 只给整题总分的那部分学生在小问上没有记录，各问样本会比整题少。
+ *   界面必须把这件事说出来：否则老师看到「样本 8」会以为只有 8 人
+ *   做这道题，实际是另外 37 人只给了一个总分。
+ */
+function subHasMissing(row: A.ItemStatRow): boolean {
+  return (row.sub_items || []).some((s) => s.missing > 0)
 }
 
 async function load(): Promise<void> {
@@ -383,6 +407,7 @@ onMounted(async () => {
   // ★ 题目分析默认**读快照**（不传 refresh）：每次打开学情页重算
   //   25 题 × 45 人要等十几秒。首次访问后端会自动算一次。
   void loadItems(false)
+  void loadSummary()
 })
 
 async function pick(sid: number): Promise<void> {
@@ -411,6 +436,14 @@ async function pick(sid: number): Promise<void> {
           @click="router.push({ name: 'GradingWorkbench', params: { id } })"
         >
           去批改
+        </el-button>
+        <!-- ★ 闭环第 4→5 步的直达口：看完学情就地按弱项生成练习，
+             不必先退回作业详情再点「精准练习」。 -->
+        <el-button
+          type="primary"
+          @click="router.push({ name: 'AssignmentPractice', params: { id } })"
+        >
+          去生成练习
         </el-button>
         <el-button @click="load">刷新</el-button>
       </div>
@@ -982,6 +1015,79 @@ async function pick(sid: number): Promise<void> {
     </el-dialog>
     </div>
 
+    <!-- ══════════ ★ 学情摘要（只展示，不参与判分） ══════════ -->
+    <section v-show="tab === 'overview' && summary" class="zf-card">
+      <div class="zf-card__head">
+        <h2 class="zf-card__title">学情摘要</h2>
+        <div class="zf-row">
+          <el-tag v-if="summary?.source === 'STATS'" size="small" type="info">
+            统计汇总
+          </el-tag>
+          <el-tag v-else size="small" type="success">AI 生成</el-tag>
+          <el-tag
+            v-if="summary?.ai_status === 'DISABLED'"
+            size="small"
+            type="warning"
+          >
+            AI 未启用
+          </el-tag>
+        </div>
+      </div>
+      <div class="zf-card__body">
+        <el-row :gutter="16">
+          <el-col :span="12">
+            <h3 class="hr-sub">结论</h3>
+            <ul v-if="summary?.conclusions.length" class="hr-list">
+              <li v-for="(c, i) in summary.conclusions" :key="'c' + i">
+                <span>{{ c.text }}</span>
+                <em class="hr-basis">依据：{{ c.basis }}</em>
+              </li>
+            </ul>
+            <p v-else class="zf-dim">数据不足，暂无可核对结论。</p>
+          </el-col>
+          <el-col :span="12">
+            <h3 class="hr-sub">建议</h3>
+            <ul v-if="summary?.suggestions.length" class="hr-list">
+              <li v-for="(s, i) in summary.suggestions" :key="'s' + i">
+                <span>{{ s.text }}</span>
+                <em class="hr-basis">依据：{{ s.basis }}</em>
+              </li>
+            </ul>
+            <p v-else class="zf-dim">暂无可给建议。</p>
+          </el-col>
+        </el-row>
+
+        <el-divider content-position="left">干扰项错因</el-divider>
+        <template v-if="summary?.error_reasons.status === 'OK'">
+          <div class="zf-row" style="flex-wrap: wrap; gap: 8px">
+            <el-tag
+              v-for="t in summary.error_reasons.totals"
+              :key="t.reason"
+              size="small"
+              type="danger"
+            >
+              {{ t.reason }} × {{ t.count }}
+            </el-tag>
+          </div>
+          <p class="zf-dim" style="margin-top: 8px">
+            依据已标注 {{ summary.error_reasons.annotated_labels }} /
+            {{ summary.error_reasons.wrong_labels }} 个错选项
+          </p>
+        </template>
+        <el-alert
+          v-else
+          type="info"
+          :closable="false"
+          show-icon
+          :title="summary?.error_reasons.message"
+        />
+
+        <p class="zf-dim" style="margin-top: 12px">
+          {{ summary?.disclaimer }}
+        </p>
+      </div>
+    </section>
+
     <!-- ══════════ ★ 题目分析（逐题指标，21 文档任务四） ══════════ -->
     <section v-show="tab === 'items'" class="zf-card">
       <div class="zf-card__head">
@@ -1026,6 +1132,59 @@ async function pick(sid: number): Promise<void> {
           :row-class-name="itemRowClass"
         >
           <el-table-column prop="seq" label="题号" width="64" />
+          <!-- ★ 整题的小问明细收在展开行里：小问可能有 12 个，摊在列里
+               会把整张表挤成横向滚动；而老师是「先看这道题有问题、
+               再问是哪一问」的动线，展开正好对上。 -->
+          <el-table-column type="expand" width="44">
+            <template #default="{ row }">
+              <div v-if="row.sub_items?.length" class="subs">
+                <div class="subs__head">
+                  第 {{ row.seq }} 题 · 小问得分率（{{ row.sub_items.length }} 问）
+                  <span
+                    v-if="subHasMissing(row)"
+                    class="zf-dim"
+                  >
+                    · 有人只给了整题总分，那些份没有小问明细，故各问样本偏少
+                  </span>
+                </div>
+                <table class="subs__table">
+                  <thead>
+                    <tr>
+                      <th style="width: 56px">小问</th>
+                      <th style="width: 96px">题型</th>
+                      <th>题干</th>
+                      <th style="width: 56px">配分</th>
+                      <th style="width: 76px">样本</th>
+                      <th style="width: 64px">平均</th>
+                      <th style="width: 76px">得分率</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="s in row.sub_items" :key="s.no">
+                      <td>({{ s.no }})</td>
+                      <td>{{ s.type_label || s.qtype }}</td>
+                      <td class="subs__stem">{{ s.stem_text }}</td>
+                      <td>{{ s.max_score }}</td>
+                      <td>
+                        {{ s.n }}
+                        <span v-if="s.missing > 0" class="zf-dim">
+                          （缺 {{ s.missing }}）
+                        </span>
+                      </td>
+                      <td>{{ s.mean }}</td>
+                      <td>
+                        <span v-if="s.p === null" class="zf-dim">—</span>
+                        <span v-else>{{ (s.p * 100).toFixed(0) }}%</span>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div v-else class="zf-dim subs__none">
+                这是一道独立题，没有小问。
+              </div>
+            </template>
+          </el-table-column>
           <el-table-column prop="question_type" label="题型" width="110" />
           <el-table-column label="分值" width="70">
             <template #default="{ row }">{{ row.max_score }}</template>
@@ -1035,6 +1194,14 @@ async function pick(sid: number): Promise<void> {
           </el-table-column>
           <el-table-column label="平均分" width="80">
             <template #default="{ row }">{{ row.mean }}</template>
+          </el-table-column>
+          <el-table-column label="平均用时" width="90">
+            <template #default="{ row }">
+              <span v-if="row.avg_elapsed_ms" class="zf-dim">
+                {{ (row.avg_elapsed_ms / 1000).toFixed(1) }}s
+              </span>
+              <span v-else class="zf-dim">—</span>
+            </template>
           </el-table-column>
           <el-table-column label="难度 p" width="120">
             <template #default="{ row }">
@@ -1321,8 +1488,64 @@ async function pick(sid: number): Promise<void> {
   text-decoration: line-through;
 }
 .bad { color: var(--zf-danger, #d93025); }
+
+/* ── 展开行：逐小问得分率 ──
+   ★ 用原生 table 而不是嵌套 el-table：小问最多 12 行，
+     嵌套表格要背 header 对齐与滚动条两套问题，收益不抵成本。 */
+.subs {
+  padding: var(--zf-space-2) var(--zf-space-4);
+}
+.subs__head {
+  font-size: var(--zf-text-sm);
+  font-weight: 600;
+  margin-bottom: var(--zf-space-1);
+}
+.subs__table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--zf-text-xs);
+  font-variant-numeric: tabular-nums;
+}
+.subs__table th,
+.subs__table td {
+  padding: 4px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--zf-border);
+  vertical-align: top;
+}
+.subs__table th {
+  color: var(--zf-text-secondary);
+  font-weight: 500;
+}
+.subs__stem {
+  word-break: break-word;
+  line-height: 1.5;
+}
+.subs__none {
+  padding: var(--zf-space-2) var(--zf-space-4);
+  font-size: var(--zf-text-xs);
+}
 /* ★ 区分度差的行整行淡红底：一眼扫出「白占卷面」的题。
    样本不足的行不标红 —— 那是数据不够，不是题目有问题。 */
 :deep(.row-bad) { background: rgba(217, 48, 37, 0.06); }
 :deep(.row-muted) { color: var(--zf-text-tertiary); }
+
+/* ── 学情摘要 ── */
+.hr-sub {
+  font-size: var(--zf-text-sm);
+  font-weight: 600;
+  margin: 0 0 6px;
+}
+.hr-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: var(--zf-text-sm);
+  line-height: 1.7;
+}
+.hr-basis {
+  display: block;
+  color: var(--zf-text-tertiary);
+  font-size: var(--zf-text-xs);
+  font-style: normal;
+}
 </style>

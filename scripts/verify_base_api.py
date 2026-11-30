@@ -523,7 +523,30 @@ def _run(org) -> int:
     print("\n【K1】知识体系（课程树 / 扁平列表 / 健康度）")
     r = ac.get(f"{KN}/courses/")
     check("课程列表 200", r.status_code == 200, str(r.status_code))
-    cid = _body(r)["data"]["items"][0]["id"]
+    items = (_body(r).get("data") or {}).get("items") or []
+    # ★★ 夹具更新（2026-11-23，批次 B 一人一棵树）：
+    #   课程列表按**归属人**收窄，探针管理员（刚 `User.objects.create` 出来）
+    #   名下一门课都没有 → 列表本来就是空的。原来直接 `items[0]` 会 IndexError，
+    #   而那不是接口错，是夹具在借**别人**（平台账户）的公共课程。
+    #   这里自己造一门（1 章 1 任务 1 知识点），下面的树断言才有得测；
+    #   `cleanup()` 已按 `TESTBD` 前缀清课程/章/任务/知识点，不会留垃圾。
+    if not items:
+        from apps.knowledge.services import KnowledgeTreeService
+
+        c0 = KnowledgeTreeService.create_course(
+            org_id=org_id, name="回归-基础接口课", code="TESTBD1",
+            created_by=admin)
+        ch0 = KnowledgeTreeService.create_chapter(
+            org_id=org_id, course_id=c0.id, seq=1, name="第 1 章")
+        tk0 = KnowledgeTreeService.create_task(
+            org_id=org_id, chapter_id=ch0.id, seq=1, name="任务 1")
+        KnowledgeTreeService.create_node(
+            org_id=org_id, task_id=tk0.id, name="知识点 1")
+        items = [{"id": c0.id, "code": c0.code}]
+    cid = items[0]["id"]
+    # ★ 章/任务编码是「课程编码 + 后缀」，断言不能写死 `JXJC-C`
+    #   （原来写死是因为夹具体总是借那门平台课；自建课程后编码变了）。
+    ccode = items[0].get("code") or "JXJC"
 
     r = ac.get(f"{KN}/courses/{cid}/tree/")
     check("知识树 200", r.status_code == 200,
@@ -608,7 +631,8 @@ def _run(org) -> int:
     check("建章 201", r.status_code == 201,
           f"{r.status_code} {json.dumps(_body(r), ensure_ascii=False)[:120]}")
     ch_id = _body(r)["data"]["id"]
-    check("★ 章编码自动生成", _body(r)["data"]["code"].startswith("JXJC-C"),
+    check("★ 章编码自动生成",
+          _body(r)["data"]["code"].startswith(f"{ccode}-C"),
           _body(r)["data"]["code"])
 
     r = ac.post(f"{KN}/tasks/", data=json.dumps({

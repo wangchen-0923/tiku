@@ -161,17 +161,47 @@ def main() -> int:
         check("★★ MANUAL 批次不建 IngestItem（切题确实跳过了）",
               IngestItem.objects.filter(batch=batch).count() == 0,
               str(IngestItem.objects.filter(batch=batch).count()))
-        check("★ 上传响应回显页数", int(data(up).get("pages") or 0) >= 1,
-              str(data(up)))
+        # ★★ 2026-11-04 判据改写：上传改成**异步**（`parse_job` 线程池）之后，
+        #   响应里的 `pages/detected` 只能是「快照」——切题还没跑，必然是 0。
+        #   原来那条「响应回显页数 ≥ 1」判的是同步时代的契约，现在必红，
+        #   且红的原因与页表是否落库无关。这里改判**异步契约**：必须给出凭据。
+        up_body = data(up) or {}
+        check("★ 上传响应给出异步凭据（job_id / submitted）",
+              bool(up_body.get("job_id")) and up_body.get("submitted") is True,
+              str(up_body)[:300])
 
-        check("★★ 源文件已留档（`file_keys` 非空）",
-              bool(batch.file_keys),
+        # ★ 2026-11-09：`file_keys` 从「裸 id 数组」升级成「带角色的列表」
+        #   （试卷 + 答案文件都要在里面）。读侧统一走 `filekeys`，
+        #   这里**不许**再写 `int(batch.file_keys[0])` —— dict 会直接 TypeError。
+        from apps.ingest import filekeys as _fk
+
+        _paper_ids = _fk.paper_asset_ids(batch.file_keys)
+        check("★★ 源文件已留档（`file_keys` 里有 PAPER）",
+              bool(_paper_ids),
               "源文件没留档 → 框选无法 300dpi 重裁图，页图也渲染不出来")
-        src = Asset.objects.filter(pk=int(batch.file_keys[0])).first() if batch.file_keys else None
+        src = Asset.objects.filter(pk=_paper_ids[0]).first() if _paper_ids else None
         check("★ 源文件是 UPLOAD_SOURCE 且属于本校",
               src is not None and src.kind == "UPLOAD_SOURCE"
               and src.org_id == org.id,
               f"{getattr(src, 'kind', None)}")
+
+        # ★★ 为什么在这里**同步**再跑一遍 `run_parse`：
+        #   本脚本全程在一个未提交的 `transaction.atomic()` 里，而切题跑在
+        #   `parse_job` 的线程池里 —— 线程用的是**另一条连接**，
+        #   PostgreSQL READ COMMITTED 下看不到这个批次，会把它判成
+        #   「批次 N 不存在」，页表于是永远是空的（脚本随即在页断言上崩）。
+        #   `run_parse` 就是线程体里的那个纯函数，进程内调它 = 走同一条代码路径，
+        #   只是不换线程。**不是**另写一份切题实现，断言才有意义。
+        if not IngestPage.objects.filter(batch=batch).exists():
+            from apps.ingest import parse_job as _pj
+
+            _pj.run_parse(
+                run_id=None, org_id=org.id, teacher_id=teacher.id,
+                batch_id=batch_id, filename="2020真题.pdf", data=pdf,
+                ai_scope=[], purpose="MANUAL",
+                source_asset_id=(_paper_ids[0] if _paper_ids else None),
+            )
+            batch.refresh_from_db()
 
         pages = list(IngestPage.objects.filter(batch=batch).order_by("page_no"))
         check("★ 页表已落库（有行可吸附）", bool(pages), "没有页表 → 框选画布空白")
@@ -195,9 +225,12 @@ def main() -> int:
         check("页清单标记可框选（rebuildable）", body.get("rebuildable") is True)
 
         r = c.get(f"{BATCHES}{batch_id}/pages/1/")
-        detail = data(r)
-        check("页详情返回行表", r.status_code == 200 and len(detail["lines"]) >= 5,
-              f"{len(detail.get('lines') or [])} 行")
+        # ★ 接口失败时 `data()` 可能返回 None —— 直接 `.get` 会把
+        #   「接口 500」伪装成 AttributeError（上一轮就是这么崩的）。
+        detail = data(r) or {}
+        check("页详情返回行表",
+              r.status_code == 200 and len(detail.get("lines") or []) >= 5,
+              f"{r.status_code} {len(detail.get('lines') or [])} 行")
 
         r = c.get(f"{BATCHES}{batch_id}/pages/1/image/")
         check("页图字节流可下载（PNG）",

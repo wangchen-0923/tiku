@@ -100,6 +100,11 @@ GENERIC_RULES: tuple[str, ...] = (
     "cn_punct_to_en",
     "normalize_subscript",
     "normalize_unit_space",
+    # ★ 区间符与百分号放在单位归一之后、去尾标点之前（2026-11-22）：
+    #   `normalize_unit_space` 可能引入 `%`（`°`→`°` 等）之前的中间态，
+    #   而 `trim_trailing_punct` 只处理串尾 —— 顺序放前面语义最清楚。
+    "normalize_range_sep",
+    "normalize_percent",
     "trim_trailing_punct",
     "lowercase",
 )
@@ -190,6 +195,45 @@ def _trim_trailing_punct(s: str) -> str:
     return s.rstrip(_TRAILING_PUNCT)
 
 
+#: 区间分隔符的各种写法（学生写、模型认出来的都算）
+_RANGE_SEP_CHARS = "-–—~～〜至到"
+#: `数字 + 分隔符 + 数字`：只有两侧都是数字才当区间，
+#: 避免把负数（`-5`）或连字符词组（`co-op`）误当区间。
+_RANGE_SEP_RE = re.compile(rf"(\d)[{_RANGE_SEP_CHARS}](\d)")
+
+
+def _normalize_range_sep(s: str) -> str:
+    """区间分隔符统一成 `~`：`70-80` / `70—80` / `70至80` / `70～80` → `70~80`。
+
+    ★★ 为什么必须有一条（2026-11-22，实测待复核率虚高的头号原因）：
+      标答 `70~80`，模型认出来的是 `70%~80%` / `70-80` / 学生写的是
+      `70至80` —— 判等全部落空，于是走「转录是标答一部分 ⇒ 疑似漏读 ⇒
+      转人工」，18 条待复核里有 12 条是同一个空。它们本来**语义全对**，
+      只是分隔符写法不同。
+
+    ★ 只在**两侧都是数字**时替换：`-5`（负数）与 `co-op` 不受影响。
+    ★ 跑两遍是为了 `70~80~90` 这种三段区间（`re.sub` 不重叠匹配会漏一段）。
+    """
+    out = _RANGE_SEP_RE.sub(r"\1~\2", s)
+    return _RANGE_SEP_RE.sub(r"\1~\2", out)
+
+
+_PERCENT_RE = re.compile(r"[%％﹪]")
+
+
+def _normalize_percent(s: str) -> str:
+    """去掉百分号：`70%` → `70`。
+
+    ★ 依据：填空题的百分号通常**印在题干/横线末尾**（「约占______%」），
+      学生只写数字；而模型看上下文后常把 `%` 补进转录结果。
+      同一道空因此变成 `70%~80%` vs 标答 `70~80` —— 两个都对，却判不上。
+
+    ★ 不做的方向：**不**把 `70` 换算成 `0.7`。数量级换算需要知道题干问的是
+      分数还是百分数，猜错会把错答判成对（自动判分最危险的方向）。
+    """
+    return _PERCENT_RE.sub("", s)
+
+
 def _normalize_chem_formula(s: str) -> str:
     """化学式：`Ca(OH)2` ↔ `Ca(OH)₂`（上下标已在上一步统一）。
 
@@ -209,6 +253,8 @@ _RULE_FUNCS = {
     "normalize_unit_space": _normalize_unit_space,
     "trim_trailing_punct": _trim_trailing_punct,
     "normalize_chem_formula": _normalize_chem_formula,
+    "normalize_range_sep": _normalize_range_sep,
+    "normalize_percent": _normalize_percent,
 }
 
 

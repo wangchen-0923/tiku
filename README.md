@@ -38,6 +38,30 @@ artifacts/        验收产物（不入库）
 
 ## 三、本地启动
 
+### 0. 一键启动（推荐）
+
+```bash
+start.bat                  # Windows：双击，或在命令行执行
+./start.sh                 # macOS / Linux / Git Bash
+python start.py --help     # 全部选项
+```
+
+按固定顺序做 8 件事，任一步失败即停并给出处理指引：
+
+```
+项目结构 → 选 3.12 解释器 → .devdeps 与 _cffi_backend → PostgreSQL/Redis
+       → 端口 8001/5173 → node/pnpm → 迁移并启动 → 汇总地址
+```
+
+```bash
+start.bat --check-only     # 只体检不起服务（排障先跑这个）
+start.bat --frontend-only  # 只起前端（--backend-only 同理）
+start.bat --verify         # 起完顺手跑 scripts/check_env.py --require-postgres
+```
+
+服务输出镜像到 `artifacts/logs/dev-backend.log` 与 `dev-frontend.log`，
+Ctrl+C 同时停两端。下面的 1–3 节是它内部做的等价手工步骤，供排障时对照。
+
 ### 1. 依赖环境
 
 ```bash

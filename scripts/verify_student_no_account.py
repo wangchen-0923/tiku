@@ -72,7 +72,11 @@ from apps.questionbank.models import (  # noqa: E402
     QuestionOption,
 )
 from apps.questionbank.services import QuestionService  # noqa: E402
-from apps.response.models import Response, StudentTotalScore  # noqa: E402
+from apps.response.models import (  # noqa: E402
+    Response,
+    ResponseDraft,
+    StudentTotalScore,
+)
 
 PASS: list[str] = []
 FAIL: list[str] = []
@@ -151,7 +155,12 @@ def cleanup(org_id: int) -> None:
 def _run(org_id: int) -> int:
     cleanup(org_id)
 
-    course = Course.objects.for_org(org_id).get(code="JXJC")
+    # ★ 编码唯一性是 `(机构, 编码, 创建人)`（批次 B 一人一棵树之后）——
+    #   同一个机构里可能同时有平台账户的 JXJC 和教师挂载出来的 JXJC，
+    #   `get(code=)` 会抛 MultipleObjectsReturned。取 id 最小那门
+    #   （= 平台账户的公共课，即本脚本想要的种子课程）。
+    course = (Course.objects.for_org(org_id)
+              .filter(code="JXJC").order_by("id").first())
     chapter = course.chapters.order_by("seq").first()
     task = chapter.tasks.order_by("seq").first()
     teacher = User.objects.create(
@@ -176,6 +185,7 @@ def _run(org_id: int) -> int:
             options=[{"label": lbl, "content_text": f"选项{lbl}"}
                      for lbl in "ABCD"],
             answer={"value": "A"}, source_type=TAG,
+                created_by_id=teacher.id,
             difficulty=3.0, node_ids=[node.id])
         QuestionService.approve_question(org_id=org_id, question_id=q.id)
         qs.append(Question.objects.for_org(org_id).get(pk=q.id))
@@ -186,6 +196,7 @@ def _run(org_id: int) -> int:
         # ★ 填空题答案形状：每个空一个 dict（`index` + `accepted`），
         #   判分侧读的就是 `answer_json["blanks"]`（见 grading/judge.py）
         answer={"blanks": [{"index": 1, "accepted": ["齿轮"]}]},
+            created_by_id=teacher.id,
         source_type=TAG, difficulty=3.0, node_ids=[node.id])
     QuestionService.approve_question(org_id=org_id, question_id=blank.id)
     blank = Question.objects.for_org(org_id).get(pk=blank.id)
@@ -196,6 +207,7 @@ def _run(org_id: int) -> int:
         org_id=org_id, course_id=course.id, question_type="TRUE_FALSE",
         stem_text=f"{TAG} 未绑账号判断题题干内容足够长",
         options=[], answer={"value": True}, source_type=TAG,
+            created_by_id=teacher.id,
         difficulty=3.0, node_ids=[node.id])
     QuestionService.approve_question(org_id=org_id, question_id=tf.id)
     tf = Question.objects.for_org(org_id).get(pk=tf.id)
@@ -502,10 +514,13 @@ def _run(org_id: int) -> int:
     check("★★ 两人的身份行不同（不串号）",
           other.student_id != my.student_id,
           f"{other.student_id} vs {my.student_id}")
-    check("★★ 作答分别挂在各自身份行下",
-          Response.objects.for_org(org_id).filter(
+    # ★ `final=false` 按现行语义**只写草稿**（不写正式 `Response`）：
+    #   草稿与正式作答分离是刻意设计，避免「保存进度」污染作答与学情。
+    #   这里验的是「两人不串号」，所以断言落在草稿表的归属上。
+    check("★★ 作答（草稿）分别挂在各自身份行下",
+          ResponseDraft.objects.for_org(org_id).filter(
               assignment_id=a.id, student_id=other.student_id).count() == 1,
-          "第二个学生 1 条")
+          "第二个学生 1 条草稿")
 
     # ══════════════ R10 批改工作台的学生名单 ══════════════
     print("\n【R10】★★ 批改名单（交卷情况 + 批改进度）")

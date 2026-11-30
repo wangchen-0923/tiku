@@ -17,9 +17,25 @@
     python scripts/migrate/migrate_p3_load.py --dry-run     # 只校验不写库
     python scripts/migrate/migrate_p3_load.py --apply
 
+    # 只导一本教材的知识点（不导题目、指定包与机构）
+    python scripts/migrate/migrate_p3_load.py \
+        --pack "docs/教材/零件测量-知识体系包.json" \
+        --skip-questions --org-id 1 --major-code JX01 --apply
+
     # 显式指定 SQLite（仅用于无数据库环境的自检）
     set ZF_DB_ENGINE=sqlite
     python scripts/migrate/migrate_p3_load.py --apply
+
+★★ 为什么要参数化（2026-11-07）：
+   原来 `ORG_NAME="测试学校"` / `MAJOR_CODE="JX01"` / `PACK_KNOWLEDGE` 三处写死，
+   导第二本教材（《零件测量》LJCL）时只能改代码。更麻烦的是 `major` 取不到时
+   `Major.objects.filter(...).first()` 返回 **None 且不报错**，课程会静默挂到
+   空专业上——界面看不出来，直到按专业筛选时发现课程"消失"。
+   现在：机构/专业/包路径全部走参数，专业取不到直接中止。
+
+★ 端口纪律：本脚本默认 `ZF_DB_PORT=15433`。**5432 是另一个项目的库**
+  （同机同库名 `zhifou`、同密码，连上去照样能查能写，完全看不出错），
+  所以在连库后显式核对端口，见到 5432 直接中止。
 """
 
 from __future__ import annotations
@@ -34,6 +50,11 @@ sys.path.insert(0, r"D:\tiku\.devdeps")
 sys.path.insert(0, r"D:\tiku\server")
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "zhifou.settings.local")
+# ★★ 端口必须在这里定，早于 django.setup() 读 settings。
+#   base.py 的默认值是 5432，而 5432 上跑的是**另一个项目**的同名库
+#   （zhifou/zhifou 也能认证通过），连错了不报错，只是数据写到了别处。
+os.environ.setdefault("ZF_DB_PORT", "15433")
+os.environ.setdefault("ZF_CACHE", "locmem")
 # ★★ 默认库改为**跟随 settings**（即 PostgreSQL），不再默认 sqlite。
 #
 #   原来这里是 `setdefault("ZF_DB_ENGINE", "sqlite")`，后果非常隐蔽：
@@ -92,8 +113,12 @@ MAJOR_CODE = "JX01"
 class Loader:
     """幂等入库器。"""
 
-    def __init__(self, org: Org) -> None:
+    def __init__(self, org: Org, major: Major | None = None) -> None:
         self.org = org
+        # ★ 专业由调用方传入，不在 load_knowledge 里再查一遍。
+        #   原先写法 `Major.objects.filter(org=..., code=MAJOR_CODE).first()`
+        #   取不到就是 None，课程静默挂空专业，不抛任何错。
+        self.major = major
         self.stats: dict[str, int] = {}
 
     def _bump(self, key: str, n: int = 1) -> None:
@@ -105,7 +130,7 @@ class Loader:
         course, _ = Course.objects.update_or_create(
             org=self.org, code=course_d["code"],
             defaults={
-                "major": Major.objects.filter(org=self.org, code=MAJOR_CODE).first(),
+                "major": self.major,
                 "name": course_d["name"],
                 "grade_band": course_d["grade_band"],
                 "level": course_d.get("level", "SECONDARY"),
@@ -117,6 +142,8 @@ class Loader:
 
         node_by_code: dict[str, KnowledgeNode] = {}
         task_by_code: dict[str, Task] = {}
+        #: 本次导入涉及的知识点编码，用于把「主归属修正」限定在本课程内
+        node_codes: set[str] = set()
 
         for ch_d in kp["chapters"]:
             chapter, _ = Chapter.objects.update_or_create(
@@ -164,6 +191,7 @@ class Loader:
                         },
                     )
                     node_by_code[k_d["code"]] = node
+                    node_codes.add(k_d["code"])
                     self._bump("knowledge_node")
 
                     # 任务↔知识点（第一个任务作主归属）
@@ -216,7 +244,7 @@ class Loader:
         self._heal_entry_links(kp)
 
         # 主归属修正：一个知识点只允许一个 is_primary=True
-        self._fix_primary_task()
+        self._fix_primary_task(node_codes)
 
     def _heal_entry_links(self, pack: dict) -> None:
         """补齐「条目在、关联不在」的半成品。
@@ -262,9 +290,19 @@ class Loader:
         if healed:
             print(f"  [自愈] 补齐 {healed} 条条目↔知识点关联")
 
-    def _fix_primary_task(self) -> None:
-        """把每个知识点的 TaskKnowledge 主归属收敛为第一条。"""
-        for node in KnowledgeNode.objects.filter(org=self.org):
+    def _fix_primary_task(self, codes: set[str]) -> None:
+        """把每个知识点的 TaskKnowledge 主归属收敛为第一条。
+
+        ★ `codes` 限定范围，只处理本次导入的知识点。
+          原先不带条件（`filter(org=...)` 全表扫），导入第二门课时会顺手
+          重写别的课程的 `is_primary`。当前数据上重写结果恰好相同，
+          **所以这个副作用一直不报错也不可见**——正是这类"结果碰巧一样"
+          的越界修改最难发现。
+        """
+        if not codes:
+            return
+        for node in KnowledgeNode.objects.filter(org=self.org,
+                                                 code__in=sorted(codes)):
             links = list(TaskKnowledge.objects.filter(knowledge_node=node)
                          .order_by("task__seq", "task_id"))
             if not links:
@@ -359,43 +397,96 @@ class Loader:
                 self._bump("question_knowledge")
 
 
-def ensure_org_and_major() -> Org:
-    """建机构与专业（幂等）。"""
-    org, _ = Org.objects.update_or_create(
-        name=ORG_NAME, defaults={"short_name": ORG_SHORT, "status": "ACTIVE"},
-    )
-    Major.objects.update_or_create(
-        org=org, code=MAJOR_CODE,
-        defaults={"name": MAJOR_NAME, "short_name": "机械", "level": "SECONDARY",
-                  "status": "ACTIVE"},
-    )
-    return org
+def ensure_org_and_major(org_id: int | None = None,
+                         org_name: str = ORG_NAME,
+                         org_short: str = ORG_SHORT,
+                         major_code: str = MAJOR_CODE,
+                         major_name: str = MAJOR_NAME) -> tuple[Org, Major | None]:
+    """建机构与专业（幂等）。
+
+    ★ `org_id` 优先：已有机构一律用 id 定位，避免同名机构被 update_or_create
+      改掉 short_name，也避免把知识点导进"另一个同名学校"。
+    ★ 专业用 `get_or_create` 而**不是** `update_or_create`：后者会把库里
+      已有的专业名改成本脚本的默认值，属于"顺手改别人的数据"。
+    ★ `major_code` 传空串表示不挂专业（K12 场景），此时返回 None，调用方
+      负责确认这是本意。
+    """
+    if org_id is not None:
+        org = Org.objects.filter(id=org_id).first()
+        if org is None:
+            raise SystemExit(f"✗ 机构 id={org_id} 不存在，先用 --org-name 建")
+    else:
+        org, _ = Org.objects.get_or_create(
+            name=org_name,
+            defaults={"short_name": org_short, "status": "ACTIVE"},
+        )
+
+    major: Major | None = None
+    if major_code:
+        major, _ = Major.objects.get_or_create(
+            org=org, code=major_code,
+            defaults={"name": major_name, "short_name": "机械",
+                      "level": "SECONDARY", "status": "ACTIVE"},
+        )
+    return org, major
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true", help="真正写库")
     ap.add_argument("--dry-run", action="store_true", help="只校验不写库")
+    ap.add_argument("--pack", default=str(PACK_KNOWLEDGE),
+                    help="知识体系包路径")
+    ap.add_argument("--questions", default=str(PACK_QUESTIONS),
+                    help="题目包路径")
+    ap.add_argument("--skip-questions", action="store_true",
+                    help="只导知识点，不导题目（此时不要求题目包存在）")
+    ap.add_argument("--org-id", type=int, default=None,
+                    help="目标机构 id（推荐；缺省按 --org-name 查/建）")
+    ap.add_argument("--org-name", default=ORG_NAME, help="机构名（无 --org-id 时用）")
+    ap.add_argument("--org-short", default=ORG_SHORT, help="机构简称")
+    ap.add_argument("--major-code", default=MAJOR_CODE,
+                    help="专业编码；传空串表示不挂专业")
+    ap.add_argument("--major-name", default=MAJOR_NAME, help="专业名（新建时用）")
+    ap.add_argument("--allow-port-5432", action="store_true",
+                    help="允许连 5432（默认拒绝：那是另一个项目的库）")
     args = ap.parse_args()
     if not args.apply and not args.dry_run:
         args.dry_run = True
     apply = args.apply
 
+    pack_path = Path(args.pack)
+    questions_path = Path(args.questions)
     banner("migrate_p3 · 入库" + ("" if apply else "（dry-run）"))
 
-    if not PACK_KNOWLEDGE.exists() or not PACK_QUESTIONS.exists():
-        print("缺少数据包，请先运行 migrate_p1 / migrate_p2")
+    if not pack_path.exists():
+        print(f"✗ 知识体系包不存在：{pack_path}")
+        return 1
+    if not args.skip_questions and not questions_path.exists():
+        print(f"✗ 题目包不存在：{questions_path}")
+        print("  只导知识点请加 --skip-questions")
         return 1
 
-    kp = read_json(PACK_KNOWLEDGE)
-    qp = read_json(PACK_QUESTIONS)
-    print(f"知识体系包  章 {len(kp['chapters'])}  "
+    kp = read_json(pack_path)
+    qp = None if args.skip_questions else read_json(questions_path)
+    print(f"知识体系包  {pack_path.name}")
+    print(f"  课程 {kp['course']['code']} {kp['course']['name']}")
+    print(f"  章 {len(kp['chapters'])}  "
           f"任务 {sum(len(c['tasks']) for c in kp['chapters'])}  "
-          f"知识点 {kp['meta']['counts']['knowledge_nodes']}")
-    print(f"题目包      题目 {qp['meta']['counts']['total']}")
+          f"知识点 {sum(len(t['knowledge']) for c in kp['chapters'] for t in c['tasks'])}")
+    if qp is not None:
+        print(f"题目包      题目 {qp['meta']['counts']['total']}")
     print()
 
     from django.db import connection
+
+    sd = connection.settings_dict
+    print(f"数据库      {sd['ENGINE'].rsplit('.', 1)[-1]} "
+          f"{sd['HOST']}:{sd['PORT']}/{sd['NAME']}")
+    if str(sd.get("PORT") or "") == "5432" and not args.allow_port_5432:
+        print("✗ 连到 5432 —— 这是**另一个项目**的库（本项目固定 15433）")
+        print("  设 ZF_DB_PORT=15433 后重跑；确实要用 5432 加 --allow-port-5432")
+        return 3
 
     # ★★ 表存在性检查必须用 Django 的 introspection，不能写 raw SQL。
     #
@@ -410,40 +501,83 @@ def main() -> int:
         print("数据库未建表，请先：cd server && python manage.py migrate")
         return 1
 
-    org = ensure_org_and_major()
-    print(f"机构 {org.name}（id={org.id}）就绪，专业 {MAJOR_CODE} 就绪")
+    # ★★ dry-run 不许写库 —— 连「建机构/建专业」也不行。
+    #   原先 `ensure_org_and_major()` 在 apply 之前无条件执行，于是 dry-run
+    #   照样会 `get_or_create` 出一个机构。那一次没写进去（库里本来就有），
+    #   所以"dry-run 写了库"这件事一直没被发现 —— 换台干净库就会现形。
+    if apply:
+        org, major = ensure_org_and_major(
+            org_id=args.org_id, org_name=args.org_name,
+            org_short=args.org_short,
+            major_code=args.major_code, major_name=args.major_name,
+        )
+        print(f"机构        {org.name}（id={org.id}）")
+        print(f"专业        {major.code + ' ' + major.name if major else '（不挂专业）'}")
+        if args.major_code and major is None:
+            print("✗ 指定了 --major-code 却没拿到专业，中止")
+            return 1
+    else:
+        org = (Org.objects.filter(id=args.org_id).first() if args.org_id
+               else Org.objects.filter(name=args.org_name).first())
+        major = (Major.objects.filter(org=org, code=args.major_code).first()
+                 if org is not None and args.major_code else None)
+        print(f"机构        " + (f"{org.name}（id={org.id}）" if org
+                                else f"（不存在，apply 时将新建 {args.org_name}）"))
+        print(f"专业        " + (f"{major.code} {major.name}" if major
+                                else f"（不存在或未指定，apply 时按 {args.major_code} 处理）"))
+    print()
 
-    loader = Loader(org)
+    loader = Loader(org, major) if org is not None else None
 
     if apply:
         with transaction.atomic():
             loader.load_knowledge(kp)
-            course = Course.objects.get(org=org, code=kp["course"]["code"])
-            task_by_code = {
-                t.code: t
-                for t in Task.objects.filter(org=org).select_related("chapter")
-            }
-            loader.load_questions(qp, course, task_by_code)
+            if qp is not None:
+                course = Course.objects.get(org=org, code=kp["course"]["code"])
+                task_by_code = {
+                    t.code: t
+                    for t in Task.objects.filter(org=org,
+                                                 course=course).select_related("chapter")
+                }
+                loader.load_questions(qp, course, task_by_code)
         print("已提交（单一事务）")
     else:
-        # dry-run：只做映射校验，不写库
-        task_codes = {t["code"] for c in kp["chapters"] for t in c["tasks"]}
-        missing = {q["task_code"] for q in qp["questions"]} - task_codes
-        print("dry-run 映射校验：")
-        print(f"  题目引用的任务编码 {len({q['task_code'] for q in qp['questions']})} 个")
-        if missing:
-            print(f"  ✗ 未在知识体系中的任务：{sorted(missing)[:5]}")
+        # dry-run：只做结构校验与「新增 / 更新」预估，不写库
+        codes = {k["code"] for c in kp["chapters"]
+                 for t in c["tasks"] for k in t["knowledge"]}
+        existing = set(
+            KnowledgeNode.objects.filter(org=org, code__in=sorted(codes))
+            .values_list("code", flat=True)
+        ) if org is not None else set()
+        print("dry-run 结构校验：")
+        print(f"  知识点编码 {len(codes)} 个，"
+              f"库中已有 {len(existing)} 个（将更新），"
+              f"新增 {len(codes) - len(existing)} 个")
+        # ★ 知识点必须挂在任务下：任务数对不上会让 K-13 那类"编码断号"漏过
+        tasks = [t for c in kp["chapters"] for t in c["tasks"]]
+        empty = [t["code"] for t in tasks if not t.get("knowledge")]
+        if empty:
+            print(f"  ✗ 以下任务没有知识点：{empty[:5]}")
             return 2
-        print("  ✓ 全部题目都能映射到任务")
+        if qp is not None:
+            task_codes = {t["code"] for t in tasks}
+            missing = {q["task_code"] for q in qp["questions"]} - task_codes
+            print(f"  题目引用的任务编码 "
+                  f"{len({q['task_code'] for q in qp['questions']})} 个")
+            if missing:
+                print(f"  ✗ 未在知识体系中的任务：{sorted(missing)[:5]}")
+                return 2
+            print("  ✓ 全部题目都能映射到任务")
+        print("  ✓ 全部任务都有知识点")
         print()
         print("（--dry-run 未写库；加 --apply 才提交）")
 
     print()
-    print("入库统计：")
+    print("入库统计（本次调用覆盖的对象数）：")
     for k in ("course", "chapter", "task", "knowledge_node",
               "task_knowledge", "knowledge_entry",
               "question", "question_option", "question_knowledge"):
-        print(f"  {k:<20} {loader.stats.get(k, 0):>6}")
+        print(f"  {k:<20} {(loader.stats.get(k, 0) if loader else 0):>6}")
     return 0
 
 

@@ -355,6 +355,66 @@ def wrap_text_lines(text: str, width_mm: float, font_pt: float) -> list[str]:
     return out
 
 
+def sub_question_para(
+    sub: dict[str, Any], width_mm: float, font_pt: float,
+) -> list[str]:
+    """**单个**小问 → 卷面上的行（已折行）。空小问返回 `[]`。
+
+    ★★ 为什么要把「一问」单独抽出来（2026-11-16 · 小问配图）：
+      图要印在**它所属的那一问**下面，排版就必须能「问 → 图 → 下一问」
+      交替排。原来只有 `sub_question_lines()`（所有小问拼成一整段）——
+      用它排的话，`SUB_2` 的图只能二选一：要么堆在材料下面（挂点白记），
+      要么插在整段之后（跑到最后一问下面，把第 2 问的图印成第 3 问的）。
+      两者都是**印错了还不报错**。
+
+    ★ 序号用**全角** `（1）`（卷面阅读习惯）；题库 `answer_text_of()`
+      产出的是半角 `(1)`（答案区口径）。两者不一致是历史事实，
+      不要顺手统一 —— 改了会让已经印出来的旧卷子与新卷子的编号对不上。
+
+    ★ 小问自带选项（判断/选择）时**印在题干后面**（`A. 正确 B. 错误`）：
+      卷面上一问只占一行，按多列排版会把一个小问拆到两页。
+    """
+    if not isinstance(sub, dict):
+        return []
+    no = int(sub.get("no") or 0)
+    text = str(sub.get("stem_text") or "").strip()
+    if not text:
+        # ★ 没有文字的小问**不产行**，但调用方仍要排它的图 ——
+        #   「无字但有图」的小问在机械制图题里很常见。
+        return []
+    opts = [
+        (str(o.get("label") or ""), str(o.get("content_text") or "").strip())
+        for o in (sub.get("options") or [])
+        if isinstance(o, dict)
+    ]
+    opts = [(lab, txt) for lab, txt in opts if txt]
+    if opts:
+        text = text + " " + " ".join(f"{lab}. {txt}" for lab, txt in opts)
+    return wrap_text_lines(f"（{no}）{text}", width_mm, font_pt)
+
+
+def sub_question_lines(
+    subs: list[dict[str, Any]], width_mm: float, font_pt: float,
+) -> list[str]:
+    """整题的小问 → 卷面上 `（1）…（2）…` 的段落行（已折行）。
+
+    ★★ 为什么必须在排版层展开，而不是直接把 `sub_questions` 丢给渲染器：
+      渲染器只认 `stem_lines`（折好的行数组），预览/PDF/Word 三个出口
+      都从它读。这里不展开，整题在卷面上就只剩一段材料 —— 小问一道都不印，
+      而且**不会报错**（学生拿到的「大题」没有问题）。
+
+    ★ 逐问折行（`sub_question_para` 一人一问）而不是整段一起折：
+      两种排法对短小问的观感一样，但逐问折行让「某一问的图」有确定的
+      落点。这个函数只在**不按小问插图**的调用方那里用（验收脚本、旧快照），
+      排版主循环走逐问版。
+    """
+    paras: list[str] = []
+    for s in subs or []:
+        paras.extend(sub_question_para(s, width_mm, font_pt))
+    return paras
+
+
+
 def text_width_mm(s: str, font_pt: float) -> float:
     """估算文本宽度（mm）：中文 1 字宽、ASCII 0.5 字宽、公式按渲染宽度。
 
@@ -912,7 +972,16 @@ def figure_geometry(
         scale = 1.0
     if not math.isfinite(scale) or scale <= 0:
         scale = 1.0
-    width = min(usable_width_mm, natural_w, usable_width_mm * scale)
+    # ★★ 2026-11-10 需求 1：`scale` 的语义统一成「相对**原尺寸**」。
+    #
+    #   原来是 `min(usable_width, natural, usable * scale)` —— 那条式子
+    #   让 scale 变成「占版心宽的百分比」，于是 0.5 是「半栏宽」而不是
+    #   「原图的一半」。老师在校对页看到的是「100% = 原尺寸」，两套口径
+    #   对不上，同一张图在两处会印出不同的宽。
+    #   现在：`min(usable_width, natural * scale)`。
+    #   `scale=1.0` 时与改造前**逐字节一致**（min(usable, natural)），
+    #   而库里的 `figure_display_scale` 此前从未被写过，所以存量试卷零变化。
+    width = min(usable_width_mm, natural_w * scale)
     width = max(width, 1.0)
     height = width * (h_px / w_px) if w_px > 0 else natural_h
 
@@ -1067,6 +1136,8 @@ def plan_layout(
     # ── 汇总每题数据 ──
     all_seqs: list[int] = []
     stems_by_seq: dict[int, str] = {}
+    #: 整题的小问（`{seq: [ {no, stem_text, options, qtype, score}, … ]}`）
+    subs_by_seq: dict[int, list[dict[str, Any]]] = {}
     scores_by_seq: dict[int, Any] = {}
     types_by_seq: dict[int, str] = {}
     figures_by_seq: dict[int, list[dict[str, Any]]] = {}
@@ -1079,6 +1150,11 @@ def plan_layout(
         for k, v in (sec.get("stems") or {}).items():
             try:
                 stems_by_seq[int(k)] = str(v or "")
+            except (TypeError, ValueError):
+                continue
+        for k, v in (sec.get("subs_by_seq") or {}).items():
+            try:
+                subs_by_seq[int(k)] = list(v or [])
             except (TypeError, ValueError):
                 continue
         for k, v in (sec.get("scores") or {}).items():
@@ -1261,24 +1337,87 @@ def plan_layout(
             stem = stem.strip("\r\n")
 
             figs = figures_by_seq.get(seq) or []
-            stem_figs = [f for f in figs
-                         if not str(f.get("attach_point") or "STEM")
-                         .upper().startswith("OPTION")]
-            opt_figs = [f for f in figs
-                        if str(f.get("attach_point") or "STEM")
-                        .upper().startswith("OPTION")]
+            # ★★ 三类分开（2026-11-16 · V-163）：选项图跟选项走、**小问图跟小问走**、
+            #   其余跟题干走。原来只有两类（OPTION / 其余），于是 `SUB_3` 的图
+            #   和材料图一起印在题干下面 —— 挂点存下来了，卷面上没人用，
+            #   老师看到的还是「所有图挤在题干下」，且不报任何错。
+            stem_figs: list[dict[str, Any]] = []
+            opt_figs: list[dict[str, Any]] = []
+            sub_figs: dict[int, list[dict[str, Any]]] = {}
+            for _f in figs:
+                _point = str(_f.get("attach_point") or "STEM").upper()
+                if _point.startswith("OPTION"):
+                    opt_figs.append(_f)
+                    continue
+                if _point.startswith("SUB_"):
+                    try:
+                        _no = int(_point[len("SUB_"):])
+                    except ValueError:
+                        # `SUB_x` 认不出序号：不丢，按题干图排（下面无告警，
+                        # 因为它的挂点本来就是坏值，后端 move_figure 拦得住）
+                        stem_figs.append(_f)
+                        continue
+                    sub_figs.setdefault(_no, []).append(_f)
+                    continue
+                stem_figs.append(_f)
 
             if is_subjective:
                 label = seq_label(seq, cfg, bracket=False)
                 full = f"{label} {stem}".rstrip() if stem else label
+                # ★★ 整题的小问连排在材料题干下面（2026-11-07）。
+                #   不展开 = 卷面上只剩材料，问题一个都不印，而且不报错。
+                # ★ 2026-11-16：小问的图**跟着小问排**，顺序是
+                #   「材料段 → 材料图 →（第 n 问 → 第 n 问的图）× N」。
+                #   图不能提前到材料段后面（会印成上一问的图），
+                #   也不能攒到最后（会全部跑到最后一问下面）。
+                subs = [s for s in (subs_by_seq.get(seq) or [])
+                        if isinstance(s, dict)]
                 body_lines = wrap_text_lines(full, uw, base)
                 place_lines(
                     kind="subjective", seq=seq, lines=body_lines,
                     block_line_h=line_h)
                 place_figures(stem_figs, seq, issues=layout.issues)
+                for s in subs:
+                    _no = int(s.get("no") or 0)
+                    para = sub_question_para(s, uw, base)
+                    if para:
+                        place_lines(
+                            kind="subjective", seq=seq, lines=para,
+                            block_line_h=line_h)
+                    # ★ 小问**没有文字**也照样排它的图：
+                    #   「无字但有图」（看图作答）在机械制图题里很常见。
+                    place_figures(sub_figs.pop(_no, []), seq,
+                                  issues=layout.issues)
+                if sub_figs:
+                    # ★★ 挂点比小问多（`SUB_5` 但只有 3 问）**不许静默丢图**：
+                    #   丢掉的表现是预览里少一张零件图、卷面上也少，
+                    #   而老师只会以为「导入时那张没抽到」。
+                    _bad = sorted(sub_figs)
+                    layout.issues.append(_issue(
+                        "PAPER.SUB_FIGURE_NO_MATCH",
+                        f"第 {seq} 题只有 {len(subs)} 个小问，但有图挂在"
+                        f"{'、'.join(f'第 {n} 问' for n in _bad)}"
+                        "（小问不存在），已印在最后一个问之后",
+                    ))
+                    for _no in _bad:
+                        place_figures(sub_figs[_no], seq,
+                                      issues=layout.issues)
                 for b in blanks_by_after.pop(seq, []):
                     place_blank(b)
                 continue
+
+            if sub_figs:
+                # 选择题/判断题/填空题挂小问图 = 数据错（后端 `move_figure`
+                # 会拦，历史数据可能有）。不许丢，按题干图印并记告警 ——
+                # 静默丢掉等于「老师挂上去的图在卷面上不见了」。
+                _nos = sorted(sub_figs)
+                layout.issues.append(_issue(
+                    "PAPER.SUB_FIGURE_WRONG_HOST",
+                    f"第 {seq} 题不是整题（{qtype}），却有图挂在"
+                    f"{'、'.join(f'第 {n} 问' for n in _nos)}，已按题干图印",
+                ))
+                for _no in _nos:
+                    stem_figs.extend(sub_figs.pop(_no))
 
             # 选择题/判断题/填空题：题干独占全宽，以 `12.` 起排
             # ★ 填空题不加 `（　　）`；只有选择题/判断题加

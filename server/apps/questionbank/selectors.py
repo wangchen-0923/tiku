@@ -163,6 +163,7 @@ class QuestionSelector:
     def kp_queue(
         org_id: int,
         *,
+        scope_user=None,
         only_unmarked: bool = True,
         course_id: int | None = None,
         task_ids: list[int] | None = None,
@@ -191,6 +192,10 @@ class QuestionSelector:
         # ★ 双轨之后必须 `private_only()`：公共题不能人工改状态，
         #   出现在补标队列里会让老师标完却存不上（写操作会 403/404）。
         qs = Question.objects.for_org(org_id).private_only()
+        # ★★ 与 `mark_queue` 同一族修复（V-167）：`private_only()` 不排除
+        #   「平台账户名下的私有题」，教师会看到别人的题并标不上。
+        if scope_user is not None:
+            qs = qs.filter(created_by=scope_user)
         if course_id is not None:
             qs = qs.filter(course_id=course_id)
         if task_ids:
@@ -213,16 +218,21 @@ class QuestionSelector:
 
     @staticmethod
     def kp_progress(
-        org_id: int, *, course_id: int | None = None,
+        org_id: int, *, scope_user=None, course_id: int | None = None,
     ) -> dict[str, int]:
         """知识点补标进度：总数 / 已确认 / 待补标。
 
         ★ 与难度的 `mark_progress` 同思路：三个数**一次**算出来，
           避免「已标 + 剩余 ≠ 总数」的瞬时不一致。
+
+        ★★ `scope_user` 与 `kp_queue()` 同源，理由见 `mark_progress()`：
+          进度与队列必须收同一个范围，否则「还剩 0 道」而队列非空。
         """
         # ★ 统计口径 = 本校私有题。公共题算进来会让「还剩多少要补标」虚高，
         #   而老师对公共题无能为力（不能改别人机构的题）。
         base = Question.objects.for_org(org_id).private_only()
+        if scope_user is not None:
+            base = base.filter(created_by=scope_user)
         if course_id is not None:
             base = base.filter(course_id=course_id)
         # ★★ `total` 必须 `distinct=True`。
@@ -246,25 +256,58 @@ class QuestionSelector:
         return {"total": total, "marked": done, "remaining": total - done}
 
     @staticmethod
-    def kp_gap(org_id: int) -> dict[str, Any]:
+    def kp_gap(org_id: int, *, scope_user=None,
+               course_id: int | None = None) -> dict[str, Any]:
         """知识点覆盖缺口（**这是补标工作量的度量**）。
 
         ★ 返回「有多少个知识点一道题都没有」+ 具体清单。
           实测（2026-10）: 44 个知识点里 22 个 0 题。
           ★ 这个数字必须在页面上可见 —— 否则老师补标时
             不知道自己离「全部知识点都有题」还有多远。
+
+        ★★ `scope_user`：覆盖度只能数**自己的题**。
+          不改的话，教师看到的是「全校私有题」的覆盖度——
+          上百个知识点显示「已有题」，而他一道都抽不到。
+          这是 V-167 的同一族：可见范围与统计范围分叉，不会报错。
+
+        ★★ 知识点本身也必须按人收窄（V-173，2026-11-23）：
+          「只数自己的题」还不够 —— **分母是自己的题目、分子却是全校的知识点**，
+          于是教师看到「465 个知识点一道题都没有」，而那 465 个里
+          绝大部分是平台账户名下公共课程库的节点，他根本没有能力往里补题
+          （补标写入要过「同任务」校验，别人的任务他一道都挂不上）。
+          一人一棵树之后，覆盖缺口只能在自己的树上算。
         """
         from apps.knowledge.models import KnowledgeNode
 
-        # ★ `filter=` 只数**本校私有题**的挂点。
-        #   公共题的知识点外键指向的是**来源机构**的知识树；
-        #   对本机构来说它们是"别人的题挂着别人的知识点"，
-        #   算进覆盖度会让「哪些知识点还没有题」虚低（明明没题却说有）。
+        # ★ `filter=` 只数**本机构题库里**的题（`bank.org = 本机构`）。
+        #   公共题提交之后 `bank.org` 变成**平台机构**，对本机构来说
+        #   那是"别人的库里的题"，算进覆盖度会让「哪些知识点还没有题」虚低
+        #   （明明没题却说有）。
+        #   ★ 用 `bank.org = 本机构` 而不是 `kind="PRIVATE"`（V-183）：
+        #     判据要能和 `KnowledgeNodeSelector.question_counts()` 逐字对上，
+        #     否则补标页左栏「1 题」与顶部「0 题的知识点」会差出 1 个来；
+        #     而且平台机构看自己的公共课程树时，题量不该恒为 0。
+        link_q = Q(question_links__question__bank__org_id=org_id)
+        if scope_user is not None:
+            link_q &= Q(question_links__question__created_by=scope_user)
+        node_qs = KnowledgeNode.objects.for_org(org_id)
+        if course_id is not None:
+            # ★ 补标页是「按课程」工作的（左栏就是某门课的知识点），
+            #   顶部缺口数字必须跟左栏同一门课，否则老师会看到
+            #   「本课 12 个点没题」而顶部写着 30。
+            node_qs = node_qs.filter(course_id=course_id)
+        if scope_user is not None:
+            # ★ 只算**自己的**知识点（含自己挂载来的副本 —— 副本的
+            #   `created_by` 是挂载人，不是公共库维护者）。
+            #   `created_by IS NULL` 的历史节点对谁都不出现：批次 B
+            #   的回填已把它们全部归到机构管理员名下，剩下的 NULL
+            #   只可能是回填之后新造的脏数据，不该被任何人的分母吞掉。
+            node_qs = node_qs.filter(created_by=scope_user)
         rows = list(
-            KnowledgeNode.objects.for_org(org_id)
+            node_qs
             .annotate(n=Count(
                 "question_links",
-                filter=Q(question_links__question__bank__kind="PRIVATE"),
+                filter=link_q,
                 distinct=True,
             ))
             .order_by("code")
@@ -284,6 +327,7 @@ class QuestionSelector:
     def mark_queue(
         org_id: int,
         *,
+        scope_user=None,
         only_unmarked: bool = True,
         course_id: int | None = None,
         question_types: list[str] | None = None,
@@ -310,8 +354,20 @@ class QuestionSelector:
           ★ 判据用 `difficulty_manual` 而**不是** `difficulty_source`：
             后者在「系统算过但没人标」时是 `STAT`/`AI`，
             按它筛会把**没人工标过的题**漏掉。
+
+        ★★ `scope_user`（2026-11-22 补，缺陷 V-167）：
+          在此之前只做 `for_org(org_id).private_only()`，而 `private_only()`
+          只排除**公共库**的题，**不排除「平台账户名下的私有题」**。
+          实测教师 `spr123`（自己 0 道题）打开打标页，看到
+          「共 1987 道、已标 1986 道」—— 一分都不是他的，且点标会 403。
+          **看得见、点下去报错**比看不见更糟。
+
+          现在按 `created_by` 收窄，与题目列表同口径：
+          平台管理员（D1 定稿）日常也只标自己的题。
         """
         qs = Question.objects.for_org(org_id).private_only()
+        if scope_user is not None:
+            qs = qs.filter(created_by=scope_user)
         if course_id is not None:
             qs = qs.filter(course_id=course_id)
         if question_types:
@@ -325,7 +381,7 @@ class QuestionSelector:
 
     @staticmethod
     def mark_progress(
-        org_id: int, *, course_id: int | None = None,
+        org_id: int, *, scope_user=None, course_id: int | None = None,
     ) -> dict[str, int]:
         """打标进度：总数 / 已标 / 剩余。
 
@@ -333,8 +389,15 @@ class QuestionSelector:
           「刚标完一道」的瞬间出现
           「已标 12 / 总数 1942 / 剩余 1931」（12 + 1931 ≠ 1942）——
           因为三次查询之间数据变了。用同一个 `QuerySet` 的聚合避免它。
+
+        ★★ `scope_user` 必须与 `mark_queue()` **同源**：
+          队列收了、进度没收，界面就会出现
+          「剩余 1 道」而队列是空的（或反过来）。
+          V-166 的「卡片 1946 / 列表 0」就是这一类，不能再来一次。
         """
         base = Question.objects.for_org(org_id).private_only()
+        if scope_user is not None:
+            base = base.filter(created_by=scope_user)
         if course_id is not None:
             base = base.filter(course_id=course_id)
         agg = base.aggregate(
@@ -355,6 +418,7 @@ class QuestionSelector:
     def get(org_id: int, question_id: int) -> Question | None:
         return (
             Question.objects.for_org(org_id)
+            .select_related("bank")
             .filter(pk=question_id)
             .prefetch_related("options", "images", "knowledge_links")
             .first()
@@ -384,8 +448,11 @@ class QuestionSelector:
     def usable_for_paper(
         org_id: int,
         *,
+        chapter_ids: list[int] | None = None,
         task_ids: list[int] | None = None,
         node_ids: list[int] | None = None,
+        tag_ids: list[int] | None = None,
+        tag_owner=None,
         question_types: list[str] | None = None,
         difficulty_bands: list[str] | None = None,
         cognitive_levels: list[str] | None = None,
@@ -417,6 +484,68 @@ class QuestionSelector:
           **参数名对了，但没接到查询上**。
         """
         qs = Question.objects.for_org(org_id).usable_for_paper()
+
+        # ★★ 章节 → 任务集合（2026-11-24 知识体系升级）。
+        #
+        #   `Question` 没有 chapter 外键，题库的最小粒度是 task。
+        #   所以「按章节限制」必须先经 `Task.chapter_id` 派生出 task_ids，
+        #   再走与 task_ids 完全相同的过滤通道 —— 组卷引擎零改动。
+        #
+        #   ★★ 与显式 `task_ids` 是**交集**：老师同时选了「第1章」和
+        #   「某个任务」，意思是要同时满足。并集会让章节形同虚设。
+        #
+        #   ★★★ 空集保护：`chapter_ids` 传了但派生出 0 个任务（选了空章）
+        #   必须返回 0 题。若跳过，`task_ids=None` 会让过滤消失 → 抽全库。
+        if chapter_ids:
+            from apps.knowledge.models import Task as _Task
+
+            chapter_task_ids = set(
+                _Task.objects.for_org(org_id)
+                .filter(chapter_id__in=[int(c) for c in chapter_ids])
+                .values_list("pk", flat=True)
+            )
+            if not chapter_task_ids:
+                return qs.none()
+            if task_ids:
+                derived = [t for t in task_ids if t in chapter_task_ids]
+            else:
+                derived = list(chapter_task_ids)
+            if not derived:
+                return qs.none()
+            task_ids = derived
+        # ★ 空 task_ids（显式传了却为空）同样 0 题，不退化全库。
+        elif task_ids is not None and not task_ids:
+            return qs.none()
+
+        # ★★ 个性标签 → 节点集合（批次 C）。
+        #
+        #   标签不是新的取题通道，只是「先把标签翻译成 node_ids」，
+        #   之后走完全相同的 `knowledge_links__knowledge_node_id__in`，
+        #   所以组卷引擎零改动。
+        #
+        #   ★★★ 最容易踩的一脚：标签一个节点都没挂时，`tag_nodes` 是空集，
+        #     而下面的 `if node_ids:` 会**跳过过滤**，于是「按标签出题」
+        #     变成「出全库的题」——接口 200、题目一大堆、老师以为
+        #     标签很好用。所以两个标签都解析为空时必须显式 `.none()`。
+        if tag_ids:
+            if tag_owner is None:
+                # 编程错误，不是业务异常：不知道是谁的标签，
+                # 就无法校验归属，也就无法防止「按别人的 id 取数」。
+                raise ValueError("usable_for_paper(tag_ids=) 必须同时给 tag_owner")
+            from apps.knowledge.tags import KnowledgeTagService
+
+            tag_nodes = KnowledgeTagService.resolve_node_ids(
+                org_id, tag_owner, list(tag_ids))
+            if node_ids:
+                # 同时给了知识点与标签 → **取交集**（都是筛选条件）。
+                # 并集会让「我选了这两个考点、又选了重点」变成
+                # 「这两个考点全出 + 别人的重点全出」，与老师的心智相反。
+                node_ids = [x for x in node_ids if x in tag_nodes]
+            else:
+                node_ids = list(tag_nodes)
+            if not node_ids:
+                # ★ 空标签（挂了 0 个知识点）→ 0 道题，而不是全库。
+                return qs.none()
 
         if task_ids:
             qs = qs.filter(task_id__in=task_ids)
@@ -460,13 +589,43 @@ class QuestionSelector:
         return qs
 
     @staticmethod
-    def count_usable(org_id: int, **filters: Any) -> int:
+    def _scoped(qs, scope_user):
+        """按 **用户可见范围** 收窄统计口径。
+
+        ★★ 2026-11-22：统计接口原来只按 `org_id` 算，于是出现
+           「卡片说 1946 道可组卷，下面的列表 0 条」——同一个页面
+           两个数字互相打脸，而接口全是 200。教辅看到只会以为题库坏了。
+
+           凡是要显示「你有多少题」的地方，都必须和列表同一口径：
+           **只看自己的**（管理员也一样，D1 定稿）。
+
+        传 `None` 表示不收窄（系统级统计 / 脚本对账用）。
+
+        ★★ 2026-11-23 复核修正：这里原先是 `scope_queryset`，它对
+           学校平台账户放行本校全部 —— 而列表已按 D1 收窄到自己，
+           于是 admin 又出现「统计 1993 / 列表 3」的老毛病（V-166 同族）。
+           **列表用 `scope_assets`，统计就必须用 `scope_assets`。**
+        """
+        if scope_user is None:
+            return qs
+        from apps.common.scoping import scope_assets
+
+        return scope_assets(qs, scope_user)
+
+    @staticmethod
+    def count_usable(org_id: int, *, scope_user=None, **filters: Any) -> int:
         """可组卷题数。★ 组卷前的候选量预估。"""
-        return QuestionSelector.usable_for_paper(org_id, **filters).count()
+        qs = QuestionSelector.usable_for_paper(org_id, **filters)
+        return QuestionSelector._scoped(qs, scope_user).count()
 
     # ── 健康度 ──
     @staticmethod
-    def stats_by_band(org_id: int, node_ids: list[int] | None = None) -> dict[str, int]:
+    def stats_by_band(
+        org_id: int,
+        node_ids: list[int] | None = None,
+        *,
+        scope_user=None,
+    ) -> dict[str, int]:
         """按难度档统计可组卷题数。
 
         ★★ `.order_by()` 是**必须的**，不是装饰。
@@ -478,7 +637,10 @@ class QuestionSelector:
 
           ★ 实测症状：返回 `{'MEDIUM': 1}` 而 `count_usable` 返回 `1944`。
         """
-        qs = QuestionSelector.usable_for_paper(org_id, node_ids=node_ids)
+        qs = QuestionSelector._scoped(
+            QuestionSelector.usable_for_paper(org_id, node_ids=node_ids),
+            scope_user,
+        )
         rows = (
             qs.order_by()
             .values("difficulty_band")
@@ -487,14 +649,22 @@ class QuestionSelector:
         return {r["difficulty_band"]: r["n"] for r in rows}
 
     @staticmethod
-    def stats_by_type(org_id: int, node_ids: list[int] | None = None) -> dict[str, int]:
+    def stats_by_type(
+        org_id: int,
+        node_ids: list[int] | None = None,
+        *,
+        scope_user=None,
+    ) -> dict[str, int]:
         """按题型统计可组卷题数。★ `.order_by()` 的必要性见 `stats_by_band`。"""
-        qs = QuestionSelector.usable_for_paper(org_id, node_ids=node_ids)
+        qs = QuestionSelector._scoped(
+            QuestionSelector.usable_for_paper(org_id, node_ids=node_ids),
+            scope_user,
+        )
         rows = qs.order_by().values("type").annotate(n=Count("id"))
         return {r["type"]: r["n"] for r in rows}
 
     @staticmethod
-    def difficulty_health(org_id: int) -> dict[str, Any]:
+    def difficulty_health(org_id: int, *, scope_user=None) -> dict[str, Any]:
         """难度分层健康度 —— 「决策 7」的机械判据。
 
         ★★ 为什么要单独算这个：
@@ -520,11 +690,12 @@ class QuestionSelector:
           `effective_mode`  出现最多的 `difficulty_effective` 值
           `needs_annotation` 是否处于「挡住个性化练习」的状态
         """
-        qs = QuestionSelector.usable_for_paper(org_id)
+        qs = QuestionSelector._scoped(
+            QuestionSelector.usable_for_paper(org_id), scope_user)
         total = qs.count()
 
         manually_rated = qs.filter(difficulty_manual__isnull=False).count()
-        by_band = QuestionSelector.stats_by_band(org_id)
+        by_band = QuestionSelector.stats_by_band(org_id, scope_user=scope_user)
         band_count = len(by_band)
 
         # 出现最多的 effective 值 —— 全库都是同一个值时很有说服力

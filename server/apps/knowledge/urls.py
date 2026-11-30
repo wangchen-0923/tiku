@@ -13,7 +13,15 @@ from django.urls import path
 
 from apps.knowledge.views import (
     AliasListCreateView,
+    CourseMountView,
+    CourseReviewView,
+    CourseSubmitPublicView,
+    PublicCourseListView,
+    PublicCourseTreeView,
+    PublicReviewQueueView,
     AliasResolveView,
+    BulkTagsView,
+    ChapterDetailView,
     ChapterListCreateView,
     CourseDetailView,
     CourseHealthView,
@@ -25,6 +33,8 @@ from apps.knowledge.views import (
     EntryArchiveView,
     EntryDetailView,
     EntryListCreateView,
+    EntryReferencesView,
+    EntryVersionsView,
     KnowledgeImportCommitView,
     KnowledgeImportExtractView,
     KnowledgeImportParseView,
@@ -36,9 +46,33 @@ from apps.knowledge.views import (
     NodeMergeRollbackView,
     NodeMergeView,
     NodePrerequisiteView,
+    NodeTagsView,
+    SelectableTagsView,
+    SyllabusCopyView,
+    SyllabusDetailView,
+    SyllabusListView,
+    SyllabusMembersView,
+    TagDetailView,
+    TagListCreateView,
     TagReviewQueueView,
     TagReviewView,
+    TaskDetailView,
     TaskListCreateView,
+)
+from apps.knowledge.library_views import (
+    KnowledgeBlockDetailView,
+    KnowledgeBlockQuestionsView,
+    KnowledgeDocumentDetailView,
+    KnowledgeDocumentExtractView,
+    KnowledgeDocumentListCreateView,
+    KnowledgeDocumentNodesView,
+    KnowledgeDocumentReextractView,
+    KnowledgeDocumentVisibilityView,
+    KnowledgeEvidenceCollectView,
+    KnowledgeEvidenceTraceView,
+    KnowledgeNodeDocumentsView,
+    KnowledgeQuestionEvidencesView,
+    KnowledgeSegmentErrorView,
 )
 
 app_name = "knowledge"
@@ -52,6 +86,20 @@ urlpatterns: list = [
     path("nodes/prerequisite/", NodePrerequisiteView.as_view(),
          name="node-prerequisite"),
     path("entries/adopt/", EntryAdoptView.as_view(), name="entries-adopt"),
+    # ★ 个性标签（批次 C）。`tags/` 是静态段，放在 `nodes/<int:pk>/` 之前
+    #   虽然 `<int:pk>` 不会误抢，但保持模块头「静态路径在前」的约定。
+    path("tags/", TagListCreateView.as_view(), name="tags"),
+    # ★ `tags/selectable/` 必须放在 `tags/<int:pk>/` 之前（虽然 int 不误抢）
+    path("tags/selectable/", SelectableTagsView.as_view(), name="tags-selectable"),
+    path("tags/<int:pk>/", TagDetailView.as_view(), name="tag-detail"),
+    # ★ 批量打标：静态段，放在 `nodes/<int:pk>/` 之前
+    path("nodes/tags/bulk/", BulkTagsView.as_view(), name="nodes-tags-bulk"),
+    # ★ 考纲设置（一个考纲 = 一个标签）
+    path("syllabus/", SyllabusListView.as_view(), name="syllabus"),
+    path("syllabus/<int:pk>/", SyllabusDetailView.as_view(), name="syllabus-detail"),
+    path("syllabus/<int:pk>/copy/", SyllabusCopyView.as_view(), name="syllabus-copy"),
+    path("syllabus/<int:pk>/members/", SyllabusMembersView.as_view(),
+         name="syllabus-members"),
     # ★ 知识点标签升级（21 文档任务五）
     #   `aliases/resolve/` 在 `aliases/` 之前；`merges/` 为静态段在前。
     path("aliases/resolve/", AliasResolveView.as_view(),
@@ -75,24 +123,80 @@ urlpatterns: list = [
          name="import-parse"),
     path("import/commit/", KnowledgeImportCommitView.as_view(),
          name="import-commit"),
+    # ── 独立知识库 · 资料域（P1 HTTP 闭环）──
+    # ★ 静态段在前：`evidence/collect/` 与 `blocks/<int:pk>/`、
+    #   `evidence/<int:pk>/trace/` 分属不同前缀，且 collect 无 pk，
+    #   放在 trace 之前避免任何歧义。
+    # ★ P3 静态段在前：`questions/<id>/evidences/` 与 questionbank 的题目详情
+    #   分属不同 app 前缀，这里只在本 app 内保持静态/动态段顺序一致。
+    path("questions/<int:question_id>/evidences/",
+         KnowledgeQuestionEvidencesView.as_view(), name="question-evidences"),
+    path("evidence/collect/", KnowledgeEvidenceCollectView.as_view(),
+         name="evidence-collect"),
+    path("evidence/<int:pk>/trace/", KnowledgeEvidenceTraceView.as_view(),
+         name="evidence-trace"),
+    path("documents/", KnowledgeDocumentListCreateView.as_view(),
+         name="documents"),
+    path("documents/<int:pk>/", KnowledgeDocumentDetailView.as_view(),
+         name="document-detail"),
+    path("documents/<int:pk>/extract/", KnowledgeDocumentExtractView.as_view(),
+         name="document-extract"),
+    path("documents/<int:pk>/nodes/", KnowledgeDocumentNodesView.as_view(),
+         name="document-nodes"),
+    path("documents/<int:pk>/visibility/", KnowledgeDocumentVisibilityView.as_view(),
+         name="document-visibility"),
+    path("documents/<int:pk>/reextract/", KnowledgeDocumentReextractView.as_view(),
+         name="document-reextract"),
+    path("blocks/<int:pk>/", KnowledgeBlockDetailView.as_view(),
+         name="block-detail"),
+    path("blocks/<int:pk>/mark-segment-error/", KnowledgeSegmentErrorView.as_view(),
+         name="block-mark-error"),
+    path("blocks/<int:pk>/questions/", KnowledgeBlockQuestionsView.as_view(),
+         name="block-questions"),
+    path("nodes/<int:pk>/documents/", KnowledgeNodeDocumentsView.as_view(),
+         name="node-documents"),
     # ── 课程 ──
+    # ── 公共课程库（批次 B）──
+    # ★ 静态段 `public-courses/` 与 `public-review/` 都排在
+    #   `courses/<int:pk>/` 之前。虽然 `<int:pk>` 只吃整数、不会误抢，
+    #   但保持模块头约定的「静态路径在前」，下次加路由时不容易犯错。
+    path("public-courses/", PublicCourseListView.as_view(),
+         name="public-courses"),
+    path("public-courses/<int:pk>/tree/", PublicCourseTreeView.as_view(),
+         name="public-course-tree"),
+    path("public-courses/<int:pk>/mount/", CourseMountView.as_view(),
+         name="public-course-mount"),
+    path("public-review/", PublicReviewQueueView.as_view(),
+         name="public-review-queue"),
+    path("public-review/<int:pk>/", CourseReviewView.as_view(),
+         name="course-review"),
     path("courses/", CourseListView.as_view(), name="courses"),
     path("courses/<int:pk>/", CourseDetailView.as_view(), name="course-detail"),
     path("courses/<int:pk>/tree/", CourseTreeView.as_view(), name="course-tree"),
     path("courses/<int:pk>/nodes/", CourseNodesView.as_view(),
          name="course-nodes"),
+    path("courses/<int:pk>/submit-to-public/",
+         CourseSubmitPublicView.as_view(), name="course-submit-public"),
     # ── 章 / 任务 ──
     path("chapters/", ChapterListCreateView.as_view(), name="chapters"),
+    path("chapters/<int:pk>/", ChapterDetailView.as_view(), name="chapter-detail"),
     path("tasks/", TaskListCreateView.as_view(), name="tasks"),
+    path("tasks/<int:pk>/", TaskDetailView.as_view(), name="task-detail"),
     # ── 知识点 ──
     path("nodes/", NodeListCreateView.as_view(), name="nodes"),
     path("nodes/<int:pk>/", NodeDetailView.as_view(), name="node-detail"),
     # ★ 合并（`{id}` = 目标节点），写可回滚日志
     path("nodes/<int:pk>/merge/", NodeMergeView.as_view(), name="node-merge"),
+    # ★ 个性标签：覆盖式提交（批次 C）
+    path("nodes/<int:pk>/tags/", NodeTagsView.as_view(), name="node-tags"),
     # ── 知识库条目 ──
     path("entries/", EntryListCreateView.as_view(), name="entries"),
     path("entries/<int:pk>/archive/", EntryArchiveView.as_view(),
          name="entry-archive"),
+    path("entries/<int:pk>/versions/", EntryVersionsView.as_view(),
+         name="entry-versions"),
+    path("entries/<int:pk>/references/", EntryReferencesView.as_view(),
+         name="entry-references"),
     # ★ 单条详情/改/删。放在 `entries/adopt/` 与 `.../archive/` **之后**：
     #   两者都是静态段，而 `<int:pk>` 只匹配整数，顺序上其实不会互抢，
     #   但保持「静态路径在前」的一致写法（见模块 docstring）。

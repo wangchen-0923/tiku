@@ -20,13 +20,25 @@ from __future__ import annotations
 
 from rest_framework import serializers
 
+from apps.common.constants import SUB_QUESTION_MAX
 from apps.common.mathtext import truncate_keep_math
+from apps.common.serializers import ContentPermissionMixin
 from apps.questionbank.models import (
     Question,
     QuestionImage,
     QuestionKnowledge,
     QuestionOption,
 )
+
+#: 挂图允许的挂载点。★ 单一事实源是 `FigureAttachPoint`（模型枚举），
+#: 这里的白名单只是它在 DRF `ChoiceField` 里的投影 —— 手写一遍是为了
+#: 「加挂点忘了改这里」时能一眼看出来（枚举加成员、校验不认，表现是
+#: 「导入能挂 SUB_3、题库里审不了」）。
+FIGURE_ATTACH_CHOICES: list[str] = [
+    "STEM", "MATERIAL",
+    *[f"OPTION_{c}" for c in "ABCDEFGH"],
+    *[f"SUB_{i}" for i in range(1, SUB_QUESTION_MAX + 1)],
+]
 
 
 # ══════════════════════════════════════════════════════════════
@@ -100,7 +112,7 @@ class QuestionFigureSerializer(serializers.ModelSerializer):
         return f"/api/v1/media/assets/{obj.asset_id}/content/"
 
 
-class QuestionListSerializer(serializers.ModelSerializer):
+class QuestionListSerializer(ContentPermissionMixin, serializers.ModelSerializer):
     """列表用（**不含题干全文**）。
 
     ★ 题库列表可能有几千条，题干全文（每条约 100–500 字）
@@ -126,9 +138,14 @@ class QuestionListSerializer(serializers.ModelSerializer):
             "difficulty_effective", "difficulty_band", "difficulty_source",
             "cognitive_level",
             "has_figure", "figure_count",
+            # ★ 列表只给小问**数量**（一列，无 N+1）；小问内容在详情里。
+            #   没有它，列表上「整题」与「独立题」长得完全一样。
+            "sub_count",
             "answer_count", "correct_rate",
             "task_id", "task_name", "created_at",
             "bank_id", "bank_kind", "source_question_id", "source_drift",
+            # ★ 列表就要给：卡片上的「编辑」按钮据此显示/隐藏
+            "can_edit",
         ]
 
     def get_source_drift(self, obj) -> bool:
@@ -165,7 +182,7 @@ class QuestionListSerializer(serializers.ModelSerializer):
         return truncate_keep_math(s, 80)
 
 
-class QuestionDetailSerializer(serializers.ModelSerializer):
+class QuestionDetailSerializer(ContentPermissionMixin, serializers.ModelSerializer):
     """详情（含题干、选项、知识点、配图）。"""
 
     options = QuestionOptionSerializer(many=True, read_only=True)
@@ -175,6 +192,12 @@ class QuestionDetailSerializer(serializers.ModelSerializer):
     task_name = serializers.CharField(
         source="task.name", read_only=True, default="")
     quality_warnings = serializers.SerializerMethodField()
+    # ★★ B 组（2026-11-04）：题组小题要带**材料**。
+    #   以前详情只回 `stem_text`，而分析题的小题题干是「(1) 该传动机构
+    #   是由带传动、___ 传动…」—— 老师点开这道题看不到材料，
+    #   等于把一题多问拆成了没有上下文的碎句。
+    #   ★ 只在**详情**里给：列表页只显示题干片段，逐行查组会 N+1。
+    group = serializers.SerializerMethodField()
 
     class Meta:
         model = Question
@@ -183,6 +206,11 @@ class QuestionDetailSerializer(serializers.ModelSerializer):
             "course_id", "task_id", "task_name", "chapter_raw",
             "stem_html", "stem_text", "stem_hash",
             "options", "answer", "answer_text", "answer_count",
+            # ★★ 整题（2026-11-07）：一道分析/计算/作图题 = 题干 + N 个小问。
+            #   不加这两个字段，老师在题库里点开一道整题只能看到材料，
+            #   看不到下挂的任何小问 —— 而这道题**确实**有小问，
+            #   接口却一声不响地不返回（`verify_ingest_import.py` I9 实测）。
+            "sub_questions", "sub_count",
             "explanation_html", "explanation_text",
             "difficulty_manual", "difficulty_ai", "difficulty_stat",
             "difficulty_effective", "difficulty_source", "difficulty_band",
@@ -192,7 +220,10 @@ class QuestionDetailSerializer(serializers.ModelSerializer):
             "knowledge_links",
             "correct_rate", "source_type", "source_ref",
             "status", "ai_evidence",
+            "group",
             "reviewed_at", "created_at", "updated_at",
+            # ★ 详情页的「编辑 / 撤回 / 删除」按钮都认这个字段
+            "can_edit",
         ]
 
     def to_representation(self, instance):
@@ -214,6 +245,25 @@ class QuestionDetailSerializer(serializers.ModelSerializer):
             MediaService.public_figure_asset_ids(asset_ids)
         )
         return super().to_representation(instance)
+
+    def get_group(self, obj) -> dict | None:
+        """小题所属题组（材料 + 组内序号）。不是小题时返回 null。
+
+        ★ 材料只读、**不拼进 `stem_text`**：前端要按「材料印一次 + 小问各一次」
+          渲染；拼进去会让同一段材料在卷面上重复 N 遍，而且
+          `stem_hash`（查重键）会跟着材料变，同一道小题换个组就被当成新题。
+        """
+        g = getattr(obj, "group", None)
+        if g is None:
+            return None
+        return {
+            "id": g.id,
+            "kind": g.kind,
+            "stem_text": g.stem_text,
+            "stem_html": g.stem_html,
+            "figure_asset_ids": list(g.figure_asset_ids or []),
+            "seq": obj.group_seq or 0,
+        }
 
     def get_quality_warnings(self, obj) -> list[dict]:
         """干扰项质量提示（D5）。空数组 = 没问题。
@@ -269,9 +319,19 @@ class QuestionCreateSerializer(serializers.Serializer):
     course_id = serializers.IntegerField()
     question_type = serializers.CharField(max_length=30)
     stem_text = serializers.CharField()
-    answer = serializers.JSONField()
+    # ★ 整题化（2026-11-07）：带小问时父题答案由小问**派生**，不再传 `answer`。
+    #   所以这里不能再用「必填」把它挡住 —— 那会让整题根本进不来。
+    #   「两样都没给」的判据放在服务层（与「传了小问又传 answer 必须报错」
+    #   成对），形状校验不放业务规则。
+    answer = serializers.JSONField(required=False, default=dict)
     task_id = serializers.IntegerField(required=False, allow_null=True)
     options = OptionInputSerializer(many=True, required=False, default=list)
+    #: 整题的小问（`[{no, qtype, stem_text, score, options, answer}]`）。
+    #: ★ 只收形状，序号连续 / 题型白名单 / 答案合法性全在
+    #:   `QuestionService._validate_sub_questions()` 一处。
+    sub_questions = serializers.ListField(
+        child=serializers.DictField(), required=False, default=list,
+        help_text="整题的小问；给了它就不要传 answer（父题答案由小问派生）")
     node_ids = serializers.ListField(
         child=serializers.IntegerField(), required=False, default=list)
     explanation = serializers.CharField(
@@ -392,6 +452,13 @@ class PublicDownloadSerializer(serializers.Serializer):
     course_id = serializers.IntegerField()
     task_id = serializers.IntegerField(required=False, allow_null=True)
     bank_id = serializers.IntegerField(required=False, allow_null=True)
+    #: ★ 手动绑定知识点（2026-11-22 批次 B）。
+    #:   **可以不给** —— 不给就下载成「待绑定」状态：
+    #:   题在题库里、可编辑，但**不进组卷池**，首页会提示去绑。
+    #:   给的话必须是所选课程下的节点 id，否则整笔 400。
+    node_ids = serializers.ListField(
+        child=serializers.IntegerField(), required=False, allow_empty=True,
+    )
 
 
 class FigureConfirmSerializer(serializers.Serializer):
@@ -470,13 +537,14 @@ class FigureAttachSerializer(serializers.Serializer):
 
     asset_id = serializers.IntegerField(min_value=1)
     attach_point = serializers.ChoiceField(
-        # ★ 与 `pipeline.move_figure` 的白名单保持一致（那里也是这 10 个）。
-        #   两处不一致的表现是「导入能挂 OPTION_E、手动挂不了」。
-        choices=[
-            "STEM", "MATERIAL",
-            "OPTION_A", "OPTION_B", "OPTION_C", "OPTION_D",
-            "OPTION_E", "OPTION_F", "OPTION_G", "OPTION_H",
-        ],
+        # ★★ 2026-11-16：原来只有 10 个（STEM/MATERIAL/OPTION_A~H），
+        #   而 `pipeline.move_figure` 早已允许 `SUB_1..SUB_12`（整题的小问图）。
+        #   两处不一致的表现是「导入阶段能把图挂到第 3 问，入库后在题库里
+        #   既挂不了也改不了」—— 而且那句注释还写着「与 move_figure 保持一致」，
+        #   读代码的人会以为已经对齐了。
+        #   现在两边都读 `SUB_QUESTION_MAX`，且**小问数**的校验在
+        #   `QuestionService.attach_figure()` 里做（那里才有 question）。
+        choices=FIGURE_ATTACH_CHOICES,
         required=False, default="STEM",
     )
     seq_in_question = serializers.IntegerField(

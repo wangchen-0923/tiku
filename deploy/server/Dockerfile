@@ -30,10 +30,10 @@ ENV TZ=Asia/Shanghai \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     DJANGO_SETTINGS_MODULE=zhifou.settings.serverprod
 
-# ★ 如果你的服务器 apt-get update 一直卡住（国内机器常见），
-#   把下面这行的注释符号 `#` 去掉，改用腾讯云 Debian 镜像站。
-#   其它云厂商请把 mirrors.cloud.tencent.com 换成你自己的镜像站域名。
-# RUN sed -i 's|deb.debian.org|mirrors.cloud.tencent.com|g' /etc/apt/sources.list.d/debian.sources
+# ★ 2026-11-22 实测：本机 apt-get update 访问 deb.debian.org 全部超时（Ign），
+#   构建卡死在第 40 秒起反复重试。已改为腾讯云 Debian 镜像站。
+#   其它云厂商请把 mirrors.cloud.tencent.com 换成自己的镜像站域名。
+RUN sed -i 's|deb.debian.org|mirrors.cloud.tencent.com|g' /etc/apt/sources.list.d/debian.sources
 
 # ── 系统依赖（每个都写了「谁在用」，不要随便删）──
 #   libgomp1        OpenCV / onnxruntime 的 OpenMP 运行库。★ 缺了会直接
@@ -63,16 +63,16 @@ WORKDIR /app
 # 只改代码不改依赖时，这一步不会重新跑（省 5～10 分钟）。
 COPY requirements.prod.txt /app/requirements.prod.txt
 
-RUN pip install --upgrade pip \
-    && pip install --no-cache-dir -r /app/requirements.prod.txt
+RUN pip install --upgrade pip -i https://mirrors.cloud.tencent.com/pypi/simple \
+    && pip install --no-cache-dir -i https://mirrors.cloud.tencent.com/pypi/simple -r /app/requirements.prod.txt
 
 # ★★ 必须放在依赖装完之后、且是最后一步：
 #    rapidocr-onnxruntime 会自动拉入 **opencv-python**（带 GUI 依赖的版本），
 #    它和我们要的 opencv-python-headless 装的是同一个 `cv2` 目录，
 #    谁后装谁生效。这里强制重装一次 headless，确保容器里最终是
 #    无 GUI 版本（否则会报 ImportError: libGL.so.1）。
-RUN pip install --no-cache-dir --force-reinstall --no-deps \
-    "opencv-python-headless>=4.9,<5.0"
+RUN pip install --no-cache-dir -i https://mirrors.cloud.tencent.com/pypi/simple \
+    --force-reinstall --no-deps "opencv-python-headless>=4.9,<5.0"
 
 # ── 应用代码 ──
 COPY ./server/ /app/

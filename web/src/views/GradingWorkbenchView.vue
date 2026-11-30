@@ -2,21 +2,23 @@
 /**
  * 批改工作台（`/assignments/:id/grading`）。
  *
- * ★★ 这个页面的核心设计是**把「待人工确认」与「已自动批改」分开**：
+ * ★★ 这个页面的核心是**「机器不确定的」必须逐条看**：
  *
- *     AUTO_GRADED    机器判好了，可以直接批量确认
+ *     AUTO_GRADED    机器判好了（客观题识别率接近 100%，无需教师再确认）
  *     NEEDS_REVIEW   机器**不确定**，必须逐条看
  *
- *   后端 `confirm-class` **只确认 `AUTO_GRADED`**（`NEEDS_REVIEW`
- *   一律跳过）。这是刻意的：批量确认会把「机器不确定的」当成
- *   「已确认的」，等于把仲裁环节跳过。
- *   所以界面上也必须体现这个区分，不能让老师以为「确认全班」
- *   就万事大吉了。
+ *   ★ 2026-11-22 删掉「批量确认」入口（用户明确要求）：
+ *     `confirm-class` 只把 `AUTO_GRADED` 改成 `TEACHER_CONFIRMED`，
+ *     **不动分数、不触发学情重算、不影响统计** —— 因为
+ *     `SCORE_FINAL_STATES` 本来就包含 `AUTO_GRADED`。它是纯审计动作，
+ *     副作用却是「已自动批改 N 题」那个计数被清成 0（N 的口径是
+ *     「还没被确认的机器分」）。后端接口保留给判据脚本用。
  *
- * ★★ 第二个设计点：**自动批改是逐生的**。
- *   后端签名要 `student_ids`。一个学生的数据异常不该让全班失败。
- *   所以这里是「一键跑全班」＝ 循环调逐生接口，并把失败的学生
- *   单独列出来。
+ * ★★ 自动批改是**整批一次**提交（2026-11-22 改）：
+ *   后端 `run_auto_grade_batch` 本来就逐生独立循环、单个学生失败不影响
+ *   其余，前端逐生发请求纯属多绕 45 次 HTTP 往返（45 人 ≈ 25 秒白等）。
+ *   现在一次 `student_ids` 全传过去，失败的学生从返回的
+ *   `failed[].student_id` 反查学号后单独列出来。
  */
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -39,7 +41,6 @@ const scores = ref<G.ScoreRow[]>([])
 const queue = ref<G.ReviewQueue | null>(null)
 const loading = ref(false)
 const grading = ref(false)
-const confirming = ref(false)
 const error = ref('')
 const failMsg = ref('')
 
@@ -55,6 +56,103 @@ const detailLoading = ref(false)
 const detailImages = ref<Record<string, string>>({})
 const activeScanIndex = ref(0)
 const scanMode = ref<'annotated' | 'display' | 'raw'>('annotated')
+
+// ══════════════════════════════════════════════════
+//  ★★ 整题的逐问给分（2026-11-07）
+//
+//  工作台是「按人批」：一次看一份整卷。整题只给一个总分的话，
+//  学情就聚合不到小问（分析题里「判断题全对、作图题全错」会被
+//  抹平成一个数），所以这里必须能一问一问给。
+//
+//  ★ 与阅卷页（按题批）同一套口径：只提交 `sub_scores`，
+//    总分由后端求和 —— 前端自己加出来的总分与后端不一致时不会报错。
+// ══════════════════════════════════════════════════
+const subDialogVisible = ref(false)
+const subDialogItem = ref<G.GradingStudentItem | null>(null)
+const subDialogSaving = ref(false)
+const subInputs = ref<Record<number, number | undefined>>({})
+
+/** 当前对话框里的小问（空数组 = 独立题，不该走这个对话框）。 */
+const subList = computed(() => subDialogItem.value?.sub_questions ?? [])
+
+const subSum = computed(() =>
+  subList.value.reduce(
+    (s, q) => s + (Number(subInputs.value[q.no]) || 0), 0),
+)
+
+/**
+ * 还没给分的小问序号。
+ *
+ * ★ 必须拦：后端对「没提交的小问」按 0 分计并记 `subs_missing`。
+ *   老师漏填第 (3) 问 = 学生静默丢分，而界面总分一算就对
+ *   （0 也是加数）。要逼老师显式填 0，那才表示「这问确实零分」。
+ */
+const subMissing = computed(() =>
+  subList.value
+    .filter((q) => {
+      const v = subInputs.value[q.no]
+      return v === undefined || v === null || !Number.isFinite(Number(v))
+    })
+    .map((q) => q.no),
+)
+
+/** 保留 1 位小数（0.5 分制；避免 2+3.5 显示成 5.5000001）。 */
+function round1(v: number): number {
+  return Math.round((v + Number.EPSILON) * 10) / 10
+}
+
+/** 各问批量填分：`full` 按配分填满，`zero` 全填 0。 */
+function fillSubs(mode: 'full' | 'zero'): void {
+  const next: Record<number, number | undefined> = {}
+  for (const q of subList.value) {
+    next[q.no] = mode === 'full' ? Number(q.score) : 0
+  }
+  subInputs.value = next
+}
+
+function openSubDialog(item: G.GradingStudentItem): void {
+  subDialogItem.value = item
+  // ★ 只回填**已录的小问分**。只给过总分的整题 `sub_scores` 是空对象，
+  //   把那个总分拆到各问上就是凭空编明细，学情会当真。
+  const next: Record<number, number | undefined> = {}
+  for (const q of item.sub_questions || []) {
+    const v = item.sub_scores?.[String(q.no)]
+    next[q.no] = v != null && v !== '' ? Number(v) : undefined
+  }
+  subInputs.value = next
+  subDialogVisible.value = true
+}
+
+async function saveSubScores(): Promise<void> {
+  const item = subDialogItem.value
+  const row = detailRow.value
+  if (!item || !row?.student_id || subDialogSaving.value) return
+  if (subMissing.value.length) {
+    ElMessage.warning(
+      `第 ${subMissing.value.join('、')} 问还没给分`
+      + '（确实 0 分请填 0 —— 漏填会被当成 0 分，学生就白丢了）')
+    return
+  }
+  subDialogSaving.value = true
+  try {
+    await G.manualScore(id.value, {
+      student_id: row.student_id,
+      paper_item_id: item.paper_item_id,
+      sub_scores: Object.fromEntries(
+        subList.value.map((q) => [String(q.no), Number(subInputs.value[q.no])]),
+      ),
+      reason: '主观题逐问给分',
+    })
+    subDialogVisible.value = false
+    await Promise.all([loadRoster(), refresh()])
+    detailItems.value = await G.getStudentItems(id.value, row.student_id)
+    ElMessage.success('已保存逐问得分（学情已重算）')
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '保存失败')
+  } finally {
+    subDialogSaving.value = false
+  }
+}
 
 // 名单分页 / 筛选
 const rosterPage = ref(1)
@@ -73,10 +171,22 @@ const shown = computed(() =>
   }),
 )
 
-const reviewCount = computed(() => queue.value?.count ?? 0)
-const autoGradedCount = computed(
-  () => progress.value?.by_state?.AUTO_GRADED ?? 0,
-)
+/**
+ * 机器已经落分的题数（`method` 属于 `auto_graded()` 那几种）。
+ *
+ * ★★ 为什么不再用 `by_state.AUTO_GRADED`（2026-11-22）：
+ *   那个口径是「**还没被确认的**机器分」。老师点过一次批量确认后
+ *   它们全变成 `TEACHER_CONFIRMED`，数字从 783 掉到 0，界面就写着
+ *   「已自动批改 0 题」——**和事实正好相反**。改成累计口径（按 `method`
+ *   统计，与状态无关），确认与否都不影响这个数。
+ */
+const machineJudged = computed(() => progress.value?.machine ?? 0)
+/**
+ * 已交卷但客观题还没批完的学生数。
+ * ★ 为 0 时不渲染「批改全班」：目标集合为空，点下去只会弹
+ *   「没有需要自动批改的学生」，白让老师怀疑自己点错了。
+ */
+const pendingAuto = computed(() => progress.value?.pending_auto ?? 0)
 const progressPct = computed(() =>
   Math.round((progress.value?.progress ?? 0) * 100),
 )
@@ -123,12 +233,23 @@ const submittedCount = computed(() => roster.value?.counts.submitted ?? 0)
 const notSubmittedCount = computed(
   () => roster.value?.counts.not_submitted ?? 0,
 )
-const pendingGradeCount = computed(
-  () => roster.value?.counts.pending_grade ?? 0,
-)
 const gradedCount = computed(() => roster.value?.counts.graded ?? 0)
 const rosterNeedsReview = computed(
   () => roster.value?.counts.needs_review ?? 0,
+)
+/**
+ * 「机器已判完」的人数。
+ *
+ * ★★ 四态模型里**没有**这一态，但它是老师最想知道的事实：
+ *   扫描卷的填空/主观题必须人工录，所以 `DONE` 永远到不了 ——
+ *   只看「已批改 0」会以为机器什么都没做（实际 783 题都判完了）。
+ */
+const autoDoneCount = computed(() => roster.value?.counts.auto_done ?? 0)
+const pendingManualCount = computed(
+  () => roster.value?.counts.pending_manual ?? 0,
+)
+const needsReviewStudents = computed(
+  () => roster.value?.counts.needs_review_students ?? 0,
 )
 
 function clearRosterFilter(): void {
@@ -154,11 +275,6 @@ async function loadRoster(): Promise<void> {
 }
 
 /** 该生批改进度文案（规格 1.1：客观题 x/y · 待人工 n）。 */
-function gradeProgressText(row: G.GradingRosterRow): string {
-  if (!row.submitted) return '—'
-  return `客观题 ${row.scored_auto}/${row.auto_item_count} · 待人工 ${row.remaining_manual}`
-}
-
 function gradingStateLabel(row: G.GradingRosterRow): string {
   return row.grading_state_label ?? G.gradingStateLabel(row.grading_state)
 }
@@ -320,19 +436,29 @@ const STATUS_LABEL: Record<string, string> = {
   PARTIAL: '部分完成',
   GRADED: '已批改',
 }
-const STATUS_TONE: Record<string, 'info' | 'warning' | 'success' | 'danger'> = {
-  NOT_STARTED: 'info',
-  IN_PROGRESS: 'warning',
-  SUBMITTED: 'success',
-  SCANNED: 'success',
-  ABSENT: 'danger',
-  PARTIAL: 'warning',
-  GRADED: 'success',
-}
-
 function statusLabel(row: G.GradingRosterRow): string {
   return row.status_label ?? STATUS_LABEL[row.status]
     ?? `未知状态（${row.status}）`
+}
+
+/** 来源小字：扫描 / 线上（空则 —）。 */
+function sourceText(row: G.GradingRosterRow): string {
+  if (row.answer_source === 'SCAN') return '扫描'
+  if (row.answer_source === 'ONLINE') return '线上'
+  return '—'
+}
+
+/** 合并后的「状态」列：未交就是未交，已交才谈批改状态。 */
+function rowStateLabel(row: G.GradingRosterRow): string {
+  return row.submitted ? gradingStateLabel(row) : '未交'
+}
+
+function rowStateTone(
+  row: G.GradingRosterRow,
+): 'info' | 'warning' | 'success' | 'danger' | 'primary' {
+  if (!row.submitted) return 'info'
+  return (G.GRADING_STATE_TONE[row.grading_state] ?? 'info') as
+    | 'info' | 'warning' | 'success' | 'danger'
 }
 
 /** 未交卷的行压低对比度（Element Plus 的行 class 钩子）。 */
@@ -362,8 +488,14 @@ onMounted(async () => {
 /**
  * 批改全班（**只批已交卷的**）。
  *
- * ★ 循环调后端（后端接口是**单生**的）。把失败的学生收集起来，
- *   不因为一个人失败就中断——那正是后端「逐题独立」的同一思路。
+ * ★★ 整批**一次提交**（2026-11-22 改）：后端 `run_auto_grade_batch`
+ *   本来就是「逐生独立、单个学生失败不影响其余」的循环，前端再套一层
+ *   逐生 HTTP 只是白等 —— 45 人 × (往返 + 0.5s 学情重算) ≈ 25 秒，
+ *   而且中途关掉页面就只批了一半、界面还看不出批到谁。
+ *   现在一次传全部 `student_ids`，由服务端跑同一份循环。
+ *
+ * ★ 失败的学生从 `failed[].student_id` 反查学号：接口返回的是 id，
+ *   直接显示 `#12` 老师对不上人。
  *
  * ★★ 范围为什么是「已交卷」而不是「名单里所有人」：
  *   给未交卷的学生也批一遍，会给他们建出一批 0 分记录，
@@ -394,62 +526,44 @@ async function handleAutoGrade(): Promise<void> {
   }
   grading.value = true
   failMsg.value = ''
-  const failed: Array<{ no: string; err: string }> = []
-  let done = 0
+  const noOf = (sid?: number): string =>
+    targets.find((t) => t.student_id === sid)?.student_no ?? `#${sid ?? '?'}`
   try {
-    for (const s of targets) {
-      try {
-        await G.autoGrade(id.value, { student_ids: [s.student_id as number] })
-        done += 1
-      } catch (e) {
-        failed.push({
-          no: s.student_no,
-          err: e instanceof Error ? e.message : '未知错误',
-        })
-      }
+    const r = await G.autoGrade(id.value, {
+      student_ids: targets.map((t) => t.student_id as number),
+    })
+    // ★ 队列模式下返回的是「已受理」而不是汇总（计数一律 0），
+    //   不能拿去当成绩宣布 —— 否则界面会说「批了 0 题」。
+    if (r.queued) {
+      ElMessage.success(
+        `已提交后台批改（${targets.length} 人），可以关闭页面，回来再看结果`,
+      )
+      return
     }
     await Promise.all([loadRoster(), refresh()])
+    const failed = r.failed ?? []
     if (failed.length) {
       failMsg.value =
-        `${done} 人批改成功，${failed.length} 人失败：` +
-        failed.map((f) => `${f.no}（${f.err}）`).join('；')
+        `${r.students ?? targets.length} 人中 ${failed.length} 人失败：` +
+        failed
+          .map((f) => `${noOf(f.student_id)}（${f.error}）`)
+          .join('；')
       ElMessage.warning(`部分失败：${failed.length} 人`)
     } else {
-      ElMessage.success(`已完成 ${done} 人的批改`)
+      ElMessage.success(
+        `已完成 ${r.students ?? targets.length} 人的批改：` +
+          `判 ${r.graded} 题，${r.needs_review} 条机器不确定待复核`,
+      )
     }
+    if (r.recompute_failed?.length) {
+      ElMessage.warning(
+        `${r.recompute_failed.length} 人学情重算未成功，掌握度可能暂缺`,
+      )
+    }
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '批改失败')
   } finally {
     grading.value = false
-  }
-}
-
-/** 批量确认 `AUTO_GRADED`（★ 不含 `NEEDS_REVIEW`）。 */
-async function handleConfirmClass(): Promise<void> {
-  if (!autoGradedCount.value) {
-    ElMessage.warning('没有可批量确认的评分')
-    return
-  }
-  try {
-    await ElMessageBox.confirm(
-      `批量确认 ${autoGradedCount.value} 条自动批改结果？\n` +
-        `另有 ${reviewCount.value} 条「待人工确认」，` +
-        '它们**不会**被批量确认，必须逐条看。',
-      '批量确认',
-      { confirmButtonText: '确认', cancelButtonText: '取消' },
-    )
-  } catch {
-    return
-  }
-  confirming.value = true
-  try {
-    const r = await G.confirmClass(id.value)
-    await refresh()
-    ElMessage.success(
-      `已确认 ${r.confirmed} 条，剩余待人工确认 ${r.needs_review_remaining} 条`,
-    )
-  } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '确认失败')
-  } finally {
-    confirming.value = false
   }
 }
 
@@ -497,10 +611,33 @@ async function handleModify(row: G.ScoreRow): Promise<void> {
   }
 }
 
+/** 详情表里这道题是不是「整题（有小问）」。 */
+function hasSubRow(row: G.GradingStudentItem): boolean {
+  return (row.sub_questions?.length ?? 0) > 0
+}
+
+/**
+ * 详情表「得分」列的补充说明。
+ *
+ * ★ 只给总分时提示「未按小问给分」：否则老师看到一个 6/10 会以为
+ *   明细已经在了，学情却聚合不到任何小问。
+ */
+function scoreNote(row: G.GradingStudentItem): string {
+  if (!hasSubRow(row)) return ''
+  return Object.keys(row.sub_scores || {}).length ? '逐问' : '仅总分'
+}
+
 /** 详情表里的录分/改分（主观题、填空题、客观题都可用）。 */
 async function handleManualItem(item: G.GradingStudentItem): Promise<void> {
   const row = detailRow.value
   if (!row?.student_id) return
+  // ★ 整题（有小问）走逐问给分对话框：只给一个总分会让学情聚合不到小问。
+  //   判据看 `sub_questions` 有没有内容，不看 `sub_scores`
+  //   —— 后者在「只给过总分」时也是空对象。
+  if ((item.sub_questions?.length ?? 0) > 0) {
+    openSubDialog(item)
+    return
+  }
   try {
     const { value } = await ElMessageBox.prompt(
       `第 ${item.seq} 题（满分 ${Number(item.max_score).toFixed(0)}）录分：`,
@@ -572,17 +709,28 @@ const studentName = (sid: number): string =>
           返回详情
         </el-button>
         <el-button @click="refresh">刷新</el-button>
+        <!-- ★ 只在**有学生待自动批改**时出现（2026-11-21）：
+             扫描上传时跑过 `_maybe_auto_grade`，正常情况这里恒为 0，
+             按钮留着只会让人以为「还得再点一次才算批完」。 -->
         <el-button
+          v-if="pendingAuto > 0"
           type="primary"
           :loading="grading"
           :disabled="!submittedCount"
           @click="handleAutoGrade"
         >
-          批改全班（已交卷 {{ submittedCount }} 人）
+          批改全班（{{ pendingAuto }} 人待自动批改）
         </el-button>
-        <el-button :loading="confirming" @click="handleConfirmClass">
-          批量确认（{{ autoGradedCount }}）
-        </el-button>
+        <!-- ★★ 2026-11-22 删掉两处（用户明确要求）：
+             ① 按钮后的「已自动批改 N 题 · M 题待复核」—— N 取自
+                `by_state.AUTO_GRADED`（「还没被确认的机器分」），
+                点过一次确认就掉到 0，写着「已自动批改 0 题」而其实
+                机器判了 783 题，比不显示更误导；
+             ② 「批量确认」按钮 —— 客观题识别率接近 100%，不需要教师
+                逐个点「确认」；它只改状态、不动分数、不影响统计
+                （SCORE_FINAL_STATES 本来就含 AUTO_GRADED），
+                是纯审计动作，却把上面那个数字清成 0。
+                后端 `confirm-class` 接口保留（判据脚本在用）。 -->
         <!-- ★ 主观题「按题批」的唯一入口（需求 4）。
              这一页是按学生看，主观题连着批 45 份要一直重新找位置，
              所以把「按题」视角放在这里而不是作业详情页。 -->
@@ -614,40 +762,36 @@ const studentName = (sid: number): string =>
     <section class="zf-card">
       <div class="zf-card__head">
         <h2 class="zf-card__title">学生名单</h2>
-        <div class="zf-row">
-          <el-tag size="small" type="success">
-            已交卷 {{ submittedCount }}
-          </el-tag>
-          <el-tag v-if="notSubmittedCount" size="small" type="info">
-            未交 {{ notSubmittedCount }}
-          </el-tag>
-          <el-tag v-if="gradedCount" size="small" type="success">
-            已批改 {{ gradedCount }}
-          </el-tag>
-          <el-tag v-if="pendingGradeCount" size="small" type="warning">
-            待批改 {{ pendingGradeCount }}
-          </el-tag>
-          <el-tag v-if="rosterNeedsReview" size="small" type="danger">
-            待人工确认 {{ rosterNeedsReview }}
-          </el-tag>
-        </div>
       </div>
       <div class="zf-card__body">
-        <p
-          class="zf-dim"
-          style="margin: 0 0 12px; font-size: var(--zf-text-xs)"
-        >
-          已交卷的学生可以单独点「批改」（只批他这一份，不影响别人），
-          批完点「查看详情」逐题核对；也可以一次<b>批改全班</b>。
-          扫描来源的填空题与所有主观题机器不判，需点「录分」录入分数。
-        </p>
-        <div class="zf-row" style="margin-bottom: 10px; gap: 8px; flex-wrap: wrap">
+        <!-- ★ 状态条：交卷 / 批改分布放在同一行，筛选与总数靠右。
+             原来五个 tag 挤在卡片标题行、筛选又单独占一行，扫一眼断成两截。 -->
+        <div class="gw-bar">
+          <span class="gw-chip is-ok">已交卷 {{ submittedCount }}</span>
+          <span v-if="notSubmittedCount" class="gw-chip">未交 {{ notSubmittedCount }}</span>
+          <!-- ★★ 「机器已判完 N 人」是这一行里最容易被漏掉的事实：
+               扫描卷的填空/主观题必须人工录分，`DONE` 永远到不了，
+               只有一个「已批改 0」可看 —— 老师会以为机器没干活。 -->
+          <span v-if="autoDoneCount" class="gw-chip is-ok">
+            机器已判完 {{ autoDoneCount }} 人
+          </span>
+          <span v-if="gradedCount" class="gw-chip is-ok">已批完 {{ gradedCount }}</span>
+          <span v-if="pendingManualCount" class="gw-chip is-warn">
+            待录分 {{ pendingManualCount }} 人
+          </span>
+          <span v-if="rosterNeedsReview" class="gw-chip is-bad">
+            待复核 {{ rosterNeedsReview }} 题
+            <template v-if="needsReviewStudents">
+              · {{ needsReviewStudents }} 人
+            </template>
+          </span>
+          <div class="sp"></div>
           <el-select
             v-model="rosterStateFilter"
             clearable
             size="small"
             placeholder="按批改状态筛选"
-            style="width: 180px"
+            style="width: 168px"
             @change="onRosterFilter"
           >
             <el-option
@@ -657,83 +801,119 @@ const studentName = (sid: number): string =>
               :value="v"
             />
           </el-select>
-          <el-tag v-if="rosterFilterText" closable size="small" type="warning"
-                  @close="clearRosterFilter">
-            已按「{{ rosterFilterText }}」筛选
-          </el-tag>
-          <el-button v-if="rosterFilterText" size="small" text
-                     @click="clearRosterFilter">
-            清除筛选
+          <span class="zf-dim gw-count">共 {{ filteredRosterRows.length }} 人</span>
+          <el-button
+            v-if="rosterFilterText"
+            size="small"
+            text
+            @click="clearRosterFilter"
+          >
+            清除
           </el-button>
-          <span class="zf-dim" style="font-size: var(--zf-text-xs)">
-            共 {{ filteredRosterRows.length }} 人 · 每页 {{ rosterPageSize }} 人
-          </span>
         </div>
         <el-table
           v-loading="rosterLoading"
           :data="pagedRosterRows"
-          size="small"
-          height="60vh"
+          size="default"
+          max-height="560"
+          class="gw-table"
           :row-class-name="rosterRowClass"
         >
-          <el-table-column prop="student_no" label="学号" width="120" />
-          <el-table-column prop="student_name" label="姓名" width="110" />
-          <el-table-column label="扫描图" width="78">
+          <el-table-column prop="student_no" label="学号" width="110" />
+          <!-- ★ 姓名副行只留来源：交卷时间单独成列（让表格铺满卡片宽度） -->
+          <el-table-column label="姓名" width="140">
+            <template #default="{ row }">
+              <div class="gw-name">{{ row.student_name }}</div>
+              <div class="gw-sub">{{ sourceText(row) }}</div>
+            </template>
+          </el-table-column>
+          <el-table-column label="扫描图" width="72">
             <template #default="{ row }">
               <img
                 v-if="rosterThumb(row)"
                 :src="rosterThumb(row)"
-                class="roster-thumb"
+                class="gw-thumb"
                 alt="标注图"
                 @click="openDetail(row)"
               />
               <span v-else class="zf-dim">—</span>
             </template>
           </el-table-column>
-          <el-table-column label="状态" width="96">
+          <!-- ★ 状态与批改状态合并为一列：未交显示「未交」，已交显示批改状态。
+               两列并排时，「已交卷 / 待人工录分」看起来像两条互相矛盾的结论。
+               ★★ 四态模型保持不变（用户 2026-11-22 明确要求）：
+                  「客观题批完了、等录分」不做成第五态，而是靠右侧
+                  「机器判 x/y」+「待复核 n」两列把事实摆出来。 -->
+          <el-table-column label="状态" width="110">
             <template #default="{ row }">
-              <el-tag size="small" :type="STATUS_TONE[row.status] ?? 'info'">
-                {{ statusLabel(row) }}
+              <el-tag size="small" :type="rowStateTone(row)" effect="light">
+                {{ rowStateLabel(row) }}
               </el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="批改状态" width="120">
+          <!-- ★★ 「机器判」而不是「客观题」（2026-11-22）：
+               这一列的本质是「机器能判的题里，已经判了几道」。
+               写成「客观题」时 29/29 与旁边「待人工 27 题」看着像矛盾，
+               其实是两件事：机器判完 29 道客观题，另有 27 道要人录。
+               ★ 分子是**机器落分**的题数，`needs_review` 的题也算判过
+                 （机器给了 0 分但标了「不确定」），它单独在下一列显示。 -->
+          <el-table-column label="机器判" width="96">
             <template #default="{ row }">
-              <el-tag size="small"
-                      :type="G.GRADING_STATE_TONE[row.grading_state] ?? 'info'">
-                {{ gradingStateLabel(row) }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="来源" width="90">
-            <template #default="{ row }">
-              <el-tag
-                v-if="row.answer_source"
-                size="small"
-                :type="row.answer_source === 'SCAN' ? 'success' : 'info'"
+              <span
+                v-if="row.submitted"
+                class="gw-num"
+                :title="`机器能判 ${row.auto_item_count} 题，已判 ${row.scored_auto} 题`"
               >
-                {{ row.answer_source === 'SCAN' ? '扫描' : '线上' }}
-              </el-tag>
-              <span v-else class="zf-dim">—</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="交卷时间" width="170">
-            <template #default="{ row }">{{ timeText(row.submitted_at) }}</template>
-          </el-table-column>
-          <el-table-column label="批改进度" min-width="210">
-            <template #default="{ row }">
-              <span class="zf-dim" style="font-size: var(--zf-text-xs)">
-                {{ gradeProgressText(row) }}
+                {{ row.scored_auto }}/{{ row.auto_item_count }}
               </span>
-            </template>
-          </el-table-column>
-          <el-table-column label="得分" width="96">
-            <template #default="{ row }">
-              <b v-if="row.total_score !== null">{{ row.total_score }}</b>
               <span v-else class="zf-dim">—</span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="190" fixed="right">
+          <!-- ★★ 新增（2026-11-22）：该生有多少条「机器判不准」。
+               没有这一列，「待人工录分」和「待复核」在名单上长得一样，
+               而前者要老师逐题录分、后者只要核一眼 AI 认的字。 -->
+          <el-table-column label="待复核" width="88">
+            <template #default="{ row }">
+              <span
+                v-if="row.submitted && row.needs_review"
+                class="gw-num is-bad"
+                :title="`${row.needs_review} 条机器判不准，需逐条核对`"
+              >
+                {{ row.needs_review }} 题
+              </span>
+              <span v-else-if="row.submitted" class="zf-dim">0</span>
+              <span v-else class="zf-dim">—</span>
+            </template>
+          </el-table-column>
+          <!-- ★ 「待人工」改名「待录分」（2026-11-22）：与状态条、状态词
+               「待人工录分」用同一个词。之前三处用了三种说法
+               （待人工 / 待录分 / 待批改），老师对不上它们是不是一回事。 -->
+          <el-table-column label="待录分" width="88">
+            <template #default="{ row }">
+              <span
+                v-if="row.submitted && row.remaining_manual"
+                class="gw-num is-bad"
+                :title="`${row.remaining_manual} 道填空/主观题要人工录分`"
+              >
+                {{ row.remaining_manual }} 题
+              </span>
+              <span v-else class="zf-dim">—</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="交卷时间" min-width="150">
+            <template #default="{ row }">
+              <span class="gw-time">{{ timeText(row.submitted_at) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="得分" width="80">
+            <template #default="{ row }">
+              <b v-if="row.total_score !== null" class="gw-score">
+                {{ row.total_score }}
+              </b>
+              <span v-else class="zf-dim">—</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="160" fixed="right">
             <template #default="{ row }">
               <el-button
                 v-if="row.grading_state === 'PENDING_AUTO'"
@@ -795,7 +975,7 @@ const studentName = (sid: number): string =>
     </section>
 
     <!-- ── 进度 ── -->
-    <section v-if="progress" class="zf-card">
+    <section v-if="progress && progress.total > 0" class="zf-card">
       <div class="zf-card__head">
         <h2 class="zf-card__title">批改进度</h2>
         <span class="zf-dim" style="font-size: var(--zf-text-xs)">
@@ -822,15 +1002,15 @@ const studentName = (sid: number): string =>
             <div class="l">待人工确认</div>
           </div>
           <div>
-            <div class="n">{{ autoGradedCount }}</div>
-            <div class="l">可批量确认</div>
+            <div class="n">{{ machineJudged }}</div>
+            <div class="l">机器已判</div>
           </div>
         </div>
       </div>
     </section>
 
     <!-- ── 待人工确认队列 ── -->
-    <section v-if="queue" class="zf-card">
+    <section v-if="queue && queue.count" class="zf-card">
       <div class="zf-card__head">
         <h2 class="zf-card__title">待人工确认</h2>
         <el-tag v-if="queue.count" type="warning" size="small">
@@ -839,11 +1019,12 @@ const studentName = (sid: number): string =>
         <el-tag v-else type="success" size="small">已清空</el-tag>
       </div>
       <div class="zf-card__body">
-        <!-- ★ 这一段文案是必须的：否则老师会以为「批量确认」能解决全部 -->
+        <!-- ★ 这段文案必须留（措辞随「批量确认」下线改过一次）：
+             没有它，老师会以为「机器判过 = 都算数」，而这一列恰恰是
+             机器**自己拿不准**的那些，必须逐条看或改分。 -->
         <p class="zf-dim" style="margin: 0 0 12px; font-size: var(--zf-text-xs)">
-          这些是<b>机器不确定</b>的评分（置信度低于阈值）。
-          「批量确认」会跳过它们——把不确定的当成已确认等于跳过仲裁环节。
-          请逐条看后确认或改分。
+          这些是机器判不准的评分（识别置信度低、或学生答案与标答只对上一部分），
+          需逐条确认或改分；客观题已自动判完，不必再逐个确认。
         </p>
         <el-table v-if="queue.items.length" :data="queue.items" size="small">
           <el-table-column label="学生" width="110">
@@ -1022,7 +1203,7 @@ const studentName = (sid: number): string =>
         </span>
       </div>
       <div class="detail-body">
-        <aside class="scan-pane">
+        <aside v-if="scanPages.length" class="scan-pane">
           <div class="scan-toolbar">
             <el-radio-group v-model="scanMode" size="small">
               <el-radio-button value="annotated">标注</el-radio-button>
@@ -1030,7 +1211,7 @@ const studentName = (sid: number): string =>
               <el-radio-button value="raw">原图</el-radio-button>
             </el-radio-group>
           </div>
-          <div v-if="scanPages.length" class="scan-main">
+          <div class="scan-main">
             <ScanImageViewer
               v-if="activeScanUrl"
               :src="activeScanUrl"
@@ -1057,14 +1238,18 @@ const studentName = (sid: number): string =>
               点击大图可放大；「标注」绿=正确 红=错误，未作答不标。
             </p>
           </div>
-          <el-empty v-else description="没有扫描图（线上作答）" :image-size="48" />
         </aside>
         <section class="score-pane">
+          <!-- ★ 无扫描图时不占左栏：线上作答没有原图可对照，
+               留一列空白只会把右侧评分表挤到必须横向滚动。 -->
+          <div v-if="!scanPages.length" class="scan-none">
+            线上作答 · 无扫描图
+          </div>
           <el-table
             v-loading="detailLoading"
             :data="detailItems"
             size="small"
-            height="55vh"
+            max-height="55vh"
           >
             <el-table-column prop="seq" label="题号" width="58" fixed="left" />
             <el-table-column label="题型" width="96">
@@ -1097,11 +1282,14 @@ const studentName = (sid: number): string =>
                 </span>
               </template>
             </el-table-column>
-            <el-table-column label="得分" width="92">
+            <el-table-column label="得分" width="112">
               <template #default="{ row }">
                 <b v-if="row.score !== null">{{ row.score }}</b>
                 <span v-else class="zf-dim">未录</span>
                 <span class="zf-dim"> / {{ Number(row.max_score).toFixed(0) }}</span>
+                <div v-if="scoreNote(row)" class="zf-dim detail-score-note">
+                  {{ scoreNote(row) }}
+                </div>
               </template>
             </el-table-column>
             <el-table-column label="状态" width="112">
@@ -1126,7 +1314,7 @@ const studentName = (sid: number): string =>
                 </span>
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="90" fixed="right">
+            <el-table-column label="操作" width="96" fixed="right">
               <template #default="{ row }">
                 <el-button
                   size="small"
@@ -1134,7 +1322,9 @@ const studentName = (sid: number): string =>
                   type="primary"
                   @click="handleManualItem(row)"
                 >
-                  {{ row.needs_manual || row.score === null ? '录分' : '改分' }}
+                  {{ hasSubRow(row)
+                    ? (Object.keys(row.sub_scores || {}).length ? '改各问' : '逐问给分')
+                    : (row.needs_manual || row.score === null ? '录分' : '改分') }}
                 </el-button>
               </template>
             </el-table-column>
@@ -1150,13 +1340,83 @@ const studentName = (sid: number): string =>
         <el-button @click="detailVisible = false">关闭</el-button>
       </template>
     </el-dialog>
+
+    <!-- ★★ 整题逐问给分（按人批这边的入口） -->
+    <el-dialog
+      v-model="subDialogVisible"
+      :title="`第 ${subDialogItem?.seq ?? ''} 题 · 逐问给分`"
+      width="720px"
+      append-to-body
+      :close-on-click-modal="false"
+    >
+      <div v-if="subDialogItem" class="subs">
+        <div class="subs__head">
+          <span class="subs__title">
+            共 {{ subList.length }} 问 · 合计
+            <b>{{ round1(subSum) }}</b> / {{ Number(subDialogItem.max_score).toFixed(0) }} 分
+          </span>
+          <span class="subs__tools">
+            <el-button size="small" text @click="fillSubs('full')">各问满分</el-button>
+            <el-button size="small" text @click="fillSubs('zero')">各问 0 分</el-button>
+          </span>
+        </div>
+        <div
+          v-for="q in subList"
+          :key="q.no"
+          class="subs__row"
+          :class="{ 'is-missing': subMissing.includes(q.no) }"
+        >
+          <span class="subs__no">({{ q.no }})</span>
+          <div class="subs__body">
+            <div class="subs__meta">
+              {{ q.type_label }} · {{ Number(q.score).toFixed(0) }} 分
+            </div>
+            <div v-if="q.stem_text" class="subs__stem">{{ q.stem_text }}</div>
+            <div class="subs__ans">
+              <span class="zf-dim">参考答案：</span>{{ q.answer_text || '—' }}
+            </div>
+            <div class="subs__ans">
+              <span class="zf-dim">学生作答：</span>{{ q.student_answer || '（未作答）' }}
+            </div>
+          </div>
+          <el-input-number
+            v-model="subInputs[q.no]"
+            :min="0"
+            :max="Number(q.score)"
+            :step="0.5"
+            :precision="1"
+            controls-position="right"
+            size="small"
+            placeholder="未给分"
+            class="subs__input"
+          />
+        </div>
+      </div>
+      <template #footer>
+        <span class="zf-dim subs__tip">
+          只提交各问得分，总分由后端求和；漏填的小问会被当成 0 分。
+        </span>
+        <el-button @click="subDialogVisible = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="subDialogSaving"
+          @click="saveSubScores"
+        >
+          保存
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <style scoped>
+.auto-hint {
+  font-size: var(--zf-text-sm);
+  align-self: center;
+}
 .head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: var(--zf-space-4);
   flex-wrap: wrap;
@@ -1175,10 +1435,10 @@ const studentName = (sid: number): string =>
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
   gap: var(--zf-space-3);
-  margin-top: var(--zf-space-4);
+  margin-top: var(--zf-space-3);
 }
 .statgrid .n {
-  font-size: var(--zf-text-xl);
+  font-size: var(--zf-text-lg);
   font-weight: var(--zf-weight-semibold);
   font-variant-numeric: tabular-nums;
 }
@@ -1193,18 +1453,85 @@ const studentName = (sid: number): string =>
   color: var(--zf-text-secondary);
 }
 
+/* ════ 学生名单：状态条 + 紧凑行 ════ */
+.gw-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: var(--zf-space-3);
+}
+.gw-chip {
+  display: inline-block;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: var(--zf-text-xs);
+  background: var(--zf-bg-subtle);
+  color: var(--zf-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.gw-chip.is-ok {
+  background: var(--zf-success-bg, #e8f5ec);
+  color: var(--zf-success, #2f7d4f);
+}
+.gw-chip.is-warn {
+  background: var(--zf-warning-bg, #fdf3e2);
+  color: var(--zf-warning, #9a6208);
+}
+.gw-chip.is-bad {
+  background: var(--zf-danger-bg, #fdecec);
+  color: var(--zf-danger, #c0392b);
+}
+.gw-count {
+  font-size: var(--zf-text-xs);
+}
+.gw-name {
+  font-size: var(--zf-text-sm);
+  color: var(--zf-text-primary);
+  line-height: 1.4;
+}
+.gw-sub {
+  font-size: 11px;
+  color: var(--zf-text-tertiary);
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gw-num {
+  font-variant-numeric: tabular-nums;
+  font-size: var(--zf-text-sm);
+}
+.gw-num.is-bad {
+  color: var(--zf-danger, #c0392b);
+}
+.gw-score {
+  font-size: var(--zf-text-base);
+  font-variant-numeric: tabular-nums;
+}
+.gw-time {
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.gw-thumb {
+  width: 34px;
+  height: 44px;
+  object-fit: cover;
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: 3px;
+  background: #fafafa;
+  cursor: zoom-in;
+  display: block;
+}
+.gw-table :deep(.el-table__row td.el-table__cell) {
+  padding: 7px 0;
+}
+
 .roster-pager {
   display: flex;
   justify-content: flex-end;
   padding-top: var(--zf-space-3);
-}
-.roster-thumb {
-  width: 46px;
-  height: 60px;
-  object-fit: contain;
-  border: 1px solid var(--zf-border-subtle);
-  background: #fafafa;
-  cursor: zoom-in;
 }
 /* 详情弹窗：1000px / top 5vh / 高度不超过 90vh */
 :deep(.grading-detail-dialog) {
@@ -1217,16 +1544,19 @@ const studentName = (sid: number): string =>
 }
 :deep(.grading-detail-dialog .el-dialog__body) {
   flex: none;
-  height: calc(90vh - 150px);
+  /* ★ 不再写死 90vh-150px：只有两道题时那是近 500px 的空白。
+     改成「按内容，最多 90vh」，滚动仍留在表内（表格 max-height）。 */
+  height: auto;
+  max-height: calc(90vh - 150px);
   min-height: 0;
-  overflow: hidden;
+  overflow: auto;
   box-sizing: border-box;
 }
 .detail-body {
   display: flex;
   gap: var(--zf-space-4);
   align-items: stretch;
-  height: 100%;
+  height: auto;
   min-height: 0;
 }
 .scan-pane {
@@ -1240,6 +1570,7 @@ const studentName = (sid: number): string =>
 .scan-toolbar { flex: none; }
 .scan-main {
   flex: 1;
+  max-height: 52vh;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -1278,13 +1609,22 @@ const studentName = (sid: number): string =>
   min-width: 0;
   min-height: 0;
 }
+/* 线上作答：没有原图可对照，用一行说明代替整列空白 */
+.scan-none {
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-tertiary);
+  padding: 0 0 var(--zf-space-2);
+}
 :deep(.roster-row--idle) {  color: var(--zf-text-secondary);
 }
 .detail-head {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--zf-space-4);
+  gap: 6px var(--zf-space-4);
   margin-bottom: var(--zf-space-3);
+  padding: 8px 12px;
+  background: var(--zf-bg-subtle);
+  border-radius: var(--zf-radius-md, 8px);
   font-size: var(--zf-text-sm);
   color: var(--zf-text-secondary);
 }
@@ -1309,5 +1649,82 @@ const studentName = (sid: number): string =>
   color: var(--zf-warning, #d98600);
   font-style: italic;
   font-weight: 500;
+}
+
+/* ── 整题逐问给分 ──
+   ★ 列宽 `auto minmax(0, 1fr) auto`：中间列必须能收缩，
+     否则长题干（作图题常有整段材料）会把输入框挤出对话框。
+   ★ 不用 `justify-content: center` —— 溢出时居中会把左端推到
+     滚不到的位置（座位表那次踩过，V-136）。 */
+.subs {
+  display: flex;
+  flex-direction: column;
+  gap: var(--zf-space-2);
+  max-height: 62vh;
+  overflow-y: auto;
+}
+.subs__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--zf-space-3);
+  flex-wrap: wrap;
+  padding-bottom: var(--zf-space-2);
+  border-bottom: 1px solid var(--zf-border-subtle);
+}
+.subs__title {
+  font-size: var(--zf-text-sm);
+  color: var(--zf-text-secondary);
+}
+.subs__title b {
+  color: var(--zf-text-primary);
+}
+.subs__row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: var(--zf-space-3);
+  align-items: start;
+  padding: var(--zf-space-2) 0;
+  border-bottom: 1px dashed var(--zf-border-subtle);
+}
+.subs__row.is-missing {
+  /* 漏填：整行淡淡标一下，不弹错误——老师边填边看才知道还差哪一问 */
+  background: color-mix(in srgb, var(--zf-warning, #d98600) 8%, transparent);
+}
+.subs__no {
+  font-weight: 600;
+  color: var(--zf-text-secondary);
+  padding-top: 2px;
+}
+.subs__body {
+  min-width: 0;
+}
+.subs__meta {
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-secondary);
+}
+.subs__stem {
+  margin: 2px 0;
+  font-size: var(--zf-text-sm);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.subs__ans {
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.subs__input {
+  width: 108px;
+}
+.subs__tip {
+  font-size: var(--zf-text-xs);
+  margin-right: var(--zf-space-3);
+}
+/* 得分列下方的「逐问 / 仅总分」小字 */
+.detail-score-note {
+  font-size: var(--zf-text-xs);
+  line-height: 1.1;
 }
 </style>

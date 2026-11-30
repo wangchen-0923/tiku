@@ -78,13 +78,20 @@ from apps.accounts.models import User  # noqa: E402
 from apps.accounts.services import AuthService  # noqa: E402
 from apps.audit.models import AuditLog  # noqa: E402
 from apps.knowledge.models import (  # noqa: E402
+    Chapter,
+    Course,
     KnowledgeEntry,
     KnowledgeEntryNode,
     KnowledgeNode,
+    Task,
 )
 from apps.knowledge.views import EntryListCreateView  # noqa: E402
 from apps.org.models import Org  # noqa: E402
-from apps.questionbank.models import QuestionKnowledge  # noqa: E402
+from apps.questionbank.models import (  # noqa: E402
+    KnowledgeLinkSource,
+    Question,
+    QuestionKnowledge,
+)
 
 ORG = 1
 KN = "/api/v1/knowledge"
@@ -93,7 +100,13 @@ URL_ONE = KN + "/entries/{eid}/"
 
 #: ★ 本脚本自己写死的**精确标识**（认领上一轮残留时用，非模糊匹配）
 TEST_USERS = ("zfcm_admin_probe", "zfcm_teacher_probe")
-TEST_NODE_CODES = ("ZFCM-A", "ZFCM-B", "ZFCM-C", "ZFCM-D", "ZFCM-OTHER")
+TEST_NODE_CODES = ("ZFCM-A", "ZFCM-B", "ZFCM-C", "ZFCM-D", "ZFCM-OTHER",
+                   "ZFCM-OTHER2", "ZFCM-BUSY", "ZFCM-TA", "ZFCM-TB")
+#: ★ 自建**私有课程**编码（2026-11-23，一人一棵树之后）：写判据
+#:   `can_write_course()` 只认课程创建者，公共课程树上的条目一律 403。
+TEST_COURSE_CODE = "ZFCM-OWN"
+#: 教师自己那门课（M13 用）：写判据只认课程创建者，教师建条目必须有**自己的**课。
+TEST_COURSE_CODE_TEACHER = "ZFCM-OWN-T"
 TEST_ORG_NAME = "回归CM-隔离机构"
 TEST_ENTRY_TITLES = (
     "CM 三挂条目", "CM 单挂条目（旧写法）", "CM 双写法一致", "CM 双写法冲突",
@@ -113,6 +126,11 @@ MINE: dict[str, set] = {
     "entry": set(),
     "link": set(),
     "node": set(),
+    "question": set(),
+    "qlink": set(),
+    "course": set(),
+    "chapter": set(),
+    "task": set(),
     "user": set(),
     "org": set(),
     "audit": set(),
@@ -164,6 +182,9 @@ def counts() -> dict[str, int]:
         "knowledge_entry": KnowledgeEntry._base_manager.count(),
         "knowledge_entry_node": KnowledgeEntryNode._base_manager.count(),
         "knowledge_node": KnowledgeNode._base_manager.count(),
+        "knowledge_course": Course._base_manager.count(),
+        "knowledge_chapter": Chapter._base_manager.count(),
+        "knowledge_task": Task._base_manager.count(),
         "question": Question._base_manager.count(),
         "question_knowledge": QuestionKnowledge._base_manager.count(),
         "audit_log": AuditLog.objects.count(),
@@ -195,8 +216,22 @@ def cleanup(audit_floor: int = 0) -> None:
     if MINE["entry"]:
         KnowledgeEntry._base_manager.filter(
             id__in=list(MINE["entry"])).delete()
+    if MINE["qlink"]:
+        QuestionKnowledge._base_manager.filter(
+            id__in=list(MINE["qlink"])).delete()
+    if MINE["question"]:
+        Question._base_manager.filter(
+            id__in=list(MINE["question"])).delete()
     if MINE["node"]:
         KnowledgeNode._base_manager.filter(id__in=list(MINE["node"])).delete()
+    # ★ 反序删自建课程树（任务 → 章 → 课）：外键是 PROTECT，
+    #   顺序反了在 `finally` 里抛 ProtectedError，清理只做一半。
+    if MINE["task"]:
+        Task._base_manager.filter(id__in=list(MINE["task"])).delete()
+    if MINE["chapter"]:
+        Chapter._base_manager.filter(id__in=list(MINE["chapter"])).delete()
+    if MINE["course"]:
+        Course._base_manager.filter(id__in=list(MINE["course"])).delete()
     if MINE["user"]:
         User._base_manager.filter(id__in=list(MINE["user"])).delete()
     if MINE["org"]:
@@ -222,6 +257,9 @@ def adopt_residue() -> int:
     nodes = list(KnowledgeNode._base_manager.filter(code__in=TEST_NODE_CODES))
     org_ids = [o.id for o in orgs]
     node_ids = [n.id for n in nodes]
+    courses = list(Course._base_manager.filter(
+        code__in=(TEST_COURSE_CODE, TEST_COURSE_CODE_TEACHER)))
+    course_ids = [c.id for c in courses]
 
     entries = list(
         KnowledgeEntry._base_manager.filter(title__in=TEST_ENTRY_TITLES))
@@ -230,7 +268,7 @@ def adopt_residue() -> int:
             KnowledgeEntry._base_manager.filter(org_id__in=org_ids))
     entry_ids = sorted({e.id for e in entries})
 
-    if not (users or orgs or node_ids or entry_ids):
+    if not (users or orgs or node_ids or entry_ids or course_ids):
         return 0
 
     print(f"★ 发现上一轮残留（精确标识）：entry={entry_ids} "
@@ -240,6 +278,9 @@ def adopt_residue() -> int:
     KnowledgeEntryNode._base_manager.filter(node_id__in=node_ids).delete()
     KnowledgeEntry._base_manager.filter(id__in=entry_ids).delete()
     KnowledgeNode._base_manager.filter(id__in=node_ids).delete()
+    Task._base_manager.filter(course_id__in=course_ids).delete()
+    Chapter._base_manager.filter(course_id__in=course_ids).delete()
+    Course._base_manager.filter(id__in=course_ids).delete()
     User._base_manager.filter(id__in=[u.id for u in users]).delete()
     Org._base_manager.filter(id__in=org_ids).delete()
     print(f"★ 已清理残留（{len(entry_ids)} 条条目 / {len(node_ids)} 个知识点）")
@@ -435,10 +476,36 @@ def _run() -> int:  # noqa: C901
     ac = new_client(login("zfcm_admin_probe", "AdminProbe12345"))
     tc = new_client(login("zfcm_teacher_probe", "TeacherProbe123"))
 
-    def _mk_node(suffix: str) -> KnowledgeNode:
+    # ★★ 自建**私有课程树**（2026-11-23 修完）：本脚本原先把所有条目建在
+    #   平台公共课程（`机械基础`）下，而批次 B 之后 `can_write_course()`
+    #   只认课程创建者 ⇒ 第一条 POST 就 403「该课程在公共课程库中」。
+    #   接口行为正确，错的是夹具。现在自建一门课（创建者=本脚本的操作者），
+    #   `other` 也不再借库里既有节点，而是**同一门课的第二章**——
+    #   这样「章节反推」的两条断言既成立，又不会被公共课程判据挡住。
+    own_course = Course.objects.create(
+        org_id=ORG, name="回归CM-自建课程", code=TEST_COURSE_CODE,
+        created_by_id=admin.id,
+    )
+    MINE["course"].add(own_course.id)
+    ch1 = Chapter.objects.create(
+        course=own_course, name="回归CM章一", subject="专业课", seq=1)
+    ch2 = Chapter.objects.create(
+        course=own_course, name="回归CM章二", subject="专业课", seq=2)
+    MINE["chapter"].update({ch1.id, ch2.id})
+    t1 = Task.objects.create(
+        course=own_course, chapter=ch1, name="回归CM任务一",
+        code="ZFCM-OWN-T1", seq=1)
+    t2 = Task.objects.create(
+        course=own_course, chapter=ch2, name="回归CM任务二",
+        code="ZFCM-OWN-T2", seq=1)
+    MINE["task"].update({t1.id, t2.id})
+    print(f"\n夹具：自建课程 #{own_course.id}（章 {ch1.id}/{ch2.id}，"
+          f"任务 {t1.id}/{t2.id}，创建者={admin.username}）")
+
+    def _mk_node(suffix: str, *, task: Task = t1) -> KnowledgeNode:
         n = KnowledgeNode.objects.create(
-            org_id=ORG, course=free_nodes[0].course, task=free_nodes[0].task,
-            subject=free_nodes[0].subject, name=f"回归CM-{suffix}",
+            org_id=ORG, course=own_course, task=task,
+            subject="专业课", name=f"回归CM-{suffix}",
             code=f"ZFCM-{suffix}", level=4, status="ACTIVE", sort_order=900)
         MINE["node"].add(n.id)
         return n
@@ -448,14 +515,53 @@ def _run() -> int:  # noqa: C901
     check("★ 探测用 4 个知识点已建好且同属一个任务",
           len({n.task_id for n in (n1, n2, n3, n4)}) == 1, f"task={n1.task_id}")
 
-    # 一个**无题、但在别的章**的既有知识点：用来证明章节是「反推」的
-    other = next(
-        (n for n in free_nodes
-         if n.task and n.task.chapter_id != base_chapter), None)
-    check("★★ 找到「无题且在不同章」的既有知识点（用于章节反推断言）",
+    # 一个**无题、但在别的章**的知识点：用来证明章节是「反推」的
+    other = _mk_node("OTHER2", task=t2)
+    check("★★ 找到「无题且在不同章」的知识点（用于章节反推断言）",
           other is not None,
           f"{(other.code, other.task.chapter_id)} vs 本任务章 {base_chapter}")
-    n_busy = busy_nodes[0]
+    # ★ 自己的「有题」知识点（M12 用）：不能借库里既有的 ——
+    #   既有节点多半挂在**公共课程**上，往上面建条目会 403
+    #   「该课程在公共课程库中」，而 M12 要验的是**依赖校验闸门**。
+    n_busy = _mk_node("BUSY")
+    _q = Question.objects.create(
+        org_id=ORG, course=own_course, task=t1, subject="专业课",
+        type="TRUE_FALSE", stem_text="回归CM：有题知识点占位题",
+        stem_html="<p>回归CM 占位题</p>", answer="T", status="ACTIVE",
+        created_by=teacher,
+    )
+    MINE["question"].add(_q.id)
+    _ql = QuestionKnowledge.objects.create(
+        org_id=ORG, question=_q, knowledge_node=n_busy,
+        is_primary=True, weight=1, source=KnowledgeLinkSource.TEACHER,
+    )
+    MINE["qlink"].add(_ql.id)
+
+    # ★ 教师自己那门课（M13 用）：`can_write_course()` 只认课程创建者，
+    #   教师往管理员建的课上挂条目必然 403「你不是该课程的创建者」——
+    #   那是正确行为，所以 M13 要验的是「教师能在**自己的**课上建多挂条目」。
+    t_course = Course.objects.create(
+        org_id=ORG, name="回归CM-教师课程", code=TEST_COURSE_CODE_TEACHER,
+        created_by_id=teacher.id,
+    )
+    MINE["course"].add(t_course.id)
+    t_ch = Chapter.objects.create(
+        course=t_course, name="回归CM教师章", subject="专业课", seq=1)
+    MINE["chapter"].add(t_ch.id)
+    t_tk = Task.objects.create(
+        course=t_course, chapter=t_ch, name="回归CM教师任务",
+        code="ZFCM-OWN-TT", seq=1)
+    MINE["task"].add(t_tk.id)
+
+    def _mk_t_node(suffix: str) -> KnowledgeNode:
+        n = KnowledgeNode.objects.create(
+            org_id=ORG, course=t_course, task=t_tk, subject="专业课",
+            name=f"回归CM教师-{suffix}", code=f"ZFCM-{suffix}",
+            level=4, status="ACTIVE", sort_order=900)
+        MINE["node"].add(n.id)
+        return n
+
+    n_t1, n_t2 = _mk_t_node("TA"), _mk_t_node("TB")
 
     # ══════════════════════════════════════════════════════════
     section("M1 · `node_ids` 传 3 个知识点 → 建成且正好 3 条 entry_links")
@@ -727,7 +833,7 @@ def _run() -> int:  # noqa: C901
           f"HTTP {r2.status_code}")
 
     # ══════════════════════════════════════════════════════════
-    section("M12 · 多挂条目挂到**有题**知识点 → PATCH / DELETE 被 409 挡住")
+    section("M12 · 多挂条目挂到有题知识点 → PATCH / DELETE 仍放行（D7）")
     # ══════════════════════════════════════════════════════════
     r, e_busy = post_entry(
         ac, {"node_ids": [n1.id, n_busy.id]}, "CM 带题知识点（创）")
@@ -737,22 +843,17 @@ def _run() -> int:  # noqa: C901
           e_busy is not None and link_ids(e_busy) == sorted([n1.id, n_busy.id]),
           f"links={link_ids(e_busy) if e_busy else '-'}")
 
-    r = req(ac, "patch", URL_ONE.format(eid=e_busy), {"title": "CM 试图改"})
-    b = body(r)
-    check("★★★ 任一关联知识点有题 → PATCH 被拒 409",
-          r.status_code == 409, f"HTTP {r.status_code} · {b.get('code')}")
-    check("★★ 错误码 = KNOWLEDGE.ENTRY_IN_USE（与 P1-16b 完全一致）",
-          b.get("code") == "KNOWLEDGE.ENTRY_IN_USE", str(b.get("code")))
-    check("★★ 阻塞清单列出那个有题的知识点",
-          any(x.get("code") == n_busy.code
-              for x in ((b.get("data") or {}).get("blocking") or [])),
-          f"{(b.get('data') or {}).get('blocking')}")
-    r = req(ac, "delete", URL_ONE.format(eid=e_busy))
-    check("★★★ 同一情形 DELETE 也被拒 409",
-          r.status_code == 409, f"HTTP {r.status_code} · {body(r).get('code')}")
-    check("★★ 被拒后关联没被动过",
+    r = req(ac, "patch", URL_ONE.format(eid=e_busy), {"title": "CM 改后标题"})
+    check("★★★ 任一关联知识点有题 → PATCH 仍 200（写门禁已取消）",
+          r.status_code == 200, f"HTTP {r.status_code} · {body(r).get('code')}")
+    check("★★ 关联没被 PATCH 误改",
           link_ids(e_busy) == sorted([n1.id, n_busy.id]),
           f"links={link_ids(e_busy)}")
+    r = req(ac, "delete", URL_ONE.format(eid=e_busy))
+    check("★★★ 同一情形 DELETE 也 200（旧版本仍可追溯）",
+          r.status_code == 200, f"HTTP {r.status_code} · {body(r).get('code')}")
+    check("★★ 软删后默认列表看不到它",
+          KnowledgeEntry.objects.for_org(ORG).filter(pk=e_busy).first() is None)
 
     # ★ 顺带观察（**不断言**）：`update_entry` 的 docstring 说
     #   「改 node_ids 时新旧全部知识点一起过闸门」，但实现只对
@@ -775,12 +876,12 @@ def _run() -> int:  # noqa: C901
     section("M13 · 权限：教师可建多挂条目（AI 拆条归类的实际调用方）")
     # ══════════════════════════════════════════════════════════
     r, e_teacher = post_entry(
-        tc, {"node_ids": [n2.id, n3.id]}, "CM 教师建多挂")
+        tc, {"node_ids": [n_t1.id, n_t2.id]}, "CM 教师建多挂")
     check("★ 教师（TEACHER）POST 多挂 → 201（`IsTeacherOrAbove`）",
           r.status_code == 201, f"HTTP {r.status_code} · {body(r).get('message')}")
     check("★ 教师的条目同样挂满 2 条关联",
           e_teacher is not None and link_ids(e_teacher) == sorted(
-              [n2.id, n3.id]),
+              [n_t1.id, n_t2.id]),
           f"links={link_ids(e_teacher) if e_teacher else '-'}")
     check("★ 教师建的条目 `created_by` 是教师本人（可追溯）",
           e_teacher is not None

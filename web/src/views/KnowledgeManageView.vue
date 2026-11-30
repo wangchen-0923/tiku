@@ -34,7 +34,11 @@ import type {
   TreeNode,
 } from '@/api/knowledge'
 import { ApiError } from '@/api/http'
+import { LEVEL } from '@/constants/permissions'
+import { useAuthStore } from '@/stores/auth'
 import KnowledgeEntryPanel from '@/components/KnowledgeEntryPanel.vue'
+import NodeTagPanel from '@/components/NodeTagPanel.vue'
+import StructuredEntryEditor from '@/components/StructuredEntryEditor.vue'
 
 // ══════════════════════════════════════════════════
 //  基础状态
@@ -264,7 +268,8 @@ const courseForm = reactive({
   code: '',
   total_hours: 64 as number | null,
   sort_order: 0,
-  status: 'ACTIVE',
+  // ★ 只在「修改课程」时出现：新课程恒为启用（见 saveCourse 的说明）
+  status: 'ACTIVE' as K.CourseStatus,
 })
 
 function openCourseCreate(): void {
@@ -273,7 +278,6 @@ function openCourseCreate(): void {
   courseForm.code = ''
   courseForm.total_hours = 64
   courseForm.sort_order = 0
-  courseForm.status = 'ACTIVE'
   courseDlg.value = true
 }
 
@@ -300,21 +304,27 @@ async function saveCourse(): Promise<void> {
   }
   courseSaving.value = true
   try {
-    const body: K.CourseWriteBody = {
+    // ★★ 建课程**不带 status**：后端把新课程恒建为「启用」，
+    //   建课程的白名单里没有 status，带了就是 400
+    //   （「不支持修改这些字段：status」——在新建动作上说「修改」）。
+    //   类型上是 `CourseCreateBody`，编译器会拦住这类误传。
+    const base: K.CourseCreateBody = {
       name: courseForm.name.trim(),
       code: courseForm.code.trim().toUpperCase(),
       total_hours: courseForm.total_hours,
       sort_order: courseForm.sort_order,
-      status: courseForm.status,
     }
     if (courseMode.value === 'create') {
-      const c = await K.createCourse(body)
+      const c = await K.createCourse(base)
       ElMessage.success(`课程「${c.name}」已创建`)
       await loadCourses()
       // ★ 建完直接切过去：老师新建课程的意图就是「开始往里加章」
       courseId.value = c.id
     } else if (courseId.value) {
-      await K.updateCourse(courseId.value, body)
+      await K.updateCourse(courseId.value, {
+        ...base,
+        status: courseForm.status,
+      })
       ElMessage.success('课程已更新')
       await loadCourse()
       await loadCourses()
@@ -454,6 +464,9 @@ async function saveTask(): Promise<void> {
 //  知识点表单（新建 / 编辑 + 移动）
 // ══════════════════════════════════════════════════
 
+/** 知识库条目的两种编辑形态：legacy（单段内容）/ structured（六段+版本）。 */
+const entryMode = ref<'legacy' | 'structured'>('structured')
+
 const nodeDlg = ref(false)
 const nodeMode = ref<'create' | 'edit'>('create')
 const nodeSaving = ref(false)
@@ -578,6 +591,253 @@ function showRefs(title: string, rows: EntityReference[]): void {
   refsRows.value = rows
   refsDlg.value = true
 }
+
+// ══════════════════════════════════════════════════
+//  公共课程库 · 挂载 · 共享审核（2026-11-22 批次 B）
+// ══════════════════════════════════════════════════
+//
+// ★★ 为什么这一页要加「公共课程库」Tab，而不是另外开一个页面：
+//
+//   教师建课的**第一件事**往往是「先从公共库挂一门，再改」。
+//   如果挂载入口在另一个页面，他就会先手动建一门空课、再发现
+//   公共库里有现成的 —— 然后要么重建、要么手工照抄一遍结构。
+//   Tab 放在同一页，等于把「新建」和「挂载」摆在一起给他选。
+
+const auth = useAuthStore()
+const isAdmin = computed(() => auth.level >= LEVEL.SCHOOL)
+
+const tab = ref<'mine' | 'public' | 'review'>('mine')
+
+const publicCourses = ref<Course[]>([])
+const publicLoading = ref(false)
+const reviewQueue = ref<Course[]>([])
+const reviewLoading = ref(false)
+
+/** 我的课程里当前这门可不可以改（后端 `can_edit`）。 */
+const canEditCurrent = computed(() => courseDetail.value?.can_edit === true)
+/** 当前课程是不是公共库课程（只读，只能挂载或者看）。 */
+const currentIsPublic = computed(() => courseDetail.value?.kind === 'PUBLIC')
+
+async function loadPublicCourses(): Promise<void> {
+  publicLoading.value = true
+  try {
+    const r = await K.listPublicCourses()
+    publicCourses.value = r.items ?? []
+  } catch (e) {
+    error.value = errMsg(e)
+  } finally {
+    publicLoading.value = false
+  }
+}
+
+async function loadReviewQueue(): Promise<void> {
+  reviewLoading.value = true
+  try {
+    const r = await K.listPublicReviewQueue()
+    reviewQueue.value = r.items ?? []
+  } catch (e) {
+    error.value = errMsg(e)
+  } finally {
+    reviewLoading.value = false
+  }
+}
+
+function switchTab(t: 'mine' | 'public' | 'review'): void {
+  tab.value = t
+  // ★ 懒加载：管理员不一定会点「待审核」，教师也不一定看公共库。
+  //   进页面就并发拉三个列表，首屏会慢一倍。
+  if (t === 'public' && !publicCourses.value.length) void loadPublicCourses()
+  if (t === 'review' && !reviewQueue.value.length) void loadReviewQueue()
+}
+
+// ── 挂载弹窗 ──────────────────────────────────────
+interface MountTreeNode {
+  key: string
+  label: string
+  type: 'CHAPTER' | 'TASK' | 'NODE'
+  id: number
+  entryCount?: number
+  children?: MountTreeNode[]
+}
+
+const mountDlg = ref(false)
+const mountSource = ref<Course | null>(null)
+const mountLoading = ref(false)
+const mountSaving = ref(false)
+/** `NEW` 或已有课程 id */
+const mountTarget = ref<'NEW' | number>('NEW')
+const mountNewName = ref('')
+const mountTree = ref<MountTreeNode[]>([])
+/**
+ * 勾中的节点 key（`TYPE-id`）。
+ *
+ * ★ 用 `@check` 事件回填而不是 `treeRef.getCheckedKeys()`：
+ *   组件 ref 的类型在 `vue-tsc` 里是 `unknown`，要么写 `any`
+ *   （项目禁）要么引入 `ElTree` 的实例类型（版本一升就断）。
+ *   事件回调的参数是显式声明的，稳。
+ */
+const mountCheckedKeys = ref<string[]>([])
+
+function onMountCheck(state: { checkedKeys: Array<string | number> }): void {
+  mountCheckedKeys.value = (state?.checkedKeys ?? []).map(String)
+}
+
+/** 全选（= 整门课）。★ 交给后端做闭包，这里只管勾上根节点。 */
+function checkAllMount(): void {
+  mountCheckedKeys.value = mountTree.value.map((c) => c.key)
+}
+
+function toMountTree(
+  chapters: Awaited<ReturnType<typeof K.getPublicCourseTree>>['chapters'],
+): MountTreeNode[] {
+  return chapters.map((ch) => ({
+    key: `CHAPTER-${ch.id}`,
+    label: `项目 ${ch.seq} · ${ch.name}`,
+    type: 'CHAPTER' as const,
+    id: ch.id,
+    children: (ch.tasks ?? []).map((t) => ({
+      key: `TASK-${t.id}`,
+      label: `任务 ${t.seq} · ${t.name}`,
+      type: 'TASK' as const,
+      id: t.id,
+      children: (t.nodes ?? []).map((n) => ({
+        key: `NODE-${n.id}`,
+        label: `${n.name}${n.entry_count ? `（知识库 ${n.entry_count}）` : '（无知识库）'}`,
+        type: 'NODE' as const,
+        id: n.id,
+        entryCount: n.entry_count,
+      })),
+    })),
+  }))
+}
+
+async function openMount(c: Course): Promise<void> {
+  mountSource.value = c
+  mountTarget.value = 'NEW'
+  mountNewName.value = `${c.name}（我的）`
+  mountTree.value = []
+  mountCheckedKeys.value = []
+  mountDlg.value = true
+  mountLoading.value = true
+  try {
+    const t = await K.getPublicCourseTree(c.id)
+    mountTree.value = toMountTree(t.chapters)
+  } catch (e) {
+    ElMessage.error(errMsg(e))
+    mountDlg.value = false
+  } finally {
+    mountLoading.value = false
+  }
+}
+
+/** 勾选的层级按类型拆开提交；什么都不勾 = 整门课。 */
+function checkedPayload(): {
+  chapter_ids?: number[]
+  task_ids?: number[]
+  node_ids?: number[]
+} {
+  const keys = mountCheckedKeys.value
+  const ids = { chapter_ids: [] as number[], task_ids: [] as number[], node_ids: [] as number[] }
+  for (const raw of keys) {
+    const key = String(raw)
+    const [type, idStr] = key.split('-')
+    const id = Number(idStr)
+    if (!id) continue
+    if (type === 'CHAPTER') ids.chapter_ids.push(id)
+    else if (type === 'TASK') ids.task_ids.push(id)
+    else if (type === 'NODE') ids.node_ids.push(id)
+  }
+  const out: { chapter_ids?: number[]; task_ids?: number[]; node_ids?: number[] } = {}
+  if (ids.chapter_ids.length) out.chapter_ids = ids.chapter_ids
+  if (ids.task_ids.length) out.task_ids = ids.task_ids
+  if (ids.node_ids.length) out.node_ids = ids.node_ids
+  return out
+}
+
+async function confirmMount(): Promise<void> {
+  if (!mountSource.value) return
+  mountSaving.value = true
+  try {
+    const r = await K.mountPublicCourse(mountSource.value.id, {
+      target: mountTarget.value,
+      new_course: mountTarget.value === 'NEW'
+        ? { name: mountNewName.value || undefined }
+        : undefined,
+      ...checkedPayload(),
+    })
+    ElMessage.success(
+      r.already_mounted
+        ? `你已挂载过这门课，已为你打开《${r.course_name}》`
+        : `已复制 ${r.chapters} 个项目 / ${r.tasks} 个任务 / ${r.nodes} 个知识点 / ${r.entries} 条知识库内容`,
+    )
+    mountDlg.value = false
+    tab.value = 'mine'
+    await loadCourses()
+    courseId.value = r.course_id
+    await loadCourse()
+  } catch (e) {
+    ElMessage.error(errMsg(e))
+  } finally {
+    mountSaving.value = false
+  }
+}
+
+// ── 提交共享 / 审核 ──────────────────────────────
+async function submitCurrentCourse(): Promise<void> {
+  if (!courseId.value) return
+  try {
+    await ElMessageBox.confirm(
+      `把「${courseDetail.value?.name}」提交到公共课程库？\n\n`
+      + '提交后由平台管理员审核。通过后会**复制一份**进公共库，'
+      + '你自己的这门课不受影响、可以继续改。',
+      '提交共享',
+      { type: 'info', confirmButtonText: '提交审核', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await K.submitCourseToPublic(courseId.value)
+    ElMessage.success('已提交，等待平台管理员审核')
+    await loadCourse()
+  } catch (e) {
+    ElMessage.error(errMsg(e))
+  }
+}
+
+async function doReview(c: Course, approve: boolean): Promise<void> {
+  let note = ''
+  if (!approve) {
+    try {
+      const r = await ElMessageBox.prompt(
+        '驳回后提交人会看到这条理由，请写清楚该怎么改。',
+        '驳回共享申请',
+        { confirmButtonText: '驳回', cancelButtonText: '取消', inputPlaceholder: '例如：知识点层级与教材不一致' },
+      )
+      note = r.value ?? ''
+    } catch {
+      return
+    }
+  }
+  try {
+    await K.reviewPublicCourse(c.id, { approve, note })
+    ElMessage.success(approve ? '已通过并发布到公共课程库' : '已驳回')
+    await loadReviewQueue()
+    if (tab.value === 'review' && !reviewQueue.value.length) {
+      // 审完了就把他带回公共库看一眼结果
+      await loadPublicCourses()
+    }
+  } catch (e) {
+    ElMessage.error(errMsg(e))
+  }
+}
+
+const REVIEW_LABEL: Record<string, string> = {
+  NONE: '未提交',
+  PENDING: '待审核',
+  APPROVED: '已通过',
+  REJECTED: '已驳回',
+}
 </script>
 
 <template>
@@ -592,7 +852,21 @@ function showRefs(title: string, rows: EntityReference[]): void {
         </p>
       </div>
       <div class="zf-row">
+        <!-- ★ 三个 Tab：我的课程 / 公共课程库 / 待审核（仅管理员） -->
+        <RouterLink :to="{ name: 'SyllabusManage' }" class="zf-link">考纲设置</RouterLink>
+        <el-radio-group
+          :model-value="tab"
+          size="small"
+          @update:model-value="switchTab($event as 'mine' | 'public' | 'review')"
+        >
+          <el-radio-button value="mine">我的课程</el-radio-button>
+          <el-radio-button value="public">公共课程库</el-radio-button>
+          <el-radio-button v-if="isAdmin" value="review">
+            待审核{{ reviewQueue.length ? `（${reviewQueue.length}）` : '' }}
+          </el-radio-button>
+        </el-radio-group>
         <el-select
+          v-if="tab === 'mine'"
           v-model="courseId"
           placeholder="选择课程"
           style="width: 200px"
@@ -605,18 +879,28 @@ function showRefs(title: string, rows: EntityReference[]): void {
             :value="c.id"
           />
         </el-select>
-        <el-button @click="openCourseCreate">新建课程</el-button>
-        <el-button :disabled="!courseDetail" @click="openCourseEdit">
-          改课程
-        </el-button>
-        <el-button
-          type="danger"
-          plain
-          :disabled="!courseDetail"
-          @click="removeCourse"
-        >
-          删课程
-        </el-button>
+        <template v-if="tab === 'mine'">
+          <el-button @click="openCourseCreate">新建课程</el-button>
+          <el-button :disabled="!canEditCurrent" @click="openCourseEdit">
+            改课程
+          </el-button>
+          <el-button
+            type="danger"
+            plain
+            :disabled="!canEditCurrent"
+            @click="removeCourse"
+          >
+            删课程
+          </el-button>
+          <!-- ★ 提交共享：只有自己的课才显示（公共课本就在库里） -->
+          <el-button
+            v-if="canEditCurrent && !currentIsPublic"
+            :disabled="courseDetail?.review_status === 'PENDING'"
+            @click="submitCurrentCourse"
+          >
+            {{ courseDetail?.review_status === 'PENDING' ? '审核中' : '提交到公共库' }}
+          </el-button>
+        </template>
       </div>
     </div>
 
@@ -630,7 +914,7 @@ function showRefs(title: string, rows: EntityReference[]): void {
 
     <!-- ── 课程级提示：编码被锁 / 不能删 ── -->
     <el-alert
-      v-if="courseLocked"
+      v-if="tab === 'mine' && courseLocked"
       type="info"
       :closable="false"
       show-icon
@@ -644,6 +928,44 @@ function showRefs(title: string, rows: EntityReference[]): void {
         章 / 任务 / 知识点的编码都以前缀
         <span class="zf-mono">{{ courseDetail?.code }}</span> 生成。
         不想再使用请把状态改为「归档」。
+      </p>
+    </el-alert>
+
+    <template v-if="tab === 'mine'">
+    <!-- ★ 空状态引导（批次 B · D6）。
+         教师账号一开始就是干净的（没有课、没有知识点、没有题），
+         而「组卷要先有知识点」—— 不引导的话他会以为系统坏了。 -->
+    <el-alert
+      v-if="!loading && !courses.length"
+      type="warning"
+      :closable="false"
+      show-icon
+      title="你的知识库还是空的"
+    >
+      <p class="km__note">
+        课程、项目、任务、知识点都要你自己建，或者从<strong>公共课程库</strong>
+        挂载一门现成的（会复制一份到你名下，公共库后续更新不会自动同步）。
+        组卷、个性化练习、学情统计都按知识点取数，<strong>没有课程就组不了卷</strong>。
+      </p>
+      <div class="zf-row" style="margin-top: 8px">
+        <el-button type="primary" size="small" @click="switchTab('public')">
+          从公共课程库挂载
+        </el-button>
+        <el-button size="small" @click="openCourseCreate">自己新建一门</el-button>
+      </div>
+    </el-alert>
+
+    <!-- 当前课程是公共库课程时的只读提示 -->
+    <el-alert
+      v-if="currentIsPublic && !canEditCurrent"
+      type="info"
+      :closable="false"
+      show-icon
+      title="这是公共课程库里的课程，只读"
+    >
+      <p class="km__note">
+        要改结构请先挂载到自己的课程：进「公共课程库」→ 找到这门课 → 挂载。
+        挂载会复制一份完整的树（含知识库内容）到你名下。
       </p>
     </el-alert>
 
@@ -696,6 +1018,15 @@ function showRefs(title: string, rows: EntityReference[]): void {
                   v-if="data.type === 'NODE'"
                   class="zf-dim km__entry"
                 >知识库 {{ data.data.entry_count ?? 0 }}</span>
+                <!-- 个性标签（批次 C）：一眼看出哪些考点标过，不用逐个点开 -->
+                <el-tag
+                  v-for="t in (data.data.tags ?? [])"
+                  :key="t.id"
+                  size="small"
+                  effect="plain"
+                  class="km__tag"
+                  :style="t.color ? { color: t.color, borderColor: t.color } : {}"
+                >{{ t.name }}</el-tag>
               </span>
             </template>
           </el-tree>
@@ -854,21 +1185,182 @@ function showRefs(title: string, rows: EntityReference[]): void {
                 编码是稳定标识（题目引用它、老师教案上写着它），
                 不是位置描述。
               </p>
+
+              <!-- 个性标签（批次 C）：老师自己的分类，组卷时可按它筛题 -->
+              <NodeTagPanel
+                :node-id="selected.id"
+                :node-name="selected.name"
+              />
             </template>
           </template>
         </div>
       </section>
 
       <!-- ★ 知识点下的知识库条目（2026-10-23：条目归属老师个人，
-           在与「结构」同一页里就能管，不必再猜去哪儿改）-->
-      <KnowledgeEntryPanel
-        v-if="selected?.type === 'NODE'"
-        :node-id="selected.id"
-        :nodes="allNodes"
-        @changed="reloadAfterEntryChange"
-      />
+           在与「结构」同一页里就能管，不必再猜去哪儿改）
+           ★ 2026-11-24 升级：新增六段结构化编辑 + 版本留痕，默认用它。 -->
+      <template v-if="selected?.type === 'NODE'">
+        <div class="km__entry-mode">
+          <el-radio-group v-model="entryMode" size="small">
+            <el-radio-button value="structured">结构化条目（推荐）</el-radio-button>
+            <el-radio-button value="legacy">旧版单段</el-radio-button>
+          </el-radio-group>
+        </div>
+        <StructuredEntryEditor
+          v-if="entryMode === 'structured'"
+          :node-id="selected.id"
+          :nodes="allNodes"
+          @changed="reloadAfterEntryChange"
+        />
+        <KnowledgeEntryPanel
+          v-else
+          :node-id="selected.id"
+          :nodes="allNodes"
+          @changed="reloadAfterEntryChange"
+        />
+      </template>
       </div>
     </div>
+    </template>
+
+    <!-- ══════════ 公共课程库 ══════════ -->
+    <section v-else-if="tab === 'public'" class="zf-card km__public">
+      <div class="zf-card__head">
+        <h2 class="zf-card__title">公共课程库</h2>
+        <div class="zf-row">
+          <span class="zf-muted km__entry">
+            只读资源。挂载会**复制**一份完整的树到你名下，含知识库内容。
+          </span>
+          <el-button size="small" @click="loadPublicCourses">刷新</el-button>
+        </div>
+      </div>
+
+      <el-skeleton v-if="publicLoading" :rows="4" animated />
+      <el-empty
+        v-else-if="!publicCourses.length"
+        description="公共课程库还是空的：平台管理员审核通过的课程会出现在这里"
+      />
+      <div v-else class="km__plist">
+        <div v-for="c in publicCourses" :key="c.id" class="km__prow">
+          <div class="km__pmain">
+            <div class="km__pname">
+              {{ c.name }}
+              <span class="zf-mono km__pcode">{{ c.code }}</span>
+            </div>
+            <!-- ★ 字段名是 `chapters / tasks / nodes`（后端 `_course_counts()`
+                 现算的），不是 `chapter_count`。别做 `?? chapter_count` 的
+                 双写兜底 —— 那样字段名漂了也不会有人发现，界面只是显示 0。 -->
+            <div class="zf-muted km__entry">
+              项目 {{ c.chapters ?? 0 }} ·
+              任务 {{ c.tasks ?? 0 }} ·
+              知识点 {{ c.nodes ?? 0 }}
+              <template v-if="c.creator_name"> · 维护：{{ c.creator_name }}</template>
+            </div>
+          </div>
+          <el-button type="primary" size="small" @click="openMount(c)">
+            挂载到我的课程
+          </el-button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ══════════ 待审核（管理员）══════════ -->
+    <section v-else-if="tab === 'review'" class="zf-card km__public">
+      <div class="zf-card__head">
+        <h2 class="zf-card__title">待审核的共享课程</h2>
+        <div class="zf-row">
+          <el-button size="small" @click="loadReviewQueue">刷新</el-button>
+        </div>
+      </div>
+
+      <el-skeleton v-if="reviewLoading" :rows="3" animated />
+      <el-empty
+        v-else-if="!reviewQueue.length"
+        description="没有待审核的课程"
+      />
+      <div v-else class="km__plist">
+        <div v-for="c in reviewQueue" :key="c.id" class="km__prow">
+          <div class="km__pmain">
+            <div class="km__pname">
+              {{ c.name }}
+              <span class="zf-mono km__pcode">{{ c.code }}</span>
+              <el-tag size="small" type="warning">{{ REVIEW_LABEL[c.review_status ?? 'NONE'] }}</el-tag>
+            </div>
+            <div class="zf-muted km__entry">
+              提交人：{{ c.creator_name || '—' }} ·
+              项目 {{ c.chapters ?? 0 }} / 任务 {{ c.tasks ?? 0 }} / 知识点 {{ c.nodes ?? 0 }}
+            </div>
+          </div>
+          <div class="zf-row">
+            <el-button type="primary" size="small" @click="doReview(c, true)">
+              通过
+            </el-button>
+            <el-button size="small" @click="doReview(c, false)">驳回</el-button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ══════════ 挂载弹窗 ══════════ -->
+    <el-dialog v-model="mountDlg" title="挂载公共课程" width="620px">
+      <p class="zf-muted km__note">
+        把 <strong>{{ mountSource?.name }}</strong> 的部分或全部层级
+        <strong>复制</strong>到你的课程里。公共库后续更新不会自动同步。
+      </p>
+
+      <el-form label-width="90px" style="margin-top: 12px">
+        <el-form-item label="挂到哪">
+          <el-radio-group v-model="mountTarget">
+            <el-radio value="NEW">新建一门课程</el-radio>
+            <el-radio :value="courseId ?? -1" :disabled="!courses.length">
+              已有课程
+            </el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item v-if="mountTarget === 'NEW'" label="课程名">
+          <el-input v-model="mountNewName" placeholder="留空则用「原名（我的）」" />
+        </el-form-item>
+        <el-form-item v-else label="目标课程">
+          <el-select v-model="mountTarget" placeholder="选择课程" filterable style="width: 100%">
+            <el-option
+              v-for="c in courses"
+              :key="c.id"
+              :label="`${c.name}（${c.code}）`"
+              :value="c.id"
+            />
+          </el-select>
+        </el-form-item>
+      </el-form>
+
+      <div class="km__mounthead">
+        <span><strong>复制哪些层级</strong></span>
+        <div class="zf-row">
+          <span class="zf-muted km__entry">不勾 = 整门课</span>
+          <el-button size="small" text @click="checkAllMount">全选</el-button>
+          <el-button size="small" text @click="mountCheckedKeys = []">清空</el-button>
+        </div>
+      </div>
+
+      <el-skeleton v-if="mountLoading" :rows="4" animated />
+      <div v-else class="km__mounttree">
+        <el-tree
+          :data="mountTree"
+          node-key="key"
+          show-checkbox
+          default-expand-all
+          :props="{ label: 'label', children: 'children' }"
+          :default-checked-keys="mountCheckedKeys"
+          @check="onMountCheck"
+        />
+      </div>
+
+      <template #footer>
+        <el-button @click="mountDlg = false">取消</el-button>
+        <el-button type="primary" :loading="mountSaving" @click="confirmMount">
+          开始复制
+        </el-button>
+      </template>
+    </el-dialog>
 
     <!-- ══════════ 课程表单 ══════════ -->
     <el-dialog
@@ -905,7 +1397,10 @@ function showRefs(title: string, rows: EntityReference[]): void {
         <el-form-item label="排序">
           <el-input-number v-model="courseForm.sort_order" :min="0" />
         </el-form-item>
-        <el-form-item label="状态">
+        <!-- ★ 新建时没有「状态」：新课程恒为「启用」（后端写死）。
+             一门还没有任何章 / 题 / 卷的课程无从「归档下线」，
+             留着这个下拉等于给老师一个选了也不生效的控件。 -->
+        <el-form-item v-if="courseMode === 'edit'" label="状态">
           <el-select v-model="courseForm.status" style="width: 100%">
             <el-option label="启用" value="ACTIVE" />
             <el-option label="归档" value="ARCHIVED" />
@@ -1073,6 +1568,7 @@ function showRefs(title: string, rows: EntityReference[]): void {
 </template>
 
 <style scoped>
+.km__entry-mode { display: flex; justify-content: flex-end; margin: 8px 0; }
 .km__head {
   display: flex;
   align-items: flex-start;
@@ -1132,6 +1628,12 @@ function showRefs(title: string, rows: EntityReference[]): void {
   font-size: var(--zf-text-xs);
 }
 
+.km__tag {
+  margin-left: 4px;
+  transform: scale(0.86);
+  transform-origin: left center;
+}
+
 .km__note {
   margin: var(--zf-space-1) 0 0;
   font-size: var(--zf-text-xs);
@@ -1156,6 +1658,59 @@ function showRefs(title: string, rows: EntityReference[]): void {
 .km__inline {
   margin-left: var(--zf-space-2);
   font-size: var(--zf-text-xs);
+}
+
+/* ── 公共课程库 / 待审核（批次 B）── */
+.km__public {
+  margin-top: var(--zf-space-3);
+}
+
+.km__plist {
+  display: flex;
+  flex-direction: column;
+  gap: var(--zf-space-2);
+}
+
+.km__prow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--zf-space-3);
+  padding: var(--zf-space-3);
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-md);
+}
+
+.km__pmain {
+  min-width: 0;
+}
+
+.km__pname {
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: var(--zf-space-2);
+}
+
+.km__pcode {
+  font-weight: 400;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-secondary);
+}
+
+.km__mounthead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: var(--zf-space-3) 0 var(--zf-space-2);
+}
+
+.km__mounttree {
+  max-height: 340px;
+  overflow: auto;
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-md);
+  padding: var(--zf-space-2);
 }
 
 @media (max-width: 1100px) {

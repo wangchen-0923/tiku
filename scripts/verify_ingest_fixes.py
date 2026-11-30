@@ -43,6 +43,7 @@ django.setup()
 from apps.accounts.models import User  # noqa: E402
 from apps.common.exceptions import ZfError  # noqa: E402
 from apps.ingest import ai_assist, pipeline  # noqa: E402
+from apps.ingest import ai_job  # noqa: E402
 from apps.ingest.models import IngestBatch, IngestItem  # noqa: E402
 from apps.knowledge.models import KnowledgeNode  # noqa: E402
 from apps.questionbank.models import (  # noqa: E402
@@ -152,6 +153,38 @@ def batch_of(bid: int) -> IngestBatch:
 teacher = User._base_manager.filter(org_id=ORG).order_by("id").first()
 node = KnowledgeNode.objects.for_org(ORG).order_by("id").first()
 
+
+def purge_stale_calc_sample() -> None:
+    """清理上一次中断可能留下的计算题残留（题 22017 那一类）。
+
+    ★ 判据刻意收窄：只用「分度圆直径」这个带具体参数（m=3mm z=20）的
+      独特短语匹配，且必须 created_by=teacher + 无卷面引用。
+      宁可漏清一次报错，也绝不误删真人题库里的同主题题。
+      （这里用 queryset.delete() 走物理删除，不用实例 hard_delete()，
+        避免 Django 把 pk 清成 None 的坑 —— 见 verify_ingest_import。）
+    """
+    from apps.paper.models import PaperItem
+
+    qids = list(Question._base_manager.filter(
+        created_by=teacher, stem_text__contains="分度圆直径",
+    ).values_list("id", flat=True))
+    if not qids:
+        return
+    used = set(PaperItem._base_manager.filter(
+        question_id__in=qids).values_list("question_id", flat=True))
+    gone = [pk for pk in qids if pk not in used]
+    if not gone:
+        return
+    for pk in gone:
+        QuestionImage._base_manager.filter(question_id=pk).delete()
+        QuestionOption._base_manager.filter(question_id=pk).delete()
+        QuestionKnowledge._base_manager.filter(question_id=pk).delete()
+        Question._base_manager.filter(pk=pk).delete()
+    print(f"  · 已清理上次中断残留的计算题样例：{sorted(gone)}")
+
+
+purge_stale_calc_sample()
+
 print("=" * 76)
 print("导入题目 · 5 项修复专项回归")
 print("=" * 76)
@@ -191,13 +224,30 @@ try:
     items = res["items"]
     kinds = [it["kind"] for it in items]
     calc = [it for it in items if it["qtype"] == "CALCULATION"]
-    ana = [it for it in items if it["qtype"] == "ANALYSIS"]
+    # ★★ 2026-11-07 整题化：这里原来断言「题组头 + 2 小题（kind=group/child）
+    #   + `QuestionGroup.kind == ANALYSIS`」。那个模型会把一道分析题拆成
+    #   3 条记录入库、材料只挂在题组头上 —— 正是被推翻的结构。
+    #   现在的口径：**一条 `kind=multi` 的整题**，小问内嵌在 `sub_questions`。
+    multi = [it for it in items if it["kind"] == "multi"]
     judge = [it for it in items if it["qtype"] == "TRUE_FALSE"]
-    check("★★ 分析题落成「题组头 + 2 小题」",
-          kinds.count("group") == 1 and kinds.count("child") == 2,
+    check("★★ 分析题落成 1 条整题（不再拆成「题组头 + 2 小题」）",
+          len(multi) == 1, str(kinds))
+    check("★★ 2 个小问挂在同一条整题上（序号 1/2）",
+          len(multi) == 1
+          and [s.get("no") for s in (multi[0].get("sub_questions") or [])]
+          == [1, 2],
+          str([s.get("no") for s in (multi[0].get("sub_questions") or [])])
+          if multi else "没有整题")
+    # ★ 判据变了但守的是同一件事：整题的题型不该被某个小问带跑。
+    #   这里是「识读零件图」→ 材料形态优先于大题标题，正确落 DRAWING
+    #   （原来期望 ANALYSIS 是因为当时按大题标题判，见
+    #    `_host_type_of_block()`）。
+    check("★★ 整题题型由材料形态定（识读零件图 → DRAWING，不继承小问）",
+          len(multi) == 1 and multi[0]["qtype"] == "DRAWING",
+          str([(x["seq"], x["kind"], x["qtype"]) for x in items]))
+    check("★★ 不再产旧的题组头（`kind=group` 计数为 0）",
+          kinds.count("group") == 0 and kinds.count("child") == 0,
           str(kinds))
-    check("★★ 分析题小题题型 = ANALYSIS（不再误判成单选/填空）",
-          len(ana) == 2, str([x["seq"] for x in ana]))
     check("★★ 计算题（无 (1)(2) 小题）落成 2 道独立 CALCULATION 题",
           len(calc) == 2, str([(x["seq"], x["qtype"]) for x in calc]))
     check("★★ 计算题保留「解：」作答区，不被丢掉",
@@ -210,10 +260,9 @@ try:
     check("★★★ 计算题之后的判断题仍在（旧实现会把后续题型吞掉）",
           len(judge) == 1 and "淬火" in judge[0]["stem_text"],
           str([(x["seq"], x["qtype"]) for x in items]))
-    grp = next((x for x in items if x["kind"] == "group"), None)
-    check("★★ 分析题题组类型 = ANALYSIS",
-          bool(grp) and grp.get("group_kind") == "ANALYSIS",
-          str(grp and grp.get("group_kind")))
+    check("★★ 材料留在整题父题题干上（不是只剩小问）",
+          len(multi) == 1 and "识读零件图" in (multi[0].get("stem_text") or ""),
+          (multi[0].get("stem_text") or "")[:40] if multi else "")
 
     # 计算题入库：新题型 CALCULATION 必须能走通 QuestionService 校验
     calc_row = next(
@@ -235,7 +284,15 @@ try:
           and calc_q.type == "CALCULATION" and calc_q.answer_text == "60mm",
           f"created={r_calc['created']} "
           f"type={getattr(calc_q, 'type', None)} "
-          f"answer={getattr(calc_q, 'answer_text', None)}")
+          f"answer={getattr(calc_q, 'answer_text', None)}"
+          # ★ 判据不因跳过而放宽，但**要把跳过原因打出来**：这里唯一会让
+          #   `created=0` 的合法原因是「题库里已有同题干」——即上一次跑到
+          #   一半被打断（前台超时被杀、`finally` 没执行）留下的残留。
+          #   不带原因的话，下一个人会去查一个根本不存在的入库 bug
+          #   （2026-11-16 实测：batch 11448 + Question 16752 就是这么留下的）。
+          + (f" | skipped={r_calc.get('skipped_items')}"
+             f" failed={r_calc.get('failed_items')}"
+             if r_calc["created"] != 1 else ""))
 
     # ══════════════════════════════════════════════════════════
     section("B · 选项与答案合并（判断题选项可选中）")
@@ -385,7 +442,13 @@ try:
             ai_scope=["answer", "node", "difficulty"])
         bid_ai = res_ai["batch_id"]
         BATCHES.append(bid_ai)
-        it_ai = res_ai["items"][0]
+        # ★★ G4：AI 已改为后台线程，`start_batch` 返回时 `items` 里
+        #   通常还是空的。等它收尾，再从**库里**读 —— 返回的那份是
+        #   投递前的快照，拿它断言等于断「AI 还没跑」。
+        assert ai_job.drain(), "后台 AI 任务没有在超时内收尾"
+        it_ai = dict(
+            IngestItem.objects.filter(batch_id=bid_ai)
+            .order_by("seq").first().raw_segment or {})
         log_ai = (batch_of(bid_ai).parse_log or {}).get("ai") or {}
         check("★★★ 勾选后真实调用 3 次（答案/知识点/难度各一次）",
               calls == ["ocr_question", "tag_question",
@@ -461,14 +524,30 @@ try:
     explain_doc = ("一、单项选择题\n1. 生成解析用例：45 钢含碳量？\n"
                    "A. 0.45%\nB. 4.5%\nC. 0.045%\nD. 45%\n答案：A\n")
     calls2: list[int] = []
+    # ★★ 2026-11-02（G3）：解析改为**识别阶段**生成（入库只兜底）。
+    #   所以计数点从 `generate_explanation`（入库入口）换成
+    #   `explain_text`（唯一生成核心）。两个都 mock：
+    #   前者守「入库兜底还会不会跑」，后者守「勾了就生成」。
+    explain_calls: list[str] = []
 
     def fake_explain(**kw):
         calls2.append(int(kw["question_id"]))
         return {"status": "SUCCESS", "applied": True}
 
+    def fake_explain_text(**kw):
+        explain_calls.append(str(kw.get("stem") or "")[:12])
+        return {
+            "status": "SUCCESS", "explanation": "AI 解析：正确答案是 A。",
+            "answer": "", "confidence": 0.9, "blocked_reason": "",
+            "kb_entry_ids": [], "kb_titles": [], "grounded": False,
+            "model": "fake", "call_log_id": None,
+        }
+
     import apps.questionbank.explain_service as ex
     real_explain = ex.generate_explanation
+    real_explain_text = ex.explain_text
     ex.generate_explanation = fake_explain
+    ex.explain_text = fake_explain_text
     try:
         # 未勾选 explain：即使 explain_missing=True 也不能调用
         r1 = pipeline.start_batch(
@@ -485,9 +564,10 @@ try:
                              batch_id=r1["batch_id"],
                              explain_missing=True)
         check("★★★ 未勾选「生成解析」→ 即使 explain_missing=True 也不调用",
-              calls2 == [], str(calls2))
+              calls2 == [] and explain_calls == [],
+              f"入库={calls2} 识别={explain_calls}")
 
-        # 勾选 explain：才调用
+        # 勾选 explain：识别阶段就生成
         r2 = pipeline.start_batch(
             org_id=ORG, user=teacher, filename="ex2.docx",
             data=make_docx(("一、单项选择题\n"
@@ -496,8 +576,15 @@ try:
                             "答案：A\n").splitlines()),
             ai_scope=["explain"])
         BATCHES.append(r2["batch_id"])
+        # ★ G4：等后台把解析补完再看库（`start_batch` 返回时还没写）
+        assert ai_job.drain(), "后台 AI 任务（ex2）没有在超时内收尾"
         row2 = IngestItem.objects.for_org(ORG).filter(
             batch_id=r2["batch_id"]).order_by("seq").first()
+        check("★★★ 勾选「生成解析」→ 识别阶段调用一次",
+              len(explain_calls) == 1, f"识别={explain_calls}")
+        check("★★★ 识别后题里就有解析（不必等到入库）",
+              bool(((row2.raw_segment or {}).get("explanation") or "").strip()),
+              str((row2.raw_segment or {}).get("explanation"))[:40])
         pipeline.update_item(
             org_id=ORG, user=teacher, item_id=row2.id,
             patch={"status": "CONFIRMED", "node_id": node.id,
@@ -505,11 +592,13 @@ try:
         r2res = pipeline.apply_batch(
             org_id=ORG, user=teacher, batch_id=r2["batch_id"],
             explain_missing=True)
-        check("★★★ 勾选「生成解析」→ 入库时调用一次",
-              len(calls2) == 1 and r2res["explained"] == 1,
+        # ★ 解析已有 → 入库兜底一次都不跑（不重复烧钱、不覆盖老师改过的字）
+        check("★★★ 入库时不再重复生成解析",
+              calls2 == [] and r2res["explained"] == 0,
               f"calls={calls2} explained={r2res['explained']}")
     finally:
         ex.generate_explanation = real_explain
+        ex.explain_text = real_explain_text
 
 finally:
     # ── 清理 ──

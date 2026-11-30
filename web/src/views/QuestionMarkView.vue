@@ -52,6 +52,27 @@ const progressPct = computed(() => {
   return t ? Math.round((progress.value.marked / t) * 100) : 0
 })
 
+/**
+ * 空状态文案。
+ *
+ * ★★ 必须区分「标完了」与「一道题都没有」（2026-11-22）：
+ *   原来只有一句「可以取消『仅未标注』复核已标过的」。
+ *   教师账号（收窄后只看自己的题）打开这页时，**一道题都没有**，
+ *   那句话会让他去取消筛选 —— 取消了还是空的，等于让他在界面上
+ *   找一个不存在的开关。实测截图就是这个场景。
+ *
+ *   `total === 0` 是「这个范围内根本没有题」，与筛选无关；
+ *   只有 `total > 0` 时，「取消仅未标注」才是有意义的建议。
+ */
+const emptyHint = computed(() => {
+  if (progress.value.total === 0) {
+    return '你的题库里还没有题目 —— 先去题库新建，或从公共题库下载到自己的题库'
+  }
+  return onlyUnmarked.value
+    ? '没有待打标的题目了 —— 可以取消「仅未标注」复核已标过的'
+    : '这个范围内没有题目'
+})
+
 /** 键盘提示（页面上要显示，否则老师不知道有快捷键） */
 const KEYS: Array<{ key: string; label: string }> = [
   { key: '1–5', label: '选难度并前进' },
@@ -308,11 +329,13 @@ function typeLabel(t: string): string {
           <span class="mk__pick-label">难度</span>
           <el-button
             v-for="lv in [1, 2, 3, 4, 5]" :key="lv"
-            :type="(M.DIFFICULTY_TONE[lv] as never)"
+            class="mk__pick-btn"
+            :class="{ 'is-saving': saving === lv }"
             :loading="saving === lv"
             :disabled="!!saving"
             @click="mark(lv)"
           >
+            <i class="mk__dot" :class="`mk__dot--${lv}`" />
             <kbd class="mk__pick-k">{{ lv }}</kbd>
             {{ M.DIFFICULTY_LABELS[lv] }}
           </el-button>
@@ -329,9 +352,7 @@ function typeLabel(t: string): string {
 
       <el-empty
         v-else-if="!loading"
-        :description="onlyUnmarked
-          ? '没有待打标的题目了 —— 可以取消「仅未标注」复核已标过的'
-          : '这个范围内没有题目'"
+        :description="emptyHint"
       />
     </div>
   </div>
@@ -405,6 +426,30 @@ function typeLabel(t: string): string {
   font-size: var(--zf-text-sm);
   color: var(--zf-text-secondary);
   margin-right: 4px;
+}
+/* 绿→红梯度圆点：把「1 很易 / 5 很难」变成一眼可读的色阶，
+   与全站难度色标（易绿 / 中灰 / 难红）同一套口径 */
+.mk__dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+  vertical-align: middle;
+}
+.mk__dot--1 { background: #639922; }
+.mk__dot--2 { background: #97c459; }
+.mk__dot--3 { background: #b4b2a9; }
+.mk__dot--4 { background: #ef9f27; }
+.mk__dot--5 { background: #e5484d; }
+.mk__pick-btn {
+  height: 40px;
+  padding: 0 18px;
+  font-size: var(--zf-text-sm);
+}
+.mk__pick-btn.is-saving {
+  border-color: var(--zf-brand);
+  color: var(--zf-brand);
 }
 .mk__acts { display: flex; gap: 8px; margin-top: auto; }
 </style>

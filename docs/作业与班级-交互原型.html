@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>知否 · 作业与班级交互原型</title>
+<style>
+  :root{--blue:#185FA5;--blue-50:#E6F1FB;--blue-border:#B5D4F4;--ink:#1C1C1A;--ink-2:#6B6B66;--ink-3:#9C9C96;--page:#F6F6F4;--card:#fff;--line:rgba(28,28,26,.14);--line-soft:rgba(28,28,26,.08);--mid-bg:#FAEEDA;--mid-fg:#854F0B;--hard-bg:#FCEBEB;--hard-fg:#A32D2D;--none-bg:#F1EFE8;--none-fg:#5F5E5A;--pub-bg:#E1F5EE;--pub-fg:#0F6E56;--r-md:8px;--r-lg:12px}
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:"PingFang SC","Microsoft YaHei",system-ui,sans-serif;background:var(--page);color:var(--ink);font-size:14px;line-height:1.6}
+  .page{max-width:1320px;margin:0 auto;padding:24px 24px 80px}
+  .crumb{font-size:13px;color:var(--ink-2);margin-bottom:14px;display:flex;gap:6px;align-items:center}
+  .lnk{color:var(--blue);cursor:pointer}.lnk:hover{text-decoration:underline}
+  .pageseg{margin-left:auto;display:flex;border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden}
+  .pageseg button{padding:6px 13px;font-size:13px;background:var(--card);border:none;cursor:pointer;color:var(--ink-2)}
+  .pageseg button.on{background:var(--blue-50);color:var(--blue);font-weight:600}
+  .pageseg button+button{border-left:1px solid var(--line-soft)}
+  .btn{padding:6px 14px;border-radius:var(--r-md);font-size:13px;background:var(--card);border:1px solid var(--line);color:var(--ink);cursor:pointer}
+  .btn:hover{border-color:var(--blue);color:var(--blue)}
+  .btn.primary{background:var(--blue);border-color:var(--blue);color:#fff}
+  .btn.sm{padding:3px 10px;font-size:12px}
+  .pill{display:inline-block;font-size:12px;padding:2px 10px;border-radius:999px}
+  .pill.blue{background:var(--blue-50);color:var(--blue)}.pill.pub{background:var(--pub-bg);color:var(--pub-fg)}
+  .pill.mid{background:var(--mid-bg);color:var(--mid-fg)}.pill.hard{background:var(--hard-bg);color:var(--hard-fg)}
+  .pill.none{background:var(--none-bg);color:var(--none-fg)}
+  .tag{font-size:12px;padding:1px 8px;border-radius:4px;background:var(--blue-50);color:var(--blue)}
+  .tag.dim{background:var(--none-bg);color:var(--none-fg)}
+  .card{background:var(--card);border:1px solid var(--line-soft);border-radius:var(--r-lg)}
+  .fin,.fsel{width:100%;padding:7px 12px;border-radius:var(--r-md);border:1px solid var(--line);font-size:13px;font-family:inherit;background:var(--card);color:var(--ink);outline:none}
+  .pgview{display:none}.pgview.on{display:block}
+  .pt{font-size:22px;font-weight:600}
+  .hint{font-size:12px;color:var(--ink-2)}.sp{flex:1}
+  .head{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
+  .head .sub{font-size:12px;color:var(--ink-2);margin-top:2px}
+  .table{width:100%;border-collapse:collapse;font-size:13px}
+  .table th{text-align:left;font-weight:500;font-size:12px;color:var(--ink-2);padding:9px 14px;border-bottom:1px solid var(--line-soft);white-space:nowrap}
+  .table td{padding:10px 14px;border-bottom:1px solid var(--line-soft);vertical-align:middle}
+  .table tr:hover td{background:#FAFAF8}
+  .bar{height:6px;border-radius:999px;background:var(--none-bg);overflow:hidden;width:96px}
+  .bar i{display:block;height:100%;background:var(--blue)}
+  .toolbar{display:flex;gap:8px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line-soft);flex-wrap:wrap}
+
+  /* 作业详情 */
+  .dt-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:12px}
+  @media(max-width:900px){.dt-grid{grid-template-columns:repeat(2,1fr)}}
+  .mcard{padding:14px 16px}.mcard .lb{font-size:12px;color:var(--ink-2)}
+  .mcard .v{font-size:26px;font-weight:600;font-variant-numeric:tabular-nums}
+  .pane{padding:14px 16px;margin-bottom:12px}
+  .pane h2{font-size:14px;font-weight:600;margin-bottom:10px}
+  .steps{display:flex;gap:0;margin:4px 0 2px}
+  .step{flex:1;text-align:center;font-size:12px;color:var(--ink-3);position:relative;padding-top:16px}
+  .step::before{content:"";position:absolute;top:4px;left:50%;width:10px;height:10px;border-radius:50%;background:var(--none-bg);transform:translateX(-50%)}
+  .step.done::before{background:var(--blue)}
+  .step.done{color:var(--ink)}
+  .step.now::before{box-shadow:0 0 0 4px var(--blue-50);background:var(--blue)}
+  .step.now{color:var(--blue);font-weight:600}
+
+  /* 知识体系 */
+  .kp-grid{display:grid;grid-template-columns:300px minmax(0,1fr);gap:12px;align-items:start}
+  .tree{padding:10px}
+  .tnode{padding:5px 8px;border-radius:6px;font-size:13px;cursor:pointer;display:flex;gap:6px;align-items:center}
+  .tnode:hover{background:#FAFAF8}
+  .tnode.on{background:var(--blue-50);color:var(--blue)}
+  .tnode .n{margin-left:auto;font-size:11px;color:var(--ink-3)}
+  .tnode.lv1{padding-left:24px}.tnode.lv2{padding-left:42px}
+  .health{display:flex;gap:20px;align-items:center;margin-bottom:12px}
+  .health .ring{width:84px;height:84px;border-radius:50%;background:conic-gradient(var(--blue) 0 78%,var(--none-bg) 78% 100%);display:flex;align-items:center;justify-content:center}
+  .health .ring b{width:62px;height:62px;border-radius:50%;background:#fff;display:flex;align-items:center;justify-content:center;font-size:16px}
+  .kv{display:flex;gap:8px;align-items:center;padding:7px 0;border-top:1px solid var(--line-soft);font-size:13px}
+  .kv:first-child{border-top:none}
+
+  /* 班级 */
+  .cl-grid{display:grid;grid-template-columns:260px minmax(0,1fr);gap:12px;align-items:start}
+  .cllist{padding:8px}
+  .clitem{padding:9px 10px;border-radius:8px;cursor:pointer;border:1px solid transparent}
+  .clitem:hover{background:#FAFAF8}
+  .clitem.on{background:var(--blue-50);border-color:var(--blue-border)}
+  .clitem b{display:block;font-size:13px}
+  .clitem span{font-size:11px;color:var(--ink-3)}
+  .toast{position:fixed;top:24px;left:50%;transform:translateX(-50%);background:var(--ink);color:#fff;font-size:13px;padding:9px 18px;border-radius:var(--r-md);z-index:60;opacity:0;pointer-events:none;transition:opacity 200ms}
+  .toast.show{opacity:1}
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="crumb">
+    <a class="lnk" onclick="toast('演示：返回概览')">概览</a><span>/</span>
+    <span id="crumbCur">作业</span>
+    <div class="pageseg">
+      <button id="pg-al" class="on" onclick="switchPage('al')">作业列表</button>
+      <button id="pg-ad" onclick="switchPage('ad')">作业详情</button>
+      <button id="pg-kp" onclick="switchPage('kp')">知识体系</button>
+      <button id="pg-cl" onclick="switchPage('cl')">班级</button>
+    </div>
+  </div>
+
+  <!-- ══════════ 作业列表 ══════════ -->
+  <div class="pgview on" id="view-al">
+    <div class="head">
+      <h1 class="pt">作业</h1>
+      <div class="sp"></div>
+      <button class="btn" onclick="toast('演示：刷新列表')">刷新</button>
+      <button class="btn primary" onclick="toast('演示：新建任务（选试卷 + 班级 + 截止时间）')">新建任务</button>
+    </div>
+    <div class="card">
+      <div class="toolbar">
+        <input class="fin" style="width:240px" placeholder="搜索作业标题" oninput="alKeyword=this.value;renderAL()">
+        <select class="fsel" style="width:150px" onchange="alStatus=this.value;renderAL()">
+          <option value="">全部状态</option><option value="OPEN">进行中</option>
+          <option value="CLOSED">已截止</option><option value="DRAFT">草稿</option>
+        </select>
+        <select class="fsel" style="width:150px"><option>机械基础 1 班</option><option>零件测量 2 班</option></select>
+        <div class="sp"></div><span class="hint" id="alCount"></span>
+      </div>
+      <table class="table">
+        <thead><tr><th style="width:260px">作业</th><th>班级</th><th>状态</th><th>截止</th><th>提交</th><th>平均分</th><th style="width:170px">操作</th></tr></thead>
+        <tbody id="alBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- ══════════ 作业详情 ══════════ -->
+  <div class="pgview" id="view-ad">
+    <div class="head">
+      <div>
+        <h1 class="pt">齿轮传动随堂练</h1>
+        <div class="sub">机械基础 1 班 · 机械基础 · 齿轮传动专项卷 · 截止 11-25 18:00</div>
+      </div>
+      <div class="sp"></div>
+      <button class="btn" onclick="switchPage('al')">返回列表</button>
+      <button class="btn" onclick="toast('演示：打开试卷预览与导出')">查看试卷</button>
+      <button class="btn" onclick="toast('演示：进入批改工作台')">去批改</button>
+      <button class="btn" onclick="toast('演示：打开学情统计')">学情</button>
+      <button class="btn primary" onclick="toast('演示：复制学生作答链接')">复制作答链接</button>
+    </div>
+
+    <div class="card pane">
+      <div class="steps">
+        <div class="step done">发布</div>
+        <div class="step done">学生作答</div>
+        <div class="step now">批改中</div>
+        <div class="step">学情</div>
+        <div class="step">精准练习</div>
+      </div>
+    </div>
+
+    <div class="dt-grid">
+      <div class="card mcard"><div class="lb">已交卷</div><div class="v">42</div><span class="hint">共 45 人</span></div>
+      <div class="card mcard"><div class="lb">待人工确认</div><div class="v" style="color:var(--hard-fg)">9</div><span class="hint">自动批改后需复核</span></div>
+      <div class="card mcard"><div class="lb">平均分</div><div class="v">72.4</div><span class="hint">满分 100</span></div>
+      <div class="card mcard"><div class="lb">截止剩余</div><div class="v">2 天</div><span class="hint">11-25 18:00</span></div>
+    </div>
+
+    <div class="card pane">
+      <h2>学生提交 <span class="hint">按交卷时间倒序</span></h2>
+      <table class="table">
+        <thead><tr><th>学号</th><th>姓名</th><th>交卷时间</th><th>状态</th><th>得分</th><th style="width:130px">操作</th></tr></thead>
+        <tbody id="adBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- ══════════ 知识体系 ══════════ -->
+  <div class="pgview" id="view-kp">
+    <div class="head">
+      <h1 class="pt">知识体系</h1>
+      <select class="fsel" style="width:200px"><option>机械基础（JXJC）</option><option>零件测量</option></select>
+      <div class="sp"></div>
+      <button class="btn" onclick="toast('演示：打开知识点批量补标')">批量补标</button>
+      <button class="btn" onclick="toast('演示：新增知识点')">新增知识点</button>
+      <button class="btn" onclick="toast('演示：导入知识树')">导入</button>
+    </div>
+
+    <div class="card pane" style="margin-bottom:12px">
+      <h2>知识库健康度</h2>
+      <div class="health">
+        <div class="ring"><b>78%</b></div>
+        <div style="flex:1">
+          <div class="kv"><span>知识点</span><b>262</b><span class="sp"></span><span class="hint">44 个一道题都没有</span></div>
+          <div class="kv"><span>有知识库内容</span><b>204</b><span class="sp"></span><span class="hint">覆盖率 78%</span></div>
+          <div class="kv"><span>题目标注覆盖</span><b>1 946</b><span class="sp"></span><span class="hint">已人工确认 1 985 道</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="kp-grid">
+      <div class="card tree">
+        <div class="tnode">▾ 任务三 · 传动系统 <span class="n">96</span></div>
+        <div class="tnode lv1 on">齿轮传动 <span class="n">32</span></div>
+        <div class="tnode lv2">齿廓啮合基本定律 <span class="n">8</span></div>
+        <div class="tnode lv2">根切与最少齿数 <span class="n">7</span></div>
+        <div class="tnode lv2">斜齿轮传动 <span class="n">11</span></div>
+        <div class="tnode lv1">带传动 <span class="n">29</span></div>
+        <div class="tnode lv1">链传动 <span class="n">12</span></div>
+        <div class="tnode">▾ 任务四 · 轴系 <span class="n">88</span></div>
+        <div class="tnode lv1">轴系结构 <span class="n">24</span></div>
+        <div class="tnode lv1">轴承 <span class="n">31</span></div>
+      </div>
+      <div class="card pane">
+        <h2>齿轮传动 <span class="tag dim">K02</span> <span class="hint">任务三 · 传动系统</span></h2>
+        <div class="kv"><span>题目</span><b>32</b><span class="sp"></span><a class="lnk" onclick="toast('演示：跳转题库按该知识点筛选')">在题库中查看 →</a></div>
+        <div class="kv"><span>知识库内容</span><b>6</b><span class="sp"></span><a class="lnk" onclick="toast('演示：补录定义/定理/公式')">补内容 →</a></div>
+        <div class="kv"><span>掌握度（最近一次作业）</span><b>84%</b><span class="sp"></span><span class="pill pub">稳定</span></div>
+        <div class="kv"><span>子知识点</span><b>3</b><span class="sp"></span><a class="lnk" onclick="toast('演示：展开子节点')">展开 →</a></div>
+        <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--line-soft)" class="hint">
+          最近 30 天该知识点共出现在 4 份作业、18 道题中；错因集中在「根切条件」。
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ══════════ 班级 ══════════ -->
+  <div class="pgview" id="view-cl">
+    <div class="head">
+      <h1 class="pt">班级</h1>
+      <div class="sp"></div>
+      <button class="btn" onclick="toast('演示：下载导入模板')">下载模板</button>
+      <button class="btn" onclick="toast('演示：批量导入学生')">导入学生</button>
+      <button class="btn primary" onclick="toast('演示：新建班级')">新建班级</button>
+    </div>
+
+    <div class="cl-grid">
+      <div class="card cllist">
+        <div class="clitem on"><b>机械基础 1 班</b><span>45 人 · 班主任 张老师</span></div>
+        <div class="clitem"><b>机械基础 2 班</b><span>43 人 · 班主任 李老师</span></div>
+        <div class="clitem"><b>零件测量 2 班</b><span>38 人 · 班主任 王老师</span></div>
+      </div>
+      <div class="card">
+        <div class="toolbar">
+          <b>机械基础 1 班</b><span class="pill blue">45 人</span>
+          <span class="sp"></span>
+          <input class="fin" style="width:200px" placeholder="搜索学号 / 姓名" oninput="clKeyword=this.value;renderCL()">
+          <button class="btn sm" onclick="toast('演示：编辑班级信息')">编辑</button>
+        </div>
+        <table class="table">
+          <thead><tr><th style="width:120px">学号</th><th>姓名</th><th>最近作业</th><th>平均分</th><th>状态</th><th style="width:100px">操作</th></tr></thead>
+          <tbody id="clBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toastEl"></div>
+<script>
+function toast(msg){const el=document.getElementById('toastEl');el.textContent=msg;el.classList.add('show');clearTimeout(window.__t);window.__t=setTimeout(()=>el.classList.remove('show'),1800)}
+function switchPage(p){
+  document.querySelectorAll('.pgview').forEach(v=>v.classList.remove('on'));
+  document.getElementById('view-'+p).classList.add('on');
+  ['al','ad','kp','cl'].forEach(k=>document.getElementById('pg-'+k).classList.toggle('on',k===p));
+  document.getElementById('crumbCur').textContent={al:'作业',ad:'作业详情',kp:'知识体系',cl:'班级'}[p];
+}
+
+/* 作业列表 */
+const ASG=[
+  {t:'齿轮传动随堂练',cls:'机械基础 1 班',st:'OPEN',due:'11-25 18:00',sub:'42/45',avg:72.4},
+  {t:'带传动单元测',cls:'机械基础 2 班',st:'OPEN',due:'11-26 18:00',sub:'31/43',avg:'—'},
+  {t:'零件测量 · 期末模拟',cls:'零件测量 2 班',st:'CLOSED',due:'11-18 18:00',sub:'38/38',avg:68.2},
+  {t:'轴系结构课堂练习',cls:'机械基础 1 班',st:'DRAFT',due:'—',sub:'—',avg:'—'},
+];
+const AS_L={OPEN:'进行中',CLOSED:'已截止',DRAFT:'草稿'},AS_C={OPEN:'pub',CLOSED:'none',DRAFT:'mid'};
+let alKeyword='',alStatus='';
+function renderAL(){
+  const rows=ASG.filter(a=>(!alStatus||a.st===alStatus)&&(!alKeyword||a.t.includes(alKeyword)));
+  document.getElementById('alCount').textContent='共 '+rows.length+' 份';
+  document.getElementById('alBody').innerHTML=rows.map(a=>`
+    <tr>
+      <td><b>${a.t}</b></td><td>${a.cls}</td>
+      <td><span class="pill ${AS_C[a.st]}">${AS_L[a.st]}</span></td>
+      <td>${a.due}</td><td>${a.sub}</td><td>${a.avg}</td>
+      <td><span style="display:flex;gap:10px">
+        <a class="lnk" onclick="switchPage('ad')">详情</a>
+        <a class="lnk" onclick="toast('演示：进入批改工作台')">批改</a>
+        <a class="lnk" onclick="toast('演示：查看学情')">学情</a>
+      </span></td>
+    </tr>`).join('');
+}
+
+/* 作业详情 */
+const SUBS=[
+  {no:'20260101',name:'王小明',at:'11-22 09:12',st:'待确认',score:'—'},
+  {no:'20260102',name:'李思远',at:'11-22 08:58',st:'已批改',score:88},
+  {no:'20260105',name:'刘子涵',at:'11-21 20:31',st:'已批改',score:92},
+  {no:'20260107',name:'孙可欣',at:'11-21 19:44',st:'已批改',score:96},
+  {no:'20260106',name:'赵一鸣',at:'—',st:'未交',score:'—'},
+];
+function renderAD(){
+  document.getElementById('adBody').innerHTML=SUBS.map(s=>`
+    <tr><td>${s.no}</td><td>${s.name}</td><td>${s.at}</td>
+      <td><span class="pill ${s.st==='已批改'?'pub':s.st==='未交'?'none':'hard'}">${s.st}</span></td>
+      <td>${s.score}</td>
+      <td><a class="lnk" onclick="toast('演示：打开该生逐题评分明细')">评分明细</a></td>
+    </tr>`).join('');
+}
+
+/* 班级 */
+const CLS=[
+  {no:'20260101',name:'王小明',last:'齿轮传动随堂练 · 78 分',avg:76,st:'在读'},
+  {no:'20260102',name:'李思远',last:'齿轮传动随堂练 · 88 分',avg:85,st:'在读'},
+  {no:'20260103',name:'张雨欣',last:'未交',avg:71,st:'在读'},
+  {no:'20260104',name:'陈浩然',last:'齿轮传动随堂练 · 65 分',avg:68,st:'在读'},
+  {no:'20260106',name:'赵一鸣',last:'未交',avg:59,st:'停课'},
+];
+let clKeyword='';
+function renderCL(){
+  const rows=CLS.filter(s=>!clKeyword||(s.no+s.name).includes(clKeyword));
+  document.getElementById('clBody').innerHTML=rows.map(s=>`
+    <tr><td>${s.no}</td><td>${s.name}</td><td>${s.last}</td><td>${s.avg}</td>
+      <td><span class="pill ${s.st==='在读'?'pub':'none'}">${s.st}</span></td>
+      <td><a class="lnk" onclick="toast('演示：查看该生学情')">学情</a></td>
+    </tr>`).join('');
+}
+
+renderAL();renderAD();renderCL();
+</script>
+</body>
+</html>

@@ -26,7 +26,10 @@ class PracticeSetSelector:
         only_stale: bool = False,
     ) -> QuerySet[PracticeSet]:
         qs = PracticeSet.objects.for_org(org_id).select_related(
-            "student", "source_assignment", "paper")
+            "student", "source_assignment", "paper", "assignment"
+        ).prefetch_related(
+            # 学号取自名册快照：已下发的看 assignment，未下发的看源任务
+            "assignment__students", "source_assignment__students")
         if student_id:
             qs = qs.filter(student_id=student_id)
         if source_assignment_id:
@@ -44,7 +47,10 @@ class PracticeSetSelector:
         return (
             PracticeSet.objects.for_org(org_id)
             .filter(pk=practice_set_id)
-            .select_related("student", "paper", "source_assignment")
+            .select_related("student", "paper", "source_assignment",
+                            "assignment")
+            .prefetch_related("assignment__students",
+                              "source_assignment__students")
             .first()
         )
 

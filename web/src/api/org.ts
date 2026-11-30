@@ -25,6 +25,16 @@ export interface Classroom {
   head_teacher_id: number | null
   status?: string
   student_count?: number
+  /**
+   * 当前用户能不能改这个班（后端 `can_manage_classroom()` 的唯一出口）。
+   *
+   * ★★ 不要在前端复算：判据是「L2 学校可改 / **L3 系统管理员不可改** /
+   *    L1 教师须是 owner 或班主任」。第二句最反直觉 —— 前端按「管理员
+   *    权限最高」推一遍，系统管理员会看到一屏能点的保存按钮，点下去 403，
+   *    而**两边都不报错**。
+   * ★ 老接口没有该字段时按 `false` 处理（往只读侧失败）。
+   */
+  can_manage?: boolean
   created_at?: string
   updated_at?: string
   /** ★ 详情接口额外返回：名册摘要（含**推断学号位数**） */
@@ -68,6 +78,11 @@ export interface RosterRow {
   name: string
   display_name?: string
   seat_no?: string
+  /**
+   * 系统按桌椅排布算出的坐标（`"3-5"` / `"L0"`），与 `seat_no`（老师自己的座号）
+   * 是**两件事**。没排座时为空串。
+   */
+  seat_key?: string
   /** ★ 未绑定系统账号时为空 */
   student_id: number | null
   /** ★ 是否已绑定系统账号（决策 8 相关：按渠道区分后不再强制） */
@@ -296,3 +311,146 @@ export async function listDigitMismatch(): Promise<{
 }> {
   return http.get('/api/v1/org/roster/digit-mismatch/')
 }
+
+// ══════════════════════════════════════════════════════════════
+//  座位表（28 文档）
+// ══════════════════════════════════════════════════════════════
+
+/**
+ * ★★ 排布是三维的：排 × 桌列 × 每桌人数。座位列数**不是**参数
+ *   （`lanes = groups * per`），所以这里没有 `lanes` 字段。
+ *   前端也**不自己算地址** —— `slots` 由后端展开下发。
+ */
+export interface SeatLayout {
+  rows: number
+  groups: number
+  per: number
+  side: { l: number; r: number }
+  order: 'row' | 'col'
+  podium: string
+}
+
+export interface SeatSlot {
+  /** `"3-5"`（第 3 排第 5 座）/ `"L0"`（讲台左侧第一个） */
+  key: string
+  row: number
+  col: number
+  group: number | null
+  index: number
+  kind: 'GRID' | 'SIDE'
+  side: 'L' | 'R' | null
+}
+
+export interface SeatPerson {
+  roster_id: number
+  name: string
+  display_name: string
+  student_no: string
+  seat_no: string
+  seat_key: string
+  /** ★ 账号 id（可能为空）。掌握度按它存，座位按 `roster_id` 存。 */
+  student_id?: number | null
+  is_bound: boolean
+}
+
+/** 坐标来源。★ 逐人标注，不是班级级一个标签。 */
+export type SeatSource = 'LAYOUT' | 'SEAT_NO' | 'STUDENT_NO'
+
+export interface SeatEntry {
+  slot: string
+  student: SeatPerson
+  source: SeatSource
+}
+
+export interface SeatmapPayload {
+  classroom: {
+    id: number
+    name: string
+    grade: string
+    academic_year: string
+    active_count: number
+  }
+  layout: SeatLayout
+  /** `DEFAULT` = 从未设置过（回默认 5×4×2，**未落库**） */
+  layout_source: 'SAVED' | 'DEFAULT'
+  layout_warning: string
+  /** 乐观锁版本。保存时原样回传，不匹配会 409 */
+  version: number
+  capacity: number
+  slots: SeatSlot[]
+  seats: SeatEntry[]
+  unplaced: Array<SeatPerson & { reason?: string }>
+  conflicts: Array<{ key: string; roster_ids: number[]; names: string[] }>
+  left_with_seat: Array<{ roster_id: number; name: string; seat_key: string }>
+  summary: {
+    capacity: number
+    active: number
+    seated: number
+    unplaced: number
+    empty_slots: number
+    /** 其中多少个座位是**推算**出来的（不是老师排的） */
+    inferred: number
+  }
+}
+
+export async function getSeatmap(classroomId: number): Promise<SeatmapPayload> {
+  return http.get<SeatmapPayload>(
+    `/api/v1/org/classrooms/${classroomId}/seatmap/`)
+}
+
+export interface SeatmapSaveInput {
+  version: number
+  /** 不传 = 只改座位、不动排布 */
+  layout?: SeatLayout
+  seats: Array<{ roster_id: number; seat_key: string | null }>
+}
+
+/**
+ * 保存座位表。
+ *
+ * ★ 三种 409/400 都有明确语义，界面必须分开提示（见 `useSeatmap.save`）：
+ *   `ORG.SEAT_CONFLICT` 同座两人 / `ORG.SEATMAP_STALE` 别的窗口刚存过 /
+ *   `ORG.SEAT_KEY_INVALID` 地址越界。
+ */
+export async function putSeatmap(
+  classroomId: number,
+  input: SeatmapSaveInput,
+): Promise<SeatmapPayload> {
+  return http.put<SeatmapPayload>(
+    `/api/v1/org/classrooms/${classroomId}/seatmap/`, input)
+}
+
+export interface SeatmapAutoInput {
+  order?: 'row' | 'col' | null
+  include_side?: boolean
+  keep_pinned?: boolean
+  /** ★ 默认 true：**只出草稿**，老师确认后才落库。 */
+  dry_run?: boolean
+}
+
+export interface SeatmapAutoResult {
+  seats: Array<{ roster_id: number; seat_key: string }>
+  unplaced: number[]
+  capacity: number
+  version: number
+  dry_run: boolean
+}
+
+export async function autoSeatmap(
+  classroomId: number,
+  input: SeatmapAutoInput = {},
+): Promise<SeatmapAutoResult> {
+  return http.post<SeatmapAutoResult>(
+    `/api/v1/org/classrooms/${classroomId}/seatmap/auto/`, input)
+}
+
+export interface SeatmapExportQuery {
+  format?: 'csv' | 'pdf'
+  /** `podium` 讲台版（只印姓名）/ `exam` 考场版（含学号座号） */
+  style?: 'podium' | 'exam'
+  /** ★ 默认 **true**：不印空位，贴到讲台上整排会左移 */
+  blank?: boolean
+}
+
+export const SEATMAP_EXPORT_PATH = (id: number) =>
+  `/api/v1/org/classrooms/${id}/seatmap/export/`

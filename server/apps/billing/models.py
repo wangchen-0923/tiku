@@ -114,6 +114,16 @@ class CreditAccount(TimeStampedModel):
             "这里只是标记「在途」，不要再从可用余额里减一次。"
         ),
     )
+    monthly_quota = models.DecimalField(
+        _("月度配额(积分)"), max_digits=14, decimal_places=4,
+        null=True, blank=True,
+        help_text=_(
+            "★ 为空 = 按角色默认（系统配置 ai.credit_monthly_quota_*）。"
+            "显式设 0 = 这个账号不发放。两种语义必须用 `is None` 区分 ——"
+            "写成 `or` 会让「配额 0」静默回落成角色默认值，"
+            "而界面上那个 0 一直显示着，没人会发现它没生效。"
+        ),
+    )
     status = models.CharField(
         _("状态"), max_length=20, choices=CreditAccountStatus.choices,
         default=CreditAccountStatus.ACTIVE,
@@ -143,6 +153,12 @@ class CreditAccount(TimeStampedModel):
             models.CheckConstraint(
                 condition=models.Q(frozen__gte=0),
                 name="ck_credit_account_frozen_nonneg",
+            ),
+            # ★ 配额不得为负：负数配额会让 `grant_monthly` 发一笔负的 GRANT，
+            #   而账本的 `balance >= 0` 约束要到发的时候才炸，报错点离操作点很远。
+            models.CheckConstraint(
+                condition=models.Q(monthly_quota__gte=0),
+                name="ck_credit_account_quota_nonneg",
             ),
         ]
         indexes = [
@@ -417,13 +433,32 @@ class ApiCredential(TimeStampedModel):
         default=CredentialScope.PERSONAL,
     )
 
+    vendor = models.CharField(
+        _("供应商"), max_length=50, blank=True, default="",
+        help_text=_(
+            "品牌 key，取自 apps.ai.providers.catalog（deepseek/bailian/zhipu/"
+            "moonshot/custom）。★ 空串 = 存量未回填，界面必须显式提示失效"
+        ),
+    )
     provider = models.CharField(
-        _("厂商"), max_length=50, default="openai_compat",
-        help_text=_("对应 `apps.ai.providers` 注册名，如 openai_compat"),
+        _("适配器"), max_length=50, default="openai_compat",
+        help_text=_(
+            "协议适配器注册名（apps.ai.providers 注册表），由 vendor 派生，"
+            "不是给用户填的"
+        ),
     )
     base_url = models.CharField(
         _("Base URL"), max_length=500, blank=True, default="",
-        help_text=_("为空表示用该厂商的默认地址；自建代理时填这里"),
+        help_text=_(
+            "仅 vendor=custom 才允许非空；其余供应商空 = 用目录里的官方地址"
+        ),
+    )
+    model = models.CharField(
+        _("模型"), max_length=100, blank=True, default="",
+        help_text=_(
+            "空 = Auto（调用时回落该供应商目录里的推荐模型）；"
+            "custom 无推荐模型，必须显式填写"
+        ),
     )
 
     key_cipher = models.BinaryField(
@@ -455,15 +490,21 @@ class ApiCredential(TimeStampedModel):
         verbose_name = _("自定义 API Key")
         verbose_name_plural = _("自定义 API Key")
         constraints = [
-            # 个人的：一个人一个厂商只有一把
+            # 个人的：一个人一个供应商只有一把（★ 按 vendor，不是 provider：
+            #   provider 是适配器注册名，全部都是 openai_compat，按它做唯一键
+            #   会让「DeepSeek + Moonshot 两把」互相挤掉）
+            # ★ 排除 vendor=""：存量回填不到的行保持空串并标 DISABLED，
+            #   两条这样的行不该再被唯一键拦住（它们已经不是可用凭据了）
             models.UniqueConstraint(
-                "org", "user", "provider", name="uq_api_credential_personal",
-                condition=models.Q(scope=CredentialScope.PERSONAL),
+                "org", "user", "vendor", name="uq_api_credential_personal",
+                condition=models.Q(scope=CredentialScope.PERSONAL)
+                & ~models.Q(vendor=""),
             ),
-            # 机构的：一个机构一个厂商只有一把
+            # 机构的：一个机构一个供应商只有一把
             models.UniqueConstraint(
-                "org", "provider", name="uq_api_credential_org",
-                condition=models.Q(scope=CredentialScope.ORG),
+                "org", "vendor", name="uq_api_credential_org",
+                condition=models.Q(scope=CredentialScope.ORG)
+                & ~models.Q(vendor=""),
             ),
             # ★ 作用域与人必须自洽：机构级不能挂人，个人级必须挂人。
             #   否则「机构 Key 被某个人的账号删掉」这类事故迟早发生。
@@ -477,10 +518,10 @@ class ApiCredential(TimeStampedModel):
         ]
         indexes = [
             models.Index(
-                fields=["org", "user", "provider"], name="idx_api_cred_org_user"
+                fields=["org", "user", "vendor"], name="idx_api_cred_org_user"
             ),
         ]
 
     def __str__(self) -> str:
         who = f"user#{self.user_id}" if self.user_id else "机构"
-        return f"{self.provider}/{who}/****{self.key_last4}"
+        return f"{self.vendor or '?'}/{who}/****{self.key_last4}"

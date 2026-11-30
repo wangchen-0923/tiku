@@ -12,9 +12,11 @@
       ② **读仍共享**：列表不按人收窄 —— 条目是全校 AI 生题的共同依据
          （`ai_call_log.kb_entry_ids` 按机构记），按人隔离会让
          「AI 引用了打不开的条目」与 L1 门禁计数互相矛盾。
-      ③ **Q7 闸门不变**：即便是自己建的条目，关联知识点下有题仍 409。
+      ③ **D7 版本快照**：有题不再拦写；自己建的条目可编辑，编辑生成
+         不可变新版本，老题仍锁定旧版本，依据不漂移。
       ④ **列表必须自证**：接口回传 `editable` / `blocking_nodes` / `owner`，
-         且与写接口**同口径**（否则按钮是亮的、点下去 403/409）。
+         其中 `editable` 只看归属，`blocking_nodes` 退为统计展示，
+         不得再把「被 N 题引用」说成不能改。
 
 ★★ 本脚本跑在**真库 PostgreSQL**（机构 1：44 个知识点 / 110 条条目 /
     1944 道在用题）。所有构造数据按**本次创建的精确 id**清理，
@@ -77,12 +79,21 @@ from apps.accounts.models import User  # noqa: E402
 from apps.accounts.services import AuthService  # noqa: E402
 from apps.audit.models import AuditLog  # noqa: E402
 from apps.knowledge.models import (  # noqa: E402
+    Chapter,
+    Course,
     KnowledgeEntry,
     KnowledgeEntryNode,
+    KnowledgeEntryVersion,
     KnowledgeNode,
+    Task,
 )
+from apps.knowledge.services import KnowledgeEntryService  # noqa: E402
 from apps.org.models import Org  # noqa: E402
-from apps.questionbank.models import QuestionKnowledge  # noqa: E402
+from apps.questionbank.models import (  # noqa: E402
+    KnowledgeLinkSource,
+    Question,
+    QuestionKnowledge,
+)
 
 ORG = 1
 KN = "/api/v1/knowledge"
@@ -105,6 +116,10 @@ PW = "OwnerProbe123"
 #: 本次构造的条目标题前缀（清理时按**精确标题**认领，仍不用通配）
 MARK = "[归属回归]"
 
+#: ★ 自建私有课程（2026-11-23，一人一棵树之后）：写链路必须有**自己的课**，
+#:   否则 `can_write_course()` 一律 403「该课程在公共课程库中」。
+TEST_COURSE_CODE = "ZFO-OWN"
+
 PASS = 0
 FAIL = 0
 FAILED: list[str] = [
@@ -113,6 +128,8 @@ FAILED: list[str] = [
 #: 我创建的东西，逐 id 跟踪
 MINE: dict[str, set[int]] = {
     "entry": set(), "link": set(), "user": set(), "audit": set(),
+    "node": set(), "course": set(), "chapter": set(), "task": set(),
+    "question": set(), "qlink": set(),
 }
 
 
@@ -152,6 +169,12 @@ def counts() -> dict[str, int]:
     return {
         "knowledge_entry": KnowledgeEntry._base_manager.count(),
         "entry_node": KnowledgeEntryNode._base_manager.count(),
+        "knowledge_node": KnowledgeNode._base_manager.count(),
+        "knowledge_course": Course._base_manager.count(),
+        "knowledge_chapter": Chapter._base_manager.count(),
+        "knowledge_task": Task._base_manager.count(),
+        "question": Question._base_manager.count(),
+        "question_knowledge": QuestionKnowledge._base_manager.count(),
         "user": User._base_manager.count(),
         "audit_log": AuditLog.objects.count(),
     }
@@ -167,14 +190,27 @@ def adopt_residue() -> int:
         KnowledgeEntry._base_manager.filter(title__startswith=MARK)
     )
     entry_ids = sorted({e.id for e in entries})
-    if not users and not entry_ids:
+    courses = list(Course._base_manager.filter(code=TEST_COURSE_CODE))
+    course_ids = [c.id for c in courses]
+    nodes = list(KnowledgeNode._base_manager.filter(
+        course_id__in=course_ids).values_list("id", flat=True))
+    questions = list(Question._base_manager.filter(
+        stem_text__startswith="归属回归").values_list("id", flat=True))
+    if not users and not entry_ids and not course_ids:
         return 0
     print(f"★ 发现上一轮残留：entry={entry_ids} "
           f"user={[u.username for u in users]}")
     KnowledgeEntryNode._base_manager.filter(entry_id__in=entry_ids).delete()
     KnowledgeEntry._base_manager.filter(id__in=entry_ids).delete()
+    QuestionKnowledge._base_manager.filter(
+        knowledge_node_id__in=nodes).delete()
+    Question._base_manager.filter(id__in=questions).delete()
+    KnowledgeNode._base_manager.filter(course_id__in=course_ids).delete()
+    Task._base_manager.filter(course_id__in=course_ids).delete()
+    Chapter._base_manager.filter(course_id__in=course_ids).delete()
+    Course._base_manager.filter(id__in=course_ids).delete()
     User._base_manager.filter(id__in=[u.id for u in users]).delete()
-    return len(users) + len(entry_ids)
+    return len(users) + len(entry_ids) + len(course_ids)
 
 
 def cleanup(audit_floor: int) -> None:
@@ -183,6 +219,14 @@ def cleanup(audit_floor: int) -> None:
         id__in=MINE["link"]).delete()
     KnowledgeEntry._base_manager.filter(
         id__in=MINE["entry"]).delete()
+    # ★ 自建课程树反序删（外键 PROTECT，顺序反了会在 finally 里抛）
+    QuestionKnowledge._base_manager.filter(
+        id__in=MINE["qlink"]).delete()
+    Question._base_manager.filter(id__in=MINE["question"]).delete()
+    KnowledgeNode._base_manager.filter(id__in=MINE["node"]).delete()
+    Task._base_manager.filter(id__in=MINE["task"]).delete()
+    Chapter._base_manager.filter(id__in=MINE["chapter"]).delete()
+    Course._base_manager.filter(id__in=MINE["course"]).delete()
     User._base_manager.filter(id__in=MINE["user"]).delete()
     # ★ 兜底：登录与写操作都会写审计。逐个跟踪不可靠，
     #   用「基线最大 id 之上」一刀切（与 crud 脚本同一做法）。
@@ -235,8 +279,57 @@ def create_entry(c: APIClient, *, node_id: int, tag: str,
     return {"status": r.status_code, "data": d, "body": body(r)}
 
 
+def _mk_own_tree(owner: User) -> tuple[KnowledgeNode, KnowledgeNode]:
+    """给 `owner` 建一门**自己的**课程树，返回 `(无题节点, 有题节点)`。
+
+    ★ 为什么必须自建（2026-11-23，一人一棵树之后）：
+      `can_write_course()` = `course.created_by_id == user.pk`，
+      **没有第二个例外**。脚本原来往库里既有节点（挂在公共课程
+      `机械基础` 上）建条目，第一条 POST 就 403
+      「该课程在公共课程库中，只能挂载到自己的课程」——接口是对的，
+      错的是夹具。
+
+    ★ 有题节点必须自己造题挂上去，而不是借库里既有的「有题节点」：
+      既有节点同样在公共课程树上，写操作一样会被挡，
+      而 E 段要验的是 **D7 版本快照**（有题仍可改），不是课程归属。
+    """
+    course = Course.objects.create(
+        org_id=ORG, name="归属回归-自建课程", code=TEST_COURSE_CODE,
+        created_by_id=owner.pk)
+    MINE["course"].add(course.id)
+    chapter = Chapter.objects.create(
+        course=course, name="归属回归章", subject="专业课", seq=1)
+    MINE["chapter"].add(chapter.id)
+    task = Task.objects.create(
+        course=course, chapter=chapter, name="归属回归任务",
+        code="ZFO-OWN-T", seq=1)
+    MINE["task"].add(task.id)
+
+    def mk_node(code: str, name: str) -> KnowledgeNode:
+        n = KnowledgeNode.objects.create(
+            org_id=ORG, course=course, task=task, subject="专业课",
+            name=name, code=code, level=4, status="ACTIVE", sort_order=900)
+        MINE["node"].add(n.id)
+        return n
+
+    free = mk_node("ZFO-FREE", "归属回归-无题点")
+    busy = mk_node("ZFO-BUSY", "归属回归-有题点")
+    q = Question.objects.create(
+        org_id=ORG, course=course, task=task, subject="专业课",
+        type="TRUE_FALSE", stem_text="归属回归：占位题",
+        # ★ 题必须有主人（V-189）：原来写 `created_by=u`，而 `u`
+        #   在这个作用域根本不存在（NameError）。用本脚本已建的教师甲。
+        created_by=User.objects.get(username=U_ALICE),
+        stem_html="<p>归属回归 占位题</p>", answer="T", status="ACTIVE")
+    MINE["question"].add(q.id)
+    link = QuestionKnowledge.objects.create(
+        org_id=ORG, question=q, knowledge_node=busy,
+        is_primary=True, weight=1, source=KnowledgeLinkSource.TEACHER)
+    MINE["qlink"].add(link.id)
+    return free, busy
+
+
 def pick_nodes() -> tuple[int, int]:
-    """挑一个**有题**知识点与一个**无题**知识点（判据与后端同源）。"""
     has_q = set(
         QuestionKnowledge.objects.for_org(ORG)
         .filter(question__deleted_at__isnull=True)
@@ -293,10 +386,24 @@ def _run(base: dict[str, int]) -> int:
     check("A1 学校账户可读无题知识点的条目", r.status_code == 200 and bool(items),
           f"HTTP {r.status_code} / {len(items)} 条")
     pub = items[0] if items else {}
-    check("A2 存量条目 owner 为 null（学校统一导入）", pub.get("owner") is None,
-          str(pub.get("owner")))
-    check("A3 无题知识点上的公共条目：学校账户 editable=True",
-          pub.get("editable") is True, str(pub.get("editable")))
+    # ★★ A2/A3 口径变更（2026-11-23）：
+    #   旧断言是「存量条目 owner 为 null（学校统一导入），学校账户 editable=True」。
+    #   两点都已不成立，且都是**产品口径的变化**，不是回归：
+    #     · 导入链路改成 `created_by_id=operator_id`
+    #       （`import_service` 里 `create_entry(..., created_by_id=operator_id)`），
+    #       库里已经**没有** `created_by IS NULL` 的条目了 —— 公共条目是历史形态；
+    #     · 写判据同时收紧成「只有创建者本人」
+    #       （`assert_entry_writable`：`scope == ORG_ALL` 不再放行），
+    #       所以学校账户对**别人的**条目 `editable=False`。
+    #   现在验的是这两条**现行**口径，比原来更严：
+    #     每条都带 owner（不再有「无主」条目混在列表里）；
+    #     学校账户对非本人条目一律 editable=False。
+    check("A2 列表每条都带 owner（导入也带 created_by，不再有无主条目）",
+          bool(items) and all(i.get("owner") is not None for i in items),
+          str([i.get("owner") for i in items[:3]]))
+    check("A3 学校账户对**别人的**条目 editable=False（D1 定稿：只读）",
+          bool(pub) and pub.get("owner") is not None
+          and pub.get("editable") is False, str(pub.get("editable")))
     check("A4 无题知识点 blocking_nodes 为空",
           pub.get("blocking_nodes") == [], str(pub.get("blocking_nodes")))
 
@@ -306,7 +413,7 @@ def _run(base: dict[str, int]) -> int:
     check("A5 有题知识点：blocking_nodes 带编码与题数",
           bool(b0.get("code")) and (b0.get("question_count") or 0) > 0,
           str(b0))
-    check("A6 有题知识点：学校账户也 editable=False（Q7 优先于归属）",
+    check("A6 有题知识点：blocking_nodes 只作展示，editable 仍只看归属",
           all(i.get("editable") is False for i in items_q),
           str([i.get("editable") for i in items_q]))
 
@@ -326,6 +433,25 @@ def _run(base: dict[str, int]) -> int:
     # ══════════════════════════════════════════════════════════
     section("B · 教师自建 → 自己的条目可改可归档可删")
     # ══════════════════════════════════════════════════════════
+    # ★★ 从 B 段起一律用**教师自己的课程树**（2026-11-23）：
+    #   `can_write_course()` 只认课程创建者 —— 往公共课程的节点上建条目
+    #   必然 403「该课程在公共课程库中」。A 段是纯读断言，仍用库里既有数据；
+    #   这里把 `node_free` / `node_q` 两个名字**重新绑定**到自建节点，
+    #   于是 B、E、F、H、I 全部落到 alice 自己的课程上。
+    #
+    # ★ C 段（乙能看到甲的条目）不能跟着切到私有树：
+    #   `can_read_course()` 对**私有课**只放行创建者，同事根本读不到 ——
+    #   那是「一人一棵树」的必然结果，不是 bug。要验「读仍共享」，
+    #   必须用**公共课程**上的条目（全体可读），所以 C 段单独处理。
+    public_node = node_free          # A 段用的公共课程节点，C 段继续用它
+    alice = User.objects.get(username=U_ALICE)
+    _own_free, _own_busy = _mk_own_tree(alice)
+    # ★ 后面全部按 **id** 用（拼 URL / 比对），别把模型对象传下去：
+    #   f-string 会把节点 `str()` 成名字，拼出来的 URL 直接 400，
+    #   而报错看起来像「接口坏了」。
+    node_free, node_q = _own_free.id, _own_busy.id
+    print(f"   自建课程树：无题点 {node_free} / 有题点 {node_q}")
+
     made = create_entry(calice, node_id=node_free, tag="甲无题")
     check("B1 教师 POST 建条目 → 201", made["status"] == 201,
           f"HTTP {made['status']} {made['body'].get('code')}")
@@ -376,50 +502,82 @@ def _run(base: dict[str, int]) -> int:
     made2 = create_entry(calice, node_id=node_free, tag="甲第二篇")
     eid2 = made2["data"].get("id")
 
-    r = cbob.get(api(f"/entries/?node_id={node_free}"))
+    # ★★ C 段的「读共享」必须在**公共课程**上验（2026-11-23）：
+    #   `can_read_course()` 对私有课只放行创建者 —— 乙读不到甲的私有树，
+    #   这是「一人一棵树」的必然结果。而公共课程人人可读，
+    #   正是「条目读共享」这条规则仍然成立的地方。
+    #   条目的创建者用**平台管理员**（user 1）：他是公共课程的创建者，
+    #   也是这条公共树上的既有归属人；乙对他人的条目应当「看得见、改不动」。
+    eid_shared = KnowledgeEntryService.create_entry(
+        org_id=ORG, content=f"{MARK}公共树上的一条 内容",
+        node_ids=[public_node], title=f"{MARK}公共树上的一条",
+        created_by_id=1,
+    ).id
+    MINE["entry"].add(eid_shared)
+    for link in KnowledgeEntryNode._base_manager.filter(entry_id=eid_shared):
+        MINE["link"].add(link.id)
+
+    r = cbob.get(api(f"/entries/?node_id={public_node}"))
     items_b = (body(r).get("data") or {}).get("items") or []
-    row = next((i for i in items_b if i.get("id") == eid2), None)
-    check("C1 教师乙**能看到**教师甲的条目（读共享）", row is not None,
-          f"items={[i.get('id') for i in items_b]}")
+    row = next((i for i in items_b if i.get("id") == eid_shared), None)
+    check("C1 教师乙**能看到**公共课程树上别人的条目（读共享）",
+          row is not None, f"items={[i.get('id') for i in items_b][:8]}")
     check("C2 教师乙看到该条 editable=False",
           row is not None and row.get("editable") is False,
           str(row and row.get("editable")))
-    check("C3 教师乙看到 owner 是教师甲",
-          row is not None and (row.get("owner") or {}).get("name") == "回归教师甲",
+    check("C3 教师乙看到 owner 是真正的创建者（平台管理员）",
+          row is not None and (row.get("owner") or {}).get("id") == 1,
           str(row and row.get("owner")))
 
-    r = cbob.patch(api(f"/entries/{eid2}/"), {"title": "乙想改"}, format="json")
+    r = cbob.patch(api(f"/entries/{eid_shared}/"), {"title": "乙想改"},
+                   format="json")
     check("C4 教师乙 PATCH 他人条目 → 403", r.status_code == 403,
           f"HTTP {r.status_code}")
     check("C5 403 带 data.owner=OTHER（界面能区分「别人的」）",
           (body(r).get("data") or {}).get("owner") == "OTHER",
           str(body(r).get("data")))
 
-    r = cbob.delete(api(f"/entries/{eid2}/"))
+    r = cbob.delete(api(f"/entries/{eid_shared}/"))
     check("C6 教师乙 DELETE 他人条目 → 403", r.status_code == 403,
           f"HTTP {r.status_code}")
 
-    r = cbob.post(api(f"/entries/{eid2}/archive/"))
+    r = cbob.post(api(f"/entries/{eid_shared}/archive/"))
     check("C7 教师乙归档他人条目 → 403", r.status_code == 403,
           f"HTTP {r.status_code}")
 
     check("C8 三次越权都没改动库",
           KnowledgeEntry._base_manager.filter(
-              pk=eid2, title=f"{MARK}甲第二篇",
+              pk=eid_shared, title=f"{MARK}公共树上的一条",
               status="ACTIVE", deleted_at__isnull=True).exists())
 
     # ══════════════════════════════════════════════════════════
-    section("D · 公共条目（created_by 为空）：教师不可改，学校账户可改")
+    section("D · 公共条目（created_by 为空）：谁都改不了（含学校账户）")
     # ══════════════════════════════════════════════════════════
+    # ★★ 口径两处变更（2026-11-23），两条都是**收紧**，不是回归：
+    #   ① 库里已经**没有** `created_by IS NULL` 的存量条目 —— 导入链路
+    #      改成 `created_by_id=operator_id`（见 `import_service`）。
+    #      所以公共条目由**本脚本造**，用它证明那条历史分支仍然把门：
+    #      它一旦被放开，任何人都能改全校 AI 生题的依据。
+    #   ② 学校账户**也改不了**公共条目（旧断言 D6 期望 200）。
+    #      `assert_entry_writable()` 里 `owner_id is None` 直接拒，
+    #      没有 scope 例外 —— 与「D1：管理员只读」一致。
+    legacy = KnowledgeEntryService.create_entry(
+        org_id=ORG, content=f"{MARK}公共条目 内容",
+        node_ids=[node_free], title=f"{MARK}公共条目",
+        created_by_id=None,        # ★ 故意留空 = 历史「学校统一导入」形态
+    )
+    MINE["entry"].add(legacy.id)
+    for link in KnowledgeEntryNode._base_manager.filter(entry_id=legacy.id):
+        MINE["link"].add(link.id)
+    pid = legacy.id
+
     r = calice.get(api(f"/entries/?node_id={node_free}"))
     pub_row = next(
         (i for i in ((body(r).get("data") or {}).get("items") or [])
-         if i.get("owner") is None), None)
-    check("D1 教师列表里公共条目 owner 为 null", pub_row is not None,
-          "找不到公共条目")
-
-    pid = (pub_row or {}).get("id")
-    old_title = (pub_row or {}).get("title") or ""
+         if i.get("id") == pid), None)
+    check("D1 教师列表里能看到这条公共条目，且 owner 为 null",
+          pub_row is not None and pub_row.get("owner") is None,
+          str(pub_row and pub_row.get("owner")))
     check("D2 公共条目对教师 editable=False",
           pub_row is not None and pub_row.get("editable") is False,
           str(pub_row and pub_row.get("editable")))
@@ -427,43 +585,50 @@ def _run(base: dict[str, int]) -> int:
     r = calice.patch(api(f"/entries/{pid}/"), {"title": "教师想改公共"}, format="json")
     check("D3 教师 PATCH 公共条目 → 403", r.status_code == 403,
           f"HTTP {r.status_code}")
-    check("D4 403 带 data.owner=PUBLIC", 
+    check("D4 403 带 data.owner=PUBLIC",
           (body(r).get("data") or {}).get("owner") == "PUBLIC",
           str(body(r).get("data")))
-    check("D5 提示文案能照做（提到「学校平台账户」）",
-          "学校平台账户" in (body(r).get("message") or ""),
+    check("D5 提示文案能照做（给出「复制到自己的知识点」这条出路）",
+          "复制一份到自己的知识点" in (body(r).get("message") or ""),
           body(r).get("message") or "")
 
     r = ca.patch(api(f"/entries/{pid}/"), {"title": f"{MARK}学校改的"},
                  format="json")
-    check("D6 学校账户 PATCH 公共条目 → 200", r.status_code == 200,
+    check("D6 学校账户 PATCH 公共条目 → 403（旧口径是 200，D1 定稿后收紧）",
+          r.status_code == 403,
           f"HTTP {r.status_code} {body(r).get('code')}")
-    check("D7 改后值生效",
+    check("D7 被拒后标题没变",
           KnowledgeEntry._base_manager.filter(
-              pk=pid, title=f"{MARK}学校改的").exists())
-    ca.patch(api(f"/entries/{pid}/"), {"title": old_title}, format="json")  # 还原
+              pk=pid, title=f"{MARK}公共条目").exists())
 
-    r = ca.patch(api(f"/entries/{eid2}/"), {"title": f"{MARK}甲第二篇"}, format="json")
-    check("D8 学校账户可代管教师创建的条目 → 200", r.status_code == 200,
+    r = ca.patch(api(f"/entries/{eid2}/"), {"title": "学校想代管"}, format="json")
+    check("D8 学校账户改教师创建的条目 → 403（管理员只读，不是「代管」）",
+          r.status_code == 403,
           f"HTTP {r.status_code} {body(r).get('code')}")
+    check("D9 403 带 data.owner=OTHER",
+          (body(r).get("data") or {}).get("owner") == "OTHER",
+          str(body(r).get("data")))
 
     # ══════════════════════════════════════════════════════════
-    section("E · Q7 闸门仍然生效（归属放行不等于可以改依据）")
+    section("E · D7 版本快照（归属放行 + 有题不再拦写）")
     # ══════════════════════════════════════════════════════════
     made3 = create_entry(calice, node_id=node_q, tag="甲有题")
     eid3 = made3["data"].get("id")
     check("E1 有题知识点上也能建条目（创建不过闸）",
           made3["status"] == 201, f"HTTP {made3['status']}")
-    check("E2 但它的 editable=False（blocking 优先）",
-          made3["data"].get("editable") is False,
+    check("E2 自己建的条目 editable=True（blocking 只展示）",
+          made3["data"].get("editable") is True,
           str(made3["data"].get("editable")))
 
-    r = calice.patch(api(f"/entries/{eid3}/"), {"title": "想改"}, format="json")
-    check("E3 教师改自己条目仍被 Q7 拦 → 409", r.status_code == 409,
+    r = calice.patch(api(f"/entries/{eid3}/"), {"title": "D7 改后标题"},
+                     format="json")
+    check("E3 教师改自己条目（有题）→ 200", r.status_code == 200,
           f"HTTP {r.status_code} {body(r).get('code')}")
-    check("E4 错误码 = KNOWLEDGE.ENTRY_IN_USE",
-          body(r).get("code") == "KNOWLEDGE.ENTRY_IN_USE",
-          body(r).get("code") or "")
+    check("E4 新版本快照已生成（v1 + v2）",
+          KnowledgeEntryVersion.objects.filter(
+              entry_id=eid3, version_no__in=[1, 2]).count() == 2,
+          str(list(KnowledgeEntryVersion.objects.filter(
+              entry_id=eid3).values_list("version_no", flat=True))))
 
     # ══════════════════════════════════════════════════════════
     section("F · 其它身份")
@@ -497,7 +662,10 @@ def _run(base: dict[str, int]) -> int:
     course_id = KnowledgeNode.objects.get(pk=node_free).course_id
 
     def node_entry_count() -> int:
-        rr = ca.get(f"{KN}/courses/{course_id}/nodes/")
+        # ★ 用 alice 自己的身份读：课程树现在是**她私有的**
+        #   （`can_read_course()` 只放行创建者），学校账户读不到会 404，
+        #   计数返回 -1 —— 看起来像「计数接口坏了」，其实是身份用错了。
+        rr = calice.get(f"{KN}/courses/{course_id}/nodes/")
         items_ = (body(rr).get("data") or {}).get("items") or []
         row_ = next((x for x in items_ if x.get("id") == node_free), None)
         return int(row_.get("entry_count") if row_ else -1)

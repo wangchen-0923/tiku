@@ -98,6 +98,7 @@ from apps.knowledge.models import Course  # noqa: E402
 from apps.org.models import Classroom, ClassroomStudent, Org  # noqa: E402
 from apps.paper.models import Paper, PaperItem  # noqa: E402
 from apps.paper.services import PaperService  # noqa: E402
+from apps.common.config import get_config  # noqa: E402
 from apps.practice.models import PracticeSet, PracticeSetItem  # noqa: E402
 from apps.response.models import Response, StudentTotalScore  # noqa: E402
 
@@ -105,6 +106,44 @@ CFG = {"sections": [
     {"type": "SINGLE_CHOICE", "count": 8, "score_each": 5,
      "difficulty_range": [1, 5], "title": "一、单项选择题"},
 ]}
+
+
+def _dense_node_pair(org_id: int, need_each: int = 4) -> list[int]:
+    """挑两个「单选题够多」的知识点，把三轮作业压在同一批知识点上。
+
+    ★★ 为什么必须限定知识点（这不是为了让断言好过，而是判据本身要成立）：
+
+      置信度 = min(1, 等效样本 / `mastery.required_samples`)，默认 5。
+      若三张卷的题分散到 24 个不同知识点上，每个点只有 1 份证据 →
+      置信度恒为 0.2，**无论代码修没修好都过不了 0.5**。
+      那样这条断言测的是「题库够不够集中」，不是「证据能否累计」。
+
+      真实教学里老师按章节出题，知识点是集中的；这里显式复现那个前提：
+      用 `compose_config.knowledge_nodes`（产品支持的正式字段）把范围
+      收到 2 个点，每轮每点约 4 份证据，三轮后必然过阈值。
+
+    ★ 选点按「可用单选题数」降序，取够用的前两个；一个都没有则返回空，
+      调用方退回「不限知识点」并如实说明。
+    """
+    from django.db.models import Count
+
+    from apps.questionbank.models import Question, QuestionKnowledge
+
+    rows = (
+        QuestionKnowledge.objects.for_org(org_id)
+        .filter(question__type="SINGLE_CHOICE",
+                question__status="APPROVED")
+        .values("knowledge_node_id")
+        .annotate(n=Count("question_id"))
+        .filter(n__gte=need_each)
+        .order_by("-n")
+    )
+    picked: list[int] = []
+    for r in rows:
+        picked.append(int(r["knowledge_node_id"]))
+        if len(picked) == 2:
+            break
+    return picked
 
 
 def _wipe_papers(org):
@@ -247,11 +286,19 @@ def main() -> int:
         #   不需要事后改标题再重组（那样反而会撞上
         #   「已定稿不能自动重新组卷」的护栏，那护栏是对的）。
         papers = []
+        _nodes = _dense_node_pair(oid)
+        _cfg = dict(CFG)
+        if _nodes:
+            _cfg["knowledge_nodes"] = _nodes
+            print(f"    ★ 三轮作业限定在知识点 {_nodes}（每轮每点约 4 份证据，"
+                  f"置信度才可能累计到 {get_config('mastery.required_samples')} 份）")
+        else:
+            print("    ! 未找到足够集中的知识点，按不限知识点组卷（置信度可能过不了阈值）")
         for i in range(3):
             p = PaperService.create_paper(
                 org_id=oid, course_id=ctx["course_id"],
                 title=f"{TAG} 期中考试",       # ← 三张卷标题完全相同
-                purpose="QUIZ", compose_mode="RULE", compose_config=CFG,
+                purpose="QUIZ", compose_mode="RULE", compose_config=_cfg,
                 created_by_id=ctx["teacher_id"])
             PaperService.compose_by_rule(
                 org_id=oid, paper_id=p.id, operator_id=ctx["teacher_id"])

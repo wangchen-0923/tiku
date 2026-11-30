@@ -47,6 +47,8 @@ export interface QuestionBrief {
   cognitive_level: string | null
   has_figure: boolean
   figure_count: number
+  /** ★ 小问数量（0 = 独立题）：整题化之后列表也要能看出来 */
+  sub_count: number
   answer_count: number
   correct_rate: number | null
   task_id: number | null
@@ -84,6 +86,77 @@ export interface QuestionKnowledgeLink {
   is_primary: boolean
   source: string
 }
+
+// ══════════════════════════════════════════════════
+//  整题的小问（一题多问 · 2026-11-07）
+// ══════════════════════════════════════════════════
+//
+// ★★ 一道分析题 = 1 条 `Question` + N 个小问。小问**只存**在
+//   `Question.sub_questions` 这个 JSON 里，不落 `question_option` 表；
+//   每个小问的题型各自独立（同一道分析题里既有判断题又有计算题是常态）。
+//
+// ★ 序号 `no` 就是配图挂点（`SUB_1`…），所以它必须是 1..N 连续。
+
+/** 一个小问的选项（选择题/判断题才有）。 */
+export interface SubQuestionOption {
+  label: string
+  content_text: string
+  content_html?: string
+  is_correct?: boolean
+}
+
+/** 小问（后端归一后的形状，详情返回的就是它）。 */
+export interface QuestionSubQuestion {
+  no: number
+  qtype: string
+  /** 题干纯文本（`stem_html` 有值时前端用它渲染富文本） */
+  stem_text: string
+  stem_html?: string
+  /** 配分（后端是 float） */
+  score: number
+  options: SubQuestionOption[]
+  /** 形状随 qtype 变：`{value}` / `{blanks}` / `{text}` */
+  answer: Record<string, unknown>
+  /** 派生好的展示文本（`(1)` 这一问的答案） */
+  answer_text: string
+  /** 逐问解析（2026-11-07 导入页可编辑，落库白名单只认这个键名） */
+  explanation_text?: string
+}
+
+/**
+ * 新建时提交的小问。
+ *
+ * ★ 序号由前端**按顺序**给（删掉中间一问就要重排）：后端要求
+ *   1..N 连续，跳号会直接 400 并说清「第 N 项写的是 M」。
+ */
+export interface SubQuestionInput {
+  no: number
+  qtype: string
+  stem_text: string
+  score: number
+  options?: SubQuestionOption[]
+  answer?: Record<string, unknown>
+}
+
+/** 能承载小问的父题型（与后端 `SUB_QUESTION_HOST_TYPES` 一致）。 */
+export const SUB_QUESTION_HOST_TYPES: readonly string[] = [
+  'ANALYSIS', 'CALCULATION', 'DRAWING',
+]
+
+/** 小问可用的题型（与后端 `SUB_QUESTION_TYPES` 一致；不含论述题）。 */
+export const SUB_QUESTION_TYPES: ReadonlyArray<{ value: string; label: string }> = [
+  { value: 'TRUE_FALSE', label: '判断题' },
+  { value: 'SINGLE_CHOICE', label: '单选题' },
+  { value: 'MULTIPLE_CHOICE', label: '多选题' },
+  { value: 'FILL_BLANK', label: '填空题' },
+  { value: 'SHORT_ANSWER', label: '简答题' },
+  { value: 'CALCULATION', label: '计算题' },
+  { value: 'DRAWING', label: '作图题' },
+  { value: 'ANALYSIS', label: '分析题' },
+]
+
+/** 小问数量上限（与后端 `SUB_QUESTION_MAX` 一致：配图挂点只有 `SUB_1..12`）。 */
+export const SUB_QUESTION_MAX = 12
 
 export interface QuestionFigure {
   id: number
@@ -155,6 +228,10 @@ export interface QuestionDetail {
   cognitive_level: string | null
   has_figure: boolean
   figure_count: number
+  /** ★ 小问数量（0 = 独立题）。没有它，列表上「整题」与「独立题」长得一样 */
+  sub_count: number
+  /** ★ 详情才给：小问清单（独立题为空数组） */
+  sub_questions: QuestionSubQuestion[]
   figures: QuestionFigure[]
   /** ★ 干扰项质量提示（D5，空数组=没问题）。**只告警不阻断** —— 
    *  这四条都是「可疑」不是「错误」，改不改由老师定 */
@@ -318,7 +395,13 @@ export interface CreateQuestionBody {
   course_id: number
   question_type: string
   stem_text: string
+  /**
+   * ★ 整题化（2026-11-07）：带 `sub_questions` 时**不要**传 `answer` ——
+   *   父题答案由各小问派生。两样都传会被后端拒（不许两处答案分叉）。
+   */
   answer?: Record<string, unknown>
+  /** 整题的小问（仅分析/计算/识图题）。父题答案由它们派生出来 */
+  sub_questions?: SubQuestionInput[]
   options?: OptionInput[]
   node_ids?: number[]
   task_id?: number | null
@@ -560,7 +643,7 @@ export interface PublicReviewQueue {
   items: PublicReviewItem[]
 }
 
-/** 公共题审核队列（**仅平台管理员**可调，机构管理员会 403）。 */
+/** 公共题审核队列（系统管理员看全平台，学校平台账户看本校）。 */
 export async function listPublicReviewQueue(params: {
   status?: string
   keyword?: string
@@ -578,13 +661,62 @@ export async function listPublicReviewQueue(params: {
   )
 }
 
-/** 公共题详情（**含待审**，仅平台管理员可用）。
+/** 公共题详情（**含待审**；系统管理员看全部，学校平台账户看本校提交的）。
  *
  *  ★ 不能复用 `getQuestion(id)`：那个走 `for_org()`，只放行已审核的公共题，
  *    审核员点进待审题会 404（等于盲审）。
  */
 export async function getPublicQuestion(id: number): Promise<QuestionDetail> {
   return http.get<QuestionDetail>(`/api/v1/questions/public/${id}/`)
+}
+
+/**
+ * 「我的共享」一行（批次 E）。
+ *
+ * ★ 这是**公共库那份副本**，不是本校原件：审核状态与驳回理由都挂在副本上。
+ *   `id` 是公共题 id，`source_question_id` 才是本校那道题的 id。
+ */
+export interface MyShareItem {
+  id: number
+  stem_preview: string
+  type: string
+  status: 'PENDING_REVIEW' | 'APPROVED' | 'REJECTED' | 'ARCHIVED'
+  status_label: string
+  course_name: string
+  task_name: string
+  submitted_at: string | null
+  reviewed_at: string | null
+  /** 驳回理由：老师收到的唯一反馈，被驳回时界面上必须在视野内 */
+  reject_reason: string
+  waiting_hours: number | null
+  submit_note: string
+  node_codes: string[]
+  shared_figures: number
+  dropped_figures: number
+  source_question_id: number | null
+}
+
+export interface MySharesResult {
+  items: MyShareItem[]
+  total: number
+  /** 四个状态的行数。★ 后端算：它必须与本次列表同源 */
+  stats: {
+    PENDING_REVIEW: number
+    APPROVED: number
+    REJECTED: number
+    ARCHIVED: number
+  }
+}
+
+/** 我提交到公共库的题及审核状态（教师看自己的，管理员看本校全部）。 */
+export async function listMyShares(params: {
+  status?: string
+  limit?: number
+} = {}): Promise<MySharesResult> {
+  return http.get<MySharesResult>('/api/v1/questions/my-shares/', {
+    status: params.status,
+    limit: params.limit,
+  })
 }
 
 /** 审核单道公共题。★ 驳回必须带 reason，否则后端 400 `REASON_REQUIRED`。 */
@@ -628,9 +760,23 @@ export interface DownloadResult {
   status: string
   course_id: number
   task_id: number | null
+  /** 实际建好的关联（教师手动选的节点都在这） */
   mapped_nodes: { code: string; node_id: number }[]
-  /** 在本机构树上找不到同 code 的知识点（没带过来，需要手工补） */
-  unmapped_node_codes: string[]
+  /**
+   * 原题挂了哪些考点（编码）。
+   *
+   * ★ 只是「提示」，**不再参与任何自动匹配**（D6）：一人一棵树之后，
+   *   同一个 code 在每个教师的树里各有一份，按 code 匹配会挂错或挂空。
+   */
+  source_node_codes: string[]
+  /**
+   * `true` = 这道题还没绑知识点，**不进组卷池**。
+   *
+   * ★★ 这个名字不能写错：原来前端读的是 `unmapped_node_codes`，
+   *   后端早就删了这个键 —— 于是 `.length` 抛 TypeError、被 catch 捕获，
+   *   界面提示「下载失败」，而题目其实已经建好了（V-176）。
+   */
+  needs_knowledge_binding: boolean
   /** 跟着题一起复制到本校的配图数（B4·方案三，含 F3 的选项图） */
   copied_figures: number
   /**
@@ -653,7 +799,13 @@ export interface DownloadResult {
  */
 export async function downloadPublicQuestion(
   id: number,
-  body: { courseId: number; taskId?: number | null; bankId?: number | null },
+  body: {
+    courseId: number
+    taskId?: number | null
+    bankId?: number | null
+    /** 教师在自己的树上选好的节点（D6 第 2 步）。不传 = 暂不绑定。 */
+    nodeIds?: number[]
+  },
 ): Promise<DownloadResult> {
   return http.post<DownloadResult>(
     `/api/v1/questions/public/${id}/download/`,
@@ -661,7 +813,26 @@ export async function downloadPublicQuestion(
       course_id: body.courseId,
       task_id: body.taskId ?? null,
       bank_id: body.bankId ?? null,
+      node_ids: body.nodeIds ?? null,
     },
+  )
+}
+
+/** 公共题挂了哪些考点（下载弹窗第二步用：教师按名字在自己树上找）。 */
+export interface PublicQuestionNode {
+  code: string
+  name: string
+  is_primary: boolean
+  course_name: string
+  chapter_name: string
+  task_name: string
+}
+
+export async function getPublicQuestionKnowledge(
+  id: number,
+): Promise<{ source_nodes: PublicQuestionNode[]; note: string }> {
+  return http.get<{ source_nodes: PublicQuestionNode[]; note: string }>(
+    `/api/v1/questions/public/${id}/knowledge/`,
   )
 }
 
@@ -745,6 +916,10 @@ export const QUESTION_TYPE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'TRUE_FALSE', label: '判断题' },
   { value: 'FILL_BLANK', label: '填空题' },
   { value: 'SHORT_ANSWER', label: '简答题' },
+  // ★ 分析题（2026-11-07 补）：后端 `QuestionType.ANALYSIS` 一直都在，
+  //   但下拉里没有它 —— 于是「新建分析题」这条路在界面上**根本走不到**，
+  //   线上新增的分析题只能来自导入。漏一个枚举值不会报错，只会让功能消失。
+  { value: 'ANALYSIS', label: '分析题' },
   { value: 'CALCULATION', label: '计算题' },
   { value: 'DRAWING', label: '作图题' },
   { value: 'ESSAY', label: '论述题' },
@@ -959,6 +1134,17 @@ export function isAutoGradable(type: string): boolean {
     type === 'TRUE_FALSE' ||
     type === 'FILL_BLANK'
   )
+}
+
+/**
+ * 这道题能不能按「整题」（一题多问）录入。
+ *
+ * ★ 判据来自后端 `SUB_QUESTION_HOST_TYPES`，前端只做**展示开关**：
+ *   真正拦得住的是 `_validate_sub_questions()` —— 前端自己判一遍不是为了
+ *   替代它，而是为了「选了论述题却看到小问录入区」这种错不出现。
+ */
+export function canHostSubQuestions(type: string): boolean {
+  return SUB_QUESTION_HOST_TYPES.includes(type)
 }
 
 /**

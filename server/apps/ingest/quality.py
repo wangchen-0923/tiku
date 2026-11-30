@@ -92,6 +92,7 @@ def quality_gate(
     *,
     page_count: int = 1,
     expected_count: int | None = None,
+    extra_pages: set[int] | None = None,
     org=None,
 ) -> dict[str, Any]:
     """切题质量自检。
@@ -99,10 +100,26 @@ def quality_gate(
     返回 `{"ok": bool, "issues": [...], "blocking": [...]}`。
 
     ★ `ok=False` → 降级到下一级策略；三级都不通过 → 整批转人工。
+
+    ★★ `extra_pages`：**已知有内容、但不在 `items` 里**的页号。
+
+      为什么需要（2026-11-02 · 批次 2451 实测）：分析/计算/材料题会被
+      `pipeline._extract_group_blocks()` 在切题**之前**整块摘走，落成
+      `group_blocks`；它们要到切题之后才合并回 `raw_items`。
+      于是第 44 题主体在第 4 页、第 (5)–(8) 小问在第 5 页，
+      而 `quality_gate` 只看到 `items`（不含题组）→ 报
+      `ZERO_QUESTIONS_ON_PAGE_5`，批次头挂「第 5 页一题都没切出来」。
+
+      那两行是 `（5）读数______ （6）读数______` —— **页上确实有题**。
+      这类告警会让老师回原件上找一个不存在的漏页，比不报更糟。
+
+      ★ 判据是「这些页已被题组占用」，不是「吞掉零题告警」：
+        传进来的页由 `pipeline` 按题组块的真实页码现算，不猜。
     """
     min_stem = int(get_config("ingest.min_stem_chars", org=org))
     max_stem = int(get_config("ingest.max_stem_chars", org=org))
     tol = float(get_config("ingest.count_tolerance", org=org))
+    covered = set(extra_pages or ())
 
     issues: list[str] = []
 
@@ -145,6 +162,8 @@ def quality_gate(
 
     # ── 单页 0 题（首页可能是封面，从第 2 页起查）──
     for p in range(2, page_count + 1):
+        if p in covered:
+            continue
         if not any(it.page == p for it in items):
             issues.append(f"ZERO_QUESTIONS_ON_PAGE_{p}")
 
@@ -219,3 +238,23 @@ def page_level_issues(issues: list[str]) -> list[str]:
       表现是「某一页切漏了」，教师需要按页去核对原件。
     """
     return [i for i in issues if "_PAGE_" in i]
+
+
+def top_level_issues(issues: list[str]) -> list[str]:
+    """只留**不该挂在某道题上**的问题：批次级 + 页级。
+
+    ★★ 为什么要有这个函数（D2 · 2026-11-01）：
+      `IngestBatch.warnings` 里过去塞的是 `quality_gate()` 的**全量** issues，
+      其中绝大多数是逐题的（`NO_ANSWER_Q7` / `OPTION_COUNT_ANOMALY_Q15:0`）。
+      实测一个 43 题的批次 → 批次头挤出 **53 条**告警小圆片，
+      其中 49 条是逐题信息。
+
+      而逐题信息并没有丢：`segmenter` 调 `merge_warnings()` 已经把它们
+      写进了每道题的 `warnings`（行内 note + 右栏「校验与提示」都能看到）。
+      也就是说批次头那份是**同一信息的第二遍**，且因为逐题码带 `_Q<n>`
+      后缀，前端映射表认不出来 → 53 条全渲染成「有一条提示未能显示说明」。
+
+    ★ 判据：能定位到某一道题的，归题；批次/页级，归批次头。两边不许重叠。
+    """
+    return batch_level_issues(issues) + page_level_issues(issues)
+

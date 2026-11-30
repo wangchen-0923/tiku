@@ -68,7 +68,8 @@ def run_auto_grade_batch(
         allow_partial=bool(opts.get("allow_partial", False)),
         partial_factor=float(opts.get("partial_factor", 0.5)),
     )
-    blank_cfg = BlankConfig()
+    # ★ 阈值统一从 get_config 读（唯一事实源，消除平行常量）
+    blank_cfg = BlankConfig.from_config(org_id=opts.get("org_id"))
     subject = opts.get("subject") or None
 
     total_keys = ("graded", "skipped_subjective", "no_response", "needs_review")

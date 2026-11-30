@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>知否 · 答题卡与真题交互原型</title>
+<style>
+  :root{--blue:#185FA5;--blue-50:#E6F1FB;--blue-border:#B5D4F4;--ink:#1C1C1A;--ink-2:#6B6B66;--ink-3:#9C9C96;--page:#F6F6F4;--card:#fff;--line:rgba(28,28,26,.14);--line-soft:rgba(28,28,26,.08);--mid-bg:#FAEEDA;--mid-fg:#854F0B;--hard-bg:#FCEBEB;--hard-fg:#A32D2D;--none-bg:#F1EFE8;--none-fg:#5F5E5A;--pub-bg:#E1F5EE;--pub-fg:#0F6E56;--r-md:8px;--r-lg:12px}
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:"PingFang SC","Microsoft YaHei",system-ui,sans-serif;background:var(--page);color:var(--ink);font-size:14px;line-height:1.6}
+  .page{max-width:1320px;margin:0 auto;padding:24px 24px 80px}
+  .crumb{font-size:13px;color:var(--ink-2);margin-bottom:14px;display:flex;gap:6px;align-items:center}
+  .lnk{color:var(--blue);cursor:pointer}.lnk:hover{text-decoration:underline}
+  .pageseg{margin-left:auto;display:flex;border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden}
+  .pageseg button{padding:6px 12px;font-size:13px;background:var(--card);border:none;cursor:pointer;color:var(--ink-2)}
+  .pageseg button.on{background:var(--blue-50);color:var(--blue);font-weight:600}
+  .pageseg button+button{border-left:1px solid var(--line-soft)}
+  .btn{padding:6px 14px;border-radius:var(--r-md);font-size:13px;background:var(--card);border:1px solid var(--line);color:var(--ink);cursor:pointer}
+  .btn:hover{border-color:var(--blue);color:var(--blue)}
+  .btn.primary{background:var(--blue);border-color:var(--blue);color:#fff}
+  .btn.sm{padding:3px 10px;font-size:12px}
+  .pill{display:inline-block;font-size:12px;padding:2px 10px;border-radius:999px}
+  .pill.blue{background:var(--blue-50);color:var(--blue)}.pill.pub{background:var(--pub-bg);color:var(--pub-fg)}
+  .pill.mid{background:var(--mid-bg);color:var(--mid-fg)}.pill.hard{background:var(--hard-bg);color:var(--hard-fg)}
+  .pill.none{background:var(--none-bg);color:var(--none-fg)}
+  .tag{font-size:12px;padding:1px 8px;border-radius:4px;background:var(--blue-50);color:var(--blue)}
+  .tag.dim{background:var(--none-bg);color:var(--none-fg)}
+  .card{background:var(--card);border:1px solid var(--line-soft);border-radius:var(--r-lg)}
+  .fin,.fsel{width:100%;padding:7px 12px;border-radius:var(--r-md);border:1px solid var(--line);font-size:13px;font-family:inherit;background:var(--card);color:var(--ink);outline:none}
+  .pgview{display:none}.pgview.on{display:block}
+  .pt{font-size:22px;font-weight:600}
+  .hint{font-size:12px;color:var(--ink-2)}.sp{flex:1}
+  .head{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
+  .head .sub{font-size:12px;color:var(--ink-2);margin-top:2px}
+  .table{width:100%;border-collapse:collapse;font-size:13px}
+  .table th{text-align:left;font-weight:500;font-size:12px;color:var(--ink-2);padding:9px 14px;border-bottom:1px solid var(--line-soft);white-space:nowrap}
+  .table td{padding:10px 14px;border-bottom:1px solid var(--line-soft);vertical-align:middle}
+  .table tr:hover td{background:#FAFAF8}
+  .toolbar{display:flex;gap:8px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line-soft);flex-wrap:wrap}
+
+  /* 设计器 */
+  .ds-grid{display:grid;grid-template-columns:340px minmax(0,1fr);gap:12px;align-items:start}
+  .tabs{display:inline-flex;border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden;margin-bottom:12px}
+  .tabs button{padding:5px 14px;font-size:12px;background:var(--card);border:none;cursor:pointer;color:var(--ink-2)}
+  .tabs button.on{background:var(--blue-50);color:var(--blue);font-weight:600}
+  .tabs button+button{border-left:1px solid var(--line-soft)}
+  .frow{margin-bottom:12px}
+  .flb{display:block;font-size:12px;color:var(--ink-2);margin-bottom:5px}
+  .row2{display:flex;gap:8px}.row2>*{flex:1}
+  .chk{display:flex;gap:6px;align-items:center;font-size:13px;margin-bottom:8px;cursor:pointer}
+  .sheetbox{background:#EDEDEA;border-radius:var(--r-lg);padding:22px;display:flex;justify-content:center}
+  .sheet{width:430px;background:#fff;border:1px solid var(--line);padding:26px 30px;font-family:"Songti SC","SimSun",serif;box-shadow:0 2px 12px rgba(0,0,0,.08)}
+  .sheet .st{text-align:center;font-size:15px;font-weight:600;margin-bottom:2px}
+  .sheet .ss{text-align:center;font-size:10px;color:var(--ink-2);margin-bottom:12px}
+  .sheet .info{display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;font-size:11px;margin-bottom:10px}
+  .sheet .info span{border-bottom:1px solid var(--ink-3);padding-bottom:1px}
+  .sheet .zone{border:1px solid var(--ink-3);margin-bottom:8px}
+  .sheet .zone .zt{background:#F1EFE8;font-size:10px;padding:2px 6px;display:flex;justify-content:space-between}
+  .sheet .zone .zb{padding:6px;font-size:9px;color:var(--ink-2);min-height:54px;display:flex;flex-direction:column;gap:4px}
+  .omr{display:flex;gap:6px;flex-wrap:wrap}
+  .bub{width:10px;height:10px;border:1px solid var(--ink-3);border-radius:50%;display:inline-block}
+  .bub.sq{border-radius:2px}
+  .markers{display:flex;justify-content:space-between;padding:0 4px;margin-bottom:6px}
+  .mk{width:12px;height:12px;background:#1C1C1A;border-radius:50%}
+  .mk.sq{border-radius:0}
+
+  /* 扫描 */
+  .scan-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-bottom:12px}
+  .pane{padding:14px 16px;margin-bottom:12px}
+  .pane h2{font-size:14px;font-weight:600;margin-bottom:10px}
+  .drop{border:1px dashed var(--line);border-radius:var(--r-md);padding:26px;text-align:center;color:var(--ink-2);font-size:13px;cursor:pointer;background:#FAFAF8}
+  .drop:hover{border-color:var(--blue);color:var(--blue)}
+  .progline{display:flex;align-items:center;gap:10px;padding:8px 0;font-size:13px}
+  .bar{flex:1;height:8px;border-radius:999px;background:var(--none-bg);overflow:hidden}
+  .bar i{display:block;height:100%;background:var(--blue)}
+  .queueitem{display:flex;gap:10px;align-items:center;padding:9px 0;border-top:1px solid var(--line-soft);font-size:13px}
+  .queueitem:first-child{border-top:none}
+  .qthumb{width:44px;height:34px;border-radius:4px;background:repeating-linear-gradient(90deg,#EDF4FB 0 8px,#fff 8px 9px);border:1px solid var(--line-soft);flex:none}
+
+  /* 真题 */
+  .ex-grid{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:12px;align-items:start}
+  .heatrow{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+  .heat{font-size:12px;padding:3px 10px;border-radius:999px}
+  .ncard{padding:12px 14px;border:1px solid var(--line-soft);border-radius:var(--r-md);margin-bottom:8px}
+  .ncard b{font-size:13px}
+  .ncard .meta{font-size:12px;color:var(--ink-2);margin-top:2px}
+  .h3{font-size:13px;font-weight:600;margin:12px 0 6px}
+  .dist{display:flex;gap:6px;margin-bottom:6px}
+  .dist div{flex:1;text-align:center;font-size:12px;padding:6px 0;border-radius:6px;background:var(--none-bg)}
+  .dist b{display:block;font-size:16px}
+  .toast{position:fixed;top:24px;left:50%;transform:translateX(-50%);background:var(--ink);color:#fff;font-size:13px;padding:9px 18px;border-radius:var(--r-md);z-index:60;opacity:0;pointer-events:none;transition:opacity 200ms}
+  .toast.show{opacity:1}
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="crumb">
+    <a class="lnk" onclick="toast('演示：返回概览')">概览</a><span>/</span>
+    <span id="crumbCur">答题卡</span>
+    <div class="pageseg">
+      <button id="pg-sl" class="on" onclick="switchPage('sl')">答题卡</button>
+      <button id="pg-sd" onclick="switchPage('sd')">设计器</button>
+      <button id="pg-sc" onclick="switchPage('sc')">扫描识别</button>
+      <button id="pg-ex" onclick="switchPage('ex')">真题</button>
+    </div>
+  </div>
+
+  <!-- ══════════ 答题卡列表 ══════════ -->
+  <div class="pgview on" id="view-sl">
+    <div class="head">
+      <h1 class="pt">答题卡</h1>
+      <div class="sp"></div>
+      <button class="btn" onclick="toast('演示：从试卷生成答题卡')">从试卷生成</button>
+      <button class="btn primary" onclick="switchPage('sd')">新建答题卡</button>
+    </div>
+    <div class="card">
+      <div class="toolbar">
+        <input class="fin" style="width:240px" placeholder="搜索答题卡" oninput="slKeyword=this.value;renderSL()">
+        <select class="fsel" style="width:140px"><option>全部纸张</option><option>A4</option><option>A3</option></select>
+        <div class="sp"></div><span class="hint" id="slCount"></span>
+      </div>
+      <table class="table">
+        <thead><tr><th style="width:220px">名称</th><th>纸张</th><th>页数</th><th>题量</th><th>总分</th><th>版本</th><th>状态</th><th style="width:210px">操作</th></tr></thead>
+        <tbody id="slBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- ══════════ 设计器 ══════════ -->
+  <div class="pgview" id="view-sd">
+    <div class="head">
+      <div><h1 class="pt">机械基础 · 期中答题卡</h1>
+        <div class="sub">A4 双面 · 2 页 · 25 题 · 100 分 · 版本 v3</div></div>
+      <div class="sp"></div>
+      <button class="btn" onclick="switchPage('sl')">返回列表</button>
+      <button class="btn" onclick="toast('演示：打印测试页（含定位点校验）')">打印测试</button>
+      <button class="btn" onclick="toast('演示：另存为新版本')">另存版本</button>
+      <button class="btn primary" onclick="toast('已保存并生成 v4 草稿')">保存</button>
+    </div>
+
+    <div class="ds-grid">
+      <div class="card pane" style="margin-bottom:0">
+        <h2>参数</h2>
+        <div class="tabs">
+          <button id="sd-p1" class="on" onclick="sdTab(1)">页面</button>
+          <button id="sd-p2" onclick="sdTab(2)">题目区域</button>
+          <button id="sd-p3" onclick="sdTab(3)">定位与打印</button>
+        </div>
+        <div id="sdPane1">
+          <div class="frow"><span class="flb">纸张 / 方向</span>
+            <div class="row2"><select class="fsel"><option>A4</option><option>A3</option></select><select class="fsel"><option>纵向</option><option>横向</option></select></div>
+          </div>
+          <div class="frow"><span class="flb">页数</span><input class="fin" value="2"></div>
+          <div class="frow"><span class="flb">栏数</span><select class="fsel"><option>双栏</option><option>单栏</option></select></div>
+          <div class="frow"><span class="flb">卷头</span>
+            <input class="fin" value="柳市职业技术学校 · 期中考试">
+            <div class="chk" style="margin-top:8px"><input type="checkbox" checked> 班级 / 姓名 / 学号栏</div>
+            <div class="chk"><input type="checkbox" checked> 考场 / 座位号栏</div>
+          </div>
+        </div>
+        <div id="sdPane2" style="display:none">
+          <div class="frow"><span class="flb">客观题区</span>
+            <div class="chk"><input type="checkbox" checked> 单选题（1–14）</div>
+            <div class="chk"><input type="checkbox" checked> 多选题（15–18）</div>
+            <div class="chk"><input type="checkbox" checked> 判断题（19–25）</div>
+          </div>
+          <div class="frow"><span class="flb">主观题区</span>
+            <div class="chk"><input type="checkbox" checked> 简答 / 分析（26–29，按行作答）</div>
+            <div class="chk"><input type="checkbox"> 作文格（不启用）</div>
+          </div>
+          <div class="frow"><span class="flb">每题选项数</span><select class="fsel"><option>4（A–D）</option><option>5（A–E）</option></select></div>
+        </div>
+        <div id="sdPane3" style="display:none">
+          <div class="frow"><span class="flb">定位点</span>
+            <div class="chk"><input type="checkbox" checked> 四角实心定位点</div>
+            <div class="chk"><input type="checkbox" checked> 页边二维码（版本/页码）</div>
+          </div>
+          <div class="frow"><span class="flb">识别容差</span><select class="fsel"><option>标准（推荐）</option><option>宽松（拍照件）</option></select></div>
+          <div class="frow"><span class="flb">输出</span>
+            <div class="chk"><input type="checkbox" checked> 导出 PDF</div>
+            <div class="chk"><input type="checkbox"> 同时导出可编辑 Word</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="padding:14px 16px">
+        <h2 style="font-size:14px;font-weight:600;margin-bottom:10px">预览</h2>
+        <div class="sheetbox">
+          <div class="sheet">
+            <div class="markers"><span class="mk"></span><span class="mk"></span></div>
+            <div class="st">机械基础 · 期中考试答题卡</div>
+            <div class="ss">A4 双面 · 满分 100 分 · 版本 v3</div>
+            <div class="info">
+              <span>班级</span><span>姓名</span><span>学号</span><span>座位号</span>
+            </div>
+            <div class="zone"><div class="zt"><b>一、单项选择（1–14）</b><span>每题 3 分</span></div>
+              <div class="zb"><div class="omr" id="omr1"></div><div class="omr" id="omr2"></div></div>
+            </div>
+            <div class="zone"><div class="zt"><b>二、多项选择（15–18）</b><span>每题 5 分</span></div>
+              <div class="zb"><div class="omr" id="omr3"></div></div>
+            </div>
+            <div class="zone"><div class="zt"><b>三、判断题（19–25）</b><span>每题 2 分</span></div>
+              <div class="zb"><div class="omr" id="omr4"></div></div>
+            </div>
+            <div class="zone"><div class="zt"><b>四、简答 / 分析（26–29）</b><span>按行作答</span></div>
+              <div class="zb" style="min-height:80px">
+                <div>26. ____________________________________________</div>
+                <div>27. ____________________________________________</div>
+                <div>28. ____________________________________________</div>
+              </div>
+            </div>
+            <div class="markers"><span class="mk sq"></span><span class="mk sq"></span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ══════════ 扫描识别 ══════════ -->
+  <div class="pgview" id="view-sc">
+    <div class="head">
+      <h1 class="pt">扫描识别</h1>
+      <div class="sp"></div>
+      <button class="btn" onclick="toast('演示：切换手机端入口（扫码上传）')">手机端入口</button>
+      <button class="btn primary" onclick="startScan()">开始识别</button>
+    </div>
+
+    <div class="scan-grid">
+      <div class="card pane" style="margin-bottom:0">
+        <h2>1 · 选择作业</h2>
+        <select class="fsel"><option>齿轮传动随堂练 · 机械基础 1 班</option><option>带传动单元测 · 机械基础 2 班</option></select>
+        <div class="frow" style="margin-top:10px;margin-bottom:0"><span class="flb">答题卡版本</span>
+          <select class="fsel"><option>v3 · 使用中（A4 双面）</option></select>
+        </div>
+      </div>
+      <div class="card pane" style="margin-bottom:0">
+        <h2>2 · 上传扫描件</h2>
+        <div class="drop" onclick="toast('演示：选择多张扫描图（支持 PDF）')">点击或拖入扫描件，可多选</div>
+        <div class="hint" style="margin-top:8px" id="scanFileCount">未选择文件</div>
+      </div>
+    </div>
+
+    <div class="card pane">
+      <h2>识别进度</h2>
+      <div class="progline"><span style="width:90px">定位与去畸变</span><div class="bar"><i id="p1" style="width:0%"></i></div><span id="p1t" class="hint">待开始</span></div>
+      <div class="progline"><span style="width:90px">客观题识别</span><div class="bar"><i id="p2" style="width:0%"></i></div><span id="p2t" class="hint">待开始</span></div>
+      <div class="progline"><span style="width:90px">主观题切分</span><div class="bar"><i id="p3" style="width:0%"></i></div><span id="p3t" class="hint">待开始</span></div>
+      <div class="progline"><span style="width:90px">成绩回写</span><div class="bar"><i id="p4" style="width:0%"></i></div><span id="p4t" class="hint">待开始</span></div>
+    </div>
+
+    <div class="card pane">
+      <h2>待处理队列 <span class="hint">识别失败或低置信度的页面</span></h2>
+      <div id="queue"></div>
+    </div>
+  </div>
+
+  <!-- ══════════ 真题 ══════════ -->
+  <div class="pgview" id="view-ex">
+    <div class="head">
+      <h1 class="pt">真题</h1>
+      <span class="pill blue">机械基础</span>
+      <div class="sp"></div>
+      <button class="btn" onclick="toast('演示：导出考点分析')">导出考点分析</button>
+      <button class="btn primary" onclick="toast('演示：真题录入（卷头 + 逐题框选 + 入库）')">录入真题</button>
+    </div>
+
+    <div class="ex-grid">
+      <div>
+        <div class="card pane">
+          <h2>考点热度 <span class="hint">近 5 年 12 套真题 · 点击筛选</span></h2>
+          <div class="heatrow">
+            <span class="heat" style="background:#185FA5;color:#fff">齿轮传动 18</span>
+            <span class="heat" style="background:#4C86B8;color:#fff">轴系结构 14</span>
+            <span class="heat" style="background:#4C86B8;color:#fff">轴承 12</span>
+            <span class="heat" style="background:#8FB8DD">带传动 9</span>
+            <span class="heat" style="background:#8FB8DD">链传动 6</span>
+            <span class="heat" style="background:#C7DDF3">联轴器 4</span>
+            <span class="heat" style="background:#C7DDF3">公差配合 3</span>
+          </div>
+        </div>
+
+        <div class="card pane">
+          <h2>齿轮传动 <span class="tag dim">K02</span> <span class="hint">18 次 · 最近 2026 春考</span></h2>
+          <h3 class="h3">考到哪一层</h3>
+          <div class="dist">
+            <div><b>4</b>识记</div><div><b>6</b>理解</div><div><b>7</b>应用</div><div><b>1</b>分析</div>
+          </div>
+          <h3 class="h3">常考题型</h3>
+          <div class="heatrow">
+            <span class="tag">单项选择 9</span><span class="tag">判断题 5</span><span class="tag">计算题 4</span>
+          </div>
+          <h3 class="h3">近年原题</h3>
+          <div class="queueitem"><div class="qthumb"></div>
+            <div style="flex:1"><div>2026 春考 · 第 7 题 · 斜齿轮轴向力方向判断</div><div class="hint">3 分 · 得分率 48%</div></div>
+            <a class="lnk" onclick="toast('演示：查看原题与解析')">查看 →</a>
+          </div>
+          <div class="queueitem"><div class="qthumb"></div>
+            <div style="flex:1"><div>2025 秋考 · 第 12 题 · 根切条件</div><div class="hint">4 分 · 得分率 61%</div></div>
+            <a class="lnk" onclick="toast('演示：查看原题与解析')">查看 →</a>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="card pane">
+          <h2>真题库</h2>
+          <div class="ncard"><b>2026 春 · 机械基础</b><div class="meta">25 题 · 100 分 · 已入库 25</div></div>
+          <div class="ncard"><b>2025 秋 · 机械基础</b><div class="meta">24 题 · 100 分 · 已入库 24</div></div>
+          <div class="ncard"><b>2025 春 · 机械基础</b><div class="meta">26 题 · 100 分 · 已入库 24 · 2 题缺图</div></div>
+          <div class="ncard"><b>2024 秋 · 零件测量</b><div class="meta">22 题 · 100 分 · 已入库 22</div></div>
+        </div>
+        <div class="card pane" style="margin-bottom:0">
+          <h2>覆盖缺口</h2>
+          <div class="queueitem"><span>轴系结构 · 计算题</span><span class="sp"></span><span class="pill mid">近 3 年未考</span></div>
+          <div class="queueitem"><span>联轴器 · 分析题</span><span class="sp"></span><span class="pill mid">仅 1 次</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toastEl"></div>
+<script>
+function toast(msg){const el=document.getElementById('toastEl');el.textContent=msg;el.classList.add('show');clearTimeout(window.__t);window.__t=setTimeout(()=>el.classList.remove('show'),1800)}
+function switchPage(p){
+  document.querySelectorAll('.pgview').forEach(v=>v.classList.remove('on'));
+  document.getElementById('view-'+p).classList.add('on');
+  ['sl','sd','sc','ex'].forEach(k=>document.getElementById('pg-'+k).classList.toggle('on',k===p));
+  document.getElementById('crumbCur').textContent={sl:'答题卡',sd:'答题卡设计器',sc:'扫描识别',ex:'真题'}[p];
+}
+function sdTab(n){
+  [1,2,3].forEach(i=>{
+    document.getElementById('sdPane'+i).style.display=i===n?'block':'none';
+    document.getElementById('sd-p'+i).classList.toggle('on',i===n);
+  });
+}
+
+/* 列表 */
+const SHEETS=[
+  {n:'机械基础 · 期中答题卡',paper:'A4',p:2,q:25,s:100,v:'v3',st:'使用中'},
+  {n:'机械基础 · 单元测答题卡',paper:'A4',p:1,q:18,s:60,v:'v2',st:'使用中'},
+  {n:'零件测量 · 期末答题卡',paper:'A3',p:2,q:30,s:100,v:'v1',st:'草稿'},
+  {n:'机械基础 · 补考答题卡',paper:'A4',p:1,q:20,s:80,v:'v1',st:'已归档'},
+];
+let slKeyword='';
+function renderSL(){
+  const rows=SHEETS.filter(s=>!slKeyword||s.n.includes(slKeyword));
+  document.getElementById('slCount').textContent='共 '+rows.length+' 份';
+  document.getElementById('slBody').innerHTML=rows.map(s=>`
+    <tr><td><b>${s.n}</b></td><td>${s.paper}</td><td>${s.p}</td><td>${s.q}</td><td>${s.s}</td>
+      <td><span class="tag dim">${s.v}</span></td>
+      <td><span class="pill ${s.st==='使用中'?'pub':s.st==='草稿'?'mid':'none'}">${s.st}</span></td>
+      <td><span style="display:flex;gap:10px">
+        <a class="lnk" onclick="switchPage('sd')">设计</a>
+        <a class="lnk" onclick="toast('演示：打印（含定位点）')">打印</a>
+        <a class="lnk" onclick="switchPage('sc')">扫描</a>
+      </span></td></tr>`).join('');
+}
+
+/* 预览选项圈 */
+function renderOmr(){
+  const set=(id,n,sq)=>{document.getElementById(id).innerHTML=Array.from({length:n},(_,i)=>
+    `<span style="display:inline-flex;gap:3px;align-items:center;margin-right:10px;font-size:9px">${i+1}
+      <span class="bub ${sq?'sq':''}"></span><span class="bub ${sq?'sq':''}"></span>
+      <span class="bub ${sq?'sq':''}"></span><span class="bub ${sq?'sq':''}"></span></span>`).join('')};
+  set('omr1',7,false);set('omr2',7,false);set('omr3',4,true);set('omr4',7,false);
+}
+
+/* 扫描 */
+const QUEUE=[
+  {t:'扫描页 12 · 倾斜 8°，定位点只找到 3 个',tone:'hard'},
+  {t:'扫描页 27 · 手写涂改，客观题置信度 0.62',tone:'mid'},
+];
+function renderQueue(){
+  document.getElementById('queue').innerHTML=QUEUE.map((q,i)=>`
+    <div class="queueitem"><div class="qthumb"></div>
+      <div style="flex:1">${q.t}</div>
+      <span class="pill ${q.tone}">${q.tone==='hard'?'需重扫':'需人工核对'}</span>
+      <a class="lnk" onclick="toast('演示：打开该页人工校正')">处理 →</a>
+    </div>`).join('')||'<div class="hint">没有待处理页面</div>';
+}
+function startScan(){
+  document.getElementById('scanFileCount').textContent='已选择 45 张扫描图（45 名学生）';
+  const steps=[['p1','定位与去畸变',1200],['p2','客观题识别',1800],['p3','主观题切分',1500],['p4','成绩回写',900]];
+  steps.forEach(([id,label,ms],i)=>{
+    const bar=document.getElementById(id),t=document.getElementById(id+'t');
+    t.textContent='进行中';
+    setTimeout(()=>{bar.style.width='100%';bar.style.transition='width '+ms+'ms';t.textContent='完成'},i*200+100);
+  });
+  setTimeout(()=>toast('识别完成：43 人成功，2 页待人工处理'),4200);
+}
+renderSL();renderOmr();renderQueue();
+</script>
+</body>
+</html>

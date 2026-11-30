@@ -48,6 +48,104 @@ OBJECTIVE_TYPES: tuple[str, ...] = (
 )
 
 
+def _labels_of(value: Any) -> list[str]:
+    """从「选项作答」里抽出位置字母。
+
+    收 `"A"` / `"AC"` / `"A,C"` / `["A", "B"]`。
+    ★ 只认 ASCII 字母：`"甲"` 这类中文字符 `isalpha()` 也为真，
+      不过滤会得到一个「字母」并把整题判成未作答。
+    """
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        items = [str(x or "") for x in value]
+    else:
+        s = str(value).strip().upper()
+        items = [c for c in s if c.isascii() and c.isalpha()]
+    return [x.strip().upper() for x in items if str(x).strip()]
+
+
+def normalize_sub_answers(item, subs: dict[str, Any] | None) -> dict[str, Any]:
+    """把整题的**逐问作答**归一成判分侧认识的形态。
+
+    ★★ 为什么必须按题型校验，而不是原样透传：
+      `grading/services.py::_sub_student_answer()` 读的是
+      `{"value": …}` / `{"blanks": […]}` / `{"text": …}`。前端把键名传错
+      （例如选项题传 `{"labels": ["A"]}`）时它取到 `None`，
+      `grade_objective()` 当作「未作答」判 **0 分** —— 而且不报错。
+      学生白丢分、老师只看到一个 0。所以「键名对不上」必须在这里变 400。
+
+    ★ 小问序号必须是这道题真实存在的小问：序号漂了（前端按界面顺序重排过）
+      会把第 (2) 问的答案写到第 (3) 问上，同样不报错。
+    """
+    from apps.common.constants import QuestionType
+    from apps.grading.normalize import normalize_true_false
+
+    snap = item.snapshot_json or {}
+    rows = [s for s in (snap.get("sub_questions") or [])
+            if isinstance(s, dict)]
+    if not rows:
+        rows = [s for s in (getattr(item.question, "sub_questions", None) or [])
+                if isinstance(s, dict)]
+    if not rows:
+        raise ValidationFailed(detail="这道题没有小问，不能按小问提交作答")
+    by_no = {int(s.get("no") or 0): s for s in rows}
+
+    out: dict[str, Any] = {}
+    for raw_no, val in (subs or {}).items():
+        try:
+            no = int(str(raw_no))
+        except (TypeError, ValueError):
+            raise ValidationFailed(
+                detail=f"小问序号 {raw_no!r} 不是数字") from None
+        s = by_no.get(no)
+        if s is None:
+            raise ValidationFailed(
+                detail=f"第 {no} 问不存在（这道整题只有 {sorted(by_no)} 问）")
+        qtype = str(s.get("qtype") or "").upper()
+
+        value = blanks = text = None
+        if isinstance(val, dict):
+            value = val.get("value")
+            blanks = val.get("blanks")
+            text = val.get("text")
+        else:
+            value = val
+
+        if qtype in (QuestionType.SINGLE_CHOICE, QuestionType.MULTIPLE_CHOICE):
+            letters = sorted(set(_labels_of(value)))
+            if qtype == QuestionType.SINGLE_CHOICE and len(letters) > 1:
+                # 单选给了多个：不替学生挑一个（挑错了还显示「已作答」）
+                raise ValidationFailed(
+                    detail=f"第 {no} 问是单选题，收到 {len(letters)} 个选项")
+            out[str(no)] = {"value": "".join(letters)}
+            continue
+
+        if qtype == QuestionType.TRUE_FALSE:
+            got = normalize_true_false(value)
+            if got is None:
+                raise ValidationFailed(
+                    detail=f"第 {no} 问是判断题，作答 {val!r} 无法归一到「对/错」")
+            out[str(no)] = {"value": got}
+            continue
+
+        if qtype == QuestionType.FILL_BLANK:
+            items = blanks if isinstance(blanks, list) else value
+            if isinstance(items, str):
+                items = [items]
+            if not isinstance(items, list):
+                raise ValidationFailed(
+                    detail=f"第 {no} 问是填空题，作答要按空给一个列表")
+            out[str(no)] = {"blanks": [str(x or "") for x in items]}
+            continue
+
+        # 主观小问（简答/计算/作图/分析/论述）：存原文，判分侧交人工
+        raw_text = text if text is not None else value
+        out[str(no)] = {"text": "" if raw_text is None else str(raw_text)}
+
+    return out
+
+
 class ResponseService:
     """作答写操作。"""
 
@@ -70,6 +168,7 @@ class ResponseService:
         scan_card_id: int | None = None,
         image_asset_id: int | None = None,
         answered_at=None,
+        elapsed_ms: int = 0,
         reason: str = "",
     ) -> Response:
         """记录一条作答，并维护「至多一条生效记录」。
@@ -147,6 +246,7 @@ class ResponseService:
             scan_card_id=scan_card_id,
             image_asset_id=image_asset_id,
             answered_at=answered_at or now,
+            elapsed_ms=int(elapsed_ms or 0),
             # ★ 插入时先指向当前生效记录：保证任何时刻只有一条 NULL
             superseded_by=current,
             supersede_reason=(
@@ -490,8 +590,10 @@ class ResponseService:
         sheet_seq: int,
         marked_labels: list[str] | None = None,
         blanks: list[str] | None = None,
+        subs: dict[str, Any] | None = None,
         source: str = ResponseSource.ONLINE,
         answered_at=None,
+        elapsed_ms: int = 0,
     ) -> Response:
         """记录一条**线上作答**。
 
@@ -510,6 +612,12 @@ class ResponseService:
             选项题（选择/判断）  传 `marked_labels`
             填空题              传 `blanks`（按空顺序的文本列表）
 
+        ★★ 第三种：**整题（材料 + N 个小问）** 传 `subs`
+          （`{"1": {"value": "A"}, "2": {"text": "…"}}`，键是小问序号）。
+          整题在卷面上是**一道题**，学生逐问作答后必须按小问存进
+          `answer_json["subs"]` —— 判分侧 `_auto_grade_multi()` 只认这个键，
+          存成别的样子会让整题永远走人工。
+
         ★★ 乱序还原**同样在本方法内完成**，调用方只给卷面题号。
           这与 `record_scanned` 一致——自己换算就是全班串号的成因。
 
@@ -519,7 +627,7 @@ class ResponseService:
         """
         from apps.grading.normalize import normalize_text
 
-        if not marked_labels and not blanks:
+        if not marked_labels and not blanks and not subs:
             raise ValidationFailed(detail="作答内容为空")
 
         ordering = ResponseService.ordering_for(
@@ -548,6 +656,19 @@ class ResponseService:
         # ── 填空题：逐空归一 ──
         clean_blanks = [str(x or "") for x in (blanks or [])]
 
+        # ── 整题：逐问归一（按小问题型校验，键名不对直接 400）──
+        clean_subs: dict[str, Any] = {}
+        if subs:
+            from apps.paper.models import PaperItem
+
+            it = (
+                PaperItem.objects.for_org(org_id)
+                .filter(pk=pid).select_related("question").first()
+            )
+            if it is None:
+                raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="卷面题不存在")
+            clean_subs = normalize_sub_answers(it, subs)
+
         answer_json: dict[str, object] = {
             "sheet_seq": sheet_seq,
         }
@@ -557,8 +678,17 @@ class ResponseService:
         if clean_blanks:
             # ★ 键名必须是 `blanks`（判分侧按它取）
             answer_json["blanks"] = clean_blanks
+        if clean_subs:
+            # ★ 键名必须是 `subs`（`grading` 侧 `_auto_grade_multi()` 按它取）
+            answer_json["subs"] = clean_subs
 
-        if clean_blanks:
+        if clean_subs:
+            # ★ 整题：raw/normalized 都存归一后的 JSON。
+            #   拼成一行文本会在「学生改了一个小问」时无法比对差异。
+            answer_raw = json.dumps(clean_subs, ensure_ascii=False)
+            answer_normalized = json.dumps(
+                clean_subs, ensure_ascii=False, sort_keys=True)
+        elif clean_blanks:
             answer_raw = json.dumps(clean_blanks, ensure_ascii=False)
             answer_normalized = json.dumps(
                 [normalize_text(b) for b in clean_blanks],
@@ -576,7 +706,90 @@ class ResponseService:
             answer_normalized=answer_normalized,
             answer_json=answer_json,
             answered_at=answered_at,
+            elapsed_ms=elapsed_ms,
         )
+
+    # ══════════════════════════════════════════════════════════
+    #  作答草稿（自动保存，不参与判分与学情）
+    # ══════════════════════════════════════════════════════════
+    @staticmethod
+    @transaction.atomic
+    def save_draft(
+        *, org_id: int, assignment_id: int, student_id: int,
+        sheet_seq: int, payload: dict, elapsed_ms: int = 0,
+    ) -> dict:
+        """覆盖写一份草稿（每题每生唯一）。返回保存摘要。"""
+        ordering = ResponseService.ordering_for(
+            org_id=org_id, assignment_id=assignment_id, student_id=student_id
+        )
+        try:
+            pid = ordering.paper_item_at(sheet_seq)
+        except OrderingError as exc:
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail=f"卷面第 {sheet_seq} 题无法定位：{exc}",
+            ) from exc
+        from apps.response.models import ResponseDraft
+        draft, created = ResponseDraft.objects.update_or_create(
+            org_id=org_id, assignment_id=assignment_id,
+            student_id=student_id, paper_item_id=pid,
+            defaults={
+                "payload": payload or {},
+                "elapsed_ms": int(elapsed_ms or 0),
+                "version": 1,
+            },
+        )
+        if not created:
+            # ★ 版本号递增（不用 F 表达式是为了拿到新值回显）
+            draft.version = (draft.version or 0) + 1
+            draft.elapsed_ms = int(elapsed_ms or 0)
+            draft.save(update_fields=["version", "elapsed_ms", "saved_at"])
+        return {
+            "version": draft.version,
+            "saved_at": draft.saved_at.isoformat() if draft.saved_at else None,
+        }
+
+    @staticmethod
+    def drafts_payload(
+        *, org_id: int, assignment_id: int, student_id: int,
+    ) -> dict[int, dict]:
+        """取该生该任务全部草稿，按**卷面题号**索引（供取题接口回填）。"""
+        from apps.response.models import ResponseDraft
+        from apps.response.ordering import StudentOrdering
+
+        rows = ResponseDraft.objects.for_org(org_id).filter(
+            assignment_id=assignment_id, student_id=student_id,
+        ).select_related("paper_item")
+        if not rows.exists():
+            return {}
+        ordering = ResponseService.ordering_for(
+            org_id=org_id, assignment_id=assignment_id, student_id=student_id
+        )
+        out: dict[int, dict] = {}
+        for d in rows:
+            try:
+                seq = ordering.sheet_seq_of(d.paper_item_id)
+            except (OrderingError, ValueError):
+                continue
+            out[int(seq)] = {
+                **(d.payload or {}),
+                "elapsed_ms": d.elapsed_ms,
+                "version": d.version,
+                "saved_at": d.saved_at.isoformat() if d.saved_at else None,
+            }
+        return out
+
+    @staticmethod
+    @transaction.atomic
+    def clear_drafts(*, org_id: int, assignment_id: int, student_id: int) -> int:
+        """交卷后清除草稿，返回删除条数。"""
+        from apps.response.models import ResponseDraft
+        qs = ResponseDraft.objects.for_org(org_id).filter(
+            assignment_id=assignment_id, student_id=student_id
+        )
+        n = qs.count()
+        qs.delete()
+        return n
 
     # ══════════════════════════════════════════════════════════
     #  成绩汇总（物化表）
@@ -595,20 +808,25 @@ class ResponseService:
         ★ 数据来源是 `score_result`（**已判定**的成绩），不是 `response`。
           `response` 只是「写了什么」，有没有分要由批改决定。
 
-        ★ 只统计 `state` 不为 `VOID` 的记录——作废的评分不计入总分。
+        ★ 只统计 `state` **在终态集合里**的记录——作废的评分不计入总分，
+          而未批（`PENDING`）与待复核（`NEEDS_REVIEW`）的暂记分**也不算分**。
+          以前这里写的是「排除 VOID」，于是 `PENDING` 空行被当 0 分、
+          `NEEDS_REVIEW` 的暂记分被当真实分进入总分与正确/错误计数 ——
+          而 AI 自动批改会让这两类行成为常态（每题每份都有一行）。
 
         ★★★ 返回值可以是 `None`：见下面的「参与者闸门」。
         """
         from apps.assignment.models import AssignmentStudent
 
+        from apps.common.constants import SCORE_FINAL_STATES
         from apps.grading.models import ScoreResult
         from apps.paper.models import PaperItem
         from apps.questionbank.models import Question
 
         qs = (
             ScoreResult.objects.for_org(org_id)
-            .filter(assignment_id=assignment_id, student_id=student_id)
-            .exclude(state="VOID")
+            .filter(assignment_id=assignment_id, student_id=student_id,
+                    state__in=list(SCORE_FINAL_STATES))
             .select_related("paper_item__question")
         )
         rows = list(qs)

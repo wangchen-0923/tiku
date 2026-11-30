@@ -145,6 +145,16 @@
   --zf-layout-topbar:         56px;    /* 顶部栏高，白底 + 1px 底边框，无阴影 */
   --zf-layout-table-row:      40px;    /* 表格紧凑模式行高 */
   --zf-layout-page-padding:   var(--zf-space-6); /* 24px */
+  /* —— 层叠（z-index）——
+     ★★ 只用这四档，页内**禁止裸写 z-index**。
+     修前是 `topbar: 10` / `imp__topbar: 20` 的倒挂：导入页滚动时
+     页内粘性条盖住了顶栏，老师看不到自己在哪个模块（D3）。
+     ★ 需要「贴在顶栏之下」时用 `top: var(--zf-layout-topbar)` 避让，
+       不要靠调 z-index 硬叠 —— 硬叠会让整条页面永远差 56px。 */
+  --zf-z-topbar:  100;   /* 全局顶栏，恒在最上（对话框除外） */
+  --zf-z-sticky:   90;   /* 页内粘性条（批次头、表格表头） */
+  --zf-z-overlay: 200;   /* 抽屉 / 遮罩 / 悬浮操作条 */
+  --zf-z-dialog: 2100;   /* 我们自己的自定义弹层（Element Plus 自管自己的） */
   --zf-layout-breakpoint-mobile: 768px;
   --zf-layout-design-mobile:  375px;   /* 学生端与扫描端设计基准 */
   --zf-layout-touch-min:      44px;    /* 移动端最小触控区（14.3） */

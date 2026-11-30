@@ -81,7 +81,12 @@ def _body(r):
 
 def _run(org_id: int) -> int:
     cleanup(org_id)
-    course = Course.objects.for_org(org_id).get(code="JXJC")
+    # ★ 编码唯一性是 `(机构, 编码, 创建人)`（批次 B 一人一棵树之后）——
+    #   同一个机构里可能同时有平台账户的 JXJC 和教师挂载出来的 JXJC，
+    #   `get(code=)` 会抛 MultipleObjectsReturned。取 id 最小那门
+    #   （= 平台账户的公共课，即本脚本想要的种子课程）。
+    course = (Course.objects.for_org(org_id)
+              .filter(code="JXJC").order_by("id").first())
     chapter = course.chapters.order_by("seq").first()
     task = chapter.tasks.order_by("seq").first()
 
@@ -111,6 +116,7 @@ def _run(org_id: int) -> int:
                      for l in "ABCD"],
             answer={"value": "A"}, source_type="TEST_API",
             difficulty=3.0, node_ids=[node.id],
+            created_by_id=teacher.id,
         )
         QuestionService.approve_question(
             org_id=org_id, question_id=q.id)
@@ -122,6 +128,7 @@ def _run(org_id: int) -> int:
         stem_text="TESTAPI 草稿题不应能被加入试卷的题干内容",
         options=[{"label": l, "content_text": f"选项{l}"} for l in "ABCD"],
         answer={"value": "A"}, source_type="TEST_API", node_ids=[node.id],
+        created_by_id=teacher.id,
     )
 
     c = APIClient()

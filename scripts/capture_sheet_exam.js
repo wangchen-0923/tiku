@@ -1,0 +1,145 @@
+/**
+ * 批次4 · 答题卡与真题 真实界面验收（2026-11-22）
+ */
+const fs = require('node:fs');
+const path = require('node:path');
+const BASE = 'http://127.0.0.1:5173';
+const CDP = 'http://127.0.0.1:9222';
+const OUT = path.resolve('D:/tiku/artifacts/sheet_exam_redesign');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const js = (v) => JSON.stringify(v);
+class Client {
+  constructor(ws) {
+    this.ws = ws; this.seq = 0; this.pending = new Map();
+    ws.onmessage = (e) => {
+      const m = JSON.parse(e.data);
+      if (m.id && this.pending.has(m.id)) {
+        const p = this.pending.get(m.id); this.pending.delete(m.id);
+        m.error ? p.reject(new Error(JSON.stringify(m.error))) : p.resolve(m.result);
+      }
+    };
+  }
+  send(method, params = {}) {
+    const id = ++this.seq;
+    return new Promise((res, rej) => { this.pending.set(id, { resolve: res, reject: rej }); this.ws.send(JSON.stringify({ id, method, params })); });
+  }
+}
+async function connect() {
+  for (let i = 0; i < 40; i++) {
+    try {
+      const t = await (await fetch(`${CDP}/json/list`)).json();
+      const page = t.find((x) => x.type === 'page');
+      if (page) {
+        const ws = new WebSocket(page.webSocketDebuggerUrl);
+        await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
+        const c = new Client(ws); await c.send('Page.enable'); await c.send('Runtime.enable'); return c;
+      }
+    } catch (_) {}
+    await sleep(400);
+  }
+  throw new Error('CDP 连接失败');
+}
+async function ev(c, expr) {
+  const r = await c.send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true });
+  if (r.exceptionDetails) throw new Error(r.exceptionDetails.text + ' :: ' + (r.exceptionDetails.exception?.description || ''));
+  return r.result.value;
+}
+async function goto(c, route) {
+  await c.send('Page.navigate', { url: BASE + route });
+  for (let i = 0; i < 100; i++) { if ((await ev(c, 'document.readyState')) === 'complete') break; await sleep(150); }
+  await sleep(2400);
+}
+async function waitFor(c, expr, desc, ms = 25000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { if (await ev(c, expr)) return; await sleep(250); }
+  throw new Error('等待超时：' + desc);
+}
+function ok(v, m) { if (!v) throw new Error('断言失败：' + m); console.log('[OK]', m); }
+async function setPh(c, ph, v) {
+  const done = await ev(c, `(() => {
+    const el = [...document.querySelectorAll('input,textarea')].find(e => e.getAttribute('placeholder') === ${js(ph)});
+    if (!el) return false;
+    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto,'value').set.call(el, ${js(v)});
+    el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true}));
+    return true;
+  })()`);
+  if (!done) throw new Error('找不到输入框：' + ph);
+  await sleep(250);
+}
+async function shot(c, name) {
+  const r = await c.send('Page.captureScreenshot', { format: 'png', fromSurface: true });
+  fs.writeFileSync(path.join(OUT, name), Buffer.from(r.data, 'base64'));
+  console.log('[SHOT]', name);
+}
+
+async function main() {
+  fs.mkdirSync(OUT, { recursive: true });
+  const c = await connect();
+  await c.send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false });
+  await goto(c, '/');
+  await ev(c, "localStorage.removeItem('zf.access_token'); localStorage.removeItem('zf.refresh_token'); true");
+  await goto(c, '/login');
+  await sleep(700);
+  await setPh(c, '请输入用户名', 'admin');
+  await setPh(c, '请输入密码', 'zhifou@2026');
+  await ev(c, `(() => { const b=[...document.querySelectorAll('button')].find(x=>x.textContent.trim().includes('登录')); b&&b.click(); return true })()`);
+  await sleep(2400);
+  ok(Boolean(await ev(c, "localStorage.getItem('zf.access_token')")), '登录成功');
+
+  // ── 1. 答题卡列表 ──
+  await goto(c, '/sheets');
+  await waitFor(c, 'document.body.innerText.includes("答题卡")', '答题卡列表打开');
+  await waitFor(
+    c,
+    `document.querySelectorAll('.el-table__row').length > 0
+      || document.body.innerText.includes('还没有答题卡')`,
+    '列表数据到达',
+  );
+  await waitFor(c, '!document.querySelector(".el-loading-mask")', '列表加载完成');
+  await sleep(800);
+  const sl = await ev(c, `(() => ({
+    rows: document.querySelectorAll('.el-table__row').length,
+    empty: document.body.innerText.includes('还没有答题卡'),
+  }))()`);
+  console.log('      答题卡行数：', sl.rows, sl.empty ? '（空态）' : '');
+  await shot(c, '01-答题卡列表.png');
+
+  // ── 2. 设计器（有行则点第一行「设计」）──
+  if (sl.rows > 0) {
+    const clicked = await ev(c, `(() => {
+      const row = document.querySelector('.el-table__row');
+      const b = [...row.querySelectorAll('button,a')].find(x => x.textContent.includes('设计'));
+      if (b) { b.click(); return 'btn'; }
+      row.querySelector('a')?.click(); return 'link';
+    })()`);
+    ok(Boolean(clicked), '进入答题卡设计器');
+    await sleep(3000);
+    await waitFor(c, '!document.querySelector(".el-loading-mask")', '设计器加载完成');
+    await shot(c, '02-答题卡设计器.png');
+  } else {
+    console.log('      [SKIP] 没有答题卡，设计器未拍摄（未造假数据）');
+  }
+
+  // ── 3. 扫描识别 ──
+  await goto(c, '/sheets/scan');
+  await waitFor(c, 'document.body.innerText.includes("扫描")', '扫描页打开');
+  await sleep(1500);
+  await shot(c, '03-扫描识别.png');
+
+  // ── 4. 真题 ──
+  await goto(c, '/exams');
+  await waitFor(c, 'document.body.innerText.includes("真题")', '真题页打开');
+  await sleep(2200);
+  await shot(c, '04-真题.png');
+
+  // ── 5. 真题录入 ──
+  await goto(c, '/exams/entry');
+  await waitFor(c, 'document.body.innerText.length > 50', '真题录入打开');
+  await sleep(2500);
+  await shot(c, '05-真题录入.png');
+
+  console.log('\n截图完成，目录：', OUT);
+  process.exit(0);
+}
+main().catch((e) => { console.error('[FAIL]', e.message); process.exit(1); });

@@ -46,6 +46,7 @@ def _mk_question(world, stem: str, *, node_ids: list[int] | None = None):
         answer={"value": "A"},
         options=_CHOICE,
         node_ids=node_ids if node_ids is not None else [world["node"].id],
+        created_by_id=world["teacher"].id,
     )
 
 

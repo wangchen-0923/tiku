@@ -518,6 +518,13 @@ function formatTime(s: string | null): string {
           >
             学情
           </el-button>
+          <!-- ★ 精准练习（一生一卷）：从已发布的作业出发，按学情为每个学生
+               生成专属练习卷。放在详情页二级入口，不占一级导航。 -->
+          <el-button
+            @click="router.push({ name: 'AssignmentPractice', params: { id } })"
+          >
+            精准练习
+          </el-button>
         </template>
         <el-button
           v-if="store.canPublish"
@@ -613,14 +620,7 @@ function formatTime(s: string | null): string {
           show-icon
           title="线下扫描作业不支持逐生乱序，请先关闭乱序"
           style="margin-top: 8px"
-        >
-          <template #default>
-            <p style="margin: 4px 0 0; font-size: var(--zf-text-xs)">
-              逐生纸质试卷尚未实现：每生题序/选项序不同，纸卡无法与系统一一对应。
-              请在上方「基本信息」关闭乱序后再绑定答题卡；纯线上作业可保留乱序。
-            </p>
-          </template>
-        </el-alert>
+        />
 
         <div class="zf-row" style="margin: 10px 0">
           <el-select
@@ -801,8 +801,7 @@ function formatTime(s: string | null): string {
           </button>
         </div>
         <p class="zf-dim" style="margin: 8px 0 0; font-size: var(--zf-text-xs)">
-          点击数字可筛选下方名单，再次点击取消。共 {{ stats.total }} 人应考，
-          缺考 {{ stats.absent }} 人。
+          共 {{ stats.total }} 人应考，缺考 {{ stats.absent }} 人。
         </p>
       </div>
     </section>

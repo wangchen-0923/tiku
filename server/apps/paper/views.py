@@ -32,7 +32,11 @@ from typing import Any
 from apps.common.exceptions import ErrorCode, ZfError
 from apps.common.pagination import StandardPagination
 from apps.common.permissions import require_school_admin, IsTeacherAccount
-from apps.common.scoping import scope_owned_or_public
+from apps.common.scoping import (
+    assert_content_readable,
+    assert_content_writable,
+    scope_assets,
+)
 from apps.common.responses import branch, created, ok
 from apps.paper import composer as C
 from apps.paper.selectors import PaperItemSelector, PaperSelector
@@ -66,6 +70,24 @@ def _must_get(org_id: int, paper_id: int):
     p = PaperSelector.get(org_id, paper_id)
     if p is None:
         raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="试卷不存在")
+    return p
+
+
+def _assert_paper_readable(request: Request, pk: int):
+    """取卷 + 判可见。**详情与导出都走这里** —— 否则拿到 id 就能读别人的卷。"""
+    p = _must_get(_org_id(request), pk)
+    assert_content_readable(request.user, p, what="该试卷", paper_id=pk)
+    return p
+
+
+def _assert_paper_writable(request: Request, pk: int):
+    """取卷 + 判归属。**所有改变试卷内容的端点都走这里**。
+
+    ★ 判据只有 `assert_content_writable` 一份；这里只负责共用的取卷。
+      分叉写会导致「有的端点拦、有的不拦」，而后者只在越权时才暴露。
+    """
+    p = _must_get(_org_id(request), pk)
+    assert_content_writable(request.user, p, what="该试卷", paper_id=pk)
     return p
 
 
@@ -136,18 +158,26 @@ class PaperListCreateView(APIView):
                 qs = qs.filter(purpose=purpose)
             qs = qs.order_by("-id")
 
-        # ★★ 教师看「自己创建的 + 学校公共的」试卷（2026-10-21 规则改版）。
-        #   旧版放行**校内全部**（「教师之间借卷」），现在收窄到：
-        #     · 自己组的卷                  —— 他的个人产出
-        #     · 学校账户建的卷              —— 学校统一印的，本来就该全校用
-        #     · 无主的卷（历史/脚本导入）   —— 按公共处理
-        #   同事个人组的卷不再可见；要共享请上传公共题库。
-        qs = scope_owned_or_public(qs, request.user, owner_field="created_by")
+        # ★★ 教师**只看自己组的卷**（2026-11-22 口径回归）。
+        #
+        #   这里原来是 `scope_owned_or_public`（自己的 + 学校账户建的 + 无主的）。
+        #   它和题库是同一个问题：放行的范围超过了写权限的判定，
+        #   而 `update_paper` / `delete_paper` 当时只看 org ——
+        #   于是教师能改掉、删掉学校账户的卷（实测 PATCH 返 200）。
+        #
+        #   模块头定稿本来就写着「试卷只看 created_by=自己，要共享走公共题库」，
+        #   所以换回 `scope_queryset`，与 `can_access_content` 同口径：
+        #   **看得见的一定改得动，看不见的一定改不动**。
+        # ★★ D1（2026-11-23 复核补做）：默认**只看自己**的卷，管理员也一样。
+        #   原来走 `scope_queryset`，ORG_ALL 放行本校全部 —— admin 的
+        #   试卷列表混着全校的卷（本地 20 张里 11 张是他的）。
+        #   要看某位教师的卷走资产管理页（`?owner_id=`）。
+        qs = scope_assets(qs, request.user, owner_id=q.get("owner_id"))
 
         paginator = StandardPagination()
         page = paginator.paginate_queryset(qs, request, view=self)
         return paginator.get_paginated_response(
-            PaperListSerializer(page, many=True).data
+            PaperListSerializer(page, many=True, context={"request": request}).data
         )
 
     def post(self, request: Request) -> Response:
@@ -169,7 +199,7 @@ class PaperListCreateView(APIView):
             created_by_id=request.user.id,
         )
         return created(PaperDetailSerializer(
-            PaperSelector.get(org_id, p.id)).data)
+            PaperSelector.get(org_id, p.id), context={"request": request}).data)
 
 
 class PaperDetailView(APIView):
@@ -179,8 +209,8 @@ class PaperDetailView(APIView):
 
     def get(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        p = _must_get(org_id, pk)
-        return ok(PaperDetailSerializer(p).data)
+        p = _assert_paper_readable(request, pk)
+        return ok(PaperDetailSerializer(p, context={"request": request}).data)
 
     def delete(self, request: Request, pk: int) -> Response:
         """删除试卷（软删）。
@@ -199,6 +229,9 @@ class PaperDetailView(APIView):
           都在 `PaperService.delete_paper`，视图只做权限与转发。
         """
         org_id = _org_id(request)
+        # ★ 这条原来直接转发给服务层，服务层只校验 org ——
+        #   于是任何教师都能删掉同校其他人的卷（实测 200 + 软删生效）。
+        _assert_paper_writable(request, pk)
         p = PaperService.delete_paper(
             org_id=org_id, paper_id=pk, operator_id=request.user.id)
         return ok({"id": pk, "deleted": True},
@@ -213,7 +246,7 @@ class PaperDetailView(APIView):
           这里统一：任何字段的修改都写审计（见服务层）。
         """
         org_id = _org_id(request)
-        p = _must_get(org_id, pk)
+        p = _assert_paper_writable(request, pk)
         s = PaperUpdateSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         v = s.validated_data
@@ -240,7 +273,7 @@ class PaperDetailView(APIView):
             # ★ 传下去：漏了会让 compose_config 被静默忽略
             compose_config=v.get("compose_config"),
         )
-        return ok(PaperDetailSerializer(updated).data)
+        return ok(PaperDetailSerializer(updated, context={"request": request}).data)
 
 
 class PaperPreviewView(APIView):
@@ -250,7 +283,7 @@ class PaperPreviewView(APIView):
 
     def get(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        p = _must_get(org_id, pk)
+        p = _assert_paper_readable(request, pk)
         return ok(PaperPreviewSerializer(p).data)
 
 
@@ -277,7 +310,7 @@ class PaperScoreAllocationView(APIView):
 
     def get(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        _must_get(org_id, pk)
+        _assert_paper_readable(request, pk)
         q = request.query_params
         raw = q.get("target_total")
         target = None
@@ -321,7 +354,7 @@ class PaperApplyAllocationView(APIView):
     def post(self, request: Request, pk: int) -> Response:
         require_school_admin(request)
         org_id = _org_id(request)
-        _must_get(org_id, pk)
+        _assert_paper_writable(request, pk)
         s = PaperApplyAllocationSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         res = PaperService.apply_allocation(
@@ -374,7 +407,7 @@ class PaperExportView(APIView):
 
     def get(self, request: Request, pk: int):
         org_id = _org_id(request)
-        p = _must_get(org_id, pk)
+        p = _assert_paper_readable(request, pk)
         q = request.query_params
 
         override: dict[str, Any] = {}
@@ -407,7 +440,7 @@ class PaperExportView(APIView):
     def post(self, request: Request, pk: int):
         """结构化参数入口：body 里给全量 `layout_config`。"""
         org_id = _org_id(request)
-        p = _must_get(org_id, pk)
+        p = _assert_paper_readable(request, pk)
         body = request.data or {}
         if not isinstance(body, dict):
             raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR,
@@ -468,7 +501,7 @@ class PaperAnswerExportView(APIView):
 
     def post(self, request: Request, pk: int):
         org_id = _org_id(request)
-        p = _must_get(org_id, pk)
+        p = _assert_paper_readable(request, pk)
         body = request.data or {}
         if not isinstance(body, dict):
             raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR,
@@ -558,7 +591,7 @@ class PaperAnswerKeyView(APIView):
 
     def get(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        p = _must_get(org_id, pk)
+        p = _assert_paper_readable(request, pk)
         out = []
         for it in p.items.all().select_related("question").order_by("seq"):
             snap = it.snapshot_json or {}
@@ -594,7 +627,7 @@ class PaperItemsView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        _must_get(org_id, pk)
+        _assert_paper_writable(request, pk)
         s = PaperAddItemsSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         v = s.validated_data
@@ -612,7 +645,7 @@ class PaperItemsView(APIView):
             allow_unapproved=v.get("allow_unapproved", False),
         )
         p = _must_get(org_id, pk)
-        return ok(PaperDetailSerializer(p).data,
+        return ok(PaperDetailSerializer(p, context={"request": request}).data,
                   message=f"已添加 {len(items)} 道题")
 
     def delete(self, request: Request, pk: int) -> Response:
@@ -623,7 +656,7 @@ class PaperItemsView(APIView):
           用 `question_id` 看似等价，但一旦出现重复就删错。
         """
         org_id = _org_id(request)
-        _must_get(org_id, pk)
+        _assert_paper_writable(request, pk)
         item_id = request.query_params.get("item_id")
         if not item_id:
             raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR,
@@ -640,7 +673,7 @@ class PaperFinalizeCheckView(APIView):
 
     def get(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        _must_get(org_id, pk)
+        _assert_paper_readable(request, pk)
         chk = PaperService.check_finalize(org_id, pk)
         return ok(_finalize_payload(chk))
 
@@ -652,7 +685,7 @@ class PaperFinalizeView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        _must_get(org_id, pk)
+        _assert_paper_writable(request, pk)
         s = PaperFinalizeSerializer(data=request.data or {})
         s.is_valid(raise_exception=True)
         v = s.validated_data
@@ -663,7 +696,7 @@ class PaperFinalizeView(APIView):
             org_id=org_id, paper_id=pk, operator_id=request.user.id,
             force=v.get("force", False), reason=v.get("reason", ""),
         )
-        return ok(PaperDetailSerializer(p).data, message="已定稿")
+        return ok(PaperDetailSerializer(p, context={"request": request}).data, message="已定稿")
 
 
 class PaperDuplicateView(APIView):
@@ -673,7 +706,7 @@ class PaperDuplicateView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        _must_get(org_id, pk)
+        _assert_paper_readable(request, pk)
         s = PaperDuplicateSerializer(data=request.data or {})
         s.is_valid(raise_exception=True)
         v = s.validated_data
@@ -685,7 +718,7 @@ class PaperDuplicateView(APIView):
             created_by_id=request.user.id,
         )
         return created(PaperDetailSerializer(
-            PaperSelector.get(org_id, new.id)).data, message="已派生")
+            PaperSelector.get(org_id, new.id), context={"request": request}).data, message="已派生")
 
 
 class PaperRefreshSnapshotsView(APIView):
@@ -695,7 +728,7 @@ class PaperRefreshSnapshotsView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        p = _must_get(org_id, pk)
+        p = _assert_paper_writable(request, pk)
         n = PaperService.refresh_snapshots(org_id=org_id, paper_id=pk)
         return ok({"paper_id": pk, "refreshed": n},
                   message=f"已刷新 {n} 道题的快照")
@@ -713,7 +746,7 @@ class PaperAnalysisView(APIView):
 
     def get(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        _must_get(org_id, pk)
+        _assert_paper_readable(request, pk)
         cov = PaperSelector.coverage(org_id, pk)
         return ok({
             "paper_id": pk,
@@ -748,8 +781,15 @@ class PaperCandidatesView(APIView):
             org_id,
             paper_id=int(q["paper_id"]) if q.get("paper_id") else None,
             course_id=int(q["course_id"]) if q.get("course_id") else None,
+            # ★ 章节（2026-11-24）：经 Task.chapter_id 派生任务，
+            #   与 task_ids / node_ids / tag_ids 交叉取交集。
+            chapter_ids=_ints(q.get("chapter_id")),
             task_ids=_ints(q.get("task_id")),
             node_ids=_ints(q.get("node_id")),
+            # ★ 个性标签（批次 C）。`tag_owner` 恒为当前用户：
+            #   标签是个人口味，不能按机构里别人的标签取题。
+            tag_ids=_ints(q.get("tag_id")),
+            tag_owner=request.user,
             question_types=_strs(q.get("type")),
             difficulty_bands=_strs(q.get("difficulty_band")),
         )
@@ -757,7 +797,7 @@ class PaperCandidatesView(APIView):
         page = paginator.paginate_queryset(qs, request, view=self)
         from apps.questionbank.serializers import QuestionListSerializer
 
-        data = QuestionListSerializer(page, many=True).data
+        data = QuestionListSerializer(page, many=True, context={"request": request}).data
         return paginator.get_paginated_response(data)
 
 
@@ -820,7 +860,7 @@ class PaperComposeView(APIView):
         s.is_valid(raise_exception=True)
         v = s.validated_data
 
-        paper = _must_get(org_id, pk)
+        paper = _assert_paper_writable(request, pk)
         if paper.compose_mode != "RULE":
             raise ZfError(
                 ErrorCode.COMMON_VALIDATION_ERROR,
@@ -858,7 +898,7 @@ class PaperComposeView(APIView):
             )
 
         result["paper"] = PaperDetailSerializer(
-            PaperSelector.get(org_id, pk)).data
+            PaperSelector.get(org_id, pk), context={"request": request}).data
         return ok(result)
 
 

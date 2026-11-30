@@ -61,6 +61,19 @@ def _bank(org: Org, kind: str = QuestionBankKind.PRIVATE) -> QuestionBank:
     return bank
 
 
+def _owner(org: Org):
+    """该机构的题目归属人（`question.created_by_id` 为 NOT NULL，V-189）。"""
+    from apps.accounts.models import Role, User
+
+    user = User.objects.filter(org_id=org.id).order_by("id").first()
+    if user is not None:
+        return user
+    return User.objects.create_user(
+        username=f"pgf_owner_{org.id}", password="x",
+        role=Role.TEACHER, org=org,
+    )
+
+
 def _approved(org: Org, stem: str, bank: QuestionBank | None = None) -> Question:
     return Question.objects.create(
         org=org,
@@ -71,6 +84,7 @@ def _approved(org: Org, stem: str, bank: QuestionBank | None = None) -> Question
         stem_text=stem,
         stem_hash=f"h-{stem}-{org.id}-{Question.objects.count()}",
         status=QuestionStatus.APPROVED,
+        created_by=_owner(org),
     )
 
 

@@ -21,9 +21,18 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import * as api from '@/api/paper'
-import { flattenNodes, getCourseTree } from '@/api/knowledge'
-import type { TreeNode } from '@/api/knowledge'
+import {
+  flattenNodes, getCourseTree,
+  listSelectableTags, type SelectableTagGroups,
+} from '@/api/knowledge'
+import type { KnowledgeTag, TreeNode } from '@/api/knowledge'
 import MathInput from '@/components/MathInput.vue'
+// ★★ `MathText` 必须显式引入（V-175）。
+//   模板里 `<MathText>` 是**首字母大写**，但 Vue 在 `script setup` 里
+//   找不到它时**不会报错**，而是把它当成未知元素渲染成 `<mathtext>` 标签 ——
+//   于是候选池的「题干」列整列空白，而接口 200、字段也有值。
+//   实测就是这一列：19850 等 6 行全空，老师只会以为题没导进去。
+import MathText from '@/components/MathText.vue'
 import { usePaperStore } from '@/stores/paper'
 
 const route = useRoute()
@@ -33,6 +42,22 @@ const store = usePaperStore()
 const paperId = computed(() => Number(route.params.id))
 const nodeOptions = ref<Array<TreeNode & { taskName: string }>>([])
 const showNodePicker = ref(false)
+/**
+ * 我的个性标签（批次 C）。
+ *
+ * ★ 只取**自己的**标签 —— 后端按 `created_by` 收窄，这里不需要再过滤。
+ * ★ 一个都没有时下拉里是空的，而不是「加载中」：老师没建过标签，
+ *   界面上要能解释「去哪儿建」。
+ */
+const tagOptions = ref<KnowledgeTag[]>([])
+/**
+ * 章节选项（知识体系升级）：直接从 CourseTree.parts[].chapters[] 取。
+ * ★ `flattenNodes()` 只返回 NODE 级节点，不能从 nodeOptions 里筛 CHAPTER。
+ *   组卷传 `chapter_id`，后端经 Task.chapter_id 派生任务再筛题。
+ */
+const chapterOptions = ref<Array<{ id: number; name: string }>>([])
+/** 标签分三组：预置考纲 / 我的副本 / 个人标签（口径不同，不能混在一起） */
+const tagGroups = ref<SelectableTagGroups>({ presets: [], copies: [], personal: [] })
 
 /** 难度档位选择（对应后端 difficulty_range 的 1–5） */
 const DIFF_STEPS = [1, 2, 3, 4, 5]
@@ -50,8 +75,23 @@ onMounted(async () => {
     try {
       const tree = await getCourseTree(cid)
       nodeOptions.value = flattenNodes(tree)
+      chapterOptions.value = tree.parts.flatMap((p) =>
+        p.chapters.map((ch) => ({ id: ch.id, name: ch.name })))
     } catch {
       nodeOptions.value = []
+      chapterOptions.value = []
+    }
+    try {
+      const groups = await listSelectableTags()
+      tagGroups.value = groups
+      // 平铺供兼容其它引用；筛选控件本身用分组 el-option-group。
+      tagOptions.value = [
+        ...groups.presets, ...groups.copies, ...groups.personal,
+      ]
+    } catch {
+      // ★ 标签加载失败**不能**让整个组卷页不可用：标签只是锦上添花的
+      //   筛选条件，课程树才是必需项。
+      tagOptions.value = []
     }
   }
 })
@@ -261,8 +301,7 @@ const typeOptions = computed(() =>
         <p class="zf-muted page-sub">
           课程：{{ store.paper?.course_name || '—' }}
           <span class="zf-dim">
-            · 组卷方式 {{ store.paper?.compose_mode }}
-            · seed {{ store.paper?.random_seed }}
+            · {{ store.paper ? (api.COMPOSE_MODE_LABEL[store.paper.compose_mode] ?? store.paper.compose_mode) : '—' }}
           </span>
         </p>
       </div>
@@ -615,11 +654,6 @@ const typeOptions = computed(() =>
         <h2 class="zf-card__title">候选池</h2>
         <span class="zf-dim" style="font-size: var(--zf-text-xs)">
           共 {{ store.candidateTotal }} 道可用题
-          <el-tooltip
-            content="只列出可入卷的题：APPROVED 且配图已确认。这是组卷取数的唯一入口。"
-          >
-            <span style="cursor: help"> ⓘ</span>
-          </el-tooltip>
         </span>
       </div>
       <div class="zf-card__body">
@@ -656,6 +690,25 @@ const typeOptions = computed(() =>
               :value="v"
             />
           </el-select>
+          <!-- ★ 章节筛选（知识体系升级）：与知识点/标签交叉取交集。
+               后端经 Task.chapter_id 派生任务，章节体系是标准稳定的那套坐标系。 -->
+          <el-select
+            v-model="store.candidateFilters.chapterIds"
+            multiple
+            collapse-tags
+            collapse-tags-tooltip
+            clearable
+            size="small"
+            placeholder="章节"
+            style="width: 200px"
+          >
+            <el-option
+              v-for="c in chapterOptions"
+              :key="c.id"
+              :label="c.name"
+              :value="c.id"
+            />
+          </el-select>
           <!-- ★ 知识点筛选（按反馈新增）。
                后端 `PaperCandidatesView` 早已支持 `node_id`（逗号分隔），
                缺的只是这个控件 —— 组卷时「想从某个知识点里挑题」
@@ -682,6 +735,54 @@ const typeOptions = computed(() =>
               :value="n.id"
             />
           </el-select>
+          <!-- ★ 个性标签筛选（批次 C）。
+               ★ 边界必须写在界面上：标签只挂在自己的知识点上，
+                 公共题库的题挂在来源机构的树上，**标签对它无效**。
+                 不写清楚的话，老师按「重点」取题发现只有自己的几道，
+                 会以为题库缺题。 -->
+          <el-tooltip
+            placement="bottom"
+            content="按标签筛题：只出这些标签覆盖的知识点下的题。考纲标签由考纲设置页配置，公共题库的题不参与此筛选。"
+          >
+            <el-select
+              v-model="store.candidateFilters.tagIds"
+              multiple
+              collapse-tags
+              collapse-tags-tooltip
+              clearable
+              filterable
+              size="small"
+              placeholder="标签 / 考纲"
+              style="width: 220px"
+            >
+              <!-- ★ 三组分层：选「高考」时要能分清是平台预置还是自己的副本，
+                   两者成员清单可能不同，组卷口径也不同。 -->
+              <el-option-group v-if="tagGroups.presets.length" label="预置考纲">
+                <el-option
+                  v-for="t in tagGroups.presets"
+                  :key="t.id"
+                  :label="`${t.name}（${t.node_count ?? 0}）`"
+                  :value="t.id"
+                />
+              </el-option-group>
+              <el-option-group v-if="tagGroups.copies.length" label="我的考纲副本">
+                <el-option
+                  v-for="t in tagGroups.copies"
+                  :key="t.id"
+                  :label="`${t.name}（${t.node_count ?? 0}）`"
+                  :value="t.id"
+                />
+              </el-option-group>
+              <el-option-group v-if="tagGroups.personal.length" label="个人标签">
+                <el-option
+                  v-for="t in tagGroups.personal"
+                  :key="t.id"
+                  :label="`${t.name}${t.node_count === 0 ? '（空）' : ''}`"
+                  :value="t.id"
+                />
+              </el-option-group>
+            </el-select>
+          </el-tooltip>
           <el-button size="small" @click="store.loadCandidates()">刷新</el-button>
         </div>
 

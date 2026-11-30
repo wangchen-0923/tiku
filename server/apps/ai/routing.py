@@ -41,6 +41,14 @@ _ENV_ROUTES_CACHE: dict[str, dict[str, list[ModelRoute]]] = {}
 #: 视觉类任务（队列 p0_critical）
 VISION_TASKS: frozenset[str] = frozenset({
     "ocr_question", "extract_figures", "verify_figure_binding",
+    # ★ 需求 4（2026-11-10）：框选区域的**视觉**增强识别。
+    #   它真的把图发给模型（`SanitizedPayload.images`），所以归这一组：
+    #   走 p0_critical 队列、vision 限流桶、视觉模型的超时。
+    #   ★ 与 `resegment_question`（文本行表）分开的原因见 `models.AITask`。
+    "resegment_vision",
+    # ★ P0.5：把答题卡的精确题块图送给模型做卷面转录。
+    #   真发图（SanitizedPayload.images），必须走视觉队列/视觉模型。
+    "grading_crop_transcribe",
 })
 
 #: 文本类任务（只在「新建/编辑题目」阶段使用，C5）
@@ -55,6 +63,19 @@ TEXT_TASKS: frozenset[str] = frozenset({
     #   ★ 不是 `ocr_question` 那一组：校对读的是**已经识别出来的文本**，
     #     不看图、不上传附件，走文本模型与文本限流。
     "proofread_ocr",
+    # ★ A3/A4（2026-11-01）：题干按真题风格改写、解析优化。
+    #   两者都发生在**题目编辑阶段**（导入校对页），输入文本、输出文本，
+    #   与润色同类，所以归这一组；不归视觉、不归检索。
+    "polish_stem_style",
+    "optimize_explanation",
+    # ★ 第六轮第 7 项：单题重切发生在**导入核对页**（老师重框一块再让
+    #   AI 判「这块是什么」），输入是已识别好的行表、输出是文本字段，
+    #   与润色同类，所以归这一组；不归视觉（不重新读图）。
+    "resegment_question",
+    # ★ 需求 2（2026-11-10）：选项/答案的**格式规范**。
+    #   输入是已识别好的文本、输出是同一份文本的规范写法 —— 不看图、
+    #   不上传附件、不改写内容，所以归文本组（文本模型 + 文本限流）。
+    "format_fields",
 })
 
 #: 检索类
@@ -84,7 +105,16 @@ KB_IMPORT_TASKS: frozenset[str] = frozenset({"parse_kb_document"})
 #: ★ 它也**不是**生成类：不产出新内容，只对既有作答下判断。
 #:   所以它的产出必须带 `tag_source=AI` 并且**不进正式统计**
 #:   （见 `apps/grading/error_tags.py`）。
-GRADING_TASKS: frozenset[str] = frozenset({"judge_error_tag"})
+GRADING_TASKS: frozenset[str] = frozenset({
+    "judge_error_tag",
+    # ★ 填空等价判定（P0-1）：与错因判定同属「批改后」的文本判定，
+    #   不塞进 C5「只在题目编辑阶段介入」的 TEXT_TASKS。
+    #   2026-11-20 接通：原先这个 task 在 AITask 里有定义、却没注册进
+    #   ALL_TASKS，任何以它发起的调用都会在 `routes_for` 抛 ValueError。
+    "fill_blank_equiv",
+    #: ★ P1：主观题逐评分点建议分（评分建议，不是判分）。
+    "subjective_score_suggest",
+})
 
 #: 全部任务
 ALL_TASKS: frozenset[str] = (
@@ -125,6 +155,23 @@ CITATION_EXEMPT_TASKS: frozenset[str] = frozenset({
     #   ★ 它与 `polish_stem` 同族（都是纯文本加工），豁免理由也相同；
     #     留在要求引用的名单里只会凭空拉低覆盖率。
     "proofread_ocr",
+    # ★ `resegment_question`（第六轮第 7 项）：输入是老师**框住的那一段文字**
+    #   本身——「这块是题干还是整题」由文本形态决定，与知识库无关。
+    #   不进豁免名单的话，`citation_required()` 会为它返回 True，
+    #   而没有任何代码去校验它的引用，覆盖率被凭空拉低。
+    "resegment_question",
+    # ★ 需求 4（2026-11-10）：视觉增强识别。输入只有「框内图像 + 行表」，
+    #   判定依据在像素里，与知识库无关 —— 与 `ocr_question` 同一豁免理由。
+    "resegment_vision",
+    # ★ 需求 2（2026-11-10）：格式规范只回答「这个写法对不对」，
+    #   依据是排版规范，不是知识库条目。
+    "format_fields",
+    # ★ P0（2026-11-20）：填空等价判定。输入是「题干 + 标准答案 + 学生答案」，
+    #   三者都在同一次批改里已经在手上，不需要检索知识库。
+    "fill_blank_equiv",
+    # ★ P0.5（2026-11-20）：卷面题块转录。输入就是**那块卷面图**，
+    #   要它把字认出来，与知识库无关。
+    "grading_crop_transcribe",
 })
 
 
@@ -154,6 +201,16 @@ DEFAULT_ROUTES: dict[str, list[ModelRoute]] = {
     ],
     # ── 文本类 ──
     "polish_stem": [
+        ModelRoute("echo", "text-strong", 2.0, 6.0),
+        ModelRoute("echo", "text-fast", 0.5, 1.5),
+    ],
+    # ★ A3/A4（2026-11-01）：同样两档。占位候选与 `polish_stem` 一致，
+    #   机构配了 Key 时会被 `_routes_from_credential` 换成真实厂商。
+    "polish_stem_style": [
+        ModelRoute("echo", "text-strong", 2.0, 6.0),
+        ModelRoute("echo", "text-fast", 0.5, 1.5),
+    ],
+    "optimize_explanation": [
         ModelRoute("echo", "text-strong", 2.0, 6.0),
         ModelRoute("echo", "text-fast", 0.5, 1.5),
     ],
@@ -197,6 +254,37 @@ DEFAULT_ROUTES: dict[str, list[ModelRoute]] = {
     "proofread_ocr": [
         ModelRoute("echo", "text-strong", 2.0, 6.0),
     ],
+    # ── 单题重切（第六轮第 7 项）──
+    #
+    # ★ 与 `proofread_ocr` 的「不降级」不同，这里**允许降级**，理由是
+    #   错误**可见**：重切结果只进预览，老师要在同一屏里比对「框住的原文」
+    #   与「AI 给出的题干/选项」，再决定采纳。校对那条之所以不许降级，
+    #   是因为形近字改错「看着是对的」——这条不存在那个失效模式。
+    #
+    # ★ 但**不降到最便宜的档**：重切要把「这块是题干、这块是选项」分开，
+    #   弱模型最常见的错法是把 A/B/C/D 抄进题干（`manual.recognize`
+    #   里那块 `opt_lines` 扣减就是为这件事写的），题干脏了很难一眼看出。
+    "resegment_question": [
+        ModelRoute("echo", "text-strong", 2.0, 6.0),
+        ModelRoute("echo", "text-fast", 0.5, 1.5),
+    ],
+    # ── 视觉增强识别（2026-11-10 需求 4）──
+    # ★ 只配**能看图的档**（vision-strong / vision-fast），不降到文本模型：
+    #   降到文本模型等于把「增强识别」悄悄变回普通 OCR，而界面上还写着
+    #   「AI 增强识别」—— 那种不一致老师永远查不出来。
+    # ★ 允许降到 vision-fast：框选区域是**已经切好的**一小块，
+    #   不像整页识别那样要处理版式，快档的识别率够用。
+    "resegment_vision": [
+        ModelRoute("echo", "vision-strong", 3.0, 9.0),
+        ModelRoute("echo", "vision-fast", 1.0, 3.0),
+    ],
+    # ── 选项/答案格式规范（2026-11-10 需求 2）──
+    # ★ 允许降到快档：只做「标点/空格/单位/公式写法」的统一，
+    #   不需要推理；判错也是**可见**的（老师在弹窗里逐条比对后采纳）。
+    "format_fields": [
+        ModelRoute("echo", "text-strong", 2.0, 6.0),
+        ModelRoute("echo", "text-fast", 0.5, 1.5),
+    ],
     # ── 知识库导入（P1-18c）:拆条 + 归类，错一条只坏一条，允许降级 ──
     "parse_kb_document": [
         ModelRoute("echo", "text-strong", 2.0, 6.0),
@@ -207,6 +295,23 @@ DEFAULT_ROUTES: dict[str, list[ModelRoute]] = {
     #   判错的代价也高——错因会直接指向老师的教学补救动作。
     "judge_error_tag": [
         ModelRoute("echo", "text-strong", 2.0, 6.0),
+    ],
+    # ── 填空等价判定（P0-1）：短文本判等，强模型更稳；
+    #   `routes_for` 的「默认全 echo → 改用机构 Key」分支对它同样生效。 ──
+    "fill_blank_equiv": [
+        ModelRoute("echo", "text-strong", 2.0, 6.0),
+    ],
+    # ── P1 主观题建议分：文本为主，但允许带精确题块图（学生手写看不清时） ──
+    #   ★ 配 vision 档在前：这道题的核心难点常常是「学生写了什么」，
+    #     而不是「写了之后怎么判」。只给文本会丢掉手写信息。
+    "subjective_score_suggest": [
+        ModelRoute("echo", "vision-strong", 3.0, 9.0),
+        ModelRoute("echo", "text-strong", 2.0, 6.0),
+    ],
+    # ── P0.5 卷面题块转录：只配能看图的档，降到文本等于没看图却说看了。 ──
+    "grading_crop_transcribe": [
+        ModelRoute("echo", "vision-strong", 3.0, 9.0),
+        ModelRoute("echo", "vision-fast", 1.0, 3.0),
     ],
     # ── 检索类：向量化用最便宜的 ──
     "embed_text": [
@@ -329,7 +434,65 @@ def routes_for(task: str, *, org=None, extra: dict | None = None) -> list[ModelR
             )
             for r in src
         ]
-    return list(DEFAULT_ROUTES.get(task) or [])
+    default = list(DEFAULT_ROUTES.get(task) or [])
+    # ★★ 机构配了 Key，却仍然路由到 echo —— 这是 A1「勾了 AI 却没产出」的
+    #   最根本的一层（2026-11-01 实测）。
+    #
+    #   `DEFAULT_ROUTES` 里所有候选的 provider 都是 `echo`（见该表注释：
+    #   它是「测试与开发的可用默认值」）。而 `orchestrator` 解析自带 Key 时是
+    #   `creds.resolve(provider=decision.route.provider)` —— provider 是 echo，
+    #   于是**永远匹配不到**用户配的 openai_compat 那行凭据，
+    #   顺理成章地回落到平台凭据 → 没有平台凭据 → echo 桩。
+    #   表现：系统设置里「连接正常」、导入页 AI 一项都不写入。
+    #
+    #   修法：默认表全是 echo、而机构确实有一把 ACTIVE 的 Key 时，
+    #   用**那把 Key 的厂商与模型**替换默认路由。
+    #   · 有 `ai_config.routing` 或 `ZF_AI_ROUTES` 的机构不受影响
+    #     （它们在上面已经 return 了）；
+    #   · 没配 Key 的机构也不受影响（`_routes_from_credential` 返回空）。
+    if org is not None and default and all(
+            r.provider == "echo" for r in default):
+        from_cred = _routes_from_credential(task, org)
+        if from_cred:
+            return from_cred
+    return default
+
+
+def _routes_from_credential(task: str, org) -> list[ModelRoute]:
+    """机构有 ACTIVE 凭据时，按该凭据给出路由（见 `routes_for` 末尾的说明）。
+
+    ★ 价格记 0：用自带 Key 的调用 `uses_own_key=True`，本来就不计费
+      （见 `orchestrator` 的 ② / ③ 步）。写一个猜测价反而会让
+      「成本报表」出现不属于平台支出的数字。
+    ★ 只取机构级（`scope=ORG`）那一行：路由是**机构级**决策，
+      个人 Key 属于「这个人愿意自己付钱」，由 `resolve()` 在处理调用时按
+      provider 再匹配一次，这里不替任何个人做决定。
+    """
+    org_id = getattr(org, "id", None) or (org.get("id") if isinstance(org, dict) else None)
+    if not org_id:
+        return []
+    try:
+        from apps.ai.providers import catalog
+        from apps.billing.models import ApiCredential
+
+        cred = (
+            ApiCredential.objects.for_org(int(org_id))
+            .filter(scope="ORG", user__isnull=True, status="ACTIVE")
+            .exclude(vendor="").exclude(provider="")
+            .order_by("-id")
+            .first()
+        )
+        if cred is None:
+            return []
+        model = catalog.model_for(cred.vendor, cred.model)
+    except Exception:  # noqa: BLE001
+        # ★ 这里**不能**抛：路由失败会让所有 AI 任务报错，
+        #   而「凭据表有问题」不该拖垮整个 AI 链路。降级到默认（echo）
+        #   并留日志；表现是「AI 不可用」，可排查。
+        logger.exception("按机构凭据生成路由失败 task=%s org=%s", task, org_id)
+        return []
+    return [ModelRoute(provider=cred.provider, model=model,
+                       price_in_per_m=0.0, price_out_per_m=0.0)]
 
 
 def pick_route(
@@ -340,6 +503,7 @@ def pick_route(
     est_input_tokens: int = 0,
     est_output_tokens: int = 0,
     skip: list[str] | None = None,
+    candidates_override: list[ModelRoute] | None = None,
 ) -> RoutingDecision:
     """按候选列表挑一个可用路由（06 文档 4.2）。
 
@@ -361,12 +525,28 @@ def pick_route(
     ★ 抛错而不是兜底到底：全部候选都不可用时，
       正确行为是**告诉调用方这个能力暂时不可用**，
       而不是产出一个质量不明的结果。
+
+    ★★ `candidates_override`：调用方**显式指定**候选（P1 双评用）。
+
+      为什么必须另开一个入参，而不是「在 DEFAULT_ROUTES 里写两条」：
+
+        `routes_for()` 返回的候选列表语义是「预算不足时换便宜档」，
+        不是「依次把每个都调一遍」。双评要的是后者——同一道题、
+        两个不同 model 各评一次。把它塞进候选列表只会被 `break`
+        取走第一条，然后误以为「配了两条就是双评了」。
+
+      给定时**绕过 `routes_for()`**（含 `task not in ALL_TASKS` 校验），
+      任务名仍由调用方保证合法——因为限流桶与超时仍按 `task` 取。
     """
     from apps.ai.providers import registered
 
     skips = set(skip or [])
     known = set(registered())
-    candidates = routes_for(task, org=org)
+    candidates = (
+        list(candidates_override)
+        if candidates_override
+        else routes_for(task, org=org)
+    )
 
     reasons: list[str] = []
     picked: ModelRoute | None = None

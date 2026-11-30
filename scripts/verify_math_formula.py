@@ -78,6 +78,24 @@ def read(p: Path) -> str:
         return ""
 
 
+def _fill_blank_answer_has_no_math_input(src: str) -> bool:
+    """填空答案区**结构上**不能出现公式输入组件。
+
+    ★ 2026-11-23 换成结构判据：原来断言源码里有「不要写公式」这句，
+      而那只是**注释的措辞**（后来改成「这里**故意**不做公式输入」），
+      于是断言变红而功能一直是对的 —— 用文案当判据，改一个字就红。
+      现在直接切出「标准答案」那个表单块，看里面有没有 `<MathInput`。
+    """
+    head = src.find('v-if="isFillBlank" label="标准答案"')
+    if head < 0:            # 属性顺序变了也不至于静默判红
+        head = src.find('label="标准答案"')
+    if head < 0:
+        return False
+    tail = src.find("</el-form-item>", head)
+    block = src[head: tail if tail > 0 else len(src)]
+    return "<MathInput" not in block and "el-input" in block
+
+
 # ══════════════════════════════════════════════════════════════
 #  M1 · 定界符扫描
 # ══════════════════════════════════════════════════════════════
@@ -413,7 +431,7 @@ def m7_frontend() -> None:
     check("建题抽屉用 MathInput 承载题干", "<MathInput" in create_drawer)
     check("建题抽屉放了共享工具条", "<MathToolbar" in create_drawer)
     check("★ 填空答案**故意**不做公式输入（会跟学生手打字符串比对）",
-          "不要写公式" in create_drawer)
+          _fill_blank_answer_has_no_math_input(create_drawer))
 
     compose = read(WEB / "views" / "PaperComposeView.vue")
     check("组卷页的大题标题接了公式输入",

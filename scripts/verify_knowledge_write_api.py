@@ -123,6 +123,28 @@ def main() -> int:
         # ══════════════════════════════════════════════════
         print("\n【U08 · 课程写操作】")
         # ══════════════════════════════════════════════════
+        # ★★ V-94（2026-10-31 真机验收）：新建课程时前端把表单里的
+        #    `status` 一起发了，建课的白名单里没有它 → 400
+        #    「不支持修改这些字段：status」，老师在建课程却看到「修改」。
+        #
+        #    口径定为：**建课不收 status**（服务层写死 ACTIVE），
+        #    所以这条断言必须红着守住——它的价值是「前端哪天又把
+        #    整个表单拍上来」时立刻发现，而不是等验收。
+        r = admin_c.post("/api/v1/knowledge/courses/", {
+            "name": f"{TAG}带状态建课",
+            "code": f"{TAG}ST",
+            "status": "ARCHIVED",
+        }, format="json")
+        check("★★ 建课时传 status 400（建课恒为「启用」，白名单里没有它）",
+              r.status_code == 400, f"HTTP {r.status_code} {msg_of(r)[:80]}")
+        check("★★ 文案说的是「新建时传入」，不是「修改」（V-94）",
+              "新建时传入" in msg_of(r), msg_of(r)[:120])
+        check("★ 并给出出路：建完再改状态",
+              "建完后修改状态" in msg_of(r), msg_of(r)[:120])
+        check("★ 报错仍列出可用字段（调用方能照着改）",
+              "可用字段" in msg_of(r) and "name" in msg_of(r),
+              msg_of(r)[:120])
+
         r = admin_c.post("/api/v1/knowledge/courses/", {
             "name": f"{TAG}验收课程",
             "code": f"{TAG.lower()}01",     # ★ 故意小写，看是否归一
@@ -131,6 +153,9 @@ def main() -> int:
         }, format="json")
         check("建课程 201", r.status_code == 201, f"HTTP {r.status_code} {r.data}")
         c1_id = payload(r).get("id")
+        check("★ 新建课程恒为「启用」（前端不再传 status，也不该有别的可能）",
+              payload(r).get("status") == "ACTIVE",
+              str(payload(r).get("status")))
         check("★ 编码归一为大写（后续用它拼子节点编码）",
               payload(r).get("code") == f"{TAG}01",
               str(payload(r).get("code")))
@@ -392,13 +417,22 @@ def main() -> int:
               f"HTTP {r.status_code} {r.data}")
 
         # ══════════════════════════════════════════════════
-        print("\n【权限 · 教师只能读】")
+        print("\n【权限 · 教师有自己的树，但改不了别人的】")
         # ══════════════════════════════════════════════════
         r = teacher_c.post("/api/v1/knowledge/courses/", {
             "name": "教师建的课", "code": f"{TAG}T",
         }, format="json")
-        check("★★ 教师建课程 403（课程是全校资产，不是个人资产）",
-              r.status_code == 403, f"HTTP {r.status_code}")
+        # ★★ 判据更新（2026-11-23，批次 B 一人一棵树）：课程不再是「全校资产」，
+        #   每个教师拥有自己的课程树，可以新建。旧判据要求 403，
+        #   会把「教师能拥有自己的树」判成越权 —— 而整个批次 B 做的就是这件事。
+        #   真正要守的越权在下面两条：改/删**别人的**节点必须 403。
+        check("★ 教师能建自己的课程 → 201", r.status_code == 201,
+              f"HTTP {r.status_code}")
+        if r.status_code == 201:
+            _new_id = ((r.data or {}).get("data") or {}).get("id")
+            if _new_id:
+                # 自己建的自己删得掉；也顺手不给后面的计数断言留垃圾
+                teacher_c.delete(f"/api/v1/knowledge/courses/{_new_id}/")
 
         r = teacher_c.patch(f"/api/v1/knowledge/nodes/{node_ids['c']}/",
                             {"name": "教师改的名"}, format="json")
@@ -410,8 +444,13 @@ def main() -> int:
               f"HTTP {r.status_code}")
 
         r = teacher_c.get(f"/api/v1/knowledge/courses/{c1_id}/")
-        check("★ 教师读课程详情 200（读不收紧）", r.status_code == 200,
-              f"HTTP {r.status_code}")
+        # ★★ 判据更新（2026-11-23）：读**也**按人收窄了。
+        #   一人一棵树之后，别人的课程树对教师既不可写也不可读
+        #   （`_must_course` 统一走 scope），旧判据「读不收紧」是
+        #   「课程是全校资产」时代的结论。这里改判 404，
+        #   「能读自己的」由上面 `教师能建自己的课程 → 201` 那条覆盖。
+        check("★ 教师读别人的课程详情 → 404（读也按人收窄）",
+              r.status_code == 404, f"HTTP {r.status_code}")
 
         # ★★ 关键：整个事务回滚，不留任何验收数据
         transaction.set_rollback(True)

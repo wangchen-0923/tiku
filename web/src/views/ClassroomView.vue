@@ -1,46 +1,58 @@
 ﻿<script setup lang="ts">
 /**
- * 班级与名册管理（`/classrooms`）。
+ * 班级工作台（`/classrooms`）。
  *
- * ★★ 这个页面是「**发布链路在第一步就断了**」的修复。
+ * ★★ 这个页面是「**发布链路在第一步就断了**」的修复，本轮再往前走一步：
  *
- *   后端 `/org/classrooms/` 早已就绪，但前端 13 个页面里**没有班级管理页** ——
- *   于是「建班 → 导入学生 → 发布作业 → 学生答题 → 批改 → 学情」
- *   这条链路**根本没法开始**，需求方原话是「作业板块无班级管理，无法测试」。
+ *    原来：班级列表 → 点名册 → 弹抽屉 → 关掉 → 回列表 → 再点下一个班。
+ *    现在：**左栏班级常驻 + 主画布切模式**，切班/切模式都不跳页、不丢上下文。
  *
- * ★★ 后端本轮补齐了两个缺口（原来只有建，没有改/删）：
- *     · `PATCH  /org/classrooms/{id}/`              改班级
- *     · `DELETE /org/classrooms/{id}/`              删班级（软删）
- *     · `POST   .../roster/students/`               加一名学生
- *     · `PATCH  .../roster/students/{sid}/`         改一名学生
- *     · `DELETE .../roster/students/{sid}/`         转出一名学生
+ * ★★ 三条后端语义约束，界面上必须**如实反映**（不能藏）：
+ *     ① **学号不可改** —— 答题卡认人的唯一依据，改学号等于换一个人。
+ *        所以编辑学生时学号只读，要换号只能「转出旧的 + 加入新的」。
+ *     ② **删除是转出**（置 `LEFT`），不物理删除，保留历史成绩。
+ *     ③ **座位地址与座号是两件事**：`seat_no` 是老师自己的座位号（答题卡/考场用），
+ *        `seat_key` 是系统按排布算出来的坐标。表里两个都显示并注明。
  *
- *   为什么单条接口是必需的：`import_roster(replace=True)` 是**整表替换**，
- *   为了加一个转学生而重传全班名册，风险远大于收益。
- *
- * ★★ 两条后端语义约束，界面上必须**如实反映**（不能藏）：
- *     ① **学号不可改** —— 它是答题卡认人的唯一依据，改学号等于换一个人
- *        （历史成绩会错挂）。所以编辑学生时学号是**只读**的，
- *        要换学号只能「转出旧的 + 加入新的」。
- *     ② **删除是转出**（置 `LEFT`），不物理删除 —— 保留历史成绩可追溯。
+ * ★ 一级导航不动（有固定 9 项的守卫脚本），本页仍是 `/classrooms` 一个路由；
+ *   当前班级与模式放进 query：`?c=12&mode=overview`，刷新/后退都能回到原位。
  */
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import * as A from '@/api/accounts'
+import * as AS from '@/api/assignment'
+import * as AN from '@/api/analytics'
 import * as O from '@/api/org'
 import { BusinessBranch } from '@/api/http'
 import { useAuthStore } from '@/stores/auth'
 
-// ★ 只有学校账户需要「归属」列与指派入口（见模版里的 v-if）
+import ClassSidebar from '@/components/classroom/ClassSidebar.vue'
+import OverviewPanel from '@/components/classroom/OverviewPanel.vue'
+import StudyPanel from '@/components/classroom/StudyPanel.vue'
+import StudentProfileDrawer from '@/components/classroom/StudentProfileDrawer.vue'
+import { masteryTone } from '@/utils/masteryTone'
+
+type Mode = 'overview' | 'roster' | 'study'
+interface StudyRow { roster_id: number; name: string; mastery: number | null }
+interface WeakNode { name: string; code: string; avg: number; samples: number }
+interface MasteryCell {
+  node_id: number
+  mastery: number
+  confidence: number
+  answered_count: number
+}
+
 const auth = useAuthStore()
+const route = useRoute()
+const router = useRouter()
 
 // ── 班级列表 ──
 const classrooms = ref<O.Classroom[]>([])
 const majors = ref<O.Major[]>([])
 const loading = ref(false)
 const error = ref('')
-const keyword = ref('')
 
 const majorName = computed(() => {
   const m = new Map<number, string>()
@@ -48,25 +60,36 @@ const majorName = computed(() => {
   return m
 })
 
-const filtered = computed(() => {
-  const k = keyword.value.trim().toLowerCase()
-  if (!k) return classrooms.value
-  return classrooms.value.filter((c) =>
-    [c.name, c.grade, c.academic_year, c.major_name ?? '']
-      .join(' ').toLowerCase().includes(k))
-})
+const currentId = ref<number | null>(null)
+const current = computed(
+  () => classrooms.value.find((c) => c.id === currentId.value) ?? null)
+const mode = ref<Mode>('overview')
 
+const MODES: Array<{ value: Mode; label: string }> = [
+  { value: 'overview', label: '概览' },
+  { value: 'roster', label: '名册' },
+  { value: 'study', label: '学情' },
+]
 
 async function load() {
   loading.value = true
   error.value = ''
   try {
     const [cs, ms] = await Promise.all([
-      O.listClassrooms({ keyword: keyword.value || undefined }),
+      O.listClassrooms({}),
       O.listMajors().catch(() => [] as O.Major[]),
     ])
     classrooms.value = cs
     majors.value = ms
+    // 首次进入：优先用 query 里的班，否则第一个
+    const want = Number(route.query.c) || null
+    if (!currentId.value || !cs.some((c) => c.id === currentId.value)) {
+      currentId.value = (want && cs.some((c) => c.id === want))
+        ? want : (cs[0]?.id ?? null)
+    }
+    if (currentId.value != null) {
+      await Promise.all([loadRoster(), loadStudy(currentId.value), loadAssignments()])
+    }
   } catch (e) {
     error.value = e instanceof Error ? e.message : '加载失败'
   } finally {
@@ -75,9 +98,44 @@ async function load() {
 }
 
 onMounted(() => {
+  const m = String(route.query.mode || '')
+  if (m === 'roster' || m === 'study' || m === 'overview') mode.value = m
   void load()
   void loadTeachers()
 })
+
+/** query 同步（`replace` 而不是 `push`：切班不是一次「导航」） */
+watch([currentId, mode], () => {
+  if (currentId.value == null) return
+  void router.replace({
+    query: { ...route.query, c: String(currentId.value), mode: mode.value },
+  })
+})
+
+/** 概览面板要能在切换前拦住「有未保存的座位改动」。 */
+const overviewRef = ref<InstanceType<typeof OverviewPanel> | null>(null)
+
+async function confirmLeaveSeatmap(): Promise<boolean> {
+  const fn = overviewRef.value?.confirmDiscard
+  if (typeof fn !== 'function') return true
+  return await fn()
+}
+
+async function selectClass(id: number): Promise<void> {
+  if (id === currentId.value) return
+  if (!(await confirmLeaveSeatmap())) return
+  currentId.value = id
+  mode.value = 'overview'
+  await Promise.all([loadRoster(), loadStudy(id), loadAssignments()])
+  void overviewRef.value?.reload()
+}
+
+async function setMode(next: Mode): Promise<void> {
+  if (next === mode.value) return
+  if (mode.value === 'overview' && !(await confirmLeaveSeatmap())) return
+  mode.value = next
+  if (next === 'roster' && !roster.value.length) await loadRoster()
+}
 
 // ══════════════════════════════════════════════════════════════
 //  班级：新建 / 编辑 / 删除
@@ -99,8 +157,6 @@ const form = reactive<O.ClassroomInput>({
  *
  * ★ 只有学校账户会加载这份数据 —— 教师改不了归属（后端 403），
  *   给他一个下拉框只会让他白点一次。
- * ★ 无主班（历史数据迁移时没有班主任可回填）靠这里指派，
- *   否则它永远不出现在任何教师的列表里。
  */
 const teachers = ref<A.AccountUser[]>([])
 
@@ -196,9 +252,10 @@ async function remove(c: O.Classroom) {
   try {
     await O.deleteClassroom(c.id, '界面删除')
     ElMessage.success('已删除')
+    if (currentId.value === c.id) currentId.value = null
     await load()
   } catch (e) {
-    // ★ 409 的 message 是「该班级还有 N 名在册学生，不能删除。请先把学生转出」
+    // ★ 409 的 message 是「该班级还有 N 名在册学生，不能删除」
     //   这类**可照做的说明**，用 alert 展示全文而不是一行 toast
     ElMessageBox.alert(
       e instanceof Error ? e.message : '删除失败', '不能删除',
@@ -211,8 +268,6 @@ async function remove(c: O.Classroom) {
 //  名册
 // ══════════════════════════════════════════════════════════════
 
-const rosterVisible = ref(false)
-const rosterClassroom = ref<O.Classroom | null>(null)
 const roster = ref<O.RosterRow[]>([])
 const rosterLoading = ref(false)
 const rosterError = ref('')
@@ -220,16 +275,15 @@ const rosterBrief = ref<O.RosterBrief | null>(null)
 /** ★ 默认只看「在册」；转出的学生默认不显示（但可以切过来看） */
 const rosterStatus = ref<'ACTIVE' | 'LEFT' | ''>('ACTIVE')
 
+const rosterClassroom = computed(() => current.value)
+
 const activeCount = computed(
   () => roster.value.filter((r) => r.status !== 'LEFT').length)
 const boundCount = computed(
   () => roster.value.filter((r) => r.is_bound).length)
-
-async function openRoster(c: O.Classroom) {
-  rosterClassroom.value = c
-  rosterVisible.value = true
-  await loadRoster()
-}
+const leftCount = computed(
+  () => roster.value.filter((r) => r.status === 'LEFT').length)
+const unboundCount = computed(() => activeCount.value - boundCount.value)
 
 async function loadRoster() {
   const c = rosterClassroom.value
@@ -313,6 +367,7 @@ async function saveStu() {
     stuVisible.value = false
     await loadRoster()
     await load()
+    void overviewRef.value?.reload()
   } catch (e) {
     stuError.value = e instanceof Error ? e.message : '保存失败'
   } finally {
@@ -340,6 +395,7 @@ async function removeStu(r: O.RosterRow) {
     ElMessage.success('已转出')
     await loadRoster()
     await load()
+    void overviewRef.value?.reload()
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '转出失败')
   }
@@ -363,9 +419,6 @@ const impValidation = ref<O.RosterValidation | null>(null)
  *
  * ★ 容错优先：老师手上的名册来自各种表格，分隔符可能是
  *   制表符 / 逗号 / 全角逗号 / 多个空格，还可能带表头。
- *   所以这里**按行多切分符**处理，并跳过明显是表头的行。
- *
- * ★ 自动识别表头：第一行两个字段都不是纯数字学号时，视为表头丢弃。
  */
 function parseRows(text: string) {
   const out: Array<{ student_no: string; name: string; seat_no?: string }> = []
@@ -437,6 +490,7 @@ async function doImport() {
     impVisible.value = false
     await loadRoster()
     await load()
+    void overviewRef.value?.reload()
   } catch (e) {
     impError.value = e instanceof Error ? e.message : '导入失败'
   } finally {
@@ -458,100 +512,438 @@ function downloadTemplate() {
   // ★ 必须回收：不释放会让 blob 常驻内存（大文件时明显）
   URL.revokeObjectURL(url)
 }
+
+// ══════════════════════════════════════════════════════════════
+//  学情（掌握度 → 色条 / 薄弱点）
+// ══════════════════════════════════════════════════════════════
+
+const studyLoading = ref(false)
+/** 账号 id → 平均掌握度；`null` = 数据不足（置信度不达标） */
+const masteryByStudent = ref(new Map<number, number | null>())
+/**
+ * 账号 id → 原始格子（按知识点，未聚合）。
+ *
+ * ★ 保留明细是为了「这个学生哪里弱」—— 只留均值的话，
+ *   学生档案里只能说「掌握度 58%」，说不出哪一块弱。
+ */
+const cellsByStudent = ref(new Map<number, MasteryCell[]>())
+/** node_id → 知识点名（cells 里只有 id） */
+const nodeName = ref(new Map<number, string>())
+const minConfidence = ref(0.5)
+const weakNodes = ref<WeakNode[]>([])
+const runningCount = ref(0)
+
+async function loadStudy(classroomId: number): Promise<void> {
+  studyLoading.value = true
+  try {
+    const h = await AN.getHeatmap({ classroomId })
+    minConfidence.value = h.min_confidence ?? 0.5
+    nodeName.value = new Map(h.nodes.map((n) => [n.id, n.name]))
+
+    const acc = new Map<number, number[]>()
+    const perStudent = new Map<number, MasteryCell[]>()
+    for (const c of h.cells) {
+      // ★ 明细一律留下（不管置信度）：档案里要说「考了几题、考成什么样」，
+      //   过滤放在**展示口径**上，而不是数据层 —— 否则「未达置信度」
+      //   与「没有作答记录」在界面上会变成同一件事。
+      const list = perStudent.get(c.student_id) ?? []
+      list.push({
+        node_id: c.node_id, mastery: c.mastery,
+        confidence: c.confidence, answered_count: c.answered_count,
+      })
+      perStudent.set(c.student_id, list)
+
+      if (c.confidence < minConfidence.value) continue
+      const arr = acc.get(c.student_id) ?? []
+      arr.push(c.mastery)
+      acc.set(c.student_id, arr)
+    }
+    const m = new Map<number, number | null>()
+    for (const sid of h.students) {
+      const arr = acc.get(sid)
+      m.set(sid, arr && arr.length
+        ? arr.reduce((a, b) => a + b, 0) / arr.length : null)
+    }
+    masteryByStudent.value = m
+    cellsByStudent.value = perStudent
+    weakNodes.value = h.node_summary
+      .filter((n) => n.avg_mastery != null && n.avg_mastery < 0.6)
+      .map((n) => ({
+        name: n.name, code: n.code,
+        avg: n.avg_mastery as number, samples: n.sample_students,
+      }))
+  } catch {
+    // ★ 学情失败不该让整页报错：座位表与名册不依赖它。
+    masteryByStudent.value = new Map()
+    cellsByStudent.value = new Map()
+    nodeName.value = new Map()
+    weakNodes.value = []
+  } finally {
+    studyLoading.value = false
+  }
+}
+
+/**
+ * 名册行 → 该生自己的薄弱知识点（升序，取到 6 条）。
+ *
+ * ★ 判据与「班级薄弱知识点」一致（< 60% 且置信度达标），
+ *   否则同一个知识点在班级层是薄弱、在学生层不薄弱，老师没法解释。
+ */
+const weakByRoster = computed(() => {
+  const out = new Map<number, Array<{ name: string; avg: number; samples: number }>>()
+  for (const r of roster.value) {
+    if (r.student_id == null) continue
+    const cells = cellsByStudent.value.get(r.student_id) ?? []
+    const list = cells
+      .filter((c) => c.confidence >= minConfidence.value && c.mastery < 0.6)
+      .map((c) => ({
+        name: nodeName.value.get(c.node_id) ?? `知识点 #${c.node_id}`,
+        avg: c.mastery,
+        samples: c.answered_count,
+      }))
+      .sort((a, b) => a.avg - b.avg)
+      .slice(0, 6)
+    if (list.length) out.set(r.id, list)
+  }
+  return out
+})
+
+async function loadAssignments(): Promise<void> {
+  const c = current.value
+  if (!c) return
+  try {
+    const r = await AS.listAssignments({ classroomId: c.id, status: 'PUBLISHED', pageSize: 1 })
+    runningCount.value = r.total ?? 0
+  } catch {
+    runningCount.value = 0
+  }
+}
+
+const studyRows = computed<StudyRow[]>(() =>
+  roster.value
+    .filter((r) => (r.status ?? 'ACTIVE') !== 'LEFT')
+    .map((r) => ({
+      roster_id: r.id,
+      name: r.display_name || r.name,
+      mastery: r.student_id != null
+        ? (masteryByStudent.value.get(r.student_id) ?? null) : null,
+    })))
+
+/** 座位表给的「未排座」——概览面板回调上来，避免同一次数据取两遍。 */
+const seatUnplaced = ref(0)
+function onSeatSummary(s: { unplaced: number } | null): void {
+  seatUnplaced.value = s?.unplaced ?? 0
+}
+
+/**
+ * 能不能改这个班 —— **只认后端给的 `can_manage`**。
+ *
+ * ★★ 旧判据是 `!!current.value`（只要选中了班就是 true），这对所有人说假话：
+ *    ① 系统管理员（L3）看得到全平台班级，但**平台不碰教学数据**，改一律 403；
+ *    ② 非归属教师能看同校的其他班，改也 403。
+ *    两处都表现为「按钮能点，点下去报错」，而界面从头到尾没说自己只读。
+ *
+ * ★ 为什么不在这里按「角色 + owner 比对」自己算一遍：那等于把后端的
+ *   `can_manage_classroom()` 复制一份。两份判据一定会漂移，且**漂移时不报错**。
+ *   老接口没有该字段时按 `false`（往只读侧失败）。
+ */
+const canManage = computed(() => current.value?.can_manage === true)
+
+// ══════════════════════════════════════════════════════════════
+//  学生档案（座位表与名册共用一个抽屉）
+// ══════════════════════════════════════════════════════════════
+
+const profileId = ref<number | null>(null)
+const profileVisible = ref(false)
+
+const profileRow = computed(
+  () => roster.value.find((r) => r.id === profileId.value) ?? null)
+
+const profileMastery = computed(() => {
+  const r = profileRow.value
+  if (!r || r.student_id == null) return null
+  return masteryByStudent.value.get(r.student_id) ?? null
+})
+
+const profileTone = computed(() => masteryTone(profileMastery.value, 1, 0))
+
+const profileWeak = computed(() => profileId.value == null
+  ? []
+  : (weakByRoster.value.get(profileId.value) ?? []))
+
+function openProfile(rosterId: number): void {
+  profileId.value = rosterId
+  profileVisible.value = true
+}
+
+/** 档案里点「编辑名册信息」→ 关抽屉、开编辑弹窗（两个弹层不能叠着）。 */
+function editFromProfile(row: O.RosterRow): void {
+  profileVisible.value = false
+  openStuEdit(row)
+}
+
+/** 座位表保存/排布变更后：名册里的「座位」列与计数格都要刷新。 */
+async function onSeatChanged(): Promise<void> {
+  await Promise.all([loadRoster(), load(), loadAssignments()])
+}
 </script>
 
 <template>
   <div class="cls">
-    <!-- ══════════ 页头 ══════════ -->
-    <header class="zf-page-head">
-      <div>
-        <h1 class="zf-page-title">班级与名册</h1>
-        <p class="zf-page-desc">
-          班级归你个人：这里只显示<b>你建的班</b>，同事建的班不会出现。
-          名册里的<b>学号</b>是答题卡认人的唯一依据 ——
-          同班内不可重复，且<b>不建议事后修改</b>（改学号等于换人）。
-        </p>
-      </div>
-      <div class="cls__acts">
-        <el-button @click="load">刷新</el-button>
-        <el-button type="primary" @click="openCreate">新建班级</el-button>
-      </div>
-    </header>
-
-    <el-alert
-      v-if="error"
-      type="error"
-      :title="error"
-      show-icon
-      :closable="false"
-      style="margin-bottom: 12px"
+    <ClassSidebar
+      :classrooms="classrooms"
+      :current-id="currentId"
+      :loading="loading"
+      @select="selectClass"
+      @create="openCreate"
+      @edit="openEdit"
+      @remove="remove"
     />
 
-    <!-- ══════════ 筛选 + 列表 ══════════ -->
-    <section class="zf-card">
-      <div class="zf-card__head">
-        <h2 class="zf-card__title">班级</h2>
-        <span class="zf-dim">{{ filtered.length }} / {{ classrooms.length }}</span>
-      </div>
-      <div class="zf-card__body">
-        <el-input
-          v-model="keyword"
-          size="small"
-          placeholder="搜班级名 / 年级 / 学年 / 专业"
-          clearable
-          style="max-width: 320px; margin-bottom: 10px"
-        />
+    <div class="cls__main" :class="{ 'cls__main--drawer': profileVisible }">
+      <el-alert
+        v-if="error" type="error" :title="error" show-icon :closable="false"
+      />
 
-        <el-table
-          v-loading="loading"
-          :data="filtered"
-          size="small"
-          empty-text="还没有班级 —— 点右上角「新建班级」开始"
-          style="width: 100%"
-        >
-          <el-table-column prop="name" label="班级" min-width="180">
-            <template #default="{ row }">
-              <el-link type="primary" @click="openRoster(row)">
-                {{ row.name }}
-              </el-link>
-            </template>
-          </el-table-column>
-          <el-table-column prop="grade" label="年级" width="90" />
-          <el-table-column prop="academic_year" label="学年" width="120" />
-          <el-table-column label="专业" width="150">
-            <template #default="{ row }">
-              {{ row.major_name || majorName.get(row.major_id) || '—' }}
-            </template>
-          </el-table-column>
-          <!-- ★ 只有学校账户需要这一列：他看得到全校的班，必须能分辨
-               每个班是谁的。教师只看到自己的班，这一列永远是同一个名字，
-               纯噪音。 -->
-          <el-table-column
-            v-if="auth.can('org.classroom.assign')"
-            label="归属"
-            width="130"
-          >
-            <template #default="{ row }">
-              <span v-if="row.owner_name">{{ row.owner_name }}</span>
-              <el-tag v-else size="small" type="warning">无归属</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="在册人数" width="100" align="right">
-            <template #default="{ row }">
-              <b>{{ row.student_count ?? 0 }}</b>
-            </template>
-          </el-table-column>
-          <el-table-column label="操作" width="200" align="right">
-            <template #default="{ row }">
-              <el-button size="small" @click="openRoster(row)">名册</el-button>
-              <el-button size="small" @click="openEdit(row)">编辑</el-button>
-              <el-button size="small" type="danger" plain
-                         @click="remove(row)">删除</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
+      <div v-if="!current" class="zf-card">
+        <div class="zf-empty">
+          还没有班级 —— 点左下角「新建班级」开始。建完班要先导入名册，
+          发布作业与答题卡认人都靠它。
+        </div>
       </div>
-    </section>
+
+      <template v-else>
+        <!-- ══════ 页头 ══════ -->
+        <header class="zf-page-head">
+          <div>
+            <h1 class="zf-page-title">{{ current.name }}</h1>
+            <!-- ★ 这里不再写「在册 N 人」：正下方 20px 的计数格第一格就是它，
+                 同一个数在同一屏出现三次（页头 / 计数格 / 名册统计条）时，
+                 老师会以为它们是三个不同的指标。 -->
+            <p class="zf-page-desc">
+              {{ current.grade }} · {{ current.academic_year }}
+              <span v-if="current.major_name || majorName.get(current.major_id ?? -1)">
+                · {{ current.major_name || majorName.get(current.major_id ?? -1) }}
+              </span>
+            </p>
+          </div>
+          <div class="cls__acts">
+            <el-button v-if="canManage" size="small" @click="openEdit(current)">
+              编辑班级
+            </el-button>
+            <!-- ★ 只在空班时出现。班里有人之后，导入入口在「名册」工具栏 ——
+                 两处常驻会让老师以为是两个功能，其实是同一个弹窗。 -->
+            <el-button
+              v-if="canManage && !activeCount" size="small" type="primary"
+              @click="openImport"
+            >
+              导入名册
+            </el-button>
+          </div>
+        </header>
+
+        <!-- ══════ 六个计数格（可下钻）══════ -->
+        <div class="zf-counts cls__counts">
+          <button type="button" class="zf-count cls__count" @click="setMode('roster')">
+            <div class="zf-count__n">{{ activeCount }}</div>
+            <div class="zf-count__l">在册</div>
+          </button>
+          <div class="zf-count">
+            <div class="zf-count__n" :class="{ 'zf-count__n--zero': !unboundCount }">
+              {{ unboundCount }}
+            </div>
+            <div class="zf-count__l">未绑账号</div>
+          </div>
+          <button type="button" class="zf-count cls__count" @click="setMode('overview')">
+            <div class="zf-count__n" :class="{ 'zf-count__n--zero': !seatUnplaced }">
+              {{ seatUnplaced }}
+            </div>
+            <div class="zf-count__l">未排座</div>
+          </button>
+          <button type="button" class="zf-count cls__count" @click="setMode('study')">
+            <div class="zf-count__n" :class="{ 'zf-count__n--zero': !weakNodes.length }">
+              {{ weakNodes.length }}
+            </div>
+            <div class="zf-count__l">薄弱点</div>
+          </button>
+          <div class="zf-count">
+            <div class="zf-count__n" :class="{ 'zf-count__n--zero': !runningCount }">
+              {{ runningCount }}
+            </div>
+            <div class="zf-count__l">进行中作业</div>
+          </div>
+          <button
+            type="button" class="zf-count cls__count"
+            @click="rosterStatus = 'LEFT'; setMode('roster')"
+          >
+            <div class="zf-count__n" :class="{ 'zf-count__n--zero': !leftCount }">
+              {{ leftCount }}
+            </div>
+            <div class="zf-count__l">已转出</div>
+          </button>
+        </div>
+
+        <!-- ══════ 模式条 ══════ -->
+        <el-radio-group
+          :model-value="mode" size="small"
+          @update:model-value="setMode($event as Mode)"
+        >
+          <el-radio-button
+            v-for="m in MODES" :key="m.value" :label="m.value"
+          >
+            {{ m.label }}
+          </el-radio-button>
+        </el-radio-group>
+
+        <!-- ══════ 概览 ══════ -->
+        <div v-show="mode === 'overview'">
+          <OverviewPanel
+            ref="overviewRef"
+            :classroom-id="current.id"
+            :classroom-name="current.name"
+            :can-manage="canManage"
+            :mastery="masteryByStudent"
+            :weak-by-roster="weakByRoster"
+            :dense="profileVisible"
+            @changed="onSeatChanged"
+            @open-roster="setMode('roster')"
+            @open-profile="openProfile"
+            @summary="onSeatSummary"
+          />
+        </div>
+
+        <!-- ══════ 名册 ══════ -->
+        <div v-show="mode === 'roster'" class="cls__panel">
+          <el-alert
+            v-if="rosterError" type="error" :title="rosterError" show-icon
+            :closable="false"
+          />
+
+          <!-- ★ 这里原有三格统计（在册 / 已绑系统账号 / 推断学号位数），
+               已删除：前两个与上方计数格是同一份数据，只是一处说「在册」、
+               另一处说「已绑」，老师得自己做减法；第三格的唯一用途
+               （答题卡学号位数）并进下面那条告警，位数统一时根本不需要它。 -->
+
+          <!-- 位数不统一告警：这会让 OMR 整片读错 -->
+          <el-alert
+            v-if="rosterBrief
+                  && Object.keys(rosterBrief.digit_distribution || {}).length > 1"
+            type="warning" show-icon :closable="false"
+          >
+            <template #title>
+              <b>学号位数不统一</b> —— 答题卡的学号区按「出现最多的位数」排版，
+              位数不一致的学生会整片读错。
+            </template>
+            <div class="zf-dim">
+              {{
+                Object.entries(rosterBrief.digit_distribution)
+                  .map(([k, v]) => `${k} 位 ${v} 人`).join('、')
+              }}
+              · 答题卡学号区按
+              {{ rosterBrief.inferred_digits ?? '—' }} 位排版
+            </div>
+          </el-alert>
+
+          <div class="cls__toolbar">
+            <el-radio-group v-model="rosterStatus" size="small">
+              <el-radio-button label="ACTIVE">在册</el-radio-button>
+              <el-radio-button label="LEFT">已转出</el-radio-button>
+              <el-radio-button label="">全部</el-radio-button>
+            </el-radio-group>
+            <div class="cls__toolbar-acts">
+              <el-button size="small" @click="downloadTemplate">
+                下载导入模板
+              </el-button>
+              <el-button v-if="canManage" size="small" @click="openImport">
+                批量导入
+              </el-button>
+              <el-button
+                v-if="canManage" size="small" type="primary"
+                @click="openStuCreate"
+              >
+                加一名学生
+              </el-button>
+            </div>
+          </div>
+
+          <div v-loading="rosterLoading" class="zf-card">
+            <el-table :data="shownRoster" size="small" style="width: 100%">
+              <!-- ★ 这两列最容易混：「座号」是老师自己编的编号（答题卡与考场
+                   沿用），「座位」是系统按桌椅排布算出的坐标。光靠 `title`
+                   要悬停才看得到，所以副标直接写进表头。 -->
+              <el-table-column label="座号" width="86">
+                <template #header>
+                  <div>座号</div>
+                  <div class="cls__th-sub">老师编的</div>
+                </template>
+                <template #default="{ row }">{{ row.seat_no || '—' }}</template>
+              </el-table-column>
+              <el-table-column label="座位" width="96">
+                <template #header>
+                  <div>座位</div>
+                  <div class="cls__th-sub">排布算的</div>
+                </template>
+                <template #default="{ row }">
+                  <span v-if="row.seat_key">{{ row.seat_key }}</span>
+                  <span v-else class="zf-dim">未排</span>
+                </template>
+              </el-table-column>
+              <el-table-column prop="student_no" label="学号" width="140" />
+              <el-table-column label="姓名" min-width="120">
+                <template #default="{ row }">
+                  <!-- ★ 姓名是「看这个人」的入口，不是纯文本：
+                       桌面从座位表点、触屏从名册点，两条路都通到同一个抽屉。 -->
+                  <button type="button" class="cls__name" @click="openProfile(row.id)">
+                    {{ row.display_name || row.name }}
+                  </button>
+                </template>
+              </el-table-column>
+              <el-table-column label="系统账号" width="110">
+                <template #default="{ row }">
+                  <el-tag v-if="row.is_bound" size="small" type="success">
+                    已绑定
+                  </el-tag>
+                  <el-tag v-else size="small" type="info">未绑定</el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column label="状态" width="90">
+                <template #default="{ row }">
+                  <el-tag
+                    size="small"
+                    :type="(row.status ?? 'ACTIVE') === 'ACTIVE'
+                      ? 'success' : 'warning'"
+                  >
+                    {{ (row.status ?? 'ACTIVE') === 'ACTIVE' ? '在册' : '已转出' }}
+                  </el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column v-if="canManage" label="操作" width="150" align="right">
+                <template #default="{ row }">
+                  <el-button size="small" @click="openStuEdit(row)">编辑</el-button>
+                  <el-button
+                    v-if="(row.status ?? 'ACTIVE') === 'ACTIVE'"
+                    size="small" type="warning" plain
+                    @click="removeStu(row)"
+                  >
+                    转出
+                  </el-button>
+                </template>
+              </el-table-column>
+            </el-table>
+          </div>
+        </div>
+
+        <!-- ══════ 学情 ══════ -->
+        <div v-show="mode === 'study'">
+          <StudyPanel
+            :rows="studyRows"
+            :weak-nodes="weakNodes"
+            :min-confidence="minConfidence"
+            :loading="studyLoading"
+          />
+        </div>
+      </template>
+    </div>
 
     <!-- ══════════ 班级表单 ══════════ -->
     <el-dialog
@@ -559,40 +951,15 @@ function downloadTemplate() {
       :title="formMode === 'create' ? '新建班级' : '编辑班级'"
       width="520px"
     >
-      <el-alert
-        v-if="formError" type="error" :title="formError" show-icon
-        :closable="false" style="margin-bottom: 12px"
-      />
-      <el-form label-width="88px" label-position="right">
-        <!-- ★ 归属教师：只有学校账户能改（指派历史无主班 / 离职转接）。
-             教师改不了自己的归属，所以这项对他不显示。 -->
-        <el-form-item
-          v-if="auth.can('org.classroom.assign')"
-          label="归属教师"
-        >
-          <el-select
-            v-model="form.owner_id"
-            clearable
-            filterable
-            placeholder="未指派（任何教师都看不到这个班）"
-            style="width: 100%"
-          >
-            <el-option
-              v-for="t in teachers"
-              :key="t.id"
-              :label="`${t.real_name || t.username}（${t.username}）`"
-              :value="t.id"
-            />
-          </el-select>
-        </el-form-item>
+      <el-form label-width="88px" size="small">
         <el-form-item label="班级名称" required>
-          <el-input v-model="form.name" placeholder="如：机械制造 1 班" />
+          <el-input v-model="form.name" placeholder="如 机械制造1班" />
         </el-form-item>
         <el-form-item label="年级" required>
-          <el-input v-model="form.grade" placeholder="如：2026级" />
+          <el-input v-model="form.grade" placeholder="如 2026级" />
         </el-form-item>
         <el-form-item label="学年" required>
-          <el-input v-model="form.academic_year" placeholder="如：2026-2027" />
+          <el-input v-model="form.academic_year" placeholder="如 2026-2027" />
         </el-form-item>
         <el-form-item label="学段">
           <el-select v-model="form.grade_band" style="width: 100%">
@@ -605,17 +972,30 @@ function downloadTemplate() {
         <el-form-item label="专业">
           <el-select
             v-model="form.major_id" clearable
-            placeholder="可不填" style="width: 100%"
+            placeholder="不填表示不分专业" style="width: 100%"
           >
             <el-option
               v-for="m in majors" :key="m.id" :label="m.name" :value="m.id"
             />
           </el-select>
         </el-form-item>
-        <p class="cls__note">
-          ★ 同一学年内<b>班级名不可重复</b>（不同学年可以同名）。
-        </p>
+        <el-form-item v-if="auth.can('org.classroom.assign')" label="归属教师">
+          <el-select
+            v-model="form.owner_id" clearable filterable
+            placeholder="指派给某位教师（离职转接 / 历史班）"
+            style="width: 100%"
+          >
+            <el-option
+              v-for="t in teachers" :key="t.id"
+              :label="t.real_name || t.username" :value="t.id"
+            />
+          </el-select>
+        </el-form-item>
       </el-form>
+      <el-alert
+        v-if="formError" type="error" :title="formError" show-icon
+        :closable="false" style="margin-bottom: 8px"
+      />
       <template #footer>
         <el-button @click="formVisible = false">取消</el-button>
         <el-button type="primary" :loading="formSaving" @click="save">
@@ -624,155 +1004,37 @@ function downloadTemplate() {
       </template>
     </el-dialog>
 
-    <!-- ══════════ 名册抽屉 ══════════ -->
-    <el-drawer
-      v-model="rosterVisible"
-      :title="`名册 · ${rosterClassroom?.name ?? ''}`"
-      size="900px"
-    >
-      <div v-loading="rosterLoading" class="cls__roster">
-        <el-alert
-          v-if="rosterError" type="error" :title="rosterError" show-icon
-          :closable="false" style="margin-bottom: 10px"
-        />
-
-        <!-- 摘要：在册 / 已绑定 / 学号位数 -->
-        <div class="cls__stats">
-          <div class="cls__stat">
-            <div class="cls__stat-n">{{ activeCount }}</div>
-            <div class="cls__stat-t">在册学生</div>
-          </div>
-          <div class="cls__stat">
-            <div class="cls__stat-n">{{ boundCount }}</div>
-            <div class="cls__stat-t">已绑系统账号</div>
-          </div>
-          <div
-            class="cls__stat"
-            :class="{ 'cls__stat--warn':
-                      (rosterBrief?.inferred_digits ?? null) == null }"
-          >
-            <div class="cls__stat-n">
-              {{ rosterBrief?.inferred_digits ?? '—' }}
-            </div>
-            <div class="cls__stat-t">推断学号位数</div>
-          </div>
-        </div>
-
-        <!-- 位数不统一告警：这会让 OMR 整片读错 -->
-        <el-alert
-          v-if="rosterBrief
-                && Object.keys(rosterBrief.digit_distribution || {}).length > 1"
-          type="warning"
-          show-icon
-          :closable="false"
-          style="margin-bottom: 10px"
-        >
-          <template #title>
-            <b>学号位数不统一</b> —— 答题卡的学号区按「出现最多的位数」排版，
-            位数不一致的学生会整片读错。
-          </template>
-          <div class="cls__dim">
-            {{
-              Object.entries(rosterBrief.digit_distribution)
-                .map(([k, v]) => `${k} 位 ${v} 人`).join('、')
-            }}
-          </div>
-        </el-alert>
-
-        <div class="cls__toolbar">
-          <el-radio-group v-model="rosterStatus" size="small">
-            <el-radio-button label="ACTIVE">在册</el-radio-button>
-            <el-radio-button label="LEFT">已转出</el-radio-button>
-            <el-radio-button label="">全部</el-radio-button>
-          </el-radio-group>
-          <div class="cls__toolbar-acts">
-            <el-button size="small" @click="downloadTemplate">
-              下载导入模板
-            </el-button>
-            <el-button size="small" @click="openImport">批量导入</el-button>
-            <el-button size="small" type="primary" @click="openStuCreate">
-              加一名学生
-            </el-button>
-          </div>
-        </div>
-
-        <el-table :data="shownRoster" size="small" style="width: 100%">
-          <el-table-column prop="seat_no" label="座号" width="70" />
-          <el-table-column prop="student_no" label="学号" width="140" />
-          <el-table-column prop="name" label="姓名" min-width="120" />
-          <el-table-column label="系统账号" width="110">
-            <template #default="{ row }">
-              <el-tag v-if="row.is_bound" size="small" type="success">
-                已绑定
-              </el-tag>
-              <el-tag v-else size="small" type="info">未绑定</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="状态" width="90">
-            <template #default="{ row }">
-              <el-tag
-                size="small"
-                :type="(row.status ?? 'ACTIVE') === 'ACTIVE'
-                  ? 'success' : 'warning'"
-              >
-                {{ (row.status ?? 'ACTIVE') === 'ACTIVE' ? '在册' : '已转出' }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="操作" width="150" align="right">
-            <template #default="{ row }">
-              <el-button size="small" @click="openStuEdit(row)">编辑</el-button>
-              <el-button
-                v-if="(row.status ?? 'ACTIVE') === 'ACTIVE'"
-                size="small" type="warning" plain
-                @click="removeStu(row)"
-              >
-                转出
-              </el-button>
-            </template>
-          </el-table-column>
-        </el-table>
-      </div>
-    </el-drawer>
-
     <!-- ══════════ 学生表单 ══════════ -->
     <el-dialog
       v-model="stuVisible"
       :title="stuMode === 'create' ? '加一名学生' : '编辑学生'"
-      width="480px"
-      append-to-body
+      width="440px"
     >
-      <el-alert
-        v-if="stuError" type="error" :title="stuError" show-icon
-        :closable="false" style="margin-bottom: 12px"
-      />
-      <el-form label-width="72px">
+      <el-form label-width="72px" size="small">
         <el-form-item label="学号" required>
           <el-input
             v-model="stuForm.student_no"
             :disabled="stuMode === 'edit'"
-            placeholder="如：2026001"
+            placeholder="与答题卡学号区一致"
           />
+          <div v-if="stuMode === 'edit'" class="zf-dim cls__hint">
+            学号不可改：它是答题卡认人的唯一依据，改学号等于换一个人。
+          </div>
         </el-form-item>
         <el-form-item label="姓名" required>
           <el-input v-model="stuForm.name" />
         </el-form-item>
         <el-form-item label="座号">
-          <el-input v-model="stuForm.seat_no" placeholder="可不填" />
+          <el-input v-model="stuForm.seat_no" placeholder="可留空" />
+          <div class="zf-dim cls__hint">
+            座号是你的座位号；系统排的坐标在「概览」的座位表里。
+          </div>
         </el-form-item>
       </el-form>
       <el-alert
-        v-if="stuMode === 'edit'"
-        type="info" :closable="false" show-icon
-      >
-        <template #title>
-          学号<b>不可修改</b>
-        </template>
-        <div class="cls__dim">
-          它是答题卡认人的唯一依据，改学号等于换一个人（历史成绩会错挂）。
-          需要换学号请「转出旧的 + 加入新的」。
-        </div>
-      </el-alert>
+        v-if="stuError" type="error" :title="stuError" show-icon
+        :closable="false"
+      />
       <template #footer>
         <el-button @click="stuVisible = false">取消</el-button>
         <el-button type="primary" :loading="stuSaving" @click="saveStu">
@@ -781,74 +1043,66 @@ function downloadTemplate() {
       </template>
     </el-dialog>
 
-    <!-- ══════════ 批量导入 ══════════ -->
-    <el-dialog
-      v-model="impVisible" title="批量导入名册" width="640px"
-      append-to-body
-    >
-      <p class="cls__note">
-        从 Excel / WPS 里<b>复制两列（学号、姓名）</b>粘贴到下面即可。
-        支持 Tab、逗号、空格分隔，自动跳过表头行。
-      </p>
+    <!-- ══════════ 学生档案（座位表与名册共用） ══════════ -->
+    <StudentProfileDrawer
+      v-model="profileVisible"
+      :row="profileRow"
+      :classroom-name="current?.name ?? ''"
+      :mastery="profileMastery"
+      :tone="profileTone"
+      :weak-nodes="profileWeak"
+      :can-manage="canManage"
+      @edit="editFromProfile"
+    />
+
+    <!-- ══════════ 导入 ══════════ -->
+    <el-dialog v-model="impVisible" title="批量导入名册" width="640px">
+      <el-alert
+        type="info" :closable="false" show-icon
+        style="margin-bottom: 10px"
+      >
+        <template #title>
+          从 Excel 复制两列（学号、姓名）粘贴进来即可；第三列「座号」可选。
+          先<b>预检</b>再导入 —— 学号重复或位数不一致必须让你先看到。
+        </template>
+      </el-alert>
+
       <el-input
         v-model="impText" type="textarea" :rows="8"
-        placeholder="2026001&#9;张三&#10;2026002&#9;李四"
+        placeholder="2026001&#9;张三&#9;01"
+        @input="impValidation = null"
       />
-      <div class="cls__improw">
+
+      <div class="cls__impacts">
         <el-checkbox v-model="impReplace">
-          先清空现有名册（<b>整表替换</b>，会把现有学生标为「已转出」）
+          整表替换（会把名册里不在本次名单中的人置为「已转出」）
         </el-checkbox>
         <el-button size="small" :loading="impBusy" @click="doPreview">
-          预检（不写库）
+          预检
         </el-button>
       </div>
 
       <el-alert
         v-if="impError" type="error" :title="impError" show-icon
-        :closable="false" style="margin-top: 10px"
+        :closable="false" style="margin-top: 8px"
       />
 
-      <div v-if="impPreview.length" class="cls__impres">
-        <div class="cls__dim">
-          解析出 <b>{{ impPreview.length }}</b> 行
-          <template v-if="impValidation">
-            · 阻断 <b class="zf-danger">{{ impValidation.blocking.length }}</b>
-            · 告警 <b>{{ impValidation.warnings.length }}</b>
-          </template>
-        </div>
-
+      <div v-if="impValidation" class="cls__impresult">
         <el-alert
-          v-if="impValidation && !impValidation.can_import"
-          type="error" :closable="false" show-icon
-          title="有阻断项，导入会被整体拒绝"
-          style="margin: 8px 0"
-        >
-          <div class="cls__dim">
-            ★ 不做部分导入 —— 那会让名册处于「一半旧一半新」的状态，
-            比导入失败更难排查。
+          :type="impValidation.can_import ? 'success' : 'error'"
+          :title="impValidation.summary" show-icon :closable="false"
+        />
+        <div v-if="impValidation.blocking.length" class="cls__issues">
+          <b>阻断项</b>
+          <div v-for="(it, i) in impValidation.blocking" :key="`b${i}`">
+            第 {{ it.row }} 行 · {{ it.detail }}
           </div>
-        </el-alert>
-
-        <el-table
-          v-if="impValidation?.blocking.length"
-          :data="impValidation.blocking" size="small"
-          max-height="200" style="margin-top: 6px"
-        >
-          <el-table-column prop="row" label="行" width="60" />
-          <el-table-column prop="student_no" label="学号" width="120" />
-          <el-table-column prop="detail" label="问题" min-width="220" />
-        </el-table>
-
-        <el-table
-          v-else :data="impPreview.slice(0, 20)" size="small"
-          max-height="200" style="margin-top: 6px"
-        >
-          <el-table-column prop="student_no" label="学号" width="140" />
-          <el-table-column prop="name" label="姓名" min-width="120" />
-          <el-table-column prop="seat_no" label="座号" width="80" />
-        </el-table>
-        <div v-if="impPreview.length > 20" class="cls__dim">
-          仅预览前 20 行，共 {{ impPreview.length }} 行
+        </div>
+        <div v-if="impValidation.warnings.length" class="cls__issues">
+          <b>提示</b>
+          <div v-for="(it, i) in impValidation.warnings" :key="`w${i}`">
+            第 {{ it.row }} 行 · {{ it.detail }}
+          </div>
         </div>
       </div>
 
@@ -856,11 +1110,10 @@ function downloadTemplate() {
         <el-button @click="impVisible = false">取消</el-button>
         <el-button
           type="primary" :loading="impBusy"
-          :disabled="!impPreview.length
-                     || (impValidation ? !impValidation.can_import : false)"
+          :disabled="!impValidation?.can_import || !impPreview.length"
           @click="doImport"
         >
-          确认导入
+          导入 {{ impPreview.length }} 人
         </el-button>
       </template>
     </el-dialog>
@@ -868,61 +1121,94 @@ function downloadTemplate() {
 </template>
 
 <style scoped>
-.cls__acts { display: flex; gap: 8px; }
-.cls__note {
-  margin: 0;
-  font-size: 12px;
-  color: var(--zf-text-tertiary);
-  line-height: 1.7;
+.cls {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--zf-space-4);
 }
-.cls__dim {
-  font-size: 12px;
-  color: var(--zf-text-tertiary);
-  line-height: 1.7;
-}
-.cls__roster { padding-bottom: 12px; }
 
-.cls__stats {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 10px;
-  margin-bottom: 12px;
+.cls__main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--zf-space-3);
+  /* ★ 档案抽屉是 `:modal="false"`（不遮页面，方便边看边对照座位表），
+     所以它不会自己让位 —— 右侧 420px 内的座位会被压住、点不到。
+     这里主动留出那块宽度，代价是一次 200ms 的过渡。 */
+  transition: padding-right 0.2s ease;
 }
-.cls__stat {
-  border: 1px solid var(--zf-border);
-  border-radius: 8px;
-  padding: 10px 14px;
-  background: var(--zf-bg-subtle);
+
+.cls__main--drawer { padding-right: 436px; }
+
+/* 窗口不够宽时不留白：宁可挡住，也不要挤成一条缝 */
+@media (max-width: 1440px) {
+  .cls__main--drawer { padding-right: 0; }
 }
-.cls__stat--warn { border-color: var(--zf-warning); }
-.cls__stat-n {
-  font-size: 22px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.2;
+
+.cls__acts { display: flex; gap: var(--zf-space-2); }
+
+/* 计数格可下钻：用真实按钮，键盘也能 Tab 到 */
+.cls__count {
+  font: inherit;
+  cursor: pointer;
+  border: 1px solid var(--zf-border-subtle);
+  text-align: center;
 }
-.cls__stat-t {
-  font-size: 12px;
-  color: var(--zf-text-tertiary);
-  margin-top: 2px;
-}
+.cls__count:hover { border-color: var(--zf-brand-border); }
+
+.cls__panel { display: flex; flex-direction: column; gap: var(--zf-space-3); }
 
 .cls__toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 10px;
-  flex-wrap: wrap;
+  display: flex; align-items: center; justify-content: space-between;
+  gap: var(--zf-space-3); flex-wrap: wrap;
 }
-.cls__toolbar-acts { display: flex; gap: 8px; }
+.cls__toolbar-acts { display: flex; gap: var(--zf-space-2); }
 
-.cls__improw {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-top: 10px;
-  gap: 10px;
+.cls__hint { font-size: var(--zf-text-xs); line-height: 1.5; margin-top: 2px; }
+
+/* 表头副标：10px，比正文低一档 —— 用来区分「座号 / 座位」这类近义词 */
+.cls__th-sub {
+  font-size: 10px;
+  font-weight: var(--zf-weight-regular, 400);
+  line-height: 1.2;
+  color: var(--zf-text-tertiary);
 }
-.cls__impres { margin-top: 12px; }
+
+/* 名册里的姓名：是「看档案」的入口，长得像链接但用 button（键盘可达） */
+.cls__name {
+  padding: 0;
+  font: inherit;
+  color: var(--zf-brand-deep);
+  background: none;
+  border: 0;
+  cursor: pointer;
+  text-underline-offset: 2px;
+}
+
+.cls__name:hover { text-decoration: underline; }
+
+.cls__impacts {
+  display: flex; align-items: center; justify-content: space-between;
+  margin-top: var(--zf-space-2);
+}
+
+.cls__impresult { display: flex; flex-direction: column; gap: var(--zf-space-2); margin-top: var(--zf-space-2); }
+
+.cls__issues {
+  font-size: var(--zf-text-sm);
+  color: var(--zf-text-secondary);
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+/* 窄屏：左栏收进顶部（教师端基线 1366，这里只兜底更小的窗口） */
+@media (max-width: 1200px) {
+  .cls { flex-direction: column; }
+  .cls :deep(.csd) {
+    width: 100%;
+    max-height: 240px;
+    position: static;
+  }
+}
 </style>

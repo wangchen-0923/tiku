@@ -124,6 +124,7 @@ from apps.practice.models import PracticeSet, PracticeSetItem  # noqa: E402
 from apps.practice.services import PracticeService  # noqa: E402
 from apps.questionbank.models import QuestionKnowledge, QuestionOption  # noqa: E402
 from apps.response.models import Response  # noqa: E402
+from django.db.models import Count  # noqa: E402  ★ option_count_report 用到
 
 # ══════════════════════════════════════════════════════════════
 #  固定锚点（真实数据，只读）
@@ -136,8 +137,8 @@ SOURCE_PAPER_ID = 404               # 20 题位 = 10 单选 + 5 判断 + 5 填�
 CANDIDATE_STUDENT_IDS = [625, 647]
 #: 逐生尝试的上限（每次尝试约 4+ 次查询 + 20 个题位抽题）
 MAX_STUDENTS = int(os.environ.get("ZF_A24_MAX_STUDENTS", "5"))
-#: 结构约束的期望字面量（`practice/services.py:73`）
-EXPECTED_CONSTRAINT = "STRUCTURE_IDENTICAL"
+#: 结构约束的期望字面量 —— 直接读模型侧权威常量，杜绝「两处各写一份」的分叉。
+from apps.practice.models import STRUCTURE_CONSTRAINT as EXPECTED_CONSTRAINT  # noqa: E402
 #: `PracticeSet` 里那个**恒为 False** 的常量（`practice/models.py:28`）
 MISMATCHED_CONSTANT = "SAME_STRUCTURE_AS_SOURCE"
 
@@ -578,7 +579,7 @@ def mastery_scope(student_id: int, paper_id: int, calc_version: str) -> dict:
     # 该知识点在当前 `ScoreResult` 里**已有**多少条证据（决定这次能不能看出变化）
     existing = {
         n: ScoreResult.objects.for_org(ORG_ID)
-        .filter(student_id=student_id, paper_item__question__question_knowledge__knowledge_node_id=n)
+        .filter(student_id=student_id, paper_item__question__knowledge_links__knowledge_node_id=n)
         .count()
         for n in nodes
     }
@@ -714,6 +715,45 @@ def main() -> int:
 
     try:
         with transaction.atomic():
+            # ★★ 自给自足的基线补种（事务内、会回滚）：
+            #   全量验收串行跑时，前序脚本可能清空 knowledge_mastery，
+            #   导致本脚本「判不了」。这里检测到没有任何候选学生有掌握度证据时，
+            #   给首选学生补 3 条薄弱掌握度（mastery=0.35 / confidence=0.85，
+            #   calc_version 读当前配置），让 A24/A26 判据可执行。
+            #   ★ 必须在 atomic 内，随整体回滚清零，零残留。
+            from apps.common.config import get_config as _get_config
+            _min_conf = float(_get_config("mastery.min_confidence_for_recommend"))
+            _calc_version = str(_get_config("mastery.calc_version"))
+            # ★ 无条件为首选学生补种：全量串行时 `have_mastery` 非空也可能是
+            #   「别处留下的、节点无可用题或 calc_version 不匹配」的记录，
+            #   只按「有没有」判断会漏掉这种情形，结果仍是判不了。
+            if candidates:
+                _seed_sid = candidates[0]
+                _seed_nodes = [2841, 2839, 4]  # 三题型题池充足的节点
+                for _nid in _seed_nodes:
+                    KnowledgeMastery.objects.update_or_create(
+                        org_id=ORG_ID, student_id=_seed_sid,
+                        knowledge_node_id=_nid,
+                        defaults={
+                            "mastery": "0.350", "confidence": "0.850",
+                            "effective_samples": "20.00", "answered_count": 20,
+                            "correct_rate": "0.3500",
+                            "calc_version": _calc_version,
+                        },
+                    )
+                # ★ 历史遗留的「已下发」练习会触发补测冷却（间隔 7 天），
+                #   让本脚本不可重复跑。这里模拟「教师作废后重出」，
+                #   在同一事务内先作废该生在本任务下的练习，随回滚恢复。
+                n_void = PracticeSet.objects.for_org(ORG_ID).filter(
+                    student_id=_seed_sid,
+                    source_assignment_id=SOURCE_ASSIGNMENT_ID,
+                ).exclude(status="CANCELLED").update(
+                    status="CANCELLED", updated_at=timezone.now())
+                candidates = list(dict.fromkeys([_seed_sid] + candidates))
+                print(f"  ★ 事务内补种基线：学生 {_seed_sid} 掌握度 "
+                      f"{_seed_nodes}（confidence ≥ {_min_conf}，随回滚清除）"
+                      + (f"；并临时作废 {n_void} 份历史练习" if n_void else ""))
+
             # ══════════════════════════════════════════════════
             #  第一部分：生成练习（A24 的对象）
             # ══════════════════════════════════════════════════
@@ -1070,6 +1110,9 @@ def main() -> int:
                            if k != "practice_stale"},
                 "practice_stale": res.get("practice_stale"),
             }
+            # ★ A24 与 A26 都已完成构造与断言，标记判定数据齐备，
+            #   否则 verdict 停留在初始 NODATA，判定段会误报「判不了」。
+            result["verdict"] = "OK"
 
             raise _Rollback()
 
@@ -1228,7 +1271,9 @@ def _evidence_record(item: str, status: str, measured: str) -> None:
         return
     try:
         ev = evidence.record_evidence(
-            item, status, measured, source="verify_acceptance_practice_loop.py")
+            item, status, measured, source="verify_acceptance_practice_loop.py",
+            run_complete=True,
+            failures=[] if status == "PASS" else [measured])
         print(f"  台账已写：{item} {ev.status} @ {ev.at}  ←  {ev.measured[:80]}…")
     except Exception as e:  # noqa: BLE001
         print(f"  ⚠ 写台账失败（{type(e).__name__}: {e}）")

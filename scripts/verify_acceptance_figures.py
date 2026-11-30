@@ -325,6 +325,26 @@ def mk_asset(tag: str, *, byte_size: int = 2048) -> Asset:
     return a
 
 
+def _owner_id() -> int:
+    """建题必须带的创建人（V-189，2026-11-23）。
+
+    ★ `create_question()` 与 `question.created_by_id` 现在都是必填/非空：
+      无主的题在题库列表里对谁都不显示，而接口一路 200。
+      本脚本原来没传创建人，靠「允许 NULL」蒙混过去。
+    """
+    from django.contrib.auth import get_user_model
+
+    U = get_user_model()
+    candidates = U.objects.filter(org_id=ORG_ID, deleted_at__isnull=True)
+    user = (
+        candidates.exclude(role="STUDENT").order_by("id").first()
+        or candidates.order_by("id").first()
+    )
+    if user is None:
+        raise SystemExit(f"✗ 机构 {ORG_ID} 没有任何用户，无法建验收题")
+    return user.pk
+
+
 def mk_question(tag: str, *, stem: str | None = None,
                 status: str = QuestionStatus.APPROVED) -> Question:
     """建一道单选真题（4 个选项、答案 A）。"""
@@ -340,6 +360,7 @@ def mk_question(tag: str, *, stem: str | None = None,
         difficulty=3,
         status=status,
         check_duplicate=True,
+        created_by_id=_owner_id(),
     )
     CREATED["question"].append(q.id)
     return q

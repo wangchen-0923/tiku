@@ -522,10 +522,14 @@ def run_a27(teacher, client, course_id: int, node_id: int,
             {"type": "FILL_BLANK", "count": 4, "score_each": 2,
              "difficulty_range": [1, 5], "title": "三、填空题"},
         ]}
+        # ★★ 判据是「池子能撑住本次 20 题组卷」，不是某个固定总数。
+        #   这里曾写死 `pool_n == 1943`：题库随造数/导入一涨到 1949 就红，
+        #   而池子完全正常 —— 红的原因是**尺子被钉在旧快照上**。
+        #   实测数照常打出来当证据。
         pool_n, pool_ms = ms(lambda: PaperSelector.usable_questions(
             ORG_ID, course_id=course_id).count())
         check("A27", "组卷候选池（PaperSelector.usable_questions）可用",
-              pool_n == 1943, f"{pool_n} 题，{pool_ms:.1f}ms")
+              pool_n >= 20, f"{pool_n} 题（本次需 20 题），{pool_ms:.1f}ms")
 
         with rolled_back("A27/A28 真实组卷（新建试卷 + 组 20 题）"):
             paper, t_create_ms = ms(lambda: PaperService.create_paper(

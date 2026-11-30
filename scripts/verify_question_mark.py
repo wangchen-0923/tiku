@@ -178,13 +178,19 @@ check("★★ 默认 `only_unmarked` → 列出的题 `difficulty_manual` 都是
       f"{[it.get('difficulty_manual') for it in items]}")
 
 # `after_id` 可续
-if items:
-    last = ids[-1]
-    st, j = call(f"{B}/questions/mark-queue/?after_id={last}&limit=3", tk=tok)
+#
+# ★ 游标不能取「第一页最后一条」：队列正好只有一页时，它的后面**本来就没有**
+#   题，`ids2 == []` 是对的，而断言会把「队列到底了」误判成「游标坏了」。
+#   所以取第一页**中间**那条：只要队列有 ≥2 条，它的后面就必定还有题。
+if len(items) >= 2:
+    probe = ids[len(ids) // 2]
+    st, j = call(f"{B}/questions/mark-queue/?after_id={probe}&limit=3", tk=tok)
     ids2 = [x["id"] for x in ((j.get("data") or {}).get("items") or [])]
     check("★★ `after_id` 从该题**之后**继续（刷新后可续）",
-          bool(ids2) and min(ids2) > last,
-          f"after={last} → {ids2}")
+          bool(ids2) and min(ids2) > probe,
+          f"after={probe} → {ids2}")
+else:
+    print("  ○ 跳过 `after_id` 续页断言 —— 队列不足 2 条，后面无题可续")
 
 # 非法参数不炸
 st, j = call(f"{B}/questions/mark-queue/?course_id=abc&after_id=xyz&limit=zz",
@@ -200,16 +206,31 @@ section("M2 · ★★★ 打标写入（设计文档 §四 的四条契约）")
 
 st, j = call(f"{B}/questions/mark-queue/?limit=1", tk=tok)
 first = ((j.get("data") or {}).get("items") or [None])[0]
-if not first:
+
+# ★★ 判据是「剩余数够不够」，不是「队列空不空」。
+#   队列里只剩 1 道时，标完就没有下一题 —— 契约 ④（直接返回下一题）
+#   必然红，而红的真实原因是**载体不够**，不是接口坏了。
+#   历史残留（上轮中断没清理的临时题）正好会制造这个 1 道的情形。
+_remaining = int((prog or {}).get("remaining") or 0)
+if first and _remaining < 3:
+    _need = 3 - _remaining
+    _new = _make_temp_questions(tok, _need)
+    if _new:
+        print(f"     ★ 待打标队列只剩 {_remaining} 道（不足 3 道）"
+              f"→ 自建 {len(_new)} 道已审核临时题 {_new} 作为载体")
+        st, j = call(f"{B}/questions/mark-queue/?limit=1", tk=tok)
+        first = ((j.get("data") or {}).get("items") or [None])[0]
+        # ★ 进度是**全库统计**，刚加了题 → 必须重新取基线，
+        #   否则 M3 段「两种筛选下进度相同」会因分母变化而红
+        #   （红的原因是**尺子没校准**，不是进度算错）。
+        prog = (j.get("data") or {}).get("progress") or prog
+elif not first:
     _new = _make_temp_questions(tok, 2)
     if _new:
         print(f"     ★ 队列为空（全库已全部人工打标，这是**终态**）"
               f"→ 自建 {len(_new)} 道已审核临时题 {_new} 作为载体")
         st, j = call(f"{B}/questions/mark-queue/?limit=1", tk=tok)
         first = ((j.get("data") or {}).get("items") or [None])[0]
-        # ★ 进度是**全库统计**，刚加了 2 道题 → 必须重新取基线，
-        #   否则 M3 段「两种筛选下进度相同」会因分母差 2 而红
-        #   （红的原因是**尺子没校准**，不是进度算错）。
         prog = (j.get("data") or {}).get("progress") or prog
 if not first:
     check("★ 有可打标的题", False, "队列为空且自建临时题失败")

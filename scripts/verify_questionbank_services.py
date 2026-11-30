@@ -105,7 +105,12 @@ def main() -> int:
 
 def _run(org) -> int:
     org_id = org.id
-    course = Course.objects.for_org(org_id).get(code="JXJC")
+    # ★ 编码唯一性是 `(机构, 编码, 创建人)`（批次 B 一人一棵树之后）——
+    #   同一个机构里可能同时有平台账户的 JXJC 和教师挂载出来的 JXJC，
+    #   `get(code=)` 会抛 MultipleObjectsReturned。取 id 最小那门
+    #   （= 平台账户的公共课，即本脚本想要的种子课程）。
+    course = (Course.objects.for_org(org_id)
+              .filter(code="JXJC").order_by("id").first())
     node = KnowledgeNode.objects.for_org(org_id).filter(course=course).first()
     node2 = KnowledgeNode.objects.for_org(org_id).filter(course=course)[1]
     cleanup(org_id)
@@ -236,6 +241,7 @@ def _run(org) -> int:
         node_ids=[node.id],
         difficulty=2.5,
         source_type="TEST",
+        created_by_id=op.id,
     )
     check("创建成功", q1.id is not None)
     check("默认状态为 DRAFT", q1.status == QuestionStatus.DRAFT, q1.status)
@@ -267,6 +273,10 @@ def _run(org) -> int:
             ],
             "answer": {"value": "A"},
             "source_type": "TEST",
+            # ★ 建题必须带创建人（V-189，2026-11-23）。放在 base 里而不是
+            #   逐个调用点补：下面这些 case 是**故意传错参数**看是否被拒，
+            #   缺创建人会先抛「缺创建人」，断言照样通过却验错了东西。
+            "created_by_id": op.id,
         }
         base.update(kwargs)
         try:
@@ -284,6 +294,7 @@ def _run(org) -> int:
                  {"label": "B", "content_text": "错误"}],
         answer={"value": True},
         source_type="TEST",
+        created_by_id=op.id,
     )
     check("判断题创建成功", tf.answer_text == "正确", tf.answer_text)
     check("判断题 A 选项标为正确",
@@ -296,6 +307,7 @@ def _run(org) -> int:
                  {"label": "B", "content_text": "错误"}],
         answer={"value": False},
         source_type="TEST",
+        created_by_id=op.id,
     )
     check("答案为 false 时 B 标为正确",
           list(tf_false.options.filter(is_correct=True).values_list("label", flat=True)) == ["B"])
@@ -310,6 +322,7 @@ def _run(org) -> int:
                      {"label": "B", "content_text": "错误"}],
             answer={"value": "A"},
             source_type="TEST",
+            created_by_id=op.id,
         )
     except ZfError:
         str_answer_blocked = True
@@ -327,6 +340,7 @@ def _run(org) -> int:
                 {"label": "C", "content_text": "c"}, {"label": "D", "content_text": "d"},
             ],
             answer={"value": "A"}, source_type="TEST",
+            created_by_id=op.id,
         )
     except ZfError as e:
         dup_blocked = "DUPLICATE" in str(getattr(e, "zf_code", ""))
@@ -351,6 +365,7 @@ def _run(org) -> int:
             {"label": "D", "content_text": "圆柱滚子"},
         ],
         answer={"value": "B"}, node_ids=[node2.id], source_type="TEST",
+        created_by_id=op.id,
     )
     q2 = QuestionService.submit_for_review(org_id=org_id, question_id=q2.id)
     check("DRAFT → PENDING_REVIEW", q2.status == QuestionStatus.PENDING_REVIEW)
@@ -377,6 +392,7 @@ def _run(org) -> int:
             {"label": "D", "content_text": "增大扭矩"},
         ],
         answer={"value": "B"}, source_type="TEST",
+        created_by_id=op.id,
     )
     no_reason = False
     try:
@@ -403,6 +419,7 @@ def _run(org) -> int:
             {"label": "D", "content_text": "5 与 50"},
         ],
         answer={"value": "B"}, source_type="TEST",
+        created_by_id=op.id,
     )
     asset = _make_asset(org_id, "fig_q4.png")
     img = QuestionImage.objects.create(
@@ -453,6 +470,7 @@ def _run(org) -> int:
         options=[{"label": "A", "content_text": "正确"},
                  {"label": "B", "content_text": "错误"}],
         answer={"value": True}, source_type="TEST",
+        created_by_id=op.id,
     )
     qb = QuestionService.create_question(
         org_id=org_id, course_id=course.id, question_type="TRUE_FALSE",
@@ -460,6 +478,7 @@ def _run(org) -> int:
         options=[{"label": "A", "content_text": "正确"},
                  {"label": "B", "content_text": "错误"}],
         answer={"value": False}, source_type="TEST",
+        created_by_id=op.id,
     )
     QuestionImage.objects.create(
         org_id=org_id, question=qb, attach_point="STEM",
@@ -481,6 +500,7 @@ def _run(org) -> int:
         options=[{"label": "A", "content_text": "正确"},
                  {"label": "B", "content_text": "错误"}],
         answer={"value": False}, source_type="TEST",
+        created_by_id=op.id,
     )
     QuestionService.delete_question(
         org_id=org_id, question_id=q5.id, reason="TEST 删除",

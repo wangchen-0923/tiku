@@ -61,6 +61,9 @@ DEFAULTS: dict[str, Any] = {
     "mastery.difficulty_weight_max": 1.0,
     "mastery.dedup_policy": "LATEST",
     "mastery.calc_version": "v1",
+    #: 学情摘要是否走模型生成。关（默认）时返回规则汇总，
+    #: 并显式标注 `source=STATS` / `ai_status=DISABLED` —— 不冒充 AI。
+    "analytics.summary.ai_enabled": False,
     "diagnosis.snapshot_min_interval_minutes": 10,
     "diagnosis.retain_full_snapshots_days": 365,
     # ── 难度体系（13 文档三）──
@@ -81,12 +84,27 @@ DEFAULTS: dict[str, Any] = {
     #   要让「改配置真的生效」，得先把它接上（见进度记录 §6.7 技术债）。
     "grading.fill_blank.fuzzy_accept": 0.85,
     "grading.fill_blank.fuzzy_review": 0.75,
+    #: 存疑区间（review–accept 之间）给的**部分分比例**。
+    #: ★ 0 = 不给分（只标记待复核）；0.5 = 相近答案给半分。
+    #:   给分不等于判对：`needs_review` 仍为 True，教师改一空即覆盖。
+    "grading.fill_blank.unsure_ratio": 0.5,
     "grading.fill_blank.fuzzy_max_len": 12,
     "grading.fill_blank.enable_ai": True,
     "grading.fill_blank.ai_min_confidence": 0.85,
     "grading.fill_blank.ai_review_confidence": 0.95,
     "grading.multi_choice.allow_partial": False,
     "grading.multi_choice.partial_factor": 0.5,
+    # ── 扫描填空「一键后台批改」（2026-11-21）──
+    #: 单次整卷任务的费用上限（元）。★ 按 token 折算后一个班约 ¥0.9，
+    #:   20 元 ≈ 2000 次调用；超限必须带 `confirm_cost` 才投递。
+    #:   ★ 这个闸在 **job 层**判——`scan_fill_blank.MAX_COST_YUAN`（0.05）
+    #:     是**单份**闸，而单份实测仅 ¥0.0078，它从来不触发。
+    "grading.scan_fill_blank.max_cost_yuan": 20.0,
+    #: 批次置 COMPLETED 后是否自动投递整卷任务。
+    #: ★ 默认关：老师可能还没确认答题卡拍全，钱就已经扣了。
+    "grading.scan_fill_blank.auto_run": False,
+    #: 一次任务最多处理多少份（题 × 人）。防止误选整册卷面把额度打光。
+    "grading.scan_fill_blank.max_pairs": 600,
     # ── OMR 识别（13 文档五）──
     # 分通道：`channel` 参数取 UPLOAD / PHONE_H5
     "omr.fill_threshold_filled": {"UPLOAD": 0.45, "PHONE_H5": 0.50},
@@ -105,6 +123,20 @@ DEFAULTS: dict[str, Any] = {
     "paper.compose.max_retry_rounds": 2,
     "paper.difficulty_relax_step": 0.5,
     "paper.difficulty_relax_max_rounds": 2,
+    # ── 学情组卷（一生一卷 T15）：薄弱知识点在卷面中应占的分值比。
+    #    标量最省事——get_config() 对 dict 默认值会按「分通道配置」
+    #    处理并要求 channel，标量则直接走 DEFAULTS。 ──
+    "paper.diagnosis.weak_quota": 0.65,
+    # ── 练习包导出（一生一卷 A41/A42）──
+    "practice.export.zip_retain_hours": 24,
+    "practice.export.include_generic_sheet": True,
+    "practice.export.precheck_layout": True,
+    #: 同参数二次导出是否复用未过期的产物（避免连点产生多份大包）
+    "practice.export.cache_reuse": True,
+    #: 同一「学生 × 源任务」最多可生成的练习份数（作废的不占配额）
+    "practice.retake.max_count": 3,
+    #: 两次生成之间的最小间隔天数（首次生成不受限）
+    "practice.retake.interval_days": 7,
     # ── AI 生题可用性（06 文档 9.7.6 矩阵；★ 本轮新增）──
     #
     # ★★ 这个键在 06 文档的伪代码里写作

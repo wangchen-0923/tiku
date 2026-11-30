@@ -85,6 +85,44 @@ def _isolate_ai_idem_cache():
     yield
 
 
+@pytest.fixture(autouse=True)
+def _seed_judge_prompt():
+    """给错因判定灌一条**平台级**提示词模板。
+
+    ★★ 为什么必须有：2026-11-20（P0-3）起判定不再回落内置常量 ——
+      取不到模板就 `status=FAILED`，而失败只写日志。表现是
+      `pending_ai_tags()` 返回空列表，断言看上去像「标签没写进去」。
+
+      pytest 每次建全新测试库，`seed_prompt_templates` 灌进**开发库**的
+      那些行不在里面，所以必须在测试里显式建一条。用的仍是
+      `prompt_baseline.JUDGE_ERROR_TAG` 的原文 —— 不是另造一套更宽松的
+      测试专用 prompt，否则测的就不是线上那套约束了。
+
+    ★ 学段留 SECONDARY_VOCATIONAL（与 seed 一致）：`get_active()` 按
+      「学段精确档」取不到时，`_resolve_prompt` 会按 key 再取一次，
+      这条路径本身也要被测到。
+    """
+    from apps.ai.models import AIPromptTemplate, PromptTemplateStatus
+    from apps.ai.prompt_baseline import JUDGE_ERROR_TAG as BASE
+
+    AIPromptTemplate.objects.create(
+        org=None,
+        key=BASE["key"],
+        task=BASE["task"],
+        subject=BASE.get("subject", ""),
+        grade_band=BASE.get("grade_band", "SECONDARY_VOCATIONAL"),
+        system_prompt=BASE["system_prompt"],
+        user_prompt=BASE["user_prompt"],
+        output_schema=BASE.get("output_schema") or {},
+        glossary=BASE.get("glossary") or {},
+        few_shot=BASE.get("few_shot") or [],
+        kb_injection=BASE.get("kb_injection") or {},
+        version=1,
+        status=PromptTemplateStatus.ACTIVE,
+    )
+    yield
+
+
 @pytest.fixture()
 def world():
     """一套最小可用的「校—班—卷—题—作答—评分」。
@@ -111,6 +149,7 @@ def world():
         stem_hash=hashlib.sha256(stem.encode("utf-8")).hexdigest(),
         answer_text="螺纹升角小于当量摩擦角",
         explanation_text="自锁条件是升角小于当量摩擦角。",
+        created_by=teacher,
     )
     paper = Paper.objects.create(
         org=org, subject="JXJC", title="自锁测验", purpose="HOMEWORK",
@@ -377,7 +416,7 @@ def test_rejudge_collapses_duplicate_ai_items(world, echo):
         return error_tags.make_learning_tag(
             tag=tag, source=error_tags.SOURCE_AI, confidence=0.5)
 
-    _set_reasons(world, [ai_item("概念混淆"), ai_item("审题失误")])
+    _set_reasons(world, [ai_item("概念混淆"), ai_item("审题偏差")])
     echo([{"tag": "计算错误", "confidence": 0.8, "reason": "重判"}])
 
     _judge(world)
@@ -420,7 +459,7 @@ def test_teacher_confirmed_is_never_overwritten(world, echo):
     """
     _set_reasons(world, [
         error_tags.make_learning_tag(
-            tag="审题失误", source=error_tags.SOURCE_TEACHER),
+            tag="审题偏差", source=error_tags.SOURCE_TEACHER),
     ])
     p = echo([{"tag": "概念混淆", "confidence": 0.99, "reason": "模型不服"}])
 
@@ -430,7 +469,7 @@ def test_teacher_confirmed_is_never_overwritten(world, echo):
     assert res["written"] is False
     assert p.calls == [], "老师已确认却仍然调了模型（白花钱）"
     assert error_tags.counted_tags(_reload(world).deduction_reasons) == [
-        "审题失误"]
+        "审题偏差"]
 
 
 # ══════════════════════════════════════════════════════════════
@@ -512,11 +551,11 @@ def test_confirm_keeps_comment(world):
     """确认错因不许把评语冲掉（同一个数组里的两种东西）。"""
     _set_reasons(world, [{"reason": "字迹潦草"}])
 
-    _confirm(world, ["单位缺失"])
+    _confirm(world, ["计算错误"])
 
     reasons = _reload(world).deduction_reasons
     assert {"reason": "字迹潦草"} in reasons
-    assert error_tags.counted_tags(reasons) == ["单位缺失"]
+    assert error_tags.counted_tags(reasons) == ["计算错误"]
 
 
 def test_confirm_swallows_recompute_failure(world, monkeypatch):
@@ -533,13 +572,13 @@ def test_confirm_swallows_recompute_failure(world, monkeypatch):
     monkeypatch.setattr(
         GradingService, "after_score_change", staticmethod(boom))
 
-    res = _confirm(world, ["公式记错"])
+    res = _confirm(world, ["规则遗忘"])
 
-    assert res["confirmed_tags"] == ["公式记错"]
+    assert res["confirmed_tags"] == ["规则遗忘"]
     assert res["recompute"]["ok"] is False
     assert "analytics 挂了" in res["recompute"]["error"]
     assert error_tags.counted_tags(_reload(world).deduction_reasons) == [
-        "公式记错"]
+        "规则遗忘"]
 
 
 # ══════════════════════════════════════════════════════════════
@@ -595,7 +634,7 @@ def test_candidates_skip_correct_answers(world):
 def test_candidates_skip_teacher_confirmed(world):
     _set_reasons(world, [
         error_tags.make_learning_tag(
-            tag="审题失误", source=error_tags.SOURCE_TEACHER),
+            tag="审题偏差", source=error_tags.SOURCE_TEACHER),
     ])
     ids = ErrorTagService.judge_candidates(
         org_id=world["org"].id, assignment_id=world["assignment"].id,

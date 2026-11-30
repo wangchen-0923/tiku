@@ -55,6 +55,7 @@ class PracticeSetSerializer(serializers.ModelSerializer):
 
     student_name = serializers.CharField(
         source="student.real_name", read_only=True, default="")
+    student_no = serializers.SerializerMethodField()
     paper_title = serializers.CharField(
         source="paper.title", read_only=True, default="")
     item_count = serializers.SerializerMethodField()
@@ -63,7 +64,7 @@ class PracticeSetSerializer(serializers.ModelSerializer):
     class Meta:
         model = PracticeSet
         fields = [
-            "id", "student_id", "student_name",
+            "id", "student_id", "student_name", "student_no",
             "source_assignment_id", "paper_id", "paper_title",
             "assignment_id", "serial_no",
             "strategy", "status", "is_stale",
@@ -72,6 +73,31 @@ class PracticeSetSerializer(serializers.ModelSerializer):
             "item_count", "item_total_score",
             "export_generated_at", "created_at", "updated_at",
         ]
+
+    def get_student_no(self, obj) -> str:
+        """学号取自**名册快照**，不从 `username` 反推。
+
+        ★ 身份行的 `username` 是 `stu-{org}-{学号}`，看着能切出来，
+          但那是内部约定，一旦改名规则变化就会静默给出错号。
+          `AssignmentStudent.student_no` 是发布时冻结的快照，才是事实源。
+        ★★ 先看 `assignment`（已下发的单人任务），**再回落到
+          `source_assignment`**：`GENERATED` 状态的练习还没有 assignment，
+          只看 `assignment` 会让待审核的练习集学号全空
+          （而教师正是在这一步看名单挑卷）。
+        ★ 列表页 45 份练习会逐行取；`list_sets()` 已
+          `prefetch_related("assignment__students", "source_assignment__students")`。
+        """
+        for attr in ("assignment", "source_assignment"):
+            owner = getattr(obj, attr, None)
+            if owner is None:
+                continue
+            rows = getattr(owner, "students", None)
+            if rows is None:
+                continue
+            for row in rows.all():
+                if row.student_id == obj.student_id:
+                    return row.student_no
+        return ""
 
     def get_item_count(self, obj) -> int:
         return obj.items.count()
@@ -180,10 +206,14 @@ class GenerateForStudentSerializer(serializers.Serializer):
 
 
 class GenerateBatchSerializer(serializers.Serializer):
-    """批量为一次作业的所有学生生成。"""
+    """批量为一次作业的多名学生生成。"""
 
     source_assignment_id = serializers.IntegerField()
-    #: 不传则该作业下**所有已交卷**的学生
+    # ★ 必须显式给名单：空名单**不等于**「全班」。
+    #   原来这里写着「不传则该作业下所有已交卷的学生」，
+    #   但视图与服务的实现从来没有根据作业反查名册 ——
+    #   不传的结果是「0 名学生」，再报成「全部 0 名学生均无法生成练习」。
+    #   注释与实现分叉时，以实现为准并把注释改对（视图会直接拒绝空名单）。
     student_ids = serializers.ListField(
         child=serializers.IntegerField(), required=False, allow_null=True)
 
@@ -196,6 +226,20 @@ class ApproveSerializer(serializers.Serializer):
         required=False, allow_blank=True, default="", max_length=500)
 
 
+class PublishPracticeSerializer(serializers.Serializer):
+    """教师下发练习的输入。
+
+    · `valid_days` 有效期天数，默认 14。
+    · `title` 可选，覆盖默认任务标题。
+    """
+
+    valid_days = serializers.IntegerField(
+        required=False, default=14, min_value=1, max_value=365)
+    title = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True,
+        max_length=300, default=None)
+
+
 class MarkStaleSerializer(serializers.Serializer):
     """标记失效输入。
 
@@ -206,3 +250,10 @@ class MarkStaleSerializer(serializers.Serializer):
     student_id = serializers.IntegerField()
     node_ids = serializers.ListField(
         child=serializers.IntegerField(), allow_empty=False)
+
+
+class ExportPracticePackSerializer(serializers.Serializer):
+    """练习包导出输入。"""
+    practice_set_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1), allow_empty=False)
+    include_sheet = serializers.BooleanField(required=False, allow_null=True)

@@ -38,12 +38,12 @@ def main(ids: list[int]) -> int:
             continue
 
         # 先记下要清的 asset，再删批次（file_keys 随行一起没了）
-        asset_ids = set()
-        for k in batch.file_keys or []:
-            try:
-                asset_ids.add(int(k))
-            except (TypeError, ValueError):
-                pass
+        # ★ 2026-11-09：`file_keys` 两种结构都要认（裸 id / `{asset_id, role}`）。
+        #   只认裸 id 的话，新批次的源文件永远不会被这条清理脚本回收。
+        from apps.ingest import filekeys as _fk
+
+        asset_ids = set(_fk.paper_asset_ids(batch.file_keys))
+        asset_ids |= set(_fk.answer_asset_ids(batch.file_keys))
         asset_ids |= set(
             IngestPage.objects.filter(batch=batch)
             .exclude(asset_id=None).values_list("asset_id", flat=True)

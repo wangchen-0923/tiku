@@ -92,12 +92,7 @@ function scan(): void {
 <template>
   <div class="zf-stack">
     <div class="head">
-      <div>
-        <h1 class="page-title">答题卡</h1>
-        <p class="zf-muted page-sub">
-          手工建卡 → 绑定定稿试卷 → 导出打印 → 扫描识别 → 批改
-        </p>
-      </div>
+      <h1 class="page-title">答题卡</h1>
       <div class="zf-row">
         <el-button @click="scan">扫描识别</el-button>
         <el-button type="primary" @click="createNew">新建答题卡</el-button>
@@ -115,29 +110,29 @@ function scan(): void {
     <section class="zf-card">
       <div class="zf-card__head">
         <h2 class="zf-card__title">全部答题卡</h2>
-        <div class="zf-row">
-          <el-input
-            v-model="keyword"
-            clearable
-            size="small"
-            placeholder="按名称搜索"
-            style="width: 180px"
-            @keyup.enter="load"
-          />
-          <el-select
-            v-model="status"
-            clearable
-            size="small"
-            placeholder="全部状态"
-            style="width: 130px"
-            @change="load"
-          >
-            <el-option label="草稿" value="DRAFT" />
-            <el-option label="已发布" value="ACTIVE" />
-            <el-option label="已弃用" value="DEPRECATED" />
-          </el-select>
-          <el-button size="small" @click="load">刷新</el-button>
-        </div>
+        <span class="zf-dim count">共 {{ rows.length }} 份</span>
+        <div class="sp"></div>
+        <el-input
+          v-model="keyword"
+          clearable
+          size="small"
+          placeholder="按名称搜索"
+          style="width: 180px"
+          @keyup.enter="load"
+        />
+        <el-select
+          v-model="status"
+          clearable
+          size="small"
+          placeholder="全部状态"
+          style="width: 130px"
+          @change="load"
+        >
+          <el-option label="草稿" value="DRAFT" />
+          <el-option label="已发布" value="ACTIVE" />
+          <el-option label="已弃用" value="DEPRECATED" />
+        </el-select>
+        <el-button size="small" @click="load">刷新</el-button>
       </div>
       <div class="zf-card__body">
         <el-table v-loading="loading" :data="rows" size="small">
@@ -146,9 +141,11 @@ function scan(): void {
               <a class="link" @click="edit(row)">{{ row.name }}</a>
             </template>
           </el-table-column>
-          <el-table-column label="纸张" width="90">
+          <el-table-column label="纸张" width="124">
             <template #default="{ row }">
-              {{ S.PAGE_SIZE_LABEL[row.page_size] ?? row.page_size }}
+              <span class="paper">
+                {{ S.PAGE_SIZE_LABEL[row.page_size] ?? row.page_size }}
+              </span>
             </template>
           </el-table-column>
           <el-table-column prop="page_count" label="页数" width="70" />
@@ -210,9 +207,18 @@ function scan(): void {
   font-size: var(--zf-text-2xl);
   font-weight: var(--zf-weight-semibold);
 }
-.page-sub {
-  margin: var(--zf-space-1) 0 0;
-  font-size: var(--zf-text-sm);
+.page-title {
+  font-size: var(--zf-text-2xl);
+  font-weight: var(--zf-weight-semibold);
+}
+.count {
+  font-size: var(--zf-text-xs);
+}
+.sp {
+  flex: 1;
+}
+.paper {
+  white-space: nowrap;
 }
 .link {
   color: var(--zf-primary);

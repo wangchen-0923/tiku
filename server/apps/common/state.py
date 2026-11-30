@@ -104,10 +104,24 @@ TRANSITIONS: dict[str, dict[str, frozenset[str]]] = {
         "AUTO_GRADED": frozenset({"TEACHER_MODIFIED", "TEACHER_CONFIRMED",
                                   "NEEDS_REVIEW", "VOID"}),
         "NEEDS_REVIEW": frozenset({"TEACHER_CONFIRMED", "TEACHER_MODIFIED",
-                                   "MANUAL_ENTERED", "VOID"}),
+                                   "MANUAL_ENTERED", "VOID",
+                                   # ★★ AI 重批通过（2026-11-21）：
+                                   #   一份「待复核」是 AI 上次不敢定稿，
+                                   #   再跑一次置信度/双评达标了，它就该
+                                   #   变成「已自动批」。缺这条边会直接 409，
+                                   #   于是「重批」只能原地打转 —— 而老师
+                                   #   看到的只是「重批失败」，不知道是状态机拦的。
+                                   "AUTO_GRADED"}),
         # ★ 人工录分可反复修改（幂等覆盖）
-        "MANUAL_ENTERED": frozenset({"MANUAL_ENTERED", "TEACHER_MODIFIED",
-                                     "VOID"}),
+        #
+        # ★★ P1（2026-11-20）补 `TEACHER_CONFIRMED`：
+        #   教师「采纳 AI 建议 + 逐点改分」走的是 `enter_manual_score`，
+        #   落 `MANUAL_ENTERED`。之后他再点「确认」时，缺这条边就只能
+        #   被记成 `TEACHER_MODIFIED`——而「差错率」等统计只认
+        #   `TEACHER_MODIFIED`，会把一次正常的确认算成一次「改判」。
+        #   补边让「确认」与「改判」在状态上真正可分。
+        "MANUAL_ENTERED": frozenset({"MANUAL_ENTERED", "TEACHER_CONFIRMED",
+                                     "TEACHER_MODIFIED", "VOID"}),
         "TEACHER_CONFIRMED": frozenset({"TEACHER_MODIFIED", "VOID"}),
         "TEACHER_MODIFIED": frozenset({"TEACHER_MODIFIED", "VOID"}),
         "VOID": frozenset(),

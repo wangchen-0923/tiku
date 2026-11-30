@@ -154,10 +154,6 @@ function ratioText(row: ExamNodeHeat): string {
     <div class="ex__head">
       <div class="ex__title-wrap">
         <h1 class="ex__title">真题</h1>
-        <p class="zf-muted ex__sub">
-          往年考卷原来只用来算一件事：<strong>这个考点考了几次、考到哪一层、爱不爱配图</strong>。
-          出题深度照它定，不靠感觉。
-        </p>
       </div>
       <div class="ex__right">
         <el-select

@@ -39,13 +39,17 @@ FAIL = 0
 ORG_ID = 1
 TAG = "wbv_"
 
-#: 6 张卡片必须是这 6 个 key，且顺序固定（首页按这个顺序排）。
+#: 7 张卡片必须是这 7 个 key，且顺序固定（首页按这个顺序排）。
+#: ★ 2026-11-23 由 6 张变 7 张：批次 B/D6 新增 `question_needs_knowledge`
+#:   （「待绑定知识点」—— 下载公共题后知识点没绑的，那道题进不了组卷池）。
+#:   它是「待办」性质，所以排在 `question_gap`（覆盖缺口）之前。
 EXPECTED_KEYS = [
     "grading_needs_review",
     "scan_needs_review",
     "question_figure_pending",
     "assignment_draft",
     "paper_draft",
+    "question_needs_knowledge",
     "question_gap",
 ]
 
@@ -127,13 +131,16 @@ def main() -> int:
     c_teacher.force_authenticate(user=teacher)
 
     # ══════════════════════════════════════════════════
-    print("\n【结构】6 张卡片的 key / 单位 / 落点")
+    print(f"\n【结构】{len(EXPECTED_KEYS)} 张卡片的 key / 单位 / 落点")
     # ══════════════════════════════════════════════════
     r = c_school.get("/api/v1/workbench/")
     check("学校账户 200", r.status_code == 200, f"HTTP {r.status_code}")
     body = data(r)
     cards = (body or {}).get("cards") or []
-    check("★★ 恰好 6 张卡", len(cards) == 6, f"{len(cards)}")
+    # ★ 数量从 `EXPECTED_KEYS` 取，别写字面量 —— 加卡时只改一处，
+    #   否则「6 张卡」会和 key 列表互相打脸（2026-11-23 就同时红了两条）。
+    check(f"★★ 恰好 {len(EXPECTED_KEYS)} 张卡",
+          len(cards) == len(EXPECTED_KEYS), f"{len(cards)}")
     check("★★ key 与顺序固定", [c["key"] for c in cards] == EXPECTED_KEYS,
           str([c["key"] for c in cards]))
     check("★ 每张卡都有单位与提示文案",

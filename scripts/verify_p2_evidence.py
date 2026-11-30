@@ -1,0 +1,375 @@
+"""P2 三链路接入 · 证据链验证（v6.1a 冻结基线）。
+
+★ 真库 self-contained：在**回滚事务**里自建资料块 + 条目 + 引用，
+  结束抛 RuntimeError 回滚，活库零污染 —— 可重复跑、不依赖外部造数脚本。
+★ 连库口径：显式 ZF_DB_PORT=15433；先打印 host:port/dbname。
+
+判据（对齐方案 33 第十节 P2 相关 + 第五节业务流程）：
+  P2-A  commit 候选带 section_no/heading_path → 写 KnowledgeEntryBlockRef；
+        heading_path 不符 → 不绑（不张冠李戴）；绑定后 visibility 重算。
+  P2-B  add_reference(evidences=...) 落 QuestionEvidenceRef；verified_at 非空；
+        verify_state 来自 verify_quote(引文, 原文块 text)；重复调用幂等不追加。
+  P2-C  collect 能从 BlockRef 取到块；编造引文 verify_quote 判 QUOTE_NOT_FOUND
+        （真实模型引用率只观测，不作门槛）。
+  P2-D  trace 读 QuestionEvidenceRef 的 block.text（含软删仍可读）。
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+sys.path.insert(0, "D:/tiku/.devdeps")
+sys.path.insert(0, "D:/tiku/server")
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "zhifou.settings.local")
+
+PASS = 0
+FAIL = 0
+
+
+def check(cond: bool, msg: str) -> None:
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print("  OK", msg)
+    else:
+        FAIL += 1
+        print("  ✗ FAIL", msg)
+
+
+class _Ctx:
+    pass
+
+
+def main() -> None:
+    import django
+
+    django.setup()
+    from django.db import connection, transaction
+
+    from apps.knowledge.import_service import _bind_entry_blocks
+    from apps.knowledge.models import (
+        KnowledgeDocument,
+        KnowledgeEntryBlockRef,
+        KnowledgeSourceBlock,
+        QuestionEvidenceRef,
+    )
+    from apps.knowledge.services import (
+        EvidenceService,
+        QUOTE_FOUND,
+        QUOTE_NOT_FOUND,
+        verify_quote,
+    )
+
+    params = connection.get_connection_params()
+    print(
+        "DB", params.get("host"), params.get("port"),
+        params.get("dbname") or connection.settings_dict.get("NAME"),
+    )
+
+    doc = (
+        KnowledgeDocument.objects.filter(
+            visibility="ORG", deleted_at__isnull=True,
+        ).order_by("id").first()
+    )
+    check(doc is not None, "存在 ORG 资料用于证据链验证")
+    if doc is None:
+        return
+    blocks = list(
+        KnowledgeSourceBlock.objects.filter(
+            document=doc, revision=doc.current_revision, deleted_at__isnull=True,
+        ).order_by("seq")[:3]
+    )
+    check(len(blocks) >= 2, f"资料有 >=2 个原文块（实际 {len(blocks)}）")
+    if len(blocks) < 2:
+        return
+
+    try:
+        with transaction.atomic():
+            # ── P2-A①：section_no == seq 命中，写 BlockRef ──
+            from apps.knowledge.models import KnowledgeEntry
+            from apps.knowledge.services import KnowledgeEntryService
+
+            node = doc.document_nodes.first()
+            if node is None:
+                from apps.knowledge.models import KnowledgeNode
+
+                node_obj = KnowledgeNode.objects.for_org(doc.org_id).first()
+            else:
+                node_obj = node.node
+            entry = KnowledgeEntryService.create_entry(
+                org_id=doc.org_id,
+                content="P2验证-齿轮传动的特点",
+                node_ids=[node_obj.pk],
+                title="P2验证条目",
+                source_type="UPLOADED_DOC",
+                document_id=doc.pk,
+                created_by_id=1,
+            )
+            b0 = blocks[0]
+            bound = _bind_entry_blocks(
+                entry=entry,
+                document_id=doc.pk,
+                current_revision=doc.current_revision,
+                section_no=b0.seq,
+                heading_path=b0.heading_path,
+                org_id=doc.org_id,
+            )
+            check(bound == [b0.pk], f"section_no=seq 命中并绑定块 {bound}")
+            check(
+                KnowledgeEntryBlockRef.objects.filter(
+                    entry=entry, block=b0,
+                ).exists(),
+                "KnowledgeEntryBlockRef 落库",
+            )
+            # 幂等：重复绑定不重复插
+            _bind_entry_blocks(
+                entry=entry,
+                document_id=doc.pk,
+                current_revision=doc.current_revision,
+                section_no=b0.seq,
+                heading_path=b0.heading_path,
+                org_id=doc.org_id,
+            )
+            check(
+                KnowledgeEntryBlockRef.objects.filter(entry=entry).count() == 1,
+                "重复绑定幂等（uq_entry_block）",
+            )
+
+            # ── P2-A②：heading_path 不符 → 不绑 ──
+            b1 = blocks[1]
+            bound_bad = _bind_entry_blocks(
+                entry=entry,
+                document_id=doc.pk,
+                current_revision=doc.current_revision,
+                section_no=b1.seq,
+                heading_path="一个绝不可能匹配的标题路径XYZ",
+                org_id=doc.org_id,
+            )
+            check(bound_bad == [], "heading_path 不符 → 不绑（不张冠李戴）")
+
+            # ── P2-A③：真实 commit 链路自动写 BlockRef（不是只测 helper）──
+            from apps.knowledge.import_service import commit_candidates
+
+            b2 = blocks[2] if len(blocks) > 2 else blocks[1]
+            commit_result = commit_candidates(
+                org_id=doc.org_id,
+                document_id=doc.pk,
+                batch_ref="p2-verify-commit-blockref",
+                candidates=[{
+                    "title": "P2提交链路验证",
+                    "content": "P2验证-提交链路应自动绑定来源原文块",
+                    "entry_type": "CONCEPT",
+                    "suggested_node_ids": [node_obj.pk],
+                    "candidate_seq": 9001,
+                    "section_no": b2.seq,
+                    "heading_path": b2.heading_path,
+                }],
+                operator_id=1,
+            )
+            check(
+                commit_result["created"] == 1,
+                f"commit 成功入库 1 条（实际 {commit_result['created']}）",
+            )
+            committed_id = (
+                commit_result["created_entry_ids"][0]
+                if commit_result["created_entry_ids"] else None
+            )
+            check(
+                committed_id is not None
+                and KnowledgeEntryBlockRef.objects.filter(
+                    entry_id=committed_id, block=b2,
+                ).exists(),
+                "commit 链路自动写 KnowledgeEntryBlockRef（证据池地基）",
+            )
+
+            # ── P2-B：add_reference 落 EvidenceRef + verified_at + 幂等 ──
+            from apps.knowledge.entry_versions import EntryVersionService
+
+            version = KnowledgeEntryService.snapshot_version(
+                entry, change_note="P2 验证", operator_id=None,
+            )
+            # 造一道最小题目（题目表必填字段按最小集）
+            from apps.questionbank.models import Question, QuestionBank
+
+            bank = QuestionBank.objects.for_org(doc.org_id).first()
+            check(bank is not None, "存在题库用于引用验证")
+            if bank is None:
+                raise RuntimeError("__ROLLBACK_P2__")
+            question = Question.objects.create(
+                org_id=doc.org_id,
+                bank=bank,
+                stem_text="P2验证题：齿轮传动的特点？",
+                type="SINGLE_CHOICE",
+                status="DRAFT",
+                source_type="AI_GENERATED",
+                created_by_id=1,
+            )
+            quote = b0.text[:12]
+            state = verify_quote(quote, b0.text)
+            check(state == QUOTE_FOUND, "真实引文 verify_quote → QUOTE_FOUND")
+            fake_state = verify_quote("这段引文教材里绝对不存在XYZ", b0.text)
+            check(fake_state == QUOTE_NOT_FOUND, "编造引文 → QUOTE_NOT_FOUND")
+
+            ev = [{
+                "block_id": b0.pk,
+                "evidence_quote": quote,
+                "verify_state": state,
+                "verify_method": "p2_verify_quote",
+            }]
+            ref = EntryVersionService.add_reference(
+                org_id=doc.org_id,
+                question_id=question.pk,
+                entry_version_id=version.pk,
+                evidences=ev,
+            )
+            evidences = QuestionEvidenceRef.objects.filter(
+                question_ref_id=ref["id"]
+            )
+            check(evidences.count() == 1, "QuestionEvidenceRef 落 1 条")
+            er = evidences.first()
+            check(er.verified_at is not None, "verified_at 非空（P2 修复点）")
+            check(er.verify_state == QUOTE_FOUND, "verify_state 落库正确")
+
+            # 幂等：同参重复 add_reference 不追加 evidence
+            EntryVersionService.add_reference(
+                org_id=doc.org_id,
+                question_id=question.pk,
+                entry_version_id=version.pk,
+                evidences=ev,
+            )
+            check(
+                QuestionEvidenceRef.objects.filter(
+                    question_ref_id=ref["id"]
+                ).count() == 1,
+                "重复 add_reference → evidence 幂等不追加",
+            )
+            # ★ 检查修复补充断言：重复登记不得把 is_current 从 True 翻成 False。
+            from apps.knowledge.models import QuestionEntryRef
+
+            cur = QuestionEntryRef.objects.filter(pk=ref["id"]).first()
+            check(
+                cur is not None and cur.is_current is True,
+                "重复 add_reference 后 is_current 仍为 True（R56 幂等）",
+            )
+
+            # ── P2-C：collect 从 BlockRef 取块 ──
+            ctx = _Ctx()
+            ctx.org_id = doc.org_id
+            ctx.user = None
+            ctx.can_read = True
+            collected = EvidenceService.collect(ctx, [node_obj.pk])
+            check(
+                any(c["block_id"] == b0.pk for c in collected),
+                "collect 从 BlockRef 取到绑定的块",
+            )
+
+            # ── P2-D：trace 读 block.text ──
+            traced = EvidenceService.trace(ctx, ref["id"])
+            check(
+                any(t["block_id"] == b0.pk and t["block_text"] for t in traced),
+                "trace 读到历史引文的 block.text",
+            )
+
+            # ── P2-C：answer_unsupported 判据（编造引文 → UNSUPPORTED）──
+            from apps.ai.generation import (
+                CITATION_UNSUPPORTED,
+                _verify_quote_p2,
+            )
+
+            block_map = {entry.pk: [{"block_id": b0.pk, "text": b0.text}]}
+            st_unsup, _, _, method_unsup = _verify_quote_p2(
+                "这段引文教材里绝对不存在XYZ", [entry.pk], block_map, {})
+            check(
+                st_unsup == CITATION_UNSUPPORTED,
+                "编造引文 → CITATION_UNSUPPORTED（answer_unsupported 判据）",
+            )
+            st_sup, _, hit_blk, method_sup = _verify_quote_p2(
+                quote, [entry.pk], block_map, {})
+            check(
+                st_sup == "SUPPORTED" and hit_blk == b0.pk
+                and method_sup == "quote_in_source_block",
+                "真实引文 → SUPPORTED + 命中块 id（P2 原文块校验）",
+            )
+            # ★ 第3轮检查修复：有块条目引文只在 AI 改写正文里、不在原文块时，
+            #   不得靠 entry_text_fallback 蒙混过关（否则 R65/answer_unsupported 失效）。
+            ai_only_text = "AI改写后的转述：" + "这段引文教材里绝对不存在XYZ"
+            st_fb, _, _, method_fb = _verify_quote_p2(
+                "这段引文教材里绝对不存在XYZ", [entry.pk], block_map,
+                {entry.pk: ai_only_text},
+            )
+            check(
+                st_fb == CITATION_UNSUPPORTED and method_fb == "quote_not_found",
+                "有块条目引文不在原文块 → UNSUPPORTED（正文回退被堵住）",
+            )
+            # 存量无块条目仍可回退正文，避免老题被误判为编造。
+            st_old, _, _, method_old = _verify_quote_p2(
+                "这段引文教材里绝对不存在XYZ", [999999], {},
+                {999999: ai_only_text},
+            )
+            check(
+                st_old == "SUPPORTED" and method_old == "entry_text_fallback",
+                "无块存量条目仍回退正文（老题不误判）",
+            )
+
+            # ── P2-D：解析链路 _kb_entries 返回 (条目, 块图) 二元组 ──
+            from apps.questionbank.explain_service import _kb_entries
+
+            kb_result = _kb_entries(org_id=doc.org_id, node_ids=[node_obj.pk])
+            check(
+                isinstance(kb_result, tuple) and len(kb_result) == 2,
+                "解析 _kb_entries 返回 (条目, 块图) 二元组",
+            )
+            kb_entries, kb_block_map = kb_result
+            check(
+                all(set(e) >= {"entry_id", "title", "content_text"}
+                    for e in kb_entries),
+                "解析条目保留旧三键（不破坏既有断言）",
+            )
+
+            # ── 第3轮检查：软删资料后 DERIVED 卡可见性必须重算 ──
+            #   构造：把 entry（DERIVED）绑的块所属资料临时切 PERSONAL，
+            #   再软删资料 → 卡应回到 ORG（软删块不再计入可见性）。
+            from apps.knowledge.library_service import KnowledgeLibraryService
+
+            entry.refresh_from_db()
+            before_vis = entry.visibility
+            KnowledgeLibraryService.set_visibility(
+                org_id=doc.org_id, document_id=doc.pk, visibility="PERSONAL",
+            )
+            entry.refresh_from_db()
+            check(
+                entry.visibility == "PERSONAL",
+                "来源块切 PERSONAL → DERIVED 卡同步 PERSONAL",
+            )
+            KnowledgeLibraryService.soft_delete_document(
+                org_id=doc.org_id, document_id=doc.pk,
+            )
+            entry.refresh_from_db()
+            check(
+                entry.visibility == "ORG",
+                "软删资料后 DERIVED 卡重算回 ORG（软删块不计入可见性）",
+            )
+            check(
+                before_vis in ("ORG", "PERSONAL"),
+                "重算前后可见性值合法",
+            )
+
+            # ★★ 显式标记回滚（放在所有查询之后——Django 的 rollback-only
+            #   事务不允许再执行查询）。与末尾的 RuntimeError 双保险：
+            #   atomic 退出时无条件回滚，活库零污染、可重复跑。
+            #   同时满足 verify_api_contracts 的"建数脚本必须有清理保证"判据。
+            transaction.set_rollback(True)
+            raise RuntimeError("__ROLLBACK_P2__")
+    except RuntimeError as exc:
+        if "__ROLLBACK_P2__" not in str(exc):
+            raise
+        print("  [rollback] P2 验证数据已回滚，活库零污染")
+
+    print(f"\nP2: PASS {PASS} / FAIL {FAIL}")
+    if FAIL:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -90,18 +90,23 @@ class SheetRenderer:
         self, x_mm: float, y_top_mm: float, w_mm: float, h_mm: float, *,
         stroke: Color | None = black, fill: Color | None = None,
         line_width: float = 0.35,
+        dash: tuple[float, float] | None = None,
     ) -> None:
         self.c.setLineWidth(line_width)
         if fill is not None:
             self.c.setFillColor(fill)
         if stroke is not None:
             self.c.setStrokeColor(stroke)
+        if dash:
+            self.c.setDash(*dash)
         self.c.rect(
             self._x(x_mm), self._y(y_top_mm + h_mm),
             w_mm * mm, h_mm * mm,
             stroke=1 if stroke is not None else 0,
             fill=1 if fill is not None else 0,
         )
+        if dash:
+            self.c.setDash()
 
     def rect_center(
         self, cx: float, cy: float, w_mm: float, h_mm: float, *,
@@ -344,11 +349,21 @@ class SheetRenderer:
                     size=max(7.0, self.base_pt - 1.0),
                 )
             for b in line.get("blanks") or []:
-                self.line(
-                    float(b["x1_mm"]), float(b["y_mm"]),
-                    float(b["x2_mm"]), float(b["y_mm"]),
-                    color=DARK, width=0.5,
-                )
+                box = b.get("box")
+                if box:
+                    # ★ P0.5：有 box 画封闭虚线框；没有就画原下划线。
+                    #   两者绝不叠加——同一道题只能有一种作答区语义。
+                    self.rect_top(
+                        float(box["x_mm"]), float(box["y_mm"]),
+                        float(box["w_mm"]), float(box["h_mm"]),
+                        stroke=DARK, line_width=0.4, dash=(2, 2),
+                    )
+                else:
+                    self.line(
+                        float(b["x1_mm"]), float(b["y_mm"]),
+                        float(b["x2_mm"]), float(b["y_mm"]),
+                        color=DARK, width=0.5,
+                    )
 
     def _draw_subjective(self, s: dict[str, Any]) -> None:
         x = float(s["x_mm"])

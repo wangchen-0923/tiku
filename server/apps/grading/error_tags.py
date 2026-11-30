@@ -161,16 +161,19 @@ def make_capture_tag(*, tag: str, detail: str = "") -> dict[str, Any]:
 
 
 def valid_learning_tag(tag: str) -> bool:
-    """是否是 `ErrorTag` 的六个合法取值之一。
+    """是否是**教师可选的四类错因**之一。
 
     ★★ 必须校验：`deduction_reasons` 是 `JSONField`，写任意字符串
       **都不会报错**。而统计侧按 `ErrorTag` 分组，写错的值会变成
       一个界面上显示英文原值、且永远对不上任何筛选的孤儿行。
       与 `audit_log.action` 裸写码（V-37）是同一类问题。
+
+    ★ 严格排除 `空白未答`（2026-11-21）：它是**系统按「有没有作答记录」
+      自己数**的，让教师也能写会让同一份空白被计两次。
     """
     from apps.analytics.models import ErrorTag
 
-    return str(tag) in set(ErrorTag.values)
+    return str(tag) in ErrorTag.learning_values()
 
 
 # ══════════════════════════════════════════════════════════════

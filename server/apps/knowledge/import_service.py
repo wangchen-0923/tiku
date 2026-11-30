@@ -51,7 +51,10 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from django.db import transaction
+from decimal import Decimal
+
+from django.db import IntegrityError, transaction
+from django.db.models import F
 
 from apps.ai.base import AIRequest
 from apps.ai.masking import sanitize
@@ -62,8 +65,18 @@ from apps.audit.models import AuditAction
 from apps.audit.services import audit_log
 from apps.common.constants import GradeBand, KnowledgeEntryType, KnowledgeSourceType
 from apps.common.exceptions import ErrorCode, ValidationFailed, ZfError
-from apps.knowledge.models import KnowledgeNode
-from apps.knowledge.services import KnowledgeEntryService
+from apps.knowledge.models import (
+    KnowledgeDocument,
+    KnowledgeEntry,
+    KnowledgeEntryBlockRef,
+    KnowledgeEntryNode,
+    KnowledgeNode,
+    KnowledgeSourceBlock,
+)
+from apps.knowledge.services import (
+    KnowledgeEntryService,
+    recompute_entry_visibility,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -750,6 +763,9 @@ def parse_document(
 
     for i, cand in enumerate(candidates):
         cand["index"] = i
+        # R54：parse 阶段生成候选序号（从 1 递增），随候选 JSON 原样回传。
+        # commit 端据此做 (document, batch_ref, candidate_seq) 幂等。
+        cand["candidate_seq"] = i + 1
 
     status_counts: dict[str, int] = {}
     for c in calls:
@@ -793,12 +809,123 @@ def parse_document(
 # ══════════════════════════════════════════════════════════════
 
 
+def _upsert_entry(
+    *, entry: KnowledgeEntry, content: str, node_ids: list[int],
+    org_id: int, operator_id: int | None = None,
+) -> KnowledgeEntry:
+    """命中幂等键后的 upsert（R54/R68）——不是 skip。
+
+    ★★ R68：改 `content` 必须在同一事务内产出新版本快照（否则引用快照
+      与当前内容脱钩、审计链断）；只改 `node_ids` 不产版本（关联不是内容）。
+    ★ 调用方必须在 `transaction.atomic()` 内。
+    """
+    from apps.knowledge.services import KnowledgeEntryService
+
+    # ★ 命中软删行要复活：软删行仍占 uq_entry_candidate 唯一键，
+    #   不复活就直接改内容会让"已删除的条目"悄悄回来却没有标记。
+    if entry.deleted_at is not None:
+        entry.deleted_at = None
+        entry.save(update_fields=["deleted_at", "updated_at"])
+
+    changed_content = (entry.content or "").strip() != (content or "").strip()
+    if changed_content:
+        entry.content = content
+        entry.title = content[:40] if not entry.title else entry.title
+        entry.save(update_fields=["content", "title", "updated_at"])
+        KnowledgeEntryService.snapshot_version(
+            entry,
+            change_note="候选幂等命中：正文修正（upsert）",
+            operator_id=operator_id,
+        )
+
+    # 关联：以本次 node_ids 为准（幂等修正必须能让"只改知识点"生效）。
+    current_ids = set(
+        KnowledgeEntryNode.objects.filter(entry=entry).values_list("node_id", flat=True)
+    )
+    target_ids = set(node_ids)
+    for nid in target_ids - current_ids:
+        node = KnowledgeNode.objects.for_org(org_id).filter(pk=nid).first()
+        if node is not None:
+            KnowledgeEntryNode.objects.create(
+                org_id=org_id, entry=entry, node=node, weight=1.0, source="TEACHER",
+            )
+    if current_ids - target_ids:
+        KnowledgeEntryNode.objects.filter(
+            entry=entry, node_id__in=current_ids - target_ids,
+        ).delete()
+    return entry
+
+
+def _bind_entry_blocks(
+    *,
+    entry: KnowledgeEntry,
+    document_id: int | None,
+    current_revision: int | None,
+    section_no: Any,
+    heading_path: str,
+    org_id: int,
+) -> list[int]:
+    """把知识卡绑到它的来源原文块（P2-A：证据池写链路）。
+
+    ★★ 为什么要绑：`EvidenceService.collect()` 只从 `KnowledgeEntryBlockRef`
+       取块。没有这张中间表，原文块对出题链路**完全不可见**——上传的资料
+       切了再多路也进不了生成。这是 P2「三链路接原文块」的地基。
+
+    定位判据（与 `extract_and_chunk` 用同一个 `split_document`）：
+        parse 候选的 `section_no` == 资料块的 `seq`；`heading_path` 作校验。
+      只在 `document_id` 存在、块属于该资料当前 revision 时才绑——
+      **猜不到就不绑**（不静默塞一个错误的块，那会让引文校验张冠李戴）。
+
+    幂等：`uq_entry_block(entry, block)` 兜底，`get_or_create` 不重复插。
+    绑定后调 `recompute_entry_visibility()`（DERIVED 卡取来源最严格值）。
+
+    返回绑定到的 block_id 列表（没绑到返回空，调用方据此留痕）。
+    """
+    if document_id is None or current_revision is None:
+        return []
+    if not isinstance(section_no, int) or section_no < 1:
+        return []
+    block = (
+        KnowledgeSourceBlock.objects.filter(
+            document_id=document_id,
+            revision=current_revision,
+            seq=section_no,
+            deleted_at__isnull=True,
+        ).first()
+    )
+    if block is None:
+        return []
+    # heading_path 双重校验：不一致说明 parse 用的文本与资料块不是同一版，
+    # 宁可不绑也不张冠李戴（引文校验会因此失败，但那是可发现的错误）。
+    if heading_path and (block.heading_path or "") != heading_path:
+        return []
+    # ★ 检查修复：reextract 后重新 commit，同一条目可能还挂着指向**旧 revision
+    #   软删块**的绑定。get_or_create 只增不删会留下脏绑定并污染 visibility
+    #   重算（跨 FK join 会读到软删块的 PERSONAL）。绑定前按本资料清理旧绑定，
+    #   与 services.set_entry_blocks 的「先删差集再建」语义一致。
+    KnowledgeEntryBlockRef.objects.filter(
+        entry=entry, block__document_id=document_id,
+    ).exclude(block_id=block.pk).delete()
+    KnowledgeEntryBlockRef.objects.get_or_create(
+        entry=entry,
+        block=block,
+        defaults={
+            "org_id": org_id,
+            "seq": section_no,
+            "weight": Decimal("1.0"),
+        },
+    )
+    recompute_entry_visibility(entry)
+    return [block.pk]
+
+
 def commit_candidates(
     *,
     org_id: int,
     candidates: Any,
     batch_ref: str,
     operator_id: int | None = None,
+    document_id: int | None = None,
 ) -> dict[str, Any]:
     """把老师确认过的候选条目逐条入库。
 
@@ -909,27 +1036,116 @@ def commit_candidates(
             continue
         seen[key] = index
 
+        # ── R54/R67 幂等三元组：candidate_seq 必带，缺失即 400（不代补）──
+        raw_seq = raw.get("candidate_seq")
+        if raw_seq is None or str(raw_seq).strip() == "":
+            failed.append({
+                **row, "code": ErrorCode.COMMON_VALIDATION_ERROR,
+                "detail": "candidate_seq 不能为空（幂等键三元组必需，后端不代补）",
+            })
+            continue
+        candidate_seq = str(raw_seq).strip()
+        # ── P2-A：来源块定位信息（parse 的 section_no == 资料块 seq）──
+        # 只从候选取，不猜：没带就不绑（存量候选 / 纯文本导入仍可入库）。
+        section_no = raw.get("section_no")
+        if isinstance(section_no, str) and section_no.isdigit():
+            section_no = int(section_no)
+        heading_path = str(raw.get("heading_path") or "")[:500]
+
+        # P2-A：当前文档 revision 在事务外读一次即可（绑定在事务内做）。
+        current_revision: int | None = None
+        if document_id is not None:
+            current_revision = (
+                KnowledgeDocument.objects.filter(
+                    pk=document_id, org_id=org_id, deleted_at__isnull=True,
+                ).values_list("current_revision", flat=True).first()
+            )
+
         try:
             with transaction.atomic():
                 # ── Q7 闸门（该知识点下有题则拒）──
                 KnowledgeEntryService.assert_entry_modifiable(
                     org_id=org_id, node_ids=node_ids, action="新增条目",
                 )
-                entry = KnowledgeEntryService.create_entry(
-                    org_id=org_id,
-                    content=content,
-                    node_ids=node_ids,
-                    title=title,
-                    entry_type=entry_type,
-                    # ★ 来源类型：`UPLOADED_DOC`（上传文档）。
-                    #   不用 `TEACHER_INPUT`（这不是老师逐字敲的，
-                    #   写错会让「知识库内容从哪来」的统计失真），
-                    #   也不用 `AI_GENERATED`（那是 AI **生**内容；
-                    #   这里是 AI **拆**老师已有的资料）。
-                    source_type=KnowledgeSourceType.UPLOADED_DOC,
-                    source_ref=source_ref,
-                    created_by_id=operator_id,
+
+                # ★ R54/R67：按 (document, batch_ref, candidate_seq) 查已入库条目。
+                #   命中则 upsert（改正文产新版本、只改关联不产版本），不是 skip。
+                _lookup = {
+                    "org_id": org_id,
+                    "origin_batch_ref": batch_ref,
+                    "origin_candidate_seq": (
+                        int(candidate_seq) if candidate_seq.isdigit() else None
+                    ),
+                    # ★ 不排除软删行：部分唯一约束 uq_entry_candidate 的 condition
+                    #   只看 seq 非空、不看 deleted_at，软删行仍占着唯一键。
+                    #   命中软删行要认真复活，否则新 INSERT 必撞约束。
+                }
+                if document_id is not None:
+                    _lookup["document_id"] = document_id
+                # ★ 必须用 with_deleted()：OrgScopedManager 默认过滤 deleted_at，
+                #   而软删行仍占 uq_entry_candidate 唯一键，不查到就会撞键。
+                existing = (
+                    KnowledgeEntry.objects.with_deleted().filter(**_lookup).first()
+                    if candidate_seq.isdigit() else None
                 )
+
+                if existing is not None:
+                    entry = _upsert_entry(
+                        entry=existing,
+                        content=content,
+                        node_ids=node_ids,
+                        org_id=org_id,
+                        operator_id=operator_id,
+                    )
+                else:
+                    # ★ 三元组在 INSERT 时一次性写入（P1-⑥ 并发必需）：
+                    #   分两段写会让并发撞键时留下 origin 为空的孤儿行。
+                    entry = KnowledgeEntryService.create_entry(
+                        org_id=org_id,
+                        content=content,
+                        node_ids=node_ids,
+                        title=title,
+                        entry_type=entry_type,
+                        # ★ 来源类型：`UPLOADED_DOC`（上传文档）。
+                        #   不用 `TEACHER_INPUT`（这不是老师逐字敲的，
+                        #   写错会让「知识库内容从哪来」的统计失真），
+                        #   也不用 `AI_GENERATED`（那是 AI **生**内容；
+                        #   这里是 AI **拆**老师已有的资料）。
+                        source_type=KnowledgeSourceType.UPLOADED_DOC,
+                        source_ref=source_ref,
+                        created_by_id=operator_id,
+                        origin_batch_ref=batch_ref,
+                        origin_candidate_seq=(
+                            int(candidate_seq) if candidate_seq.isdigit() else None
+                        ),
+                        document_id=document_id,
+                    )
+
+                # ── P2-A：绑来源原文块 + 重算可见性（两分支都要）──
+                # 在事务内：绑定失败会整条回滚，不留半条证据链。
+                bound = _bind_entry_blocks(
+                    entry=entry,
+                    document_id=document_id,
+                    current_revision=current_revision,
+                    section_no=section_no,
+                    heading_path=heading_path,
+                    org_id=org_id,
+                )
+                row["block_ids"] = bound
+        except IntegrityError as exc:
+            # ★★ 并发幂等竞态（P1-⑥）：两个线程都查不到 existing、都去 create，
+            #   后写者撞 `uq_entry_candidate`。此时 winner 尚未提交、MVCC 不可见，
+            #   无法在本事务内回查。按"幂等冲突"记入 failed 桶（不是未处理异常）——
+            #   最终库里只有先写者一条，语义正确。调用方如需"后写覆盖"可重试整批。
+            logger.info(
+                "并发幂等冲突（已按幂等处理）index=%s batch=%s seq=%s: %s",
+                index, batch_ref, candidate_seq, exc,
+            )
+            failed.append({
+                **row, "code": "IDEMPOTENT_CONFLICT",
+                "detail": "并发提交同一候选，另一请求已入库；重试即可获得 upsert 语义",
+            })
+            continue
         except ZfError as exc:
             # ★ 业务拒绝（Q7 / 知识点不存在 / 跨机构）是**正常路径**
             #
@@ -974,6 +1190,15 @@ def commit_candidates(
             "node_ids": snapshot["node_ids"],
             "status": entry.status,
         })
+
+    # ── R59：更新文档提交进度（与 parse_status 正交）──
+    # commit_batch_count：一次成功 commit 请求 +1（成本核算）
+    # commit_entry_count：本次成功入库的候选数（upsert 也算，修正不重复计）
+    if document_id is not None and created:
+        KnowledgeDocument.objects.filter(pk=document_id).update(
+            commit_batch_count=F("commit_batch_count") + 1,
+            commit_entry_count=F("commit_entry_count") + len(created),
+        )
 
     return {
         "batch_ref": batch_ref,

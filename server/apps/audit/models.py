@@ -39,6 +39,10 @@ class AuditAction(models.TextChoices):
     QUESTION_DELETE = "question.delete", "删除题目"
     QUESTION_APPROVE = "question.approve", "审核题目"
     QUESTION_STATUS_CHANGE = "question.status_change", "题目状态变更"
+    # ★ 2026-11-21：阅卷时**就地更正标准答案**（写的是卷面快照，不是题库）。
+    #   必须单独登记：它改的是「判分的尺子」，与「改某个学生的分」
+    #   是两种责任，事后追问「这次改答案影响了哪些班」只能靠这一条筛。
+    QUESTION_ANSWER_CORRECT = "question.answer_correct", "更正标准答案"
     # ★ AI 生成解析：产物是「AI 说的」，落库必须可追溯到哪次调用（call_log_id）
     QUESTION_EXPLAIN = "question.generate_explanation", "AI 生成解析"
     QUESTION_FIGURE_RECROP = "question_figure.recrop", "配图重裁"
@@ -53,6 +57,11 @@ class AuditAction(models.TextChoices):
     SHEET_TEMPLATE_CREATE = "sheet_template.create", "生成答题卡模板"
     PAPER_FINALIZE = "paper.finalize", "试卷定稿"
     CLASSROOM_STUDENT_IMPORT = "classroom_student.import", "导入名册"
+    # ★ 座位表（28 文档）。两个码分开：保存是老师一个个拖出来的，
+    #   一键排座是系统按学号铺的 —— 事后追问「这位置是谁定的」时，
+    #   合并成一个码就答不上来。
+    CLASSROOM_SEATMAP_SAVE = "classroom.seatmap_save", "保存座位表"
+    CLASSROOM_SEATMAP_AUTO = "classroom.seatmap_auto", "一键排座"
     KNOWLEDGE_ENTRY_DELETE = "knowledge_entry.delete", "删除知识库条目"
     # ★ 需求 3 / `P1-18c`：AI 拆条归类经老师确认后**批量入库**。
     #   刻意**不复用** `knowledge_entry.delete`，也不借用 `question.*`：
@@ -70,6 +79,10 @@ class AuditAction(models.TextChoices):
     CREDIT_SETTINGS_CHANGE = "credit.settings_change", "修改积分规则"
     CREDIT_ADJUST = "credit.adjust", "积分调账"
     CREDIT_GRANT = "credit.grant", "发放月配额"
+    # ★ 批次 D：给某个教师单独设月配额。它与「改积分规则」不是一回事 ——
+    #   规则改的是全机构的默认值，这条改的是一个人，且不回写默认值。
+    #   两者混一个码的话，「为什么张老师是 200 别人是 100」查不出来。
+    CREDIT_QUOTA_CHANGE = "credit.quota_change", "修改教师月配额"
     # ★ 双通道合并修复（U29）：重新选定生效作答。
     #   它不是「改答案」，但它决定**哪条答案算数**——
     #   一次手点可能让学生的某题从 0 分变成满分，
@@ -103,6 +116,16 @@ class AuditAction(models.TextChoices):
     #   逐条明细进 `reason`（带 count + 前若干条 before/after 摘要）。
     EXAM_ITEM_AI_APPLY = "exam_item.ai_apply", "采纳 AI 校对建议"
     USER_TRANSFER = "user.transfer", "移交教学资产"
+    # ★★ 删除导入任务（R5 · 2026-11-04）。**这是硬删 + 级联**：
+    #   题目/页表随批次一起没了，只有已入库的 `question` 留着。
+    #   不可逆的动作必须能回答「谁在什么时候删了哪个文件」——
+    #   实测事故：一条按位置取按钮的脚本删掉了 54 题 / 11 页的批次，
+    #   事后只能靠同一份 PDF 的另一个解析批次逐题对照才恢复。
+    INGEST_BATCH_DELETE = "ingest.batch_delete", "删除导入任务"
+    # ★★ 改批次科目范围（2026-11-16）。它决定「AI 推荐知识点在哪些课里找」，
+    #   收回范围时还可能**清空已挂的知识点** —— 后者是一次内容变更，
+    #   必须能回答「谁把范围从 A+B 收成 A、顺带清了哪几道题」。
+    INGEST_BATCH_SCOPE = "ingest.batch_scope", "修改导入科目范围"
 
 
 class AuditLog(models.Model):

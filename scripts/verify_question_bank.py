@@ -205,10 +205,25 @@ def main() -> int:
         check("★★ ensure_default_private 幂等（两次同一行）", b1.id == b2.id,
               f"{b1.id} vs {b2.id}")
 
+        # ★★ 建题必须带创建人（V-189）：漏传会写出「对谁都不显示」的无主题。
+        #   这条断言守的是「不静默降级」——宁可建题失败，也不要造出隐形题。
+        no_author = None
+        try:
+            QuestionService.create_question(
+                org_id=ORG_ID, course_id=course, question_type="TRUE_FALSE",
+                stem_text=f"{TAG}不传创建人应被拒", answer={"value": True},
+                check_duplicate=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            no_author = exc
+        check("★★ 建题不传创建人被拒（不许造无主的题）",
+              no_author is not None and "创建人" in str(no_author),
+              f"exc={no_author}")
+
         q_default = QuestionService.create_question(
             org_id=ORG_ID, course_id=course, question_type="TRUE_FALSE",
             stem_text=f"{TAG}建题未指定题库应落默认私有库", answer={"value": True},
-            check_duplicate=False,
+            check_duplicate=False, created_by_id=school.id,
         )
         check("★★ 建题未指定题库 → 落本机构默认私有库",
               q_default.bank_id == b1.id,
@@ -217,7 +232,7 @@ def main() -> int:
         q_custom = QuestionService.create_question(
             org_id=ORG_ID, course_id=course, question_type="TRUE_FALSE",
             stem_text=f"{TAG}建题指定本机构空私有库", answer={"value": True},
-            check_duplicate=False, bank_id=b1.id,
+            check_duplicate=False, bank_id=b1.id, created_by_id=school.id,
         )
         check("★ 显式指定本机构私有库 → 落该库", q_custom.bank_id == b1.id)
 
@@ -236,6 +251,10 @@ def main() -> int:
                 org_id=ORG_ID, course_id=course, question_type="TRUE_FALSE",
                 stem_text=f"{TAG}传别人的 bank_id", answer={"value": True},
                 check_duplicate=False, bank_id=other_bank.id,
+                # ★ 带上创建人：这条断言期望**因「跨机构库」被拒**。
+                #   不传 created_by_id 会因「缺创建人」先抛错，
+                #   断言照样通过，但验的已经不是它想验的那件事。
+                created_by_id=school.id,
             )
         except Exception as exc:  # noqa: BLE001
             r_bad = exc
@@ -248,6 +267,7 @@ def main() -> int:
                 org_id=ORG_ID, course_id=course, question_type="TRUE_FALSE",
                 stem_text=f"{TAG}传公共库 id", answer={"value": True},
                 check_duplicate=False, bank_id=pub.id,
+                created_by_id=school.id,
             )
         except Exception as exc:  # noqa: BLE001
             r_pub_bank = exc
@@ -287,7 +307,7 @@ def main() -> int:
         q_priv = QuestionService.create_question(
             org_id=ORG_ID, course_id=course, question_type="TRUE_FALSE",
             stem_text=f"{TAG}本机构私有题", answer={"value": True},
-            check_duplicate=False,
+            check_duplicate=False, created_by_id=school.id,
         )
         check("★ 测试数据就位（公共题 org 指向平台行）",
               q_pub_ok.org_id == pf.id and q_pub_ok.bank_id == pub.id)
@@ -544,9 +564,31 @@ def main() -> int:
         c_admin = APIClient()
         c_admin.force_authenticate(user=sysadmin)
 
-        r_q_denied = c_school.get("/api/v1/questions/public/review-queue/")
-        check("★★ 机构管理员看审核队列 → 403（不该看到同行提交了什么）",
-              r_q_denied.status_code == 403, f"HTTP {r_q_denied.status_code}")
+        # ★ 批次 E / D3 改了这里的权限口径：学校平台账户**可以**进审核队列
+        #   （他在界面上自称「平台管理员」，不给入口等于审核只有 sysadmin 一人），
+        #   但范围必须钉在**本校提交的**上。所以断言从「403」升级为
+        #   「200 + scope_org_id 是自己 + 行里没有别校的」——后者才是真正的安全要求，
+        #   只断言 403 反而在放开之后什么都没验证到。
+        r_q_school = c_school.get(
+            "/api/v1/questions/public/review-queue/?limit=200")
+        qb_school = data(r_q_school) or {}
+        check("★★ 机构管理员能进审核队列（D3：界面上他就是平台管理员）",
+              r_q_school.status_code == 200, f"HTTP {r_q_school.status_code}")
+        check("★★ 机构管理员的队列被钉在本校（scope_org_id = 自己机构）",
+              qb_school.get("scope_org_id") == ORG_ID,
+              f"scope_org_id={qb_school.get('scope_org_id')} 期望 {ORG_ID}")
+        check("★★ 队列里没有别校的提交（只看本校，不是同行大锅饭）",
+              all(int(i.get("submitted_from_org_id") or 0) == ORG_ID
+                  for i in (qb_school.get("items") or [])),
+              str([(i.get("id"), i.get("submitted_from_org_id"))
+                   for i in (qb_school.get("items") or [])][:5]))
+        r_q_school_forged = c_school.get(
+            "/api/v1/questions/public/review-queue/"
+            f"?submitting_org_id={partner.id}&limit=200")
+        check("★★ 自报别校 org_id 无效（参数被登录身份覆盖）",
+              (data(r_q_school_forged) or {}).get("scope_org_id") == ORG_ID,
+              f"HTTP {r_q_school_forged.status_code} "
+              f"scope={(data(r_q_school_forged) or {}).get('scope_org_id')}")
 
         r_q = c_admin.get("/api/v1/questions/public/review-queue/?limit=200")
         check("★★ 平台管理员能取审核队列", r_q.status_code == 200,
@@ -659,10 +701,25 @@ def main() -> int:
             check("★ 外校用自己的课程可以下载（双轨闭环）",
                   r_dl_other.status_code in (201, 400, 409),
                   f"HTTP {r_dl_other.status_code}")
+            # ★ 批次 B·D6：不传 node_ids 也允许下载，但必须**如实说**
+            #   「知识点还没绑」。静默成功才是灾难——老师找不到题为什么不进卷子。
+            if r_dl_other.status_code == 201:
+                oth = data(r_dl_other) or {}
+                check("★ 不带知识点下载 → 回执 needs_knowledge_binding=True",
+                      oth.get("needs_knowledge_binding") is True
+                      and not (oth.get("mapped_nodes") or []),
+                      str({k: oth.get(k) for k in
+                           ("mapped_nodes", "needs_knowledge_binding")})[:120])
+                check("★ 不带知识点的副本**不进**组卷池（D6 条件 4）",
+                      not Question.objects.for_org(partner.id)
+                      .usable_for_paper()
+                      .filter(pk=oth.get("question_id")).exists())
 
         r_dl = c_school.post(
             f"/api/v1/questions/public/{pub2_id}/download/",
-            {"course_id": course, "task_id": node.task_id if node else None},
+            {"course_id": course,
+             "task_id": node.task_id if node else None,
+             "node_ids": [node.id]},
             format="json")
         check("★★ 下载成功 → 201", r_dl.status_code == 201,
               f"HTTP {r_dl.status_code} {code_of(r_dl)} {str(data(r_dl))[:100]}")
@@ -679,13 +736,23 @@ def main() -> int:
         check("★★ 副本落在本机构课程上（不是来源机构的课程）",
               copy_q is not None and copy_q.course_id == course
               and copy_q.org_id == ORG_ID)
-        check("★★ 知识点按 code 在本机构树上重新映射",
+        # ★ 批次 B·D6：知识点必须由下载方显式指定（传 node_ids），
+        #   不再按 code 自动映射 —— 一个人一棵树之后按 code 会静默挂错人。
+        check("★★ 下载时显式指定的知识点落在副本上（D6：手动绑定）",
               copy_q is not None and copy_q.knowledge_links.filter(
                   knowledge_node=node).exists(),
-              f"mapped={dl.get('mapped_nodes')} unmapped={dl.get('unmapped_node_codes')}")
-        check("★ 映射来的知识点标为 IMPORT（待人工确认）",
+              f"mapped={dl.get('mapped_nodes')} "
+              f"needs={dl.get('needs_knowledge_binding')}")
+        check("★★ 回执 mapped_nodes 里带着绑上的节点（前端要回显）",
+              any(int(m.get("node_id") or 0) == node.id
+                  for m in (dl.get("mapped_nodes") or [])),
+              str(dl.get("mapped_nodes"))[:120])
+        check("★ 绑定来的知识点标为 IMPORT（待人工确认）",
               copy_q is not None and copy_q.knowledge_links.filter(
                   source="IMPORT").exists())
+        check("★★ 回执带来源题的原始知识点编码（只作对照提示，不参与匹配）",
+              node.code in (dl.get("source_node_codes") or []),
+              str(dl.get("source_node_codes"))[:80])
         check("★★ 下载后仍**不**自动进组卷池（要先本校审）",
               not Question.objects.for_org(ORG_ID).usable_for_paper()
               .filter(pk=copy_id).exists())
@@ -936,7 +1003,7 @@ def main() -> int:
 
         r_dl_fig = c_school.post(
             f"/api/v1/questions/public/{pub_fig_id}/download/",
-            {"course_id": course}, format="json")
+            {"course_id": course, "node_ids": [node.id]}, format="json")
         check("★★ 带图题下载 → 201", r_dl_fig.status_code == 201,
               f"HTTP {r_dl_fig.status_code} {code_of(r_dl_fig)} "
               f"{detail_of(r_dl_fig)}")

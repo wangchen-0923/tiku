@@ -110,11 +110,24 @@ COMMIT_URL = KN + "/import/commit/"
 #:   `user` / `question_knowledge` 会随每次回归跑测试账号而变。
 #:   把活动库的行数写死 = 要求「这个库永远不被使用」。
 #: → 只留**结构性**三张表（只随正式导入的课程/条目变，任何 verify 都不动它们）。
+#: 启动基线：**导入完成那一刻**的结构性计数，用来先证明「这把尺子准」。
+#: ★ 2026-11-23 重新标定（1998/468/2 → 3182/730/2）：见
+#:   `verify_knowledge_import_extract_api.py` 同名常量处的原因说明
+#:   （一人一棵树后「挂载 = 复制整棵树」，副本节点/条目计入总数）。
 EXPECTED_BASE = {
-    "knowledge_entry": 110,
-    "knowledge_node": 44,
+    "knowledge_entry": 3182,
+    "knowledge_node": 730,
     "org": 2,
 }
+
+
+def _base_label() -> str:
+    """把基线渲染成标签文本（避免标签与 `EXPECTED_BASE` 各自漂移）。
+
+    ★ 2026-11-19 重新对齐：内容库按教材包扩到 1998 / 468（原 110 / 44
+      是首版小样本）。标签原先写死数字，基线一改标签就变成假话。
+    """
+    return "、".join(f"{k} {v}" for k, v in EXPECTED_BASE.items())
 
 #: 本脚本自己写死的标识（只用来**认领上一轮崩溃的残留**，不做前缀通配）。
 TEST_USERS = ("zfkbp4_admin_probe", "zfkbp4_teacher_probe", "zfkbp4_org2_admin")
@@ -383,6 +396,44 @@ def use_echo(script: list | None = None) -> EchoProvider:
     return p
 
 
+def lock_echo_route() -> None:
+    """把 `parse_kb_document` **锁**到 echo 路由（离线模式下必须）。
+
+    ★★ 为什么 `use_echo()` 不够（2026-11-07 实测）：
+
+      `use_echo()` 只是把 provider **注册表**里的 `echo` 条目换成带脚本的
+      实例 —— 它不改变「这个任务走哪个 provider」。而
+      `apps/ai/routing.py::routes_for()` 有一条**机构凭据优先**的规则：
+
+          if org 有配置 and 默认路由全是 echo:
+              from_cred = _routes_from_credential(task, org)
+              if from_cred: return from_cred      # ← echo 被真实厂商替换
+
+      这条规则是当初修「A1 勾了 AI 却没产出」加的（机构配了 Key 就该真的
+      调它），本身是对的。但后果是：**测试机构 1 配了 ACTIVE 的 deepseek
+      凭据时，本脚本注入的假响应从未进入管线**。
+
+      症状极难辨认 —— 脚本不报错、HTTP 200、`status_counts={'SUCCESS': 1}`，
+      只是「实测候选」和「脚本给的候选」完全对不上：
+
+          脚本给的是「齿轮传动的失效形式」/ confidence 0.86 / 2 条
+          实测拿到的是「常用非合金钢」「铝及铝合金」/ [0.9, 0.85] / 3 条
+
+      15 条断言因此全红，而**产品代码其实是对的**（`_normalize_candidate()`
+      单独验过：`common_error`→`COMMON_ERROR`、非法类型→`CONCEPT`+warning、
+      `1.5`→`1.0`、`"0.5"`→`0.5`、空 `source_ref`→`f.docx · 1.1` 全对）。
+
+    ★ 解法：`ZF_AI_ROUTES` 的优先级是
+      「`extra` > **环境变量** > 机构配置 > 平台默认」，
+      所以设它就能**压住机构凭据**，把该任务钉死在 echo。
+
+    ★ 只在离线模式调用：`--live` 分支要的正是真实厂商。
+    """
+    os.environ["ZF_AI_ROUTES"] = json.dumps({
+        "parse_kb_document": [{"provider": "echo", "model": "text-strong"}],
+    })
+
+
 # ══════════════════════════════════════════════════════════════
 #  main
 # ══════════════════════════════════════════════════════════════
@@ -397,6 +448,13 @@ def main() -> int:  # noqa: C901 - 回归脚本，平铺更好读
 
     adopt_residue()
     base = counts()
+    # ★ 必须在任何 AI 调用之前：把该任务钉死到 echo，否则机构凭据会把
+    #   `use_echo(script=...)` 注入的假响应整条替换掉（见 `lock_echo_route`）。
+    if not live:
+        lock_echo_route()
+        print("\n路由：[离线] parse_kb_document 已锁定 echo（ZF_AI_ROUTES 覆盖机构凭据）")
+    else:
+        print("\n路由：[--live] 不设 ZF_AI_ROUTES，按机构凭据走真实厂商")
     print("\n启动基线（全行计数，含软删）：")
     for k, v in base.items():
         print(f"    {k:24s} {v}")
@@ -431,7 +489,7 @@ def main() -> int:  # noqa: C901 - 回归脚本，平铺更好读
                          for k, v in base.items() if after.get(k) != v)
         check("★★★ 清理后全部计数回到脚本启动基线（含 audit_log / "
               "ai_call_log / pii_mapping，无残留）", ok, diff or "全部一致")
-        check("★ 结构性三张表逐一回到基线（条目 110 / 知识点 44 / 机构 2）",
+        check(f"★ 结构性三张表逐一回到基线（{_base_label()}）",
               all(after.get(k) == v for k, v in EXPECTED_BASE.items()),
               "；".join(f"{k}:{after.get(k)}" for k in EXPECTED_BASE))
         check("★ `pii_mapping` 恒为 0（脱敏映射只留内存，未落库）",
@@ -461,7 +519,7 @@ def _run(base: dict[str, int], live: bool) -> int:  # noqa: C901
     section("P0 · 启动基线 = 文档记录的基线（先证明这把尺子准）")
     # ══════════════════════════════════════════════════════════
     bad = {k: base[k] for k, v in EXPECTED_BASE.items() if base[k] != v}
-    check("★★ 结构性计数与文档记录一致（条目 110 / 知识点 44 / 机构 2）",
+    check(f"★★ 结构性计数与文档记录一致（{_base_label()}）",
           not bad, f"不一致={bad}" if bad else "全部一致（库未被别的进程改动）")
     print(f"    audit_log 基线 = {base['audit_log']}（无固定值，按精确 id 回收）")
     print(f"    ai_call_log 基线 = {base['ai_call_log']}"
@@ -967,8 +1025,12 @@ def _run(base: dict[str, int], live: bool) -> int:  # noqa: C901
     before_audit4 = max_audit_id()
 
     batch = "ZFKBPC4-C1"
+    # ★ 2026-11-24：补齐 `candidate_seq`（P-1 幂等三元组 (document,batch,seq)
+    #   的必填成员，后端不代补）。①⑤ 共用 seq=1 以测「批内重复 → skipped」，
+    #   其余各给独立 seq。断言本身一字未改，只让 fixture 跟上新契约。
     cands_commit = [
         {  # ① 正常：挂 1 个无题知识点
+            "candidate_seq": 1,
             "title": "齿轮传动的失效形式",
             "content": "齿轮传动常见失效形式包括齿面点蚀、胶合、磨损与轮齿折断。",
             "entry_type": "CONCEPT",
@@ -976,6 +1038,7 @@ def _run(base: dict[str, int], live: bool) -> int:  # noqa: C901
             "suggested_node_ids": [CTX["node_ok"]],
         },
         {  # ② 正常：一条挂 2 个知识点（多知识点关联）
+            "candidate_seq": 2,
             "title": "点蚀的典型部位",
             "content": "点蚀多发生在闭式软齿面齿轮的节线附近。",
             "entry_type": "COMMON_ERROR",
@@ -983,18 +1046,21 @@ def _run(base: dict[str, int], live: bool) -> int:  # noqa: C901
             "suggested_node_ids": [CTX["node_ok"], CTX["node_ok2"]],
         },
         {  # ③ 非法：content 为空 → failed
+            "candidate_seq": 3,
             "title": "空内容候选",
             "content": "   ",
             "entry_type": "CONCEPT",
             "suggested_node_ids": [CTX["node_ok"]],
         },
         {  # ④ 有题知识点 → Q7 拦住 → failed
+            "candidate_seq": 4,
             "title": "有题知识点上的候选",
             "content": "这条要挂到一个已经有题的知识点上，必须被 Q7 拦住。",
             "entry_type": "CONCEPT",
             "suggested_node_ids": [CTX["node_busy"]],
         },
-        {  # ⑤ 与 ① 完全相同 → skipped（批内重复）
+        {  # ⑤ 与 ① 同 seq → skipped（批内重复，命中幂等键）
+            "candidate_seq": 1,
             "title": "齿轮传动的失效形式（重复）",
             "content": "齿轮传动常见失效形式包括齿面点蚀、胶合、磨损与轮齿折断。",
             "entry_type": "CONCEPT",
@@ -1002,6 +1068,7 @@ def _run(base: dict[str, int], live: bool) -> int:  # noqa: C901
             "suggested_node_ids": [CTX["node_ok"]],
         },
         {  # ⑥ 知识点不存在 → failed（create_entry 会 400）
+            "candidate_seq": 5,
             "title": "挂到不存在的知识点",
             "content": "知识点 id 不存在时必须失败，而且不能影响其余候选。",
             "entry_type": "METHOD",
@@ -1120,6 +1187,8 @@ def _run(base: dict[str, int], live: bool) -> int:  # noqa: C901
     before_audit5 = max_audit_id()
     r = ac.post(COMMIT_URL, {
         "candidates": [{
+            # ★ 同上：补 P-1 幂等三元组必填的 candidate_seq。
+            "candidate_seq": 1,
             "title": "目视检查的基本要求",
             "content": "目视检查应在充足照明下进行，必要时辅以放大镜。",
             "entry_type": "METHOD",
@@ -1149,6 +1218,7 @@ def _run(base: dict[str, int], live: bool) -> int:  # noqa: C901
     before_audit6 = max_audit_id()
     r = o2.post(COMMIT_URL, {
         "candidates": [{
+            "candidate_seq": 1,  # ★ 补 P-1 幂等三元组必填字段
             "title": "他机构想挂机构 1 的知识点",
             "content": "跨机构挂知识点必须失败。",
             "entry_type": "CONCEPT",
@@ -1195,6 +1265,9 @@ def _run(base: dict[str, int], live: bool) -> int:  # noqa: C901
         #   `adopt_residue()` 也能按**只有本脚本会写**的标识认领残留。
         #   （候选自带的 source_ref 是否**被 parse 生成**已在 P5 断言过。）
         confirmed.append({
+            # ★ candidate_seq 是幂等三元组必填成员，parse 已产出，
+            #   「老师只确认、不改结构」必须原样带上，不能在这里丢掉。
+            "candidate_seq": c["candidate_seq"],
             "title": c["title"], "content": c["content"],
             "entry_type": c["entry_type"],
             "source_ref": f"{MARKER}#e2e{i + 1}",

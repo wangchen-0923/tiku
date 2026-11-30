@@ -27,6 +27,11 @@ import logging
 from django.conf import settings
 from django.db import connection
 
+# ★ 进程启动时算的代码时间戳（见 `apps/common/boot.py`）。
+#   放在 health 里公开，是为了让 `start.py` 能判定「这个后端是不是还在跑旧代码」——
+#   `--noreload` 下改代码不重载，而端口有响应又会被误当成「已经重启过」。
+from apps.common.boot import CODE_STAMP
+
 logger = logging.getLogger(__name__)
 
 #: 探测超时（秒）。探针要快，宁可报「未知」也不要拖住编排系统。
@@ -135,6 +140,10 @@ def health_payload(*, deep: bool = False) -> tuple[dict, int]:
         "status": status,
         "service": "zhifou-server",
         "version": "0.1.0",
+        # ★ 本进程启动时看到的代码时间戳。`start.py` 拿它和磁盘现值比：
+        #   不相等 ⇒ 这个进程跑的是旧代码（`--noreload` 下改代码不会自动重载）。
+        #   老版本没有这个字段 —— 缺字段本身就证明它是旧代码。
+        "code_stamp": CODE_STAMP,
         # ★ 把部署形态显式暴露：排障时第一句话要能问「你在 inline 还是 queued」
         "task_mode": task_mode(),
         "checks": checks,

@@ -14,7 +14,7 @@ dependencies = [
     "pgvector>=0.2.5",               # 向量检索（知识库召回）
     # ── 异步任务 ──
     "celery>=5.3",
-    "redis>=5.0",
+    "redis>=6.1,<7.0",               # ★ 2026-11-22：celery 5.5 的 kombu 要求 >=6.1.0，5.x 会让 worker 启动即崩
     # ── 认证 ──
     "PyJWT>=2.8",
     "argon2-cffi>=23.1",             # 密码哈希

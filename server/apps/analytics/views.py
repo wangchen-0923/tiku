@@ -386,8 +386,14 @@ def _students_with_evidence(org_id: int) -> list[int]:
     """
     from apps.response.models import Response as _R
 
+    # ★★ 必须先 `order_by()` 清掉默认排序再 `distinct()`。
+    #   `Response.Meta.ordering = ["-created_at"]`，Django 会把排序列一起塞进
+    #   `SELECT DISTINCT student_id, created_at` —— 于是**一条作答一行**，
+    #   去重完全失效：一个 45 人班、每人 10 题，这里会返回 450 个 id，
+    #   重算就把同一名学生算 10 遍（实测单生 0.5 秒，整批直接卡死接口）。
     return list(
         _R.objects.for_org(org_id)
+        .order_by()
         .values_list("student_id", flat=True)
         .distinct()
     )
@@ -462,6 +468,32 @@ class ItemAnalysisView(_AssignmentScopedView):
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail=str(exc)) from exc
 
 
+class StudySummaryView(APIView):
+    """`GET /api/v1/analytics/assignments/{id}/summary/` 学情摘要。
+
+    ★ 返回「3 条结论 + 3 条建议」，每条都带 `basis`（依据与数字）。
+    ★ **不参与判分**：只读统计，不改分数、不改掌握度，响应里带
+      `disclaimer` 明说这一点。
+    ★ 同一响应带 `error_reasons`（按干扰项标注推断的错因分布）。
+      未标注时显式返回 `NO_ANNOTATION`，不猜。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        from apps.analytics.summary import build_summary
+
+        org_id = _org_id(request)
+        # ★ 传的是 request.user，不是 request：`assert_assignment_scope`
+        #   第一个参数是用户对象，传 request 会让 `scope_of()` 落到 SELF，
+        #   于是任何账号访问摘要都 403（2026-11-22 实测）。
+        assert_assignment_scope(request.user, pk)
+        try:
+            return ok(build_summary(org_id=org_id, assignment_id=pk))
+        except ValueError as exc:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail=str(exc)) from exc
+
+
 def _item_stat_snapshot(org_id: int, assignment_id: int) -> dict:
     """读已落库的逐题指标（不重算）。"""
     from apps.assignment.models import Assignment
@@ -500,6 +532,7 @@ def _item_stat_snapshot(org_id: int, assignment_id: int) -> dict:
                 else None),
             "option_counts": r.option_counts or {},
             "zero_choice_options": r.zero_choice_options,
+            "avg_elapsed_ms": int(r.avg_elapsed_ms or 0),
             "sample_sufficient": r.sample_sufficient,
             "warnings": [] if r.sample_sufficient else ["样本不足"],
         })

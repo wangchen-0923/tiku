@@ -52,6 +52,7 @@ from apps.sheet.constants import (
     ESSAY_CELL_MIN_MM,
     ESSAY_GAP_DEFAULT_MM,
     ESSAY_MARKER_GAP_MM,
+    FILL_BOX_DESCENT_MM,
     FILL_CROP_SAFE_LINE_MM,
     FILL_ITEM_GAP_DEFAULT,
     FILL_ITEM_GAP_MAX,
@@ -306,7 +307,10 @@ def normalize_style(style: dict[str, Any] | None) -> dict[str, Any]:
                     _i(sn.get("per_row"), min(digits, STUDENT_NO_PER_ROW_DEFAULT)),
                     1, digits)),
                 "group_size": int(clamp(
-                    _i(sn.get("group_size"), STUDENT_NO_GROUP_SIZE_DEFAULT),
+                    # ★ 默认值跟着 digits 收（V-146）：位数 1~3 时
+                    #   「每隔 4 位画一条分组线」本身就不成立。
+                    _i(sn.get("group_size"),
+                       min(STUDENT_NO_GROUP_SIZE_DEFAULT, digits)),
                     1, digits)),
             }
         if "notice_text" in raw_info and isinstance(raw_info["notice_text"], str):
@@ -1241,6 +1245,21 @@ def _layout_fill(
             page = _next_page(pages, geom, anchors=geom_anchors_cache(geom))
             _place_section_title(page, sec, st, geom, continuation=True)
 
+        # ★ P0.5 封闭小方框：按小题开关生成，缺省不写 box 键——
+        #   存量模板的 layout_json 必须逐字节不变。
+        box_cfg = it.get("box")
+        box_h: float | None = None
+        if box_cfg is not None:
+            if not isinstance(box_cfg, dict) or not isinstance(
+                box_cfg.get("h_mm"), (int, float)
+            ) or isinstance(box_cfg.get("h_mm"), bool):
+                raise ValueError(
+                    f"填空第 {int(it['seq'])} 题 box 必须是 {{\"h_mm\": 数字}}")
+            box_h = float(box_cfg["h_mm"])
+            if not (3.0 <= box_h <= 20.0):
+                raise ValueError(
+                    f"填空第 {int(it['seq'])} 题 box.h_mm 越界：{box_h}")
+
         q_entry: dict[str, Any] = {"seq": int(it["seq"]), "lines": []}
         for li, idxs in enumerate(lines_spec):
             ly = float(page["_y"]) + li * line_h
@@ -1249,12 +1268,22 @@ def _layout_fill(
             for k, bi in enumerate(idxs):
                 if k:
                     line_x += sep_w
-                segs.append({
+                y_line = ly + font_mm * 1.15
+                seg: dict[str, Any] = {
                     "blank_index": bi + 1,
                     "x1_mm": round(line_x, 2),
                     "x2_mm": round(line_x + blank_w, 2),
-                    "y_mm": round(ly + font_mm * 1.15, 2),
-                })
+                    "y_mm": round(y_line, 2),
+                }
+                if box_h is not None:
+                    bottom = y_line + FILL_BOX_DESCENT_MM
+                    seg["box"] = {
+                        "x_mm": round(line_x, 2),
+                        "y_mm": round(bottom - box_h, 2),
+                        "w_mm": round(blank_w, 2),
+                        "h_mm": round(box_h, 2),
+                    }
+                segs.append(seg)
                 line_x += blank_w
             q_entry["lines"].append({
                 "y_mm": round(ly + font_mm * 1.15, 2),

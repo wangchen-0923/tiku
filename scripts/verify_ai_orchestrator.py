@@ -636,21 +636,23 @@ def _run(org_id: int) -> int:
         raised = True
     check("★ 残留身份键名也被拦住", raised)
 
-    # ══════════════ O9 ★ L1 知识库闸门 ══════════════
-    print("\n【O9】★ L1 检索闸门（防幻觉第一层）")
-    check("★ 空召回 → KB_EMPTY",
+    # ══════════════ O9 ★ L1 知识库预检 ══════════════
+    print("\n【O9】★ L1 检索预检（D7：数量门禁取消，软提示不拦截）")
+    check("★ 0 条 → 放行（不再 KB_EMPTY）",
           AIOrchestrator.check_kb_gate(
-              task="generate_question", kb_hit_count=0) == "KB_EMPTY",
-          "★ 「一条都没命中」与「命中不够」要分开")
-    check("★ 命中不足 → KB_INSUFFICIENT",
+              task="generate_question", kb_hit_count=0) == "")
+    check("★ 命中不足 → 放行（不再 KB_INSUFFICIENT）",
           AIOrchestrator.check_kb_gate(
-              task="generate_question", kb_hit_count=0) != "KB_INSUFFICIENT")
+              task="generate_question", kb_hit_count=1) == "")
     check("命中足够 → 通过",
           AIOrchestrator.check_kb_gate(
               task="generate_question", kb_hit_count=6) == "")
-    check("★ 润色类豁免闸门",
-          AIOrchestrator.check_kb_gate(
+    check("★ 润色类豁免软提示",
+          AIOrchestrator.kb_gate_warning(
               task="polish_stem", kb_hit_count=0) == "")
+    w_empty = AIOrchestrator.kb_gate_warning(
+        task="generate_question", kb_hit_count=0)
+    check("★ 0 条 → 有质量软提示", "暂无知识库参考依据" in w_empty, w_empty)
 
     cache.clear()
     clear_registry()
@@ -659,18 +661,19 @@ def _run(org_id: int) -> int:
     req_gen = R(task="generate_question", prompt_template_key="t",
                 payload=p_gen, org_id=org_id, output_schema=SCHEMA)
     r11 = AIOrchestrator.invoke_with_kb_gate(req_gen, ctx=ctx)
-    check("★ 无依据时不调用厂商", len(echo11.calls) == 0,
-          f"{len(echo11.calls)} 次 —— 没有依据的生题一定是幻觉，调了白花钱")
-    check("★ 状态为 REJECTED_NO_KB", r11.status == STATUS_REJECTED_NO_KB,
-          r11.status)
-    check("拒绝原因已记录", r11.reject_reason == "KB_EMPTY",
+    check("★ 0 条也调用厂商（数量门禁取消）", len(echo11.calls) >= 1,
+          f"{len(echo11.calls)} 次 —— 不再以「防幻觉」为名静默卡住老师")
+    check("★ 状态为 SUCCESS", r11.status == STATUS_SUCCESS, r11.status)
+    check("★ 不再写 REJECTED_NO_KB 拒绝原因", r11.reject_reason == "",
           r11.reject_reason)
-    check("拒绝也落库（可统计成本节省）", r11.call_log_id is not None)
+    check("调用仍落库（命中数 0 可追溯）",
+          r11.call_log_id is not None and AICallLog.objects.for_org(
+              org_id).get(pk=r11.call_log_id).kb_hit_count == 0)
 
     ctx_kb = CallContext(org_id=org_id, teacher_id=teacher.id,
                          system_prompt="s", kb_entry_ids=[1, 2, 3])
     r12 = AIOrchestrator.invoke_with_kb_gate(req_gen, ctx=ctx_kb)
-    check("有依据时正常调用", len(echo11.calls) >= 1, str(len(echo11.calls)))
+    check("有依据时正常调用", len(echo11.calls) >= 2, str(len(echo11.calls)))
     check("命中数已落库",
           AICallLog.objects.for_org(org_id).get(
               pk=r12.call_log_id).kb_hit_count == 3)

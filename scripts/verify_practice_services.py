@@ -82,6 +82,21 @@ def cleanup(org_id: int) -> None:
     KnowledgeMastery._base_manager.filter(org_id=org_id).delete()
     for p in Paper._base_manager.filter(org_id=org_id):
         if p.title.startswith("TEST") or p.is_personalized:
+            # ★★ 先清掉**引用这张卷的作业**（2026-11-23）：`Assignment.paper`
+            #   是 PROTECT，而上一轮中断的运行会留下「专属练习-…」作业把卷钉住
+            #   （标题不以 TEST 开头，落到下面 Assignment 那段时被漏过）。
+            #   结果是清理永远在 `p.hard_delete()` 抛 ProtectedError，
+            #   残留越积越多（实测库里攒了 5 条专属练习作业）。
+            for a in Assignment._base_manager.filter(paper=p):
+                AssignmentStudent._base_manager.filter(assignment=a).delete()
+                with connection.cursor() as cur:
+                    cur.execute(
+                        "DELETE FROM score_result WHERE assignment_id = %s",
+                        [a.id])
+                    cur.execute(
+                        "DELETE FROM response WHERE assignment_id = %s",
+                        [a.id])
+                a.hard_delete()
             PaperItem._base_manager.filter(paper=p).delete()
             p.hard_delete()
     for t in SheetTemplate._base_manager.filter(org_id=org_id,
@@ -128,6 +143,24 @@ def main() -> int:
         cleanup(org.id)
 
 
+def _owner_id(org_id: int) -> int:
+    """该机构的题目归属人（`question.created_by_id` 为 NOT NULL，V-189）。
+
+    ★ 造数 helper 是**模块级函数**，引用不到 `_run()` 里的局部变量
+      （`stu` / `u` / `s_extra`），那样会直接 NameError。
+    """
+    from django.contrib.auth import get_user_model
+
+    user = (
+        get_user_model().objects
+        .filter(org_id=org_id, deleted_at__isnull=True)
+        .exclude(role="STUDENT").order_by("id").first()
+    )
+    if user is None:
+        raise SystemExit(f"✗ 机构 #{org_id} 没有任何可用账户，无法造题")
+    return user.pk
+
+
 def _mk_q(org_id, course, stem, qtype="SINGLE_CHOICE", diff=3.0, node=None):
     opts = ([{"label": l, "content_text": f"选项{l}"} for l in "ABCD"]
             if qtype == "SINGLE_CHOICE"
@@ -138,13 +171,19 @@ def _mk_q(org_id, course, stem, qtype="SINGLE_CHOICE", diff=3.0, node=None):
         org_id=org_id, course_id=course.id, question_type=qtype,
         stem_text=stem, options=opts, answer=ans, source_type="TEST",
         difficulty=diff, node_ids=[node] if node else None,
+        created_by_id=_owner_id(org_id),
     )
     QuestionService.approve_question(org_id=org_id, question_id=q.id)
     return Question.objects.for_org(org_id).get(pk=q.id)
 
 
 def _run(org_id: int) -> int:
-    course = Course.objects.for_org(org_id).get(code="JXJC")
+    # ★ 编码唯一性是 `(机构, 编码, 创建人)`（批次 B 一人一棵树之后）——
+    #   同一个机构里可能同时有平台账户的 JXJC 和教师挂载出来的 JXJC，
+    #   `get(code=)` 会抛 MultipleObjectsReturned。取 id 最小那门
+    #   （= 平台账户的公共课，即本脚本想要的种子课程）。
+    course = (Course.objects.for_org(org_id)
+              .filter(code="JXJC").order_by("id").first())
     cleanup(org_id)
 
     # ══════════════ S1 造知识点与题 ══════════════
@@ -294,7 +333,7 @@ def _run(org_id: int) -> int:
     print("\n【S5】★ 实际生成（结构与源卷一致）")
     res = PracticeService.generate_for_student(
         org_id=org_id, student_id=stu.id, source_assignment_id=a.id,
-        created_by_id=stu.id,
+        created_by_id=_owner_id(org_id),
     )
     check("生成成功", bool(res.get("practice_set_id")), str(res))
     check("★ 题数 == 源卷题数（C11）", res["item_count"] == 3,
@@ -586,7 +625,7 @@ def _run(org_id: int) -> int:
     q_new = _mk_q(org_id, course, "TEST 补题", diff=3.0, node=n1.id)
     res2 = PracticeService.generate_batch(
         org_id=org_id, source_assignment_id=a.id,
-        student_ids=[stu.id], created_by_id=stu.id,
+        student_ids=[stu.id], created_by_id=_owner_id(org_id),
     )
     check("批量生成成功 1 份", res2["created_count"] == 1, str(res2))
     check("无跳过", res2["skipped_count"] == 0, str(res2["skipped"]))

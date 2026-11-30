@@ -25,9 +25,14 @@ import { computed, reactive, ref, watch } from 'vue'
 
 import * as Q from '@/api/questionbank'
 import type { OptionInput, QuestionDetail } from '@/api/questionbank'
+import {
+  listQuestionEvidences,
+  type QuestionEvidenceItem,
+} from '@/api/knowledge'
 import { uploadFigure } from '@/api/media'
 import { figureAttachLabel } from '@/utils/figureLabel'
 import { loadFigureImage } from '@/utils/figureImage'
+import { joinAccepted, splitAccepted } from '@/utils/fillBlank'
 import FigureImage from './FigureImage.vue'
 import MathText from './MathText.vue'
 
@@ -77,6 +82,55 @@ const error = ref('')
  */
 const revokedHint = ref('')
 const detail = ref<QuestionDetail | null>(null)
+
+// ── P3 题目「依据」区：逐条 QuestionEvidenceRef（含原文块 + 上下文 + 标记） ──
+const evidences = ref<QuestionEvidenceItem[]>([])
+const evidencesDoc = ref<Array<{ id: number; title: string }>>([])
+const evidencesLoaded = ref(false)
+const evidencesLoading = ref(false)
+const evidencesError = ref('')
+let evidenceSeq = 0  // 切换题目时丢弃过期响应，避免旧题依据串到新题
+
+/** 逐条引文的校验态文案（★ 不写「内容已被教材背书」——只是引文核对）。 */
+function verifyLabel(state: QuestionEvidenceItem['verify_state']): string {
+  return {
+    QUOTE_FOUND: '引文已核实存在于原文',
+    QUOTE_NOT_FOUND: '引文未在原文找到',
+    UNVERIFIED: '未做逐字校验',
+  }[state] ?? state
+}
+
+function verifyTone(state: QuestionEvidenceItem['verify_state']): string {
+  return {
+    QUOTE_FOUND: 'success',
+    QUOTE_NOT_FOUND: 'danger',
+    UNVERIFIED: 'info',
+  }[state] ?? 'info'
+}
+
+async function loadEvidences(id: number): Promise<void> {
+  const seq = ++evidenceSeq
+  evidencesLoading.value = true
+  evidencesError.value = ''
+  try {
+    const r = await listQuestionEvidences(id)
+    if (seq !== evidenceSeq) return  // 题已切换，丢弃过期响应
+    evidences.value = r.items || []
+    evidencesDoc.value = (r.documents || []).map((d) => ({ id: d.id, title: d.title }))
+  } catch (e) {
+    if (seq !== evidenceSeq) return
+    // ★ 依据区是「有就展示」的审计信息：加载失败不打断题目详情主体，
+    //   但必须把失败和「真的没有证据」区分开，避免误导排查方向。
+    evidences.value = []
+    evidencesDoc.value = []
+    evidencesError.value = e instanceof Error ? e.message : '加载失败'
+  } finally {
+    if (seq === evidenceSeq) {
+      evidencesLoaded.value = true
+      evidencesLoading.value = false
+    }
+  }
+}
 
 // ── 配图大图预览 ──
 // ★ 走 `ElImageViewer` 而不是新开页签：老师的动作是「看一眼就回来改题」，
@@ -319,6 +373,12 @@ const isChoice = computed(
 )
 const isTrueFalse = computed(() => detail.value?.type === 'TRUE_FALSE')
 const isFillBlank = computed(() => detail.value?.type === 'FILL_BLANK')
+
+/** 各小问的配分之和（整题在卷面上的配分由组卷时决定，这里只做对账参考） */
+const subScoreSum = computed(() =>
+  Math.round((detail.value?.sub_questions ?? [])
+    .reduce((s, q) => s + (Number(q.score) || 0), 0) * 100) / 100,
+)
 const isMulti = computed(() => detail.value?.type === 'MULTIPLE_CHOICE')
 
 const typeLabel = computed(() =>
@@ -387,9 +447,10 @@ function answerToForm(d: QuestionDetail): void {
     form.tfAnswer = Q.tfValueToLabel(ans) as '' | 'A' | 'B'
   } else if (d.type === 'FILL_BLANK') {
     const bs = (ans.blanks ?? []) as Array<{ accepted?: string[] }>
-    form.blanks = bs.length
-      ? bs.map((b) => (b.accepted ?? [])[0] ?? '')
-      : ['']
+    // ★★ 回填**全部**可接受答案（`/` 拼），不能只取 `accepted[0]`：
+    //   只取第一个的话，老师「点开编辑 → 什么都不改 → 保存」
+    //   就把同义答案全删了，而且界面上看不出丢过东西。
+    form.blanks = bs.length ? bs.map((b) => joinAccepted(b?.accepted)) : ['']
   } else {
     // ★ 单选与多选**共用 `value` 键**（多选是数组）
     form.choiceAnswer = Q.choiceLabels(ans)
@@ -403,10 +464,11 @@ function formToAnswer(): Record<string, unknown> {
     return { value: Q.tfLabelToValue(form.tfAnswer) }
   }
   if (isFillBlank.value) {
+    // ★ 一个空多条可接受答案，`/` 分隔（与新建抽屉、导入校对同一套口径）
     return {
       blanks: form.blanks.map((t, i) => ({
         index: i + 1,
-        accepted: [t.trim()].filter(Boolean),
+        accepted: splitAccepted(t),
       })),
     }
   }
@@ -446,11 +508,20 @@ function loadIntoForm(d: QuestionDetail): void {
 async function load(id: number): Promise<void> {
   loading.value = true
   error.value = ''
+  // ★ 竞态修复：在 await 之前就清掉旧题依据，避免旧题响应晚到串到新题。
+  evidenceSeq += 1
+  evidencesLoaded.value = false
+  evidencesLoading.value = false
+  evidencesError.value = ''
+  evidences.value = []
+  evidencesDoc.value = []
   try {
     const d = await Q.getQuestion(id)
     detail.value = d
     loadIntoForm(d)
     mode.value = 'view'
+    // ★ 依据区按需加载，与题目主体并行；失败只在区内说明，不影响题干/选项。
+    void loadEvidences(id)
     // ★ 从这里开始算「老师盯着配图看了多久」：批量确认要用它算
     //   `per_figure_seconds`。放在加载完成之后、渲染之前，
     //   比「抽屉打开」更准一点（打开时还在转圈）。
@@ -471,6 +542,9 @@ watch(
       detail.value = null
       error.value = ''
       mode.value = 'view'
+      evidences.value = []
+      evidencesDoc.value = []
+      evidencesLoaded.value = false
     }
   },
   { immediate: true },
@@ -557,13 +631,19 @@ async function save(): Promise<void> {
 
   const body: Q.UpdateQuestionBody = {
     stem_text: form.stem_text.trim(),
-    answer: formToAnswer(),
     explanation: form.explanation,
     difficulty: form.difficulty,
     // ★ 传空串 = 显式清空为未标注（后端区分「不传」与「传空」）
     cognitive_level: form.cognitive_level || '',
     task_id: form.task_id,
     node_ids: form.node_ids,
+  }
+  // ★★ 整题不传 `answer`：父题答案由小问派生。
+  //   前端这里没有小问编辑器，`formToAnswer()` 会按题型拼出一个
+  //   `{value: []}` 之类的空答案 —— 传上去就是「用空答案覆盖派生答案」，
+  //   后端会拒（并说明「由小问派生」），界面表现是「改了题干却保存不了」。
+  if (!detail.value.sub_questions?.length) {
+    body.answer = formToAnswer()
   }
   if (isChoice.value) {
     body.options = form.options.map((o) => ({
@@ -845,9 +925,60 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
           </div>
         </section>
 
+        <!-- ── 小问（整题：一题多问） ──
+             ★ 放在「选项」之后、「标准答案」之前：整题的标准答案是各小问
+               派生出来的一段（`(1) …(2) …`），先看逐问再看汇总才顺。 -->
+        <section v-if="detail.sub_questions?.length" class="qd__sec">
+          <h4 class="qd__h">
+            小问
+            <span class="zf-dim qd__subcount">
+              {{ detail.sub_questions.length }} 问 · 配分合计 {{ subScoreSum }} 分
+            </span>
+          </h4>
+          <div
+            v-for="s in detail.sub_questions"
+            :key="s.no"
+            class="qd__sub"
+          >
+            <div class="qd__subhead">
+              <span class="qd__subno">({{ s.no }})</span>
+              <el-tag size="small" type="info" effect="plain">
+                {{ Q.SUB_QUESTION_TYPES.find((t) => t.value === s.qtype)?.label || s.qtype }}
+              </el-tag>
+              <span class="zf-dim">{{ s.score }} 分</span>
+            </div>
+            <MathText
+              tag="div"
+              class="qd__stem qd__substem"
+              :source="s.stem_html || s.stem_text"
+            />
+            <div v-if="s.options?.length" class="qd__subopts">
+              <span
+                v-for="o in s.options"
+                :key="o.label"
+                class="qd__subopt"
+              >
+                <b>{{ o.label }}</b>
+                <MathText :source="o.content_html || o.content_text" />
+              </span>
+            </div>
+            <div class="qd__ans qd__subans">
+              <span class="zf-dim">答案：</span>{{ s.answer_text || '—' }}
+            </div>
+            <!-- ★ 逐问解析（2026-11-07）：走 MathText，因为解析里可能有公式。
+                 只在有值时出现 —— 空解析印一行「解析：—」是噪声。 -->
+            <div v-if="s.explanation_text" class="qd__subexp">
+              <span class="zf-dim">解析：</span>
+              <MathText tag="div" :source="s.explanation_text" />
+            </div>
+          </div>
+        </section>
+
         <!-- ── 答案 ── -->
         <section class="qd__sec">
-          <h4 class="qd__h">标准答案</h4>
+          <h4 class="qd__h">
+            {{ detail.sub_questions?.length ? '标准答案（由小问派生）' : '标准答案' }}
+          </h4>
           <div v-if="isTrueFalse" class="qd__ans">
             {{ Q.tfValueToLabel(detail.answer) === 'A' ? '正确' : '错误' }}
             <span class="zf-dim">
@@ -864,7 +995,11 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
               <b>{{ (b.accepted ?? []).join(' / ') || '（空）' }}</b>
             </span>
           </div>
-          <div v-else class="qd__ans">
+          <div
+            v-else
+            class="qd__ans"
+            :class="{ 'qd__ans--multi': detail.sub_questions?.length }"
+          >
             {{ detail.answer_text || JSON.stringify(detail.answer) }}
           </div>
         </section>
@@ -896,6 +1031,60 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
           </div>
           <div v-else class="zf-dim">
             未关联知识点 —— 组卷时按知识点抽题会抽不到它
+          </div>
+        </section>
+
+        <!-- ── 依据（P3：逐条 QuestionEvidenceRef → 原文块） ── -->
+        <!-- ★ 文案只说「引文核实存在于原文」，不写「内容已被教材背书」；
+             FLAGGED / DEPRECATED 块带警示，历史标记注明来自旧 revision。 -->
+        <!-- ★ V-if 不能挂 source_ref：证据子表有数据时 source_ref 可能为空
+             （脚本造数 / 历史题 / 解析链路生成的证据都不写聚合信号）。
+             依据区的真相是 evidences 本身，加载完成才决定显示。 -->
+        <section v-if="evidencesLoaded" class="qd__sec">
+          <h4 class="qd__h">
+            依据
+            <span class="zf-dim">
+              {{ evidences.length }} 条逐字校验
+              <template v-if="evidencesDoc.length">· {{ evidencesDoc.map((d) => d.title).join('、') }}</template>
+            </span>
+          </h4>
+          <div v-if="evidencesLoading" class="zf-dim">依据加载中…</div>
+          <template v-else-if="evidencesLoaded && evidences.length">
+            <article
+              v-for="e in evidences"
+              :key="e.evidence_id"
+              class="qd__evidence"
+            >
+              <div class="qd__evidence-head">
+                <el-tag size="small" :type="verifyTone(e.verify_state)">
+                  {{ verifyLabel(e.verify_state) }}
+                </el-tag>
+                <span class="zf-dim">
+                  {{ e.entry_title || '知识卡' }}
+                  <template v-if="e.entry_version_no">· v{{ e.entry_version_no }}</template>
+                  · 块 #{{ e.seq }}
+                  <template v-if="e.page_no">· 第 {{ e.page_no }} 页</template>
+                </span>
+                <el-tag
+                  v-if="e.lifecycle !== 'ACTIVE'" size="small" type="warning"
+                  effect="plain"
+                >{{ e.lifecycle === 'FLAGGED' ? '切块错误' : '已废弃' }}</el-tag>
+              </div>
+              <p class="qd__evidence-quote">引文：{{ e.evidence_quote || '（未记录引文）' }}</p>
+              <p class="qd__evidence-text">{{ e.text }}</p>
+              <p v-if="e.prev_text" class="qd__evidence-ctx">上文：{{ e.prev_text }}</p>
+              <p v-if="e.next_text" class="qd__evidence-ctx">下文：{{ e.next_text }}</p>
+              <p
+                v-for="f in [...(e.flags || []), ...(e.historical_flags || [])]"
+                :key="`${e.evidence_id}-f${f.id}`"
+                class="qd__evidence-flag"
+              >
+                {{ f.historical ? (f.label || `历史标记来自 revision ${f.from_revision}`) : '切块标记' }}：{{ f.reason }}
+              </p>
+            </article>
+          </template>
+          <div v-else class="zf-dim">
+            {{ evidencesError ? `依据加载失败：${evidencesError}` : (evidencesLoaded ? '这道题暂无逐条原文证据（旧题或仅申报条目未落块引用）' : '依据未加载') }}
           </div>
         </section>
 
@@ -1050,6 +1239,22 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
             </span>
           </el-form-item>
 
+          <!-- ★ 整题（一题多问）：答案由小问派生，这里不给改，
+               也不许改 —— 改了就是「各小问写着 3 分、父题答案另一套」。 -->
+          <el-alert
+            v-if="detail.sub_questions?.length"
+            type="info"
+            :closable="false"
+            show-icon
+            class="qd__multi-tip"
+            :title="`这是整题（${detail.sub_questions.length} 个小问），答案由小问派生`"
+          >
+            <div class="zf-dim qd__hint">
+              这里可以改题干、解析、难度与知识点；<b>小问内容改不了</b>
+              —— 小问的答案与配分会决定判分与学情，改它们要走录入/导入页。
+            </div>
+          </el-alert>
+
           <!-- 选择题选项 -->
           <el-form-item v-if="isChoice || isTrueFalse" label="选项">
             <div class="qd__optsedit">
@@ -1113,7 +1318,7 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
                 <el-input
                   v-model="form.blanks[i]"
                   size="small"
-                  placeholder="该空的正确答案"
+                  placeholder="该空的答案；多个可接受写法用 / 分隔"
                   style="flex: 1"
                 />
                 <el-button
@@ -1283,6 +1488,41 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
 .qd__meta {
   font-size: var(--zf-text-xs);
 }
+/* ── P3 依据区：引文 → 原文块 + 上下文 + 校验态 ── */
+.qd__evidence {
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+}
+.qd__evidence-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: var(--zf-text-xs);
+}
+.qd__evidence-quote {
+  margin: 8px 0 4px;
+  font-size: var(--zf-text-xs);
+  color: var(--el-color-primary);
+}
+.qd__evidence-text {
+  margin: 0;
+  font-size: var(--zf-text-xs);
+  line-height: 1.7;
+  white-space: pre-wrap;
+}
+.qd__evidence-ctx {
+  margin: 4px 0 0;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-secondary);
+}
+.qd__evidence-flag {
+  margin: 4px 0 0;
+  font-size: var(--zf-text-xs);
+  color: var(--el-color-danger);
+}
 /* 同一行并排两个下拉（难度 / 认知层级） */
 .qd__inline {
   display: flex;
@@ -1325,6 +1565,11 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
 .qd__ans {
   font-size: var(--zf-text-base);
 }
+/* ★ 整题的派生答案是多行 `(1) …(2) …`，不保留换行会被拼成一长串 */
+.qd__ans--multi {
+  white-space: pre-line;
+  line-height: var(--zf-leading-loose);
+}
 .qd__blank {
   display: block;
   padding: 3px 0;
@@ -1333,6 +1578,57 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
+}
+/* ── 小问（整题）── */
+.qd__subcount {
+  margin-left: 6px;
+  font-size: var(--zf-text-xs);
+  font-weight: normal;
+}
+.qd__sub {
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  border-left: 2px solid var(--zf-border-subtle);
+}
+.qd__subhead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.qd__subno {
+  font-weight: var(--zf-weight-semibold);
+  color: var(--zf-text-secondary);
+}
+.qd__substem {
+  font-size: var(--zf-text-sm);
+}
+.qd__subopts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 4px 0;
+  font-size: var(--zf-text-sm);
+}
+.qd__subopt {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.qd__subans {
+  font-size: var(--zf-text-sm);
+  word-break: break-word;
+}
+.qd__subexp {
+  margin-top: 6px;
+  font-size: var(--zf-text-sm);
+  line-height: 1.7;
+  word-break: break-word;
+  padding-top: 6px;
+  border-top: 1px dashed var(--zf-border-subtle);
+}
+.qd__multi-tip {
+  margin-bottom: 14px;
 }
 /* ★ 缩略图网格：`auto-fill` 而不是固定 4 列 —— 一道题可能有 1 张
    也可能有 6 张（材料题 + 四选项图），固定列数会让 1 张图时格子

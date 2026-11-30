@@ -51,6 +51,31 @@ class TaskKind(models.TextChoices):
     #   同步跑必然超时，而超时的后果不是「慢」——是老师以为没跑又点一次，
     #   等于同一批调用付两遍钱（与 `JUDGE_ERROR_TAG` 完全同构的理由）。
     EXAM_PROOFREAD = "EXAM_PROOFREAD", "真题整卷校对"
+    # ★★ G4（2026-11-02）导入 AI 增强：答案 / 知识点 / 难度 / 解析。
+    #   理由是「切题同步、AI 异步」：
+    #     · 切题必须同步 —— 老师要立刻看到题目列表才能校对；
+    #     · AI 增强一个 40 题的批次要调上百次模型，同步跑必然超过网关
+    #       60s，而超时的后果不是「慢」：老师以为没跑会再点一次，
+    #       同一批调用付两遍钱（与 `JUDGE_ERROR_TAG` / `EXAM_PROOFREAD` 同构）。
+    #   ★ 有投递方（`ingest.ai_job.submit`）与消费者（同模块 `_run`），
+    #     不会留下永远 PENDING 的幽灵行。
+    INGEST_AI = "INGEST_AI", "导入 AI 增强"
+    # ★★ F2（2026-11-03）导入切题：上传 → 抽取 → 切题 → 落库。
+    #   为什么它**必须**与 `INGEST_AI` 分开（而不是合一条任务）：
+    #     · 两段的可确定性不同 —— 切题有确定页数、没有确定题数；
+    #       AI 有确定题数。合成一个百分比，必有一段要编。
+    #     · 两段的失败处置不同 —— 切题失败要老师换文件，
+    #       AI 失败要老师充积分。压进一条 `error` 里，老师说不出该干什么。
+    #   ★ 有投递方（`ingest.parse_job.submit`）与消费者（同模块 `_run`）。
+    INGEST_PARSE = "INGEST_PARSE", "导入切题"
+    # ★★ 扫描填空「一键后台批改」（2026-11-21）。
+    #   为什么必须后台：一次视觉调用 5–15s，45 人 × 2 题 = 90 次串行要
+    #   8–20 分钟。原来的前端串行队列（`AiScanDock`）**关页面就停**，
+    #   老师得盯着看 15 分钟。同步跑还必然超过网关 60s，超时后老师再点
+    #   一次，同一批调用付两遍钱（与 `JUDGE_ERROR_TAG` 完全同构的理由）。
+    #   ★ 有投递方（`grading.scan_fill_blank_job.submit`）与消费者（同模块
+    #     `_run`），不会留下永远 PENDING 的幽灵行。
+    SCAN_FILL_BLANK = "SCAN_FILL_BLANK", "扫描填空批改"
 
 
 class TaskRunStatus(models.TextChoices):

@@ -27,7 +27,7 @@ from decimal import Decimal
 
 from django.core.management.base import BaseCommand
 
-from apps.accounts.models import User
+from apps.accounts.models import Role, User
 from apps.assignment.models import Assignment, AssignmentStudent
 from apps.assignment.services import AssignmentService
 from apps.common.exceptions import ZfError
@@ -109,7 +109,9 @@ class Command(BaseCommand):
 
         course = self._course(org)
         nodes = self._nodes(org, course)
-        paper, items = self._paper(org, course, nodes, force=opts["force"])
+        owner = self._owner(org)
+        paper, items = self._paper(
+            org, course, nodes, owner=owner, force=opts["force"])
 
         room, students = None, []
         if opts["with_assignment"] or opts["with_scan"]:
@@ -275,8 +277,29 @@ class Command(BaseCommand):
             out.append(node)
         return out
 
+    def _owner(self, org: Org) -> User:
+        """演示数据的归属人：该机构的学校账户。
+
+        ★ 必须有明确主人（2026-11-23 起 `created_by` 是硬约束）：
+          无主的题/卷在列表里**对谁都不显示**，演示站会整片空白，
+          而接口一路 200 —— 这个坑刚在 org 1 上踩过一次（1992 条隐形题）。
+        ★ 不猜：机构没有学校账户就报错退出，别退回「随便找一个管理员」。
+        """
+        user = (
+            User.objects.filter(
+                org_id=org.id, role=Role.ORG_ADMIN, deleted_at__isnull=True)
+            .order_by("id").first()
+        )
+        if user is None:
+            raise SystemExit(
+                f"✗ 机构 #{org.id}「{org.name}」没有学校账户（ORG_ADMIN），"
+                f"演示数据无法归属。先给该机构建一个管理员再跑。"
+            )
+        return user
+
     def _paper(self, org: Org, course: Course,
-               nodes: list[KnowledgeNode], *, force: bool) -> tuple:
+               nodes: list[KnowledgeNode], *, force: bool,
+               owner: User) -> tuple:
         questions: list[Question] = []
         for i, (qtype, _score, stem) in enumerate(SPEC, start=1):
             text = f"{PREFIX} 第{i}题 {stem}"
@@ -292,6 +315,7 @@ class Command(BaseCommand):
                 org_id=org.id, course_id=course.id, question_type=qtype,
                 stem_text=text, options=options, answer=answer,
                 source_type="TEST",
+                created_by_id=owner.id,
             )
             QuestionService.approve_question(org_id=org.id, question_id=q.id)
             questions.append(Question.objects.for_org(org.id).get(pk=q.id))
@@ -304,7 +328,8 @@ class Command(BaseCommand):
 
         paper = PaperService.create_paper(
             org_id=org.id, course_id=course.id,
-            title=f"{PREFIX} 机械基础阶段测（10 题）")
+            title=f"{PREFIX} 机械基础阶段测（10 题）",
+            created_by_id=owner.id)
         PaperService.add_questions(
             org_id=org.id, paper_id=paper.id,
             items=[{"question_id": q.id, "score": score}

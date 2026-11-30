@@ -21,6 +21,9 @@ from apps.org.views import (
     RosterListView,
     RosterStudentView,
     RosterValidateView,
+    SeatmapAutoView,
+    SeatmapExportView,
+    SeatmapView,
 )
 
 app_name = "org"
@@ -58,4 +61,13 @@ urlpatterns: list = [
          RosterStudentView.as_view(), name="roster-student-add"),
     path("classrooms/<int:pk>/roster/students/<int:sid>/",
          RosterStudentView.as_view(), name="roster-student-detail"),
+    # ── 座位表（28 文档）──
+    # ★ `auto/` 与 `export/` 是静态段，排在 `seatmap/` 之后也安全：
+    #   Django 按**完整路径**匹配，`seatmap/auto/` 不会撞上 `seatmap/`。
+    path("classrooms/<int:pk>/seatmap/", SeatmapView.as_view(),
+         name="seatmap"),
+    path("classrooms/<int:pk>/seatmap/auto/", SeatmapAutoView.as_view(),
+         name="seatmap-auto"),
+    path("classrooms/<int:pk>/seatmap/export/", SeatmapExportView.as_view(),
+         name="seatmap-export"),
 ]

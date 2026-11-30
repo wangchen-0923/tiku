@@ -27,6 +27,7 @@ import { useRoute } from 'vue-router'
 import * as K from '@/api/knowledge'
 import MathText from '@/components/MathText.vue'
 import KnowledgeEntryPanel from '@/components/KnowledgeEntryPanel.vue'
+import QuestionDetailDrawer from '@/components/QuestionDetailDrawer.vue'
 import type { Course, CourseTree, KnowledgeNodeRow } from '@/api/knowledge'
 import { useAuthStore } from '@/stores/auth'
 
@@ -173,13 +174,38 @@ const tagTotal = ref(0)
 const tagLoading = ref(false)
 const reviewingId = ref<number | null>(null)
 
+/**
+ * 队列一次取多少条。
+ *
+ * ★ 原来写死 50，而机械基础实际有 185 条待确认——老师核完前 50 条，
+ *   表格就空了，`tagTotal` 却还写着 185，看上去像「剩下的看不到」。
+ *   取 200 覆盖当前规模（最大课程 185 条）；超过时下面的提示行会显式
+ *   说明「仅显示前 N 条」，不留静默截断。
+ */
+const TAG_LIMIT = 200
+
+// 点行看整题：复用题库的详情抽屉，不另做一套只读视图
+const detailOpen = ref(false)
+const detailId = ref<number | null>(null)
+
+function openQuestion(row: K.TagReviewRow): void {
+  detailId.value = row.question_id
+  detailOpen.value = true
+}
+
 async function loadTagging(): Promise<void> {
   if (!courseId.value) return
   tagLoading.value = true
   try {
     const [cov, q] = await Promise.all([
       K.getCoverage(courseId.value),
-      K.listTagReviewQueue({ state: 'PENDING', limit: 50 }),
+      // ★ 必须带 courseId：不带就是全库队列，多门课一起进来时
+      //   老师看到的挂点分不清属于哪门课
+      K.listTagReviewQueue({
+        state: 'PENDING',
+        courseId: courseId.value,
+        limit: TAG_LIMIT,
+      }),
     ])
     coverage.value = cov
     tagQueue.value = q.items
@@ -280,16 +306,16 @@ function metricTag(n: KnowledgeNodeRow): {
     <div class="kb__head">
       <div>
         <h1 class="kb__title">知识体系</h1>
-        <p class="zf-muted kb__sub">
-          课程 → 章 → 任务 → 知识点（4 层）
-        </p>
       </div>
       <div class="zf-row">
         <!-- ★★ 二级入口（2026-10-23 导航分组）。
              这两个动作原来在顶栏一级，现在收进「知识体系」菜单；
              在落地页各留一个按钮，避免用户绕回顶栏。
-             ★ 与顶栏同一判据 `knowledge.node.manage`：课程与知识树是
-               全校共用资产，教师能改结构就等于编号能被随手改掉。
+             ★ 判据 `knowledge.node.manage`（2026-11-23 降到 TEACHER）：
+               批次 B「一人一棵树」之后课程按人归属，教师必须能进这一页
+               建自己那棵树 —— 这是全项目**唯一**的建课入口。
+               别人的树由后端 `can_write_course()`（只认创建者）挡住，
+               后台的 `Org_ALL` 也不再放行写。
              ★ 「知识点补标」放前面：它是**导致**下面「零题知识点」告警
                的那个动作，看到问题的人下一步就想补，动线最短。 -->
         <el-button @click="$router.push({ name: 'QuestionMarkKnowledge' })">
@@ -376,9 +402,7 @@ function metricTag(n: KnowledgeNodeRow): {
           >
             <div class="probs__n">{{ lectureNoPractice.length }}</div>
             <div class="probs__t">讲练脱节</div>
-            <div class="probs__d">
-              有知识库但<b>一道题都没有</b> —— AI 生成不出练习依据
-            </div>
+            <div class="probs__d">有知识库，没题</div>
           </div>
           <div
             class="probs"
@@ -386,9 +410,7 @@ function metricTag(n: KnowledgeNodeRow): {
           >
             <div class="probs__n">{{ practiceNoLecture.length }}</div>
             <div class="probs__t">知识库不足</div>
-            <div class="probs__d">
-              有题但条目少于门槛 —— <b>AI 生题会被 L1 闸门拦下</b>
-            </div>
+            <div class="probs__d">有题，知识库不够</div>
           </div>
           <!-- ★★ 零题知识点是「知识点补标」的靶子（2026-10-23）。
                这一格显示的数字，正好就是补标页要消灭的数字：
@@ -399,9 +421,7 @@ function metricTag(n: KnowledgeNodeRow): {
           <div class="probs" :class="{ 'probs--ok': !zeroQuestion.length }">
             <div class="probs__n">{{ zeroQuestion.length }}</div>
             <div class="probs__t">零题知识点</div>
-            <div class="probs__d">
-              组卷按知识点抽题时<b>永远抽不到</b>这些点
-            </div>
+            <div class="probs__d">组卷抽不到题</div>
             <el-button
               v-if="zeroQuestion.length"
               size="small"
@@ -467,17 +487,29 @@ function metricTag(n: KnowledgeNodeRow): {
         </div>
 
         <p class="zf-dim" style="margin: 0 0 10px; font-size: var(--zf-text-xs)">
-          共 {{ coverage.total_questions }} 道题，已确认标注
-          {{ coverage.tagged_questions }} 道。
-          ★ 只有**人工确认**的标注计入覆盖率：AI 标完没人看就「达标」，
-          等于把校验环节跳过。
+          共 {{ coverage.total_questions }} 道题，{{ coverage.tagged_questions }} 道有人工确认的标注
         </p>
 
         <div v-if="tagQueue.length" class="tagq">
           <div class="lbl">
             待确认标注（共 {{ tagTotal }} 条，按置信度从低到高）
+            <span class="zf-dim tagq__tip">点任意一行可看整题</span>
           </div>
-          <el-table :data="tagQueue" size="small" max-height="300">
+          <!--
+            ★ 行可点击（`@row-click`）是核心：待确认的唯一判据是
+              「这道题到底考的是不是这个知识点」，只给 120 字预览
+              等于让人凭半句话下结论。详情抽屉里能看到题干全文、
+              选项、答案、解析，才能判。
+            ★ 确认/驳回按钮必须 `.stop`：`el-table` 的 row-click 会
+              接收单元格内按钮的冒泡，不拦就是「点确认顺带弹抽屉」。
+          -->
+          <el-table
+            :data="tagQueue"
+            size="small"
+            max-height="300"
+            class="tagq__table"
+            @row-click="openQuestion"
+          >
             <el-table-column label="题目" min-width="260">
               <template #default="{ row }">
                 <span class="zf-mono">#{{ row.question_id }}</span>
@@ -509,7 +541,7 @@ function metricTag(n: KnowledgeNodeRow): {
                   type="primary"
                   link
                   :loading="reviewingId === row.link_id"
-                  @click="reviewTag(row.link_id, 'CONFIRMED')"
+                  @click.stop="reviewTag(row.link_id, 'CONFIRMED')"
                 >
                   确认
                 </el-button>
@@ -518,16 +550,20 @@ function metricTag(n: KnowledgeNodeRow): {
                   type="danger"
                   link
                   :loading="reviewingId === row.link_id"
-                  @click="reviewTag(row.link_id, 'REJECTED')"
+                  @click.stop="reviewTag(row.link_id, 'REJECTED')"
                 >
                   驳回
                 </el-button>
               </template>
             </el-table-column>
           </el-table>
-        </div>
-        <div v-else class="zf-empty" style="padding: var(--zf-space-4)">
-          没有待确认的标注
+          <p
+            v-if="tagTotal > tagQueue.length"
+            class="zf-dim tagq__more"
+          >
+            仅显示前 {{ tagQueue.length }} 条（最不可信的排在最前），
+            还剩 {{ tagTotal - tagQueue.length }} 条待处理
+          </p>
         </div>
       </div>
       <div v-else-if="!tagLoading" class="zf-empty">
@@ -719,10 +755,35 @@ function metricTag(n: KnowledgeNodeRow): {
         </el-table>
       </div>
     </section>
+
+    <!-- 待确认标注 → 看整题（复用题库详情抽屉，与题库页同一套渲染） -->
+    <QuestionDetailDrawer
+      v-model="detailOpen"
+      :question-id="detailId"
+      :course-id="courseId"
+    />
   </div>
 </template>
 
 <style scoped>
+/*
+ * ★ 待确认标注表格：整行可点，光标必须给出「可点」的信号。
+ *   没有 cursor:pointer 时老师看到的是普通文本表，不会去试点击——
+ *   「能点但看不出能点」和「不能点」在使用上是一回事。
+ */
+.tagq__table :deep(.el-table__row) {
+  cursor: pointer;
+}
+.tagq__tip {
+  margin-left: 8px;
+  font-size: var(--zf-text-xs);
+  font-weight: normal;
+}
+.tagq__more {
+  margin: 6px 0 0;
+  font-size: var(--zf-text-xs);
+}
+
 .kb {
   display: flex;
   flex-direction: column;
@@ -845,6 +906,19 @@ function metricTag(n: KnowledgeNodeRow): {
   align-items: center;
   gap: 6px;
   width: 100%;
+  min-width: 0;
+}
+/* ★ 名称占满剩余宽度并省略号：原来长知识点名会把右侧指标标签挤出可视区，
+   看起来像「标签丢了」，实际是被裁掉了。 */
+.kb__node-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kb__node :deep(.el-tag) {
+  flex: none;
 }
 /* 人造根节点只是一个容器，不需要强调 */
 .kb__node--root {
@@ -854,6 +928,7 @@ function metricTag(n: KnowledgeNodeRow): {
   font-size: var(--zf-text-sm);
 }
 .kb__node-code {
+  flex: none;
   font-size: 10px;
 }
 .kb__detail {

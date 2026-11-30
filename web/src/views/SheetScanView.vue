@@ -8,10 +8,13 @@
  */
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { UploadFile } from 'element-plus'
+import QRCode from 'qrcode.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import * as A from '@/api/assignment'
+import { createCollectSession, type CollectSession } from '@/api/collect'
+import * as G from '@/api/grading'
 import * as O from '@/api/omr'
 import { getAssetBlob } from '@/api/paper'
 
@@ -34,6 +37,112 @@ const recognizing = ref(false)
 const recognition = ref('')
 const stalled = ref(false)
 const error = ref('')
+const retryingAutoGrade = ref(false)
+
+// ── 手机扫码采集（目标三）──
+const phoneOpen = ref(false)
+const phoneBusy = ref(false)
+const phoneSession = ref<CollectSession | null>(null)
+/** ★ 二维码里编的地址：本地 localhost 打开时手机扫了只会指向手机自己 */
+const phoneBase = computed(() => A.studentBaseUrl())
+const phoneLoopback = computed(() => A.isLoopbackOrigin())
+const phoneUrl = computed(() => (
+  phoneSession.value
+    ? `${phoneBase.value.replace(/\/+$/, '')}${phoneSession.value.path || ''}`
+    : ''
+))
+/**
+ * 采集页能不能用摄像头。
+ * ★ 手机浏览器只在 secure context 开放 `getUserMedia`，
+ *   `http://192.168.x.x:5173` 这种地址**一定拍不了**——先说清楚，
+ *   别等老师举着手机站在教室里才发现。
+ */
+const phoneHttps = computed(() => {
+  try {
+    const u = new URL(phoneBase.value)
+    return u.protocol === 'https:'
+      || ['localhost', '127.0.0.1'].includes(u.hostname)
+  } catch {
+    return false
+  }
+})
+
+/**
+ * 落库后的自动批改有人失败。
+ * ★ 之前这里什么都不显示（只写 logger），老师只能反复点「批改全班」，
+ *   而完全不知道第一次为什么没成（2026-11-21）。
+ */
+const autoGradeFailed = computed(() => {
+  const ag = progress.value?.auto_grade
+  return !!ag && ag.failed > 0
+})
+
+async function retryAutoGrade(): Promise<void> {
+  if (!assignmentId.value || !batchId.value) return
+  const ids = (progress.value?.auto_grade?.failed_items ?? [])
+    .map((x) => x.student_id)
+    .filter((x): x is number => typeof x === 'number')
+  retryingAutoGrade.value = true
+  try {
+    const r = await G.autoGrade(
+      assignmentId.value,
+      ids.length ? { student_ids: ids } : {},
+    )
+    ElMessage.success(`已重试自动批改，成功 ${r.graded} 人`)
+    progress.value = await O.getBatchProgress(batchId.value)
+  } catch (e) {
+    ElMessage.error((e as Error).message || '重试失败')
+  } finally {
+    retryingAutoGrade.value = false
+  }
+}
+/* ── 手机扫码采集 ──────────────────────────────────────────
+ *
+ * ★ 为什么要把二维码放在**扫描页**、而不是作业详情页：
+ *   作业详情页上已经有「学生答题入口」的二维码，两个码并排，
+ *   老师在讲台上举着手机很可能扫错——扫错了会进到答题页。
+ *   采集码只出现在「我正在往这个批次里收卡」的这一刻。
+ */
+async function openPhoneCapture(): Promise<void> {
+  if (!assignmentId.value) {
+    ElMessage.warning('请先选择作业')
+    return
+  }
+  if (!current.value?.sheet_template_id) {
+    ElMessage.warning('该作业还没有绑定答题卡，请到作业详情页绑定')
+    return
+  }
+  phoneBusy.value = true
+  try {
+    // ★ 还没有批次时先建一个：手机拍的卡必须挂在批次上，
+    //   否则「识别/自动批改」都没有落点。用同一个建批次接口，
+    //   免得出现「手机批次」和「电脑批次」两套语义。
+    if (!batchId.value) {
+      const b = await O.createBatch(assignmentId.value, 'PHONE_H5')
+      batchId.value = b.id
+    }
+    phoneSession.value = await createCollectSession(
+      batchId.value,
+      assignmentId.value,
+    )
+    phoneOpen.value = true
+  } catch (e) {
+    ElMessage.error((e as Error).message || '生成采集码失败')
+  } finally {
+    phoneBusy.value = false
+  }
+}
+
+async function copyPhoneUrl(): Promise<void> {
+  if (!phoneUrl.value) return
+  try {
+    await navigator.clipboard.writeText(phoneUrl.value)
+    ElMessage.success('采集链接已复制')
+  } catch {
+    ElMessage.warning('复制失败，请手动选中链接')
+  }
+}
+
 const thumbs = ref<Record<number, string>>({})
 const previewVisible = ref(false)
 const previewLoading = ref(false)
@@ -414,12 +523,7 @@ const LOCATE_HINTS = [
 <template>
   <div class="zf-stack">
     <div class="head">
-      <div>
-        <h1 class="page-title">扫描识别</h1>
-        <p class="zf-muted page-sub">
-          选作业 → 上传 → 逐页识别 → 待处理队列
-        </p>
-      </div>
+      <h1 class="page-title">扫描识别</h1>
       <el-button @click="goBack">
         返回
       </el-button>
@@ -468,9 +572,14 @@ const LOCATE_HINTS = [
     <section class="zf-card">
       <div class="zf-card__head">
         <h2 class="zf-card__title">2 · 上传扫描件</h2>
-        <span class="zf-dim" style="font-size: var(--zf-text-xs)">
-          单次最多 200 页；PDF 自动按页拆分
-        </span>
+        <div class="zf-row">
+          <span class="zf-dim" style="font-size: var(--zf-text-xs)">
+            单次最多 200 页；PDF 自动按页拆分
+          </span>
+          <el-button size="small" :loading="phoneBusy" @click="openPhoneCapture">
+            用手机拍
+          </el-button>
+        </div>
       </div>
       <div class="zf-card__body">
         <el-upload
@@ -515,6 +624,34 @@ const LOCATE_HINTS = [
           <div><div class="n warn">{{ progress.needs_review }}</div><div class="l">待处理</div></div>
           <div><div class="n bad">{{ progress.failed }}</div><div class="l">失败</div></div>
         </div>
+        <!-- ★ 识别成功了但客观题没批上，必须显式说出来：
+             老师看到「成功 22」不会想到分数其实没落库。 -->
+        <el-alert
+          v-if="autoGradeFailed"
+          class="auto-grade-fail"
+          type="warning"
+          :closable="false"
+          show-icon
+        >
+          <template #title>
+            自动批改未完成：{{ progress.auto_grade?.failed }}/{{
+              progress.auto_grade?.students
+            }} 人
+          </template>
+          <div class="zf-row">
+            <span class="zf-dim">
+              识别已成功，只是客观题分数没写进去。可只重试失败的人。
+            </span>
+            <el-button
+              size="small"
+              type="primary"
+              :loading="retryingAutoGrade"
+              @click="retryAutoGrade"
+            >
+              重试
+            </el-button>
+          </div>
+        </el-alert>
       </div>
     </section>
 
@@ -639,6 +776,79 @@ const LOCATE_HINTS = [
         <el-button @click="previewVisible = false">关闭</el-button>
       </template>
     </el-dialog>
+
+    <!-- 手机扫码采集：老师扫这个码，对着答题卡举稳，自动拍 -->
+    <el-dialog v-model="phoneOpen" title="用手机拍答题卡" width="440px">
+      <div v-if="phoneSession" class="phone">
+        <div class="phone__qr">
+          <QRCode :value="phoneUrl" :size="200" level="M" />
+        </div>
+        <p class="zf-muted" style="margin: 10px 0 0; font-size: var(--zf-text-xs)">
+          用手机扫上面这个码（微信或系统相机都行）。页面打开后会实时找答题卡的
+          四个角，<b>对准就自动拍</b>，不用点快门。拍完自动识别学号。
+        </p>
+
+        <!-- ★★ 三个必须提前说清楚的前提，任何一条不满足老师就拍不成，
+             而现场没有人在旁边帮他排查 -->
+        <el-alert
+          v-if="phoneLoopback"
+          type="warning"
+          :closable="false"
+          show-icon
+          title="这个码手机扫不了"
+          style="margin-top: 12px"
+        >
+          <template #default>
+            <p style="margin: 0; font-size: var(--zf-text-xs)">
+              当前地址是 <code>{{ phoneBase }}</code>，在手机上指向手机自己。
+              请用电脑的局域网 IP 打开本页（形如
+              <code>http://192.168.x.x:5173</code>）后重新生成。
+            </p>
+          </template>
+        </el-alert>
+
+        <el-alert
+          v-else-if="!phoneHttps"
+          type="warning"
+          :closable="false"
+          show-icon
+          title="这个地址拍不了照"
+          style="margin-top: 12px"
+        >
+          <template #default>
+            <p style="margin: 0; font-size: var(--zf-text-xs)">
+              手机浏览器只允许 <b>https</b> 页面使用摄像头，
+              <code>{{ phoneBase }}</code> 是 http。请改用域名（https），
+              或先用电脑「上传扫描件」。
+            </p>
+          </template>
+        </el-alert>
+
+        <div class="phone__url">
+          <code>{{ phoneUrl }}</code>
+        </div>
+        <div class="zf-row" style="margin-top: 10px">
+          <el-button size="small" @click="copyPhoneUrl">复制链接</el-button>
+          <el-button size="small" tag="a" :href="phoneUrl" target="_blank"
+                     rel="noopener">
+            在这台机器上打开
+          </el-button>
+        </div>
+
+        <p class="zf-dim" style="margin: 12px 0 0; font-size: var(--zf-text-xs)">
+          ★ 采集码 2 小时内有效，只能往这个批次传图、查这张卡、
+          读只含姓名学号的名册。读不到分数，也不能改分。
+          手机每拍一张，下面的待处理列表刷新就能看到。
+        </p>
+      </div>
+      <el-empty v-else description="正在生成采集码…" :image-size="40" />
+      <template #footer>
+        <el-button @click="phoneOpen = false">关闭</el-button>
+        <el-button type="primary" :loading="phoneBusy" @click="openPhoneCapture">
+          重新生成
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -658,6 +868,7 @@ const LOCATE_HINTS = [
 .statgrid .n.ok { color: var(--zf-success); }
 .statgrid .n.warn { color: var(--zf-warning); }
 .statgrid .n.bad { color: var(--zf-danger); }
+.auto-grade-fail { margin-top: var(--zf-space-3); }
 .statgrid .l { font-size: var(--zf-text-xs); color: var(--zf-text-secondary); }
 .card-row {
   display: flex; gap: 12px; align-items: flex-start;
@@ -695,4 +906,26 @@ const LOCATE_HINTS = [
 }
 .locate-hints li { line-height: 1.6; }
 .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+
+.phone {
+  text-align: center;
+}
+
+.phone__qr {
+  display: inline-block;
+  padding: 10px;
+  background: #fff;
+  border: 1px solid var(--zf-border, #e5e7eb);
+  border-radius: var(--zf-radius-md, 8px);
+}
+
+.phone__url {
+  margin-top: 10px;
+  padding: 8px 10px;
+  font-size: var(--zf-text-xs);
+  text-align: left;
+  word-break: break-all;
+  background: var(--zf-bg-subtle, #f6f7f9);
+  border-radius: var(--zf-radius-sm, 6px);
+}
 </style>

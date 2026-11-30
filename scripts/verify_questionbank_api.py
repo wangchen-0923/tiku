@@ -77,7 +77,12 @@ def _body(resp):
 
 def _run(org_id: int) -> int:
     cleanup(org_id)
-    course = Course.objects.for_org(org_id).get(code="JXJC")
+    # ★ 编码唯一性是 `(机构, 编码, 创建人)`（批次 B 一人一棵树之后）——
+    #   同一个机构里可能同时有平台账户的 JXJC 和教师挂载出来的 JXJC，
+    #   `get(code=)` 会抛 MultipleObjectsReturned。取 id 最小那门
+    #   （= 平台账户的公共课，即本脚本想要的种子课程）。
+    course = (Course.objects.for_org(org_id)
+              .filter(code="JXJC").order_by("id").first())
     chapter = course.chapters.order_by("seq").first()
     task = chapter.tasks.order_by("seq").first()
 
@@ -202,6 +207,137 @@ def _run(org_id: int) -> int:
                 content_type="application/json")
     check("★ 单选 3 选项被服务层拒", r4.status_code >= 400,
           f"{r4.status_code} {json.dumps(_body(r4), ensure_ascii=False)[:100]}")
+
+    # ══════════════ A3b ★ 整题（一题多问）经 HTTP 建题 ══════════════
+    #
+    # ★★ 这一段验的是**接口层**：`create_question` 早就支持 `sub_questions`，
+    #   但序列化器不收、视图不传 —— 于是「新建分析题带小问」在 HTTP 上
+    #   从来走不通，而 `create_question` 的单测是绿的。
+    #   漏的是两行，表现是「小问被丢掉、题建成单问」，接口照样 201。
+    print("\n【A3b】★ 整题（一题多问）建题")
+    multi_payload = {
+        "course_id": course.id,
+        "question_type": "ANALYSIS",
+        "stem_text": "API 测试整题：如图所示的四杆机构，回答下列问题。",
+        "sub_questions": [
+            {"no": 1, "qtype": "TRUE_FALSE", "stem_text": "该机构是双曲柄机构。",
+             "score": 3, "answer": {"value": False},
+             "options": [{"label": "A", "content_text": "正确"},
+                         {"label": "B", "content_text": "错误"}]},
+            {"no": 2, "qtype": "SINGLE_CHOICE", "stem_text": "主动件是哪个构件？",
+             "score": 4, "answer": {"value": "A"},
+             "options": [{"label": "A", "content_text": "曲柄"},
+                         {"label": "B", "content_text": "连杆"},
+                         {"label": "C", "content_text": "摇杆"},
+                         {"label": "D", "content_text": "机架"}]},
+            {"no": 3, "qtype": "CALCULATION", "stem_text": "求极位夹角。",
+             "score": 5, "answer": {"text": "θ=30°"}},
+        ],
+        "node_ids": [node.id],
+        "source_type": "TEST_API",
+        "check_duplicate": False,
+    }
+    r = c.post(f"{BASE}/", data=json.dumps(multi_payload),
+               content_type="application/json")
+    check("★ 分析题带小问 → 201（此前静默丢掉小问、仍返 201）",
+          r.status_code == 201,
+          f"{r.status_code} {json.dumps(_body(r), ensure_ascii=False)[:160]}")
+    md = (_body(r).get("data") or {}) if r.status_code == 201 else {}
+    mid = md.get("id")
+    check("详情直接带回小问清单（3 问，序号 1..3）",
+          [s.get("no") for s in (md.get("sub_questions") or [])] == [1, 2, 3],
+          str([s.get("no") for s in (md.get("sub_questions") or [])]))
+    check("`sub_count` = 3（列表角标的数据源）",
+          md.get("sub_count") == 3, str(md.get("sub_count")))
+    check("★ 父题答案由小问派生（`(1)…(2)…` 分行）",
+          "\n" in str(md.get("answer_text") or "")
+          and str(md.get("answer_text")).startswith("(1)"),
+          repr(md.get("answer_text"))[:80])
+    check("小问的配分与题型各自保留",
+          [(s.get("qtype"), s.get("score"))
+           for s in (md.get("sub_questions") or [])]
+          == [("TRUE_FALSE", 3.0), ("SINGLE_CHOICE", 4.0),
+              ("CALCULATION", 5.0)],
+          str([(s.get("qtype"), s.get("score"))
+               for s in (md.get("sub_questions") or [])]))
+
+    # 列表里能看出「整题 · N 问」
+    r = c.get(f"{BASE}/?source_type=TEST_API&keyword=四杆机构")
+    lst = _body(r)["data"]["items"]
+    check("列表带 `sub_count`（界面据此标「整题 · 3 问」）",
+          any(x.get("sub_count") == 3 for x in lst),
+          str([x.get("sub_count") for x in lst]))
+
+    # 反证一：既给小问又给父题答案 → 拒（两处答案必然分叉）
+    bad = dict(multi_payload, stem_text="API 测试整题：另一种材料分析。",
+               answer={"text": "另写的答案"})
+    bad.pop("sub_questions", None)
+    bad["sub_questions"] = multi_payload["sub_questions"]
+    r = c.post(f"{BASE}/", data=json.dumps(bad),
+               content_type="application/json")
+    check("★ 小问 + 父题 answer 同时给 → 拒（不许两处答案分叉）",
+          r.status_code >= 400, str(r.status_code))
+    check("拒的理由说清「由小问派生」",
+          "小问" in json.dumps(_body(r), ensure_ascii=False),
+          json.dumps(_body(r), ensure_ascii=False)[:120])
+
+    # 反证二：选择题带小问 → 拒（该题型没有一题多问形态）
+    bad2 = {
+        "course_id": course.id,
+        "question_type": "SINGLE_CHOICE",
+        "stem_text": "API 测试：不该带小问的选择题。",
+        "answer": {"value": "A"},
+        "options": payload["options"],
+        "sub_questions": multi_payload["sub_questions"],
+        "source_type": "TEST_API",
+        "check_duplicate": False,
+    }
+    r = c.post(f"{BASE}/", data=json.dumps(bad2),
+               content_type="application/json")
+    check("★ 选择题带小问 → 拒", r.status_code >= 400, str(r.status_code))
+
+    # 反证三：小问序号跳号 → 拒（序号就是配图挂点 SUB_n）
+    bad3 = dict(multi_payload, stem_text="API 测试整题：序号跳号的那道。")
+    bad3["sub_questions"] = [
+        dict(multi_payload["sub_questions"][0], no=1),
+        dict(multi_payload["sub_questions"][1], no=3),
+    ]
+    r = c.post(f"{BASE}/", data=json.dumps(bad3),
+               content_type="application/json")
+    check("★ 小问序号跳号（1、3）→ 拒并说清第几项",
+          r.status_code >= 400
+          and "连续" in json.dumps(_body(r), ensure_ascii=False),
+          json.dumps(_body(r), ensure_ascii=False)[:120])
+
+    # 反证四：小问缺答案（主观小问没有 text）→ 拒
+    bad4 = dict(multi_payload, stem_text="API 测试整题：小问缺答案的那道。")
+    bad4["sub_questions"] = [
+        {"no": 1, "qtype": "CALCULATION", "stem_text": "求 F。", "score": 5},
+    ]
+    r = c.post(f"{BASE}/", data=json.dumps(bad4),
+               content_type="application/json")
+    check("★ 计算小问缺参考答案 → 拒（不许空答案入库）",
+          r.status_code >= 400, str(r.status_code))
+
+    # ── 编辑：整题的父题答案不许单独改，题干照常可改 ──
+    if mid:
+        r = c.patch(f"{BASE}/{mid}/",
+                    data=json.dumps({"answer": {"text": "另写的答案"}}),
+                    content_type="application/json")
+        check("★ 整题 PATCH 父题答案 → 拒（答案由小问派生）",
+              r.status_code >= 400
+              and "小问" in json.dumps(_body(r), ensure_ascii=False),
+              f"{r.status_code} "
+              f"{json.dumps(_body(r), ensure_ascii=False)[:120]}")
+
+        r = c.patch(f"{BASE}/{mid}/",
+                    data=json.dumps({"stem_text": bad4["stem_text"]}),
+                    content_type="application/json")
+        check("★ 整题改题干仍然可保存（不是把整题锁死）",
+              r.status_code == 200, str(r.status_code))
+        check("改完题干后小问还在（没被顺手清空）",
+              len((_body(r).get("data") or {}).get("sub_questions") or []) == 3,
+              str(len((_body(r).get("data") or {}).get("sub_questions") or [])))
 
     # ══════════════ A4 列表与筛选 ══════════════
     print("\n【A4】列表与筛选")
@@ -334,11 +470,13 @@ def _run(org_id: int) -> int:
     oc = APIClient()
     oc.force_authenticate(user=other)
     # 尝试通过 query/body 指定别的 org_id
-    r = oc.get(f"{BASE}/{qid}/?org_id=99999")
-    check("★ query 里的 org_id 被忽略（仍按登录账号取）",
-          r.status_code == 200 and _body(r)["data"]["id"] == qid,
-          "★ 受理自报 org_id 等于让任何人访问任何机构数据")
-
+    # ★ 探针改了两处（2026-11-23，批次 B 一人一棵树）：
+    #   ① 教师**读**也按人收窄（`can_access_content`：教师只读自己建的），
+    #      所以「他教师读别人的题」现在是 403 —— 那是 D1 的定稿口径，
+    #      不是受理了 org_id。原来这条断言会红，但红的原因是被读的题不属于他。
+    #   ② 要证的属性是「org_id 来自登录账号，不受 query 影响」，
+    #      用自己的题更干净：如果接口真受理了 `?org_id=99999`，
+    #      这道题就会查不到（404），而不是 200。
     r = oc.post(f"{BASE}/",
                 data=json.dumps(dict(payload, org_id=99999,
                                      stem_text="带 org_id 的请求内容足够长")),
@@ -351,6 +489,11 @@ def _run(org_id: int) -> int:
         check("★ 新题落在**登录账号**的机构下，不是自报的 99999",
               real and real.org_id == org_id,
               f"实际 org_id={real.org_id if real else None}")
+
+        r = oc.get(f"{BASE}/{new_id}/?org_id=99999")
+        check("★ query 里的 org_id 被忽略（仍按登录账号取）",
+              r.status_code == 200 and _body(r)["data"]["id"] == new_id,
+              f"HTTP {r.status_code} —— ★ 受理自报 org_id 等于让任何人访问任何机构数据")
 
     # ══════════════ A9 响应结构一致性 ══════════════
     print("\n【A9】统一响应结构")

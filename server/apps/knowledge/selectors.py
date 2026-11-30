@@ -421,22 +421,68 @@ class KnowledgeNodeSelector:
         return tree
 
     @staticmethod
-    def briefs(org_id: int, course_id: int) -> list[NodeBrief]:
-        """带题量与条目数的知识点清单。★ 教师选知识点时用。"""
-        from apps.questionbank.models import Question, QuestionKnowledge
+    def question_counts(
+        org_id: int, node_ids: list[int], *, scope_user=None,
+    ) -> dict[int, int]:
+        """每个知识点下**可见的**题目数。
 
+        ★★ 为什么 `scope_user` 必须传（V-167 第三处，2026-11-22）：
+
+          这个数字出现在「知识点批量补标」页左栏（「金属材料性能 13 题」）
+          与知识体系页。不按人收窄时，教师看到的是**全校**的题数 ——
+          实测教师账号看到 13/8/29 题，点进右栏「暂无数据」，
+          因为他自己的题是 0。数字与列表再一次分叉，而且不报错。
+
+        ★ 顺手修的一处：原来没排除**软删题**。
+          `QuestionKnowledge` 的关联行在题目软删后仍然存在，
+          从关联表 join 过去不会自动套用 `Question.objects` 的默认管理器
+          —— 不显式写 `question__deleted_at__isnull=True`，
+          删掉的题会一直算在「这个知识点有几题」里。
+
+        ★★ 只数**本机构题库里**的题（`bank.org = 本机构`，2026-11-23，V-183）：
+          这里原来连公共库题一起数，而「覆盖缺口」`kp_gap()` 只数本校私有题。
+          于是同一个节点在左栏写「1 题」、在顶部缺口里又被算成「0 题的知识点」
+          —— 首页卡片的 463 与逐课程汇总的 462 就是这么差出来的 1（同一屏两个口径）。
+          公共题的 `bank.org` 是**平台机构**（提交到公共库后归属就变了），
+          把它算进本机构节点的题量，既与组卷池（公共题走另一条通道）不一致，
+          也让缺口虚低。判据写 `bank.org = 本机构` 而不是 `kind=PRIVATE`，
+          是为了让**平台机构自己**看公共课程树时题量不为 0（那是同一个口径的必然结果）。
+        """
+        from apps.questionbank.models import QuestionKnowledge
+
+        if not node_ids:
+            return {}
+
+        qs = (
+            QuestionKnowledge.objects.for_org(org_id)
+            .filter(
+                knowledge_node_id__in=node_ids,
+                question__deleted_at__isnull=True,
+                # ★ 与 `QuestionSelector.kp_gap()` 同一句过滤：只数
+                #   **题库属于本机构**的题（见方法 docstring）
+                question__bank__org_id=org_id,
+            )
+        )
+        if scope_user is not None:
+            qs = qs.filter(question__created_by=scope_user)
+        return {
+            row["knowledge_node_id"]: row["n"]
+            for row in qs.values("knowledge_node_id").annotate(n=Count("id"))
+        }
+
+    @staticmethod
+    def briefs(org_id: int, course_id: int, *, scope_user=None) -> list[NodeBrief]:
+        """带题量与条目数的知识点清单。★ 教师选知识点时用。
+
+        ★ `scope_user`：题量按**当前用户可见的题**算，见 `question_counts()`。
+        """
         nodes = list(KnowledgeNodeSelector.by_course(org_id, course_id))
         node_ids = [n.id for n in nodes]
 
         # ★ 聚合必须 `values(...).annotate(...)`，不能 `values_list(...).annotate(...)`
         #   ——后者在 Django 里语义不对（values_list 会改变后续 annotate 的分组依据）。
-        q_counts = {
-            row["knowledge_node_id"]: row["n"]
-            for row in QuestionKnowledge.objects.for_org(org_id)
-            .filter(knowledge_node_id__in=node_ids)
-            .values("knowledge_node_id")
-            .annotate(n=Count("id"))
-        }
+        q_counts = KnowledgeNodeSelector.question_counts(
+            org_id, node_ids, scope_user=scope_user)
         # ★ `entry__deleted_at__isnull=True` 必须带上：关联表没有
         #   `deleted_at`，默认管理器不会排除「条目已软删、关联行还在」的行。
         #   漏了它的直接后果是「卡片说 4 条、明细只列 3 条」。
@@ -470,9 +516,11 @@ class KnowledgeNodeSelector:
         return out
 
     @staticmethod
-    def nodes_lacking_kb(org_id: int, course_id: int) -> list[NodeBrief]:
+    def nodes_lacking_kb(org_id: int, course_id: int, *,
+                         scope_user=None) -> list[NodeBrief]:
         """知识库依据不足的知识点。★ AI 生题门禁的前置检查。"""
-        return [b for b in KnowledgeNodeSelector.briefs(org_id, course_id)
+        return [b for b in KnowledgeNodeSelector.briefs(
+                    org_id, course_id, scope_user=scope_user)
                 if not b.kb_sufficient]
 
     # ── 前置关系（学情「前置追溯只一层」依赖它）──
@@ -605,17 +653,27 @@ class KnowledgeEntrySelector:
 
     # ── 健康度 ──
     @staticmethod
-    def health(org_id: int, course_id: int | None = None) -> KbHealth:
+    def health(org_id: int, course_id: int | None = None, *,
+               scope_user=None) -> KbHealth:
         """知识库健康度。
 
         ★ 覆盖率是 AI 生题可用性的**前置条件**——
           覆盖率低的课程，AI 生题会频繁触发 `AI.KB_INSUFFICIENT` 拒绝。
+
+        ★★ `scope_user`（V-173，2026-11-23）：不传 `course_id` 时，
+          原来的实现统计**全校所有树**的节点与条目 —— 一人一棵树之后，
+          教师打开「知识库健康度」看到的是 465 个知识点 / 1998 条条目，
+          而他自己的树是空的。传了 `course_id` 时视图层已断言课程可读，
+          这里再按人收窄也不会把公共课程（只读预览）算成自己的资产。
         """
         node_qs = KnowledgeNode.objects.for_org(org_id)
         entry_qs = KnowledgeEntry.objects.for_org(org_id)
         if course_id:
             node_qs = node_qs.filter(course_id=course_id)
             entry_qs = entry_qs.filter(course_id=course_id)
+        if scope_user is not None:
+            node_qs = node_qs.filter(created_by=scope_user)
+            entry_qs = entry_qs.filter(created_by=scope_user)
 
         total_nodes = node_qs.count()
         covered = (

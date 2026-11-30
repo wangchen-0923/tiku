@@ -31,7 +31,10 @@ pgvector>=0.2.5,<0.4              # 向量类型支持（知识库召回预留�
 
 # ── 异步任务 ──
 celery>=5.3,<6.0                  # worker_io / worker_calc / beat 三个容器
-redis>=5.0,<6.0                   # Celery broker/result 与 Django cache 的客户端
+# ★ 2026-11-22 实测：celery 5.5 的 kombu 强制要求 redis-py >= 6.1.0，
+#   原锁 redis>=5.0,<6.0 会让 worker 启动即崩：
+#   VersionMismatch: Redis transport requires redis-py versions 6.1.0 or later
+redis>=6.1,<7.0                    # Celery broker/result 与 Django cache 的客户端
 
 # ── 认证与加密 ──
 PyJWT>=2.8,<3.0                   # apps.accounts 的 JWT 登录

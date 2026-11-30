@@ -216,44 +216,59 @@ def _chk_a14() -> tuple[str, str]:
 
 
 def _chk_a37() -> tuple[str, str]:
-    """A37 · 学号位数自由配置：1/8/12 位样式均可生成。
+    """A37 · 学号（考号）位数 1/8/12 位均可生成；超宽被拒且文案正确。
 
-    ★★ 2026-10-26 改：`SheetStyle` **没有** `student_no_digits` 这个字段。
-      原来这里直接 `s.student_no_digits` → `AttributeError`，报告里就只剩
-      一句「判定时异常」，读的人分不清是「没实现」还是「脚本写错」。
-      现在先查字段，再给结论。
+    ★★ 2026-11-07 改口径（原来查 `SheetStyle.student_no_digits` 字段）：
 
-    ★ 事实：本项目的学号位数是**从名册推断**的，不是配置项 ——
-      `RosterService.infer_org_student_no_digits()` +
-      `Classroom.get_student_no_digits()`；`server/apps/org/serializers.py`
-      的注释明写「`student_no_digits` / `years` 这几个字段全都不存在」。
-      所以 A37 的「自由配置」在实现上是**换了做法**（推断），不是漏做 ——
-      但按 A37 原口径（1/8/12 位样式均可**生成**、超宽被拒且建议文案正确）
-      确实没有落地，判 FAIL 是如实的。
+      那个字段**本来就不存在**，位数实际落在
+      `SheetStyle.info_config["student_no"]["digits"]`，校验点是
+      `apps/sheet/services.py::validate_style_payload()`。
+      旧判据 `any(f.name == "student_no_digits" ...)` 因此**永远 FAIL**，
+      而 FAIL 的理由（「没有这个字段」）恰好掩盖了真问题：
+
+          `STUDENT_NO_DIGITS_MIN, MAX` 当时是 **3, 8** ——
+          需求要的 1 位和 12 位**确实做不到**，报错是
+          「考号位数须为 3–8，收到 12」，读起来像格式错，不像功能缺。
+
+      现已把范围放到 1–12，并修掉次生缺陷 V-146（digits < 4 时
+      默认 `group_size=4` 必然越界 → 1~3 位根本建不出样式，
+      报错却指向「分组线间隔」，把人引到不相干的地方）。
+      本条判据改为**直接验行为**，不再依赖字段名。
     """
-    from apps.sheet.models import SheetStyle
+    from apps.sheet.constants import default_info_config
+    from apps.sheet.services import validate_style_payload
 
-    has_field = any(f.name == "student_no_digits"
-                    for f in SheetStyle._meta.get_fields())
-    if not has_field:
+    made: list[str] = []
+    broken: list[str] = []
+    for d in (1, 8, 12):
+        cfg = default_info_config()
+        cfg["student_no"] = {"enabled": True, "digits": d}
+        try:
+            out = validate_style_payload({"info_config": cfg})
+            got = out["info_config"]["student_no"]["digits"]
+            (made if got == d else broken).append(f"{d} 位→{got}")
+        except Exception as exc:  # noqa: BLE001
+            broken.append(f"{d} 位被拒({getattr(exc, 'detail', exc)})")
+
+    # 超宽必须**拒**，且文案要指向「考号位数」（不能是别的字段）
+    over_msg = ""
+    try:
+        cfg = default_info_config()
+        cfg["student_no"] = {"enabled": True, "digits": 13}
+        validate_style_payload({"info_config": cfg})
+        over_msg = "13 位竟然通过"
+    except Exception as exc:  # noqa: BLE001
+        over_msg = str(getattr(exc, "detail", exc))
+    over_ok = "考号位数" in over_msg and "13" in over_msg
+
+    if broken or not over_ok:
         return ("FAIL",
-                "`SheetStyle` 没有 `student_no_digits` 字段 → 「1/8/12 位样式"
-                "均可生成」按原口径未实现；现实现是「从名册推断位数」"
-                "（`RosterService.infer_org_student_no_digits` / "
-                "`Classroom.get_student_no_digits`），不是样式级配置项。"
-                "解锁：① 把位数做成样式级配置项（含 1/8/12 位三个用例与"
-                "超宽拒绝文案）；或 ② 改 A37 判据为「推断口径下，1/8/12 位"
-                "名册都能正确生成答题卡」—— 后者不需要新字段，成本低")
-    digits = sorted({getattr(s, "student_no_digits", None)
-                     for s in SheetStyle.objects.all()} - {None})
-    if not digits:
-        return ("NODATA", "没有任何答题卡样式")
-    # ★ 判据：样式里存在**不同**位数 → 「可自由配置」有据可依
-    if len(digits) < 2:
-        return ("NODATA",
-                f"现有样式位数只有 {digits} —— 印证了「可配」需要"
-                f"至少有 2 种不同位数才看得出自由度")
-    return ("PASS", f"现有位数配置：{digits}（含多位与单位数）")
+                "1/8/12 位生成：" + ("、".join(made) or "无")
+                + (f"；失败：{'、'.join(broken)}" if broken else "")
+                + f"；13 位拒绝文案：{over_msg[:60]}")
+    return ("PASS",
+            "1/8/12 位均可生成（" + "、".join(made) + "）；"
+            f"13 位被拒且文案指向位数：{over_msg[:40]}")
 
 
 def _chk_data_imported() -> tuple[str, str]:
@@ -611,7 +626,11 @@ def _chk_a20() -> tuple[str, str]:
         wrong_n += 1
         if cfg.fuzzy_review <= sim < cfg.fuzzy_accept:
             review_n += 1
-            if out.ratio != 0 or not out.needs_review:
+            # ★ 存疑区间的现行口径：**给部分分并保留复核标记**。
+            #   早先是 ratio=0（一分不给），2026-11-19 按
+            #   `grading.fill_blank.unsure_ratio`（默认 0.5）改为半分。
+            #   判据同时校验「不等于满分」——给了满分就不叫存疑了。
+            if out.ratio != cfg.unsure_ratio or not out.needs_review:
                 review_bad += 1
         elif sim >= cfg.fuzzy_accept and len(wrong) <= cfg.fuzzy_max_len:
             fuzzy_n += 1
@@ -962,9 +981,12 @@ def _chk_a41() -> tuple[str, str]:
     try:
         from django.urls import NoReverseMatch, reverse
 
-        reverse("practice:export")
+        # ★ 项目所有 app 统一挂在 `v1` 命名空间下（见 zhifou/urls.py），
+        #   早先写成裸 `practice:export` 永远反查不到（namespace 不存在），
+        #   这里用真实命名空间探测 /api/v1/practice/export/。
+        reverse("v1:practice:export")
     except NoReverseMatch:
-        missing.append("无 POST /practice/export/ 路由")
+        missing.append("无 POST /api/v1/practice/export/ 路由")
     except Exception as e:  # noqa: BLE001
         missing.append(f"路由探测异常({type(e).__name__})")
     for key in ("practice.export.zip_retain_hours",

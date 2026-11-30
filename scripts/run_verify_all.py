@@ -45,6 +45,10 @@ PY = (
 )
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+
+#: 需要外部目标（部署后的服务器 / 隧道端口 / token 文件）才能跑的脚本。
+#: 见 `_collect()` 里的说明 —— 本地跑它们只会得到「连不上」。
+NEEDS_EXTERNAL = {"verify_batch_b_remote.py"}
 CACHE = ROOT / ".cache"
 
 # 脚本自报的汇总行，两种形态：
@@ -75,6 +79,15 @@ def _env() -> dict[str, str]:
     e["ZF_DB_USER"] = "zhifou"
     e["ZF_DB_PASSWORD"] = "zhifou"
     e["ZF_CACHE"] = "locmem"
+    # ★★ 对象存储根必须显式给（2026-11-03）：`LocalStorage` 的默认值是
+    #   `os.getcwd()/.zf-storage`，而本脚本从仓库根执行 → 落到
+    #   `D:\tiku\.zf-storage`。开发库的源文件实际在 `server/.zf-storage`
+    #   （2550 个文件；另一个根里只有 1262 个），于是
+    #   `verify_ingest_structure_lines.py` / `verify_ingest_tables.py`
+    #   报 `StorageError: 对象不存在` —— 那是**环境差异**，不是业务缺陷。
+    #   逐个手跑时反过来（带了 ZF_STORAGE_ROOT 就绿、不带就红），
+    #   正是「跑绿过一次不证明现在还是绿的」的一种变体。
+    e["ZF_STORAGE_ROOT"] = str(ROOT / "server" / ".zf-storage")
     e["PYTHONPATH"] = r"D:\tiku\.devdeps;D:\tiku\server"
     e["PYTHONIOENCODING"] = "utf-8"
     e.pop("ZF_TASK_MODE", None)  # 用默认 inline，别让外部环境改变行为
@@ -83,6 +96,17 @@ def _env() -> dict[str, str]:
 
 def _collect(only: list[str], skip: list[str]) -> list[Path]:
     files = sorted(HERE.glob("verify_*.py"))
+    # ★ 需要**外部目标**才成立的脚本默认不纳入（2026-11-23）：
+    #   `verify_batch_b_remote.py` 打的是 `--base http://127.0.0.1:18080`
+    #   （部署后经隧道转发的服务器实例），还要读容器内生成的 token 文件。
+    #   本地直接跑必然 `URLError 10061`，红一次就把真正的红盖住了。
+    #   要跑它请单独执行：
+    #     python scripts/verify_batch_b_remote.py --base <url> --tokens <json>
+    dropped = [f for f in files if f.name in NEEDS_EXTERNAL]
+    if dropped:
+        files = [f for f in files if f.name not in NEEDS_EXTERNAL]
+        print("★ 跳过需要外部目标的脚本（单独跑）："
+              + "、".join(f.name for f in dropped))
     if only:
         files = [f for f in files if any(k in f.name for k in only)]
     if skip:
@@ -179,7 +203,18 @@ def main() -> int:
             bad = [ln for ln in out.splitlines()
                    if "FAIL" in ln or "✗" in ln or "Traceback" in ln
                    or "Error" in ln]
-            tail = " / ".join(bad[-3:])[:240]
+            # ★ 2026-11-24：崩溃类（FAIL/TIMEOUT/ERROR）必须带上异常末行，
+            #   否则证据里只有 "Traceback (most recent call last):" 一句，
+            #   真正的异常类型和消息被 `[:240]` 砍掉 —— 故障无法定位，
+            #   只能重跑才知道崩在哪，违背「落一份可定位的证据」的初衷。
+            #   做法：关键字行 + 输出末尾的非空行（异常消息通常在最末）。
+            if status in ("FAIL", "ERROR") or status.startswith("TIMEOUT"):
+                tail_lines = [ln for ln in out.splitlines() if ln.strip()]
+                for ln in reversed(tail_lines[-8:]):
+                    if ln not in bad and not ln.startswith((" ", "\t")):
+                        bad.append(ln)
+                        break
+            tail = " / ".join(dict.fromkeys(bad[-4:]))[:480]
 
         rows.append({"name": f.name, "status": status, "summary": summary,
                      "elapsed": elapsed, "tail": tail})

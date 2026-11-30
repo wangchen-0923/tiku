@@ -49,6 +49,7 @@ import type {
 import { getPage, listPages, recognize, uploadPaper } from '@/api/ingest'
 import type { PageDetail, RecognizeField, RecognizeResult } from '@/api/ingest'
 import { cropFigure, fetchAssetBlob, fetchPageImage } from '@/api/ingest'
+import { cropFiguresBatch, suggestMontage } from '@/api/ingest'
 import { listCourses } from '@/api/knowledge'
 import type { Course } from '@/api/knowledge'
 import SelectionCanvas from '@/components/ingest/SelectionCanvas.vue'
@@ -78,6 +79,15 @@ interface FigureSlot {
   preview: string
   width: number
   height: number
+  /**
+   * 这张图是从**哪一页的哪一块**裁出来的（页图 px）。
+   *
+   * ★★ 必须记（2026-11-02 · P4）：没有它，「裁剪」按钮无从下手 ——
+   *   拼图拆分（`suggestMontage`）要的是「原图在哪」，而资产只存了像素，
+   *   不知道自己在页面上的位置。界面上的表现会是「裁剪按钮点了没反应」。
+   */
+  page: number
+  rect: number[]
 }
 
 const courses = ref<Course[]>([])
@@ -590,6 +600,8 @@ async function doCrop(rect: number[]): Promise<void> {
       preview,
       width: res.width,
       height: res.height,
+      page: pageNo.value,
+      rect,
     })
     state.figures = 'FILLED'
     // 配图的框**不吸附**（图不是文字行），画的是老师框的那一块
@@ -765,10 +777,113 @@ function removeOption(i: number): void {
   state.options = 'EDITED'
 }
 
-function removeFigure(i: number): void {
+/**
+ * 配图区的「裁剪」按钮为什么不能点（空串 = 可以点）。
+ *
+ * ★★ 禁用必须**说出原因**（2026-11-02 · P4）：
+ *   只给一个灰按钮，老师只会以为「界面坏了」或者「我哪里没做对」。
+ *   这条文案直接画在按钮的 title 上，也在下方提示行显示。
+ */
+const cropDisabledReason = computed(() => {
+  if (!batchId.value) return '这套卷还没有原卷，无法裁剪'
+  if (!figures.value.length) return '这道题还没有配图，先用「框选配图」框一张'
+  return ''
+})
+
+/**
+ * 对**已有配图**做拆分（P4）。
+ *
+ * ★ 与「框选配图」是两件事，必须分开：
+ *   · 框选配图 = 从原卷**新裁**一块，加到配图列表；
+ *   · 裁剪     = 把**已裁出的那张**再切细（四格拼图 → 四个选项图）。
+ *   合成一个按钮时，老师点了「配图」却在改已有的图，越改越乱。
+ * ★ 拆分建议由后端算（`suggest_montage`：空白投影 + 字母一对一），
+ *   前端只负责把块填进列表 —— 几何判据不能有第二份实现。
+ */
+async function splitFigure(i: number): Promise<void> {
   const f = figures.value[i]
-  if (f) URL.revokeObjectURL(f.preview)
+  if (!f || !batchId.value) return
+  if (cropDisabledReason.value) {
+    ElMessage.warning(cropDisabledReason.value)
+    return
+  }
+  try {
+    const res = await suggestMontage(batchId.value, { page: f.page, rect: f.rect })
+    if (!res.is_montage || res.blocks.length < 2) {
+      ElMessage.warning(res.reason || '这张图没有可切分的分区')
+      return
+    }
+    try {
+      await ElMessageBox.confirm(
+        `第 ${i + 1} 张配图可以切成 ${res.blocks.length} 块（${res.reason}）。`
+        + '切完这张会被替换成切出来的几张，可再逐张删除。',
+        '拆分配图',
+        { type: 'info', confirmButtonText: '切', cancelButtonText: '算了' },
+      )
+    } catch {
+      return
+    }
+    const out = await cropFiguresBatch(batchId.value, {
+      page: f.page,
+      rects: res.blocks.map((b) => b.rect),
+    })
+    const made: FigureSlot[] = []
+    for (const c of out.items) {
+      made.push({
+        asset_id: c.asset_id,
+        preview: await fetchAssetBlob(c.asset_id),
+        width: c.width,
+        height: c.height,
+        page: f.page,
+        rect: c.rect,
+      })
+    }
+    if (!made.length) {
+      ElMessage.warning('没有裁出任何一块，原图保留')
+      return
+    }
+    // ★ 原子替换：先备份旧图，成功后再 revoke 它的 object URL。
+    //   先 revoke 再 push 的话，中途抛异常会让这张图变成裂图。
+    const old = figures.value[i]
+    figures.value.splice(i, 1, ...made)
+    if (old) URL.revokeObjectURL(old.preview)
+    // 重画配图框：一块一个框，标签按新顺序
+    boxes.value = boxes.value.filter((b) => b.tone !== 'figure')
+    for (const m of made) {
+      boxes.value = [...boxes.value, {
+        rect: m.rect,
+        label: `图${figures.value.findIndex((x) => x.asset_id === m.asset_id) + 1}`,
+        tone: 'figure',
+      }]
+    }
+    state.figures = 'EDITED'
+    ElMessage.success(`已切成 ${made.length} 张`)
+  } catch (e) {
+    ElMessage.error(msgOf(e, '拆分配图失败'))
+  }
+}
+
+async function removeFigure(i: number): Promise<void> {
+  const f = figures.value[i]
+  if (!f) return
+  // ★★ 二次确认（2026-11-02 · P4）：配图是从原卷**重新裁**才能回来的，
+  //   误删一次就得重新框一遍 —— 而 × 按钮就贴在图角上，误触概率很高。
+  try {
+    await ElMessageBox.confirm(
+      `删除第 ${i + 1} 张配图？（删了要重新框选才能拿回来）`,
+      '删除配图',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  URL.revokeObjectURL(f.preview)
   figures.value.splice(i, 1)
+  // 配图框跟着重画：不重画的话，被删那张的框还留在画布上
+  boxes.value = boxes.value.filter((b) => b.tone !== 'figure')
+  figures.value.forEach((x, k) => {
+    boxes.value = [...boxes.value, { rect: x.rect, label: `图${k + 1}`, tone: 'figure' }]
+  })
   state.figures = 'EDITED'
 }
 
@@ -1707,23 +1822,51 @@ onBeforeUnmount(() => {
             <span class="zf-pill" :class="`is-${state.figures.toLowerCase()}`">
               {{ statePill('figures') }}
             </span>
+            <!-- ★ 两个按钮各管一件事（P4）：
+                 「框选配图」新增一张；「裁剪」把已有那张再切细。
+                 合成一个按钮时，老师点了"配图"却在改已有的图。 -->
             <button
               class="zf-pick"
               :class="{ 'is-on': mode === 'FIGURE' }"
               type="button"
+              title="从原卷框一块，新裁一张配图"
               @click="setMode('FIGURE')"
             >
-              框选
+              + 框选配图
+            </button>
+            <button
+              class="zf-pick"
+              type="button"
+              :disabled="!!cropDisabledReason"
+              :title="cropDisabledReason || '把这张配图再切细（如四格拼图）'"
+              @click="splitFigure(0)"
+            >
+              裁剪
             </button>
           </div>
           <div v-if="figures.length" class="zf-figs">
             <div v-for="(f, i) in figures" :key="f.asset_id" class="zf-figs__item">
               <img :src="f.preview" :alt="`配图 ${i + 1}`">
-              <button class="zf-figs__del" type="button" @click="removeFigure(i)">×</button>
+              <button
+                class="zf-figs__del"
+                type="button"
+                :title="`删除第 ${i + 1} 张配图`"
+                @click="removeFigure(i)"
+              >×</button>
+              <button
+                class="zf-figs__split"
+                type="button"
+                :title="`把第 ${i + 1} 张再切细`"
+                @click="splitFigure(i)"
+              >切</button>
             </div>
           </div>
-          <div class="zf-field__tip">
-            框选模式切到「配图」再框一次，后端按 300dpi 从原卷裁
+          <!-- ★ 禁用原因写出来，不只靠灰按钮（P4） -->
+          <div v-if="cropDisabledReason" class="zf-field__tip is-warn">
+            {{ cropDisabledReason }}
+          </div>
+          <div v-else class="zf-field__tip">
+            「框选配图」新裁一张；「裁剪/切」把已裁出的那张再切细（例如四格拼图拆成四个选项图）
           </div>
         </div>
 
@@ -2492,6 +2635,26 @@ onBeforeUnmount(() => {
   cursor: pointer;
   color: #fff;
   background: rgba(0, 0, 0, 0.45);
+}
+
+/* 「切」按钮压在左下角，与右上角的 × 分开：两个动作贴在一起最容易点错 */
+.zf-figs__split {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 18px;
+  padding: 0 5px;
+  border: 0;
+  line-height: 18px;
+  font-size: 11px;
+  cursor: pointer;
+  color: #fff;
+  background: rgba(183, 121, 31, 0.85);
+}
+
+/* 禁用原因用告警色，不用默认灰 —— 灰字看起来像「说明」，不像「不能点」 */
+.zf-field__tip.is-warn {
+  color: #b7791f;
 }
 
 .zf-entry__actions {

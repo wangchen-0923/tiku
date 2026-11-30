@@ -317,8 +317,15 @@ def main() -> int:
         #   之前只认 finally:，把 `verify_sheet_assignment_flow.py` 这种
         #   全程事务回滚的脚本误判成「没清理」。
         has_finally = "finally:" in text
-        has_rollback = ("set_rollback(True)" in text
-                        and "transaction.atomic()" in text)
+        # ★ 2026-11-24：补认 `@transaction.atomic` 装饰器形式。它与
+        #   `with transaction.atomic():` 完全等价（都是进入事务上下文），
+        #   但原判据只找带括号的字面量 `transaction.atomic()`，把
+        #   `verify_knowledge_syllabus_p0.py` 这种「装饰器 + set_rollback」
+        #   的强回滚实现误判成无清理保证。判据要的是「失败不留残留」，
+        #   不是某个关键字拼写（同 2026-10-20 从只认 finally 的放宽）。
+        has_atomic = ("transaction.atomic()" in text
+                      or "@transaction.atomic" in text)
+        has_rollback = ("set_rollback(True)" in text and has_atomic)
         if not (has_finally or has_rollback):
             risky.append(Path(path).name)
     check("建数据的测试脚本都能清干净（finally 或事务回滚）", not risky,

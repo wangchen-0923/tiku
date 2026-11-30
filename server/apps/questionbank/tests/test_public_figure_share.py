@@ -400,11 +400,25 @@ def test_downloaded_f3_question_passes_figure_gate(memory_storage):
     ]
     org, course, teacher, _src, pub = _shared_question(tag="B", points=points)
 
+    # ★★ 2026-11-22（批次 B）：下载**必须**绑定知识点才能进组卷池。
+    #   以前按 `node.code` 自动匹配，一人一棵树之后必然挂错/挂空，
+    #   改为教师手动选；没绑的题进不了池（`usable_for_paper` 条件 4）。
+    #   这里建一个自己的知识点再下载 —— 否则这个用例会变成
+    #   「图过了、题却不在池里」，而原因与配图毫无关系。
+    from apps.knowledge.models import KnowledgeNode
+
+    node = KnowledgeNode.objects.create(
+        org=org, course=course, subject=course.code,
+        name="主视图", code=f"{course.code}-B-K01", level=4,
+        created_by=teacher,
+    )
+
     out = QuestionBankService.download_public(
         org_id=org.id, question_id=pub.id, operator=teacher,
-        course_id=course.id,
+        course_id=course.id, node_ids=[node.id],
     )
     assert out["copied_figures"] == 4
+    assert out["needs_knowledge_binding"] is False
 
     new_q = Question.objects.for_org(org.id).get(pk=out["question_id"])
     # 挂载点原样，且 4 个选项都点得到图

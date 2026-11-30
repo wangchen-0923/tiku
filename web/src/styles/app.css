@@ -26,7 +26,7 @@
 }
 
 .zf-topbar {
-  height: 56px;
+  height: var(--zf-layout-topbar);
   flex: none;
   display: flex;
   align-items: center;
@@ -36,7 +36,7 @@
   border-bottom: 1px solid var(--zf-border);
   position: sticky;
   top: 0;
-  z-index: 10;
+  z-index: var(--zf-z-topbar);
 }
 
 .zf-topbar__brand {
@@ -123,7 +123,7 @@
   width: 100%;
   max-width: var(--zf-layout-content-max);
   margin: 0 auto;
-  padding: var(--zf-space-6);
+  padding: var(--zf-layout-page-padding);
 }
 
 /* ★ 整页独占的页面（学生答题 H5）：不限宽、少留白。
@@ -343,3 +343,28 @@
 }
 
 
+
+/* ══════════════════════════════════════════════════════════
+   页面级页头（Billing / TeacherAccounts / Classroom / Profile 共用）
+   ★ 这几个页面一直在用 `zf-page-head`，但类从未定义 ——
+     标题与按钮退化成竖排、左对齐。这里一次补齐，避免每页各写一份。
+   ══════════════════════════════════════════════════════════ */
+.zf-page-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--zf-space-4);
+  flex-wrap: wrap;
+}
+.zf-page-title {
+  margin: 0;
+  font-size: var(--zf-text-2xl);
+  font-weight: var(--zf-weight-semibold);
+  color: var(--zf-text-primary);
+}
+.zf-page-desc {
+  margin: var(--zf-space-1) 0 0;
+  font-size: var(--zf-text-sm);
+  color: var(--zf-text-secondary);
+  line-height: var(--zf-leading-loose);
+}

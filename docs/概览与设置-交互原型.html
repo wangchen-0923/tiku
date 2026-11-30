@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>知否 · 概览与设置交互原型</title>
+<style>
+  :root{--blue:#185FA5;--blue-50:#E6F1FB;--blue-border:#B5D4F4;--ink:#1C1C1A;--ink-2:#6B6B66;--ink-3:#9C9C96;--page:#F6F6F4;--card:#fff;--line:rgba(28,28,26,.14);--line-soft:rgba(28,28,26,.08);--mid-bg:#FAEEDA;--mid-fg:#854F0B;--hard-bg:#FCEBEB;--hard-fg:#A32D2D;--none-bg:#F1EFE8;--none-fg:#5F5E5A;--pub-bg:#E1F5EE;--pub-fg:#0F6E56;--r-md:8px;--r-lg:12px}
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:"PingFang SC","Microsoft YaHei",system-ui,sans-serif;background:var(--page);color:var(--ink);font-size:14px;line-height:1.6}
+  .page{max-width:1320px;margin:0 auto;padding:24px 24px 80px}
+  .crumb{font-size:13px;color:var(--ink-2);margin-bottom:14px;display:flex;gap:6px;align-items:center}
+  .lnk{color:var(--blue);cursor:pointer}.lnk:hover{text-decoration:underline}
+  .pageseg{margin-left:auto;display:flex;border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden}
+  .pageseg button{padding:6px 12px;font-size:13px;background:var(--card);border:none;cursor:pointer;color:var(--ink-2)}
+  .pageseg button.on{background:var(--blue-50);color:var(--blue);font-weight:600}
+  .pageseg button+button{border-left:1px solid var(--line-soft)}
+  .btn{padding:6px 14px;border-radius:var(--r-md);font-size:13px;background:var(--card);border:1px solid var(--line);color:var(--ink);cursor:pointer}
+  .btn:hover{border-color:var(--blue);color:var(--blue)}
+  .btn.primary{background:var(--blue);border-color:var(--blue);color:#fff}
+  .btn.sm{padding:3px 10px;font-size:12px}
+  .pill{display:inline-block;font-size:12px;padding:2px 10px;border-radius:999px}
+  .pill.blue{background:var(--blue-50);color:var(--blue)}.pill.pub{background:var(--pub-bg);color:var(--pub-fg)}
+  .pill.mid{background:var(--mid-bg);color:var(--mid-fg)}.pill.hard{background:var(--hard-bg);color:var(--hard-fg)}
+  .pill.none{background:var(--none-bg);color:var(--none-fg)}
+  .tag{font-size:12px;padding:1px 8px;border-radius:4px;background:var(--blue-50);color:var(--blue)}
+  .tag.dim{background:var(--none-bg);color:var(--none-fg)}
+  .card{background:var(--card);border:1px solid var(--line-soft);border-radius:var(--r-lg)}
+  .fin,.fsel{width:100%;padding:7px 12px;border-radius:var(--r-md);border:1px solid var(--line);font-size:13px;font-family:inherit;background:var(--card);color:var(--ink);outline:none}
+  .pgview{display:none}.pgview.on{display:block}
+  .pt{font-size:22px;font-weight:600}
+  .hint{font-size:12px;color:var(--ink-2)}.sp{flex:1}
+  .head{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
+  .head .sub{font-size:12px;color:var(--ink-2);margin-top:2px}
+  .table{width:100%;border-collapse:collapse;font-size:13px}
+  .table th{text-align:left;font-weight:500;font-size:12px;color:var(--ink-2);padding:9px 14px;border-bottom:1px solid var(--line-soft);white-space:nowrap}
+  .table td{padding:10px 14px;border-bottom:1px solid var(--line-soft);vertical-align:middle}
+  .table tr:hover td{background:#FAFAF8}
+  .toolbar{display:flex;gap:8px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line-soft);flex-wrap:wrap}
+  .pane{padding:14px 16px;margin-bottom:12px}
+  .pane h2{font-size:14px;font-weight:600;margin-bottom:10px}
+
+  /* 概览 */
+  .wb-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+  @media(max-width:1000px){.wb-grid{grid-template-columns:repeat(2,1fr)}}
+  .todo{display:flex;flex-direction:column;gap:6px;text-align:left;padding:16px 18px;background:var(--card);border:1px solid var(--line-soft);border-radius:var(--r-lg);cursor:pointer;font:inherit}
+  .todo:hover{border-color:var(--blue-border);box-shadow:0 1px 8px rgba(24,95,165,.08)}
+  .todo .tt{display:flex;align-items:center;font-size:13px;font-weight:600}
+  .todo .dot{width:8px;height:8px;border-radius:50%;margin-left:auto}
+  .todo .n{font-size:28px;font-weight:600;line-height:1.2;font-variant-numeric:tabular-nums}
+  .todo .n small{font-size:12px;font-weight:400;color:var(--ink-2);margin-left:4px}
+  .todo .clear{font-size:15px;color:var(--ink-3);padding:5px 0}
+  .todo .hi{font-size:12px;color:var(--ink-3)}
+  .todo .go{margin-top:2px;font-size:12px;color:var(--blue)}
+  .todo.empty{background:#FAFAF8}
+
+  /* 设置 */
+  .set-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+  @media(max-width:1000px){.set-grid{grid-template-columns:1fr}}
+  .grp{padding:16px 18px}
+  .grp h2{font-size:13px;font-weight:600;color:var(--ink-2);margin-bottom:10px}
+  .glink{display:flex;align-items:center;gap:8px;padding:11px 12px;border-radius:8px;border:1px solid var(--line-soft);margin-bottom:8px;cursor:pointer;font-size:13px;background:#fff}
+  .glink:hover{border-color:var(--blue-border);background:var(--blue-50)}
+  .glink .ar{margin-left:auto;color:var(--ink-3)}
+  .glink small{display:block;font-size:11px;color:var(--ink-3)}
+
+  /* 账单 */
+  .tabs{display:inline-flex;border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden;margin-bottom:12px}
+  .tabs button{padding:5px 14px;font-size:12px;background:var(--card);border:none;cursor:pointer;color:var(--ink-2)}
+  .tabs button.on{background:var(--blue-50);color:var(--blue);font-weight:600}
+  .tabs button+button{border-left:1px solid var(--line-soft)}
+  .bal{display:flex;gap:22px;align-items:center;margin-bottom:12px}
+  .bal .v{font-size:32px;font-weight:600;font-variant-numeric:tabular-nums}
+  .toast{position:fixed;top:24px;left:50%;transform:translateX(-50%);background:var(--ink);color:#fff;font-size:13px;padding:9px 18px;border-radius:var(--r-md);z-index:60;opacity:0;pointer-events:none;transition:opacity 200ms}
+  .toast.show{opacity:1}
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="crumb">
+    <span>知否</span><span>/</span>
+    <span id="crumbCur">概览</span>
+    <div class="pageseg">
+      <button id="pg-hm" class="on" onclick="switchPage('hm')">概览</button>
+      <button id="pg-st" onclick="switchPage('st')">设置</button>
+      <button id="pg-tc" onclick="switchPage('tc')">教师账号</button>
+      <button id="pg-bl" onclick="switchPage('bl')">积分与凭证</button>
+    </div>
+  </div>
+
+  <!-- ══════════ 概览 ══════════ -->
+  <div class="pgview on" id="view-hm">
+    <div class="head">
+      <div><h1 class="pt">待办</h1><div class="sub">今天需要处理的事，按影响面排序</div></div>
+      <div class="sp"></div>
+      <button class="btn" onclick="toast('已刷新')">刷新</button>
+    </div>
+    <div class="wb-grid" id="wbGrid"></div>
+    <div class="card pane" style="margin-top:14px;display:flex;gap:22px;align-items:center">
+      <span class="hint">题库规模</span>
+      <b>1 946</b><span class="hint">可组卷</span>
+      <b>262</b><span class="hint">知识点</span>
+      <b>45</b><span class="hint">学生</span>
+      <span class="sp"></span>
+      <a class="lnk" onclick="switchPage('st')">进入设置 →</a>
+    </div>
+  </div>
+
+  <!-- ══════════ 设置 ══════════ -->
+  <div class="pgview" id="view-st">
+    <div class="head"><h1 class="pt">设置</h1></div>
+    <div class="set-grid">
+      <div class="card grp">
+        <h2>成员</h2>
+        <div class="glink" onclick="switchPage('tc')"><div>教师账号<small>新建 / 停用 / 重置密码</small></div><span class="ar">→</span></div>
+        <div class="glink" onclick="toast('演示：班级管理')"><div>班级<small>班级、学生名单、导入</small></div><span class="ar">→</span></div>
+        <div class="glink" onclick="toast('演示：角色与权限')"><div>角色与权限<small>任课教师 / 教研组长 / 管理员</small></div><span class="ar">→</span></div>
+      </div>
+      <div class="card grp">
+        <h2>计费</h2>
+        <div class="glink" onclick="switchPage('bl')"><div>积分与凭证<small>余额、流水、API Key</small></div><span class="ar">→</span></div>
+        <div class="glink" onclick="toast('演示：学校积分规则')"><div>积分规则<small>按功能扣减、学期发放</small></div><span class="ar">→</span></div>
+      </div>
+      <div class="card grp">
+        <h2>个人</h2>
+        <div class="glink" onclick="toast('演示：个人中心')"><div>个人中心<small>姓名、手机号、密码</small></div><span class="ar">→</span></div>
+        <div class="glink" onclick="toast('演示：通知设置')"><div>通知<small>批改完成、截止提醒</small></div><span class="ar">→</span></div>
+        <div class="glink" onclick="toast('演示：退出登录')"><div>退出登录<small></small></div><span class="ar">→</span></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ══════════ 教师账号 ══════════ -->
+  <div class="pgview" id="view-tc">
+    <div class="head">
+      <h1 class="pt">教师账号</h1>
+      <div class="sp"></div>
+      <button class="btn" onclick="toast('演示：下载导入模板')">下载模板</button>
+      <button class="btn" onclick="toast('演示：批量导入教师')">批量导入</button>
+      <button class="btn primary" onclick="toast('演示：新建教师账号（用户名/姓名/角色/手机号）')">新建账号</button>
+    </div>
+    <div class="card">
+      <div class="toolbar">
+        <input class="fin" style="width:240px" placeholder="搜索用户名 / 姓名" oninput="tcKeyword=this.value;renderTC()">
+        <select class="fsel" style="width:150px" onchange="tcRole=this.value;renderTC()">
+          <option value="">全部角色</option><option>任课教师</option><option>教研组长</option><option>学校管理员</option>
+        </select>
+        <div class="sp"></div><span class="hint" id="tcCount"></span>
+      </div>
+      <table class="table">
+        <thead><tr><th>用户名</th><th>姓名</th><th>角色</th><th>手机号</th><th>状态</th><th>最近登录</th><th style="width:200px">操作</th></tr></thead>
+        <tbody id="tcBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- ══════════ 积分与凭证 ══════════ -->
+  <div class="pgview" id="view-bl">
+    <div class="head"><h1 class="pt">积分与凭证</h1></div>
+    <div class="tabs">
+      <button id="bl-1" class="on" onclick="blTab(1)">我的积分</button>
+      <button id="bl-2" onclick="blTab(2)">自定义 Key</button>
+      <button id="bl-3" onclick="blTab(3)">学校配置</button>
+    </div>
+
+    <div id="blPane1">
+      <div class="card pane">
+        <div class="bal">
+          <div><div class="hint">当前余额</div><div class="v">12 480</div></div>
+          <div><div class="hint">本学期已用</div><div class="v" style="font-size:22px">5 210</div></div>
+          <div><div class="hint">预计可用到</div><div class="v" style="font-size:22px">2027-01</div></div>
+          <div class="sp"></div>
+          <button class="btn" onclick="toast('演示：申请发放积分')">申请发放</button>
+        </div>
+        <table class="table">
+          <thead><tr><th>时间</th><th>事由</th><th>变动</th><th>余额</th></tr></thead>
+          <tbody>
+            <tr><td>11-22 09:40</td><td>AI 生题 · 5 道</td><td style="color:var(--hard-fg)">−50</td><td>12 480</td></tr>
+            <tr><td>11-21 16:02</td><td>试卷识别 · 批次 #12043</td><td style="color:var(--hard-fg)">−120</td><td>12 530</td></tr>
+            <tr><td>11-20 10:15</td><td>学期发放</td><td style="color:var(--pub-fg)">+5 000</td><td>12 650</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="blPane2" style="display:none">
+      <div class="card pane">
+        <h2>我的 API Key <span class="hint">用于自定义模型通道，按次计费不变</span></h2>
+        <div class="queueitem" style="display:flex;gap:10px;align-items:center;padding:9px 0;border-top:none">
+          <code>sk-••••••••3f7a</code><span class="pill pub">启用</span><span class="sp"></span>
+          <button class="btn sm" onclick="toast('演示：轮换 Key（旧 Key 立即失效）')">轮换</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="blPane3" style="display:none">
+      <div class="card pane">
+        <h2>积分规则 <span class="hint">仅学校管理员可改</span></h2>
+        <table class="table">
+          <thead><tr><th>功能</th><th>单价（积分）</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td>AI 生题</td><td>10 / 道</td><td>生成失败不扣</td></tr>
+            <tr><td>试卷识别</td><td>4 / 页</td><td>含切题与配图分割</td></tr>
+            <tr><td>主观题 AI 建议</td><td>2 / 题</td><td>教师可关闭</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="card pane">
+        <h2>发放与对账</h2>
+        <div class="hint">本学期已发放 45 000 积分 · 已消耗 32 520 · 结余 12 480</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toastEl"></div>
+<script>
+function toast(msg){const el=document.getElementById('toastEl');el.textContent=msg;el.classList.add('show');clearTimeout(window.__t);window.__t=setTimeout(()=>el.classList.remove('show'),1800)}
+function switchPage(p){
+  document.querySelectorAll('.pgview').forEach(v=>v.classList.remove('on'));
+  document.getElementById('view-'+p).classList.add('on');
+  ['hm','st','tc','bl'].forEach(k=>document.getElementById('pg-'+k).classList.toggle('on',k===p));
+  document.getElementById('crumbCur').textContent={hm:'概览',st:'设置',tc:'教师账号',bl:'积分与凭证'}[p];
+}
+function blTab(n){
+  [1,2,3].forEach(i=>{
+    document.getElementById('blPane'+i).style.display=i===n?'block':'none';
+    document.getElementById('bl-'+i).classList.toggle('on',i===n);
+  });
+}
+
+/* 概览 6 张待办卡 */
+const TODOS=[
+  {t:'待批改作业',n:2,u:'份',hi:'齿轮传动随堂练等',go:'去批改 →',tone:'#E5484D'},
+  {t:'待人工确认评分',n:9,u:'条',hi:'自动批改后需复核',go:'去复核 →',tone:'#EF9F27'},
+  {t:'配图待确认',n:0,u:'张',hi:'',go:'已清空',tone:''},
+  {t:'待审核题目',n:36,u:'道',hi:'草稿尚未进入组卷池',go:'去审核 →',tone:'#185FA5'},
+  {t:'待发布试卷',n:1,u:'份',hi:'机械基础 · 期中考试 A 卷',go:'去发布 →',tone:'#EF9F27'},
+  {t:'待录入主观题分数',n:4,u:'人',hi:'扫描件已识别，分数未录',go:'去录分 →',tone:'#E5484D'},
+];
+function renderWB(){
+  document.getElementById('wbGrid').innerHTML=TODOS.map(x=>`
+    <button class="todo ${x.n===0?'empty':''}" onclick="toast('演示：跳转到「${x.t}」')">
+      <div class="tt">${x.t}<span class="dot" style="background:${x.n?x.tone:'transparent'}"></span></div>
+      ${x.n?`<div class="n" style="color:${x.tone}">${x.n}<small>${x.u}</small></div>`:`<div class="clear">已清空</div>`}
+      ${x.hi?`<div class="hi">${x.hi}</div>`:''}
+      <div class="go">${x.go}</div>
+    </button>`).join('');
+}
+
+/* 教师账号 */
+const TCH=[
+  {u:'zhangwei',name:'张伟',role:'学校管理员',tel:'138****2101',st:'启用',last:'11-22 09:12'},
+  {u:'liyan',name:'李燕',role:'教研组长',tel:'139****3320',st:'启用',last:'11-21 18:40'},
+  {u:'wangqiang',name:'王强',role:'任课教师',tel:'137****8891',st:'启用',last:'11-21 15:03'},
+  {u:'chenli',name:'陈丽',role:'任课教师',tel:'—',st:'停用',last:'10-02 11:20'},
+];
+let tcKeyword='',tcRole='';
+function renderTC(){
+  const rows=TCH.filter(t=>(!tcRole||t.role===tcRole)&&(!tcKeyword||(t.u+t.name).includes(tcKeyword)));
+  document.getElementById('tcCount').textContent='共 '+rows.length+' 人';
+  document.getElementById('tcBody').innerHTML=rows.map(t=>`
+    <tr><td><code>${t.u}</code></td><td>${t.name}</td>
+      <td><span class="tag ${t.role==='任课教师'?'dim':''}">${t.role}</span></td>
+      <td>${t.tel}</td>
+      <td><span class="pill ${t.st==='启用'?'pub':'none'}">${t.st}</span></td>
+      <td class="hint">${t.last}</td>
+      <td><span style="display:flex;gap:10px">
+        <a class="lnk" onclick="toast('演示：重置密码（生成一次性口令）')">重置密码</a>
+        <a class="lnk" onclick="toast('演示：编辑角色与信息')">编辑</a>
+        <a class="lnk" style="color:${t.st==='启用'?'var(--hard-fg)':'var(--blue)'}" onclick="toast('演示：${t.st==='启用'?'停用账号':'启用账号'}')">${t.st==='启用'?'停用':'启用'}</a>
+      </span></td></tr>`).join('');
+}
+
+renderWB();renderTC();
+</script>
+</body>
+</html>

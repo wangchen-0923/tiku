@@ -111,10 +111,16 @@ def mk_course(org: Org) -> Course:
         org=org, name=f"机械基础-{RUN_ID}", code=f"JXJC{RUN_ID[:4]}")
 
 
-def mk_question(org: Org, course: Course, tag: str) -> Question:
+def mk_question(org: Org, course: Course, tag: str,
+                owner: User | None = None) -> Question:
     return QuestionService.create_question(
         org_id=org.id,
         course_id=course.id,
+        # ★ 必须写 `created_by_id`（2026-11-23）：挂图/改题都过
+        #   `assert_content_writable()`，而它只认创建者（无主资产只给管理员）。
+        #   不传就等于造了一条 `created_by IS NULL` 的题 —— 教师挂自己的图也 403，
+        #   而真实链路上 `create_question` 一定带 `created_by_id=request.user`。
+        created_by_id=owner.id if owner else None,
         question_type=QuestionType.SINGLE_CHOICE,
         stem_text=f"配图入口验收 {RUN_ID}-{tag}：销是标准件，主要用于定位。",
         answer={"value": "A"},
@@ -155,7 +161,7 @@ def main() -> int:
         c = APIClient()
         c.force_authenticate(user=teacher)
 
-        q = mk_question(org, course, "q1")
+        q = mk_question(org, course, "q1", teacher)
         a1 = mk_asset(org, "a1")
         a2 = mk_asset(org, "a2")
 
@@ -264,8 +270,8 @@ def main() -> int:
 
         # ── S4 批量确认四类拒绝 ──
         print("\n── S4 批量确认：四类非法条件整批拒绝 ──")
-        qb1 = mk_question(org, course, "qb1")
-        qb2 = mk_question(org, course, "qb2")
+        qb1 = mk_question(org, course, "qb1", teacher)
+        qb2 = mk_question(org, course, "qb2", teacher)
         b1 = mk_asset(org, "b1")
         b2 = mk_asset(org, "b2")
         figb1 = data(c.post(f"/api/v1/questions/{qb1.id}/figures/",
@@ -280,12 +286,20 @@ def main() -> int:
         check("① 超过上限 → 400", r.status_code == 400, str(r.status_code))
 
         r = c.post(BATCH, {"figure_ids": [99999999]}, format="json")
-        check("② 不存在 / 非本机构的图 → 400 且码正确",
-              r.status_code == 400
-              and err(r) == ErrorCode.FIGURE_BATCH_CONFIRM_REJECTED,
+        # ★ 契约变更（2026-11-23）：不存在的图在**写前校验**就返回
+        #   `404 COMMON.NOT_FOUND`（`_assert_figures_writable`：先确认都存在，
+        #   再逐条判归属），不再落到 `batch_confirm()` 里报 400。
+        #   与单图端点同口径，也不暴露「这个 id 存不存在」。
+        check("② 不存在的图 → 404 且不暴露存在性",
+              r.status_code == 404 and err(r) == ErrorCode.COMMON_NOT_FOUND,
+              f"{r.status_code} {err(r)}")
+        # ★ 归属判据在批量口径上也要有证据（原来这条 check 只覆盖 99999999）
+        r = c2.post(BATCH, {"figure_ids": [figb1]}, format="json")
+        check("② 别校教师批量确认本校题的图 → 403/404",
+              r.status_code in (403, 404),
               f"{r.status_code} {err(r)}")
 
-        qd = mk_question(org, course, "qd")
+        qd = mk_question(org, course, "qd", teacher)
         figd = data(c.post(f"/api/v1/questions/{qd.id}/figures/",
                           {"asset_id": mk_asset(org, "d1").id},
                           format="json"))["id"]
@@ -299,7 +313,7 @@ def main() -> int:
               == FigureReviewStatus.PENDING,
               QuestionImage.objects.get(pk=figb1).review_status)
 
-        qf = mk_question(org, course, "qf")
+        qf = mk_question(org, course, "qf", teacher)
         p_fin = Paper.objects.create(
             org=org, course_id=course.id, title=f"已定稿-{RUN_ID}",
             status="FINALIZED")
@@ -334,7 +348,7 @@ def main() -> int:
               img_b1.confirm_method)
 
         # 不传 seconds → 不判可疑，但要能看出「没计时」
-        qg = mk_question(org, course, "qg")
+        qg = mk_question(org, course, "qg", teacher)
         figg = data(c.post(f"/api/v1/questions/{qg.id}/figures/",
                           {"asset_id": mk_asset(org, "g1").id},
                           format="json"))["id"]
@@ -349,7 +363,7 @@ def main() -> int:
         # ★ 顺序要紧：先建题，再取基线 —— 基线取在建题之前的话，
         #   `qe.id in pool_before` 恒为 False，这条判据看起来红，
         #   实际是脚本自己写错了（第一版就是这么错的）。
-        qe = mk_question(org, course, "qe")
+        qe = mk_question(org, course, "qe", teacher)
         pool_before = set(
             Question.objects.for_org(org.id).usable_for_paper()
             .values_list("id", flat=True))

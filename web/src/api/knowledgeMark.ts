@@ -89,7 +89,9 @@ export interface KpProgress {
 export interface KpGap {
   total_nodes: number
   zero_nodes: number
-  zero_list: string[]
+  /** ★ 后端给的是**对象**（id/code/name），不是编码字符串数组。
+   *  写错类型不会报错，只会让「点一下跳到某个零点」这类用法悄悄失效。 */
+  zero_list: Array<{ id: number; code: string; name: string }>
 }
 
 /** 知识点清单（带题量）。★ 与「知识体系」页同一个端点，口径一致。 */
@@ -102,14 +104,20 @@ export async function listKpNodes(
   return d.items ?? []
 }
 
-/** 补标进度与缺口（用队列端点顺带取，避免再加一个统计端点）。 */
-export async function getKpSummary(): Promise<{
+/** 补标进度与缺口（用队列端点顺带取，避免再加一个统计端点）。
+ *
+ *  ★ `courseId` 必须传：缺口（多少个知识点一道题都没有）**按课程**算，
+ *    不传就是「我全部课程树」的合计，与左栏正在看的那门课对不上。
+ *    后端同时按「我自己」收窄（`scope_user`）—— 公共课程库里
+ *    平台账户那 200+ 个知识点不该出现在任何教师的缺口分母里。
+ */
+export async function getKpSummary(courseId?: number): Promise<{
   progress: KpProgress
   gap: KpGap
 }> {
   const d = await http.get<{ progress: KpProgress; gap: KpGap }>(
     '/api/v1/questions/kp-queue/',
-    { limit: 1 },
+    { limit: 1, course_id: courseId },
   )
   return {
     progress: d.progress,

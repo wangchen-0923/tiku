@@ -411,8 +411,8 @@ def run() -> None:
 
         r = t.post(
             "/api/v1/billing/keys/",
-            {"scope": "PERSONAL", "provider": "openai_compat",
-             "api_key": SECRET, "base_url": ""},
+            {"scope": "PERSONAL", "vendor": "deepseek",
+             "api_key": SECRET},
             format="json",
         )
         check("新建 Key 201", r.status_code == 201, f"{r.status_code} {r.data}")
@@ -422,6 +422,10 @@ def run() -> None:
               str(created.get("key_last4")))
         check("新建回的是掩码", created.get("key_masked") == "****1234",
               str(created.get("key_masked")))
+        check("新建回 vendor 规范 key", created.get("vendor") == "deepseek",
+              str(created.get("vendor")))
+        check("新建回 vendor_display", created.get("vendor_display"),
+              str(created.get("vendor_display")))
         raw = r.content.decode("utf-8", "replace")
         check("★ 响应体不含 Key 明文", SECRET not in raw and "SECRET-should" not in raw)
         check("响应体不含密文字段", "key_cipher" not in raw and "key_fingerprint" not in raw)
@@ -442,6 +446,8 @@ def run() -> None:
               SECRET.encode() not in stored and b"sk-zfbill" not in stored)
 
         # 连通测试（桩掉 provider，不打外网）
+        from types import SimpleNamespace
+
         from apps.ai import providers as providers_mod
 
         class _StubProvider:
@@ -450,13 +456,15 @@ def run() -> None:
             def __init__(self):
                 self.seen_key = None
 
-            def with_credentials(self, *, api_key: str, base_url: str = ""):
+            def with_credentials(self, *, api_key: str, base_url: str = "",
+                                 model: str = "", transport=None):
                 clone = _StubProvider()
                 clone.seen_key = api_key
                 return clone
 
             def invoke(self, **kwargs):
-                return {"ok": True}
+                # probe 会读 resp.model —— 桩也要长得像 ProviderResponse
+                return SimpleNamespace(model="stub-model", data={"ok": True})
 
         orig_get = providers_mod.get_provider
         orig_err = providers_mod.ProviderError
@@ -494,7 +502,7 @@ def run() -> None:
         # 换成新 Key 是覆盖而不是报「已存在」
         r = t.post(
             "/api/v1/billing/keys/",
-            {"scope": "PERSONAL", "provider": "openai_compat",
+            {"scope": "PERSONAL", "vendor": "deepseek",
              "api_key": "sk-zfbill-second-key-9999"},
             format="json",
         )

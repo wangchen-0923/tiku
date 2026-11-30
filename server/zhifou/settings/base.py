@@ -20,6 +20,14 @@ BASE_DIR = Path(__file__).resolve().parent.parent.parent   # server/
 PROJECT_DIR = BASE_DIR / "zhifou"
 APPS_DIR = BASE_DIR / "apps"
 
+# ★ 进程启动快照（详见 `apps/common/boot.py`）。
+#   必须在这里导一次：`apps/common/health.py` 是**请求时惰性导入**的，
+#   那里定义的模块级常量只能代表「第一次探活」的时刻，不代表进程启动时刻。
+#   用途：`start.py` 用 `/health/code_stamp` 与磁盘 mtime 比对，判定这个后端
+#   跑的是不是最新代码 —— `runserver --noreload` 不会自己重载，「重启过了」
+#   很容易是假的（只有一行 [WARN]，代码还是旧的）。
+from apps.common.boot import CODE_STAMP  # noqa: E402,F401
+
 # ══════════════════════════════════════════════════════════════
 #  安全
 # ══════════════════════════════════════════════════════════════
@@ -335,6 +343,10 @@ ZF_OBJECT_STORAGE = {
     "backend": os.environ.get("ZF_STORAGE_BACKEND", "local"),
     "bucket": os.environ.get("ZF_STORAGE_BUCKET", ""),
     "endpoint": os.environ.get("ZF_STORAGE_ENDPOINT", ""),
+    # 本地后端的根目录。留空由 apps.media.storage._default_local_root() 决定
+    # （= BASE_DIR/.zf-storage）。★ 不要靠 cwd 推断：服务与脚本的 cwd 不同，
+    # 同一 oss_key 会落到两个目录，脚本写的图服务读不到 → 读图 500。
+    "root": os.environ.get("ZF_STORAGE_ROOT", ""),
     "signed_url_ttl_seconds": 900,
 }
 

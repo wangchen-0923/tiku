@@ -31,6 +31,7 @@ from apps.questionbank.dedup import (
 )
 from apps.questionbank.models import (
     FIGURE_GATE_PASSED_STATUSES,
+    DifficultySource,
     FigureConfirmMethod,
     FigureReviewStatus,
     FigureSrcPath,
@@ -118,6 +119,24 @@ A_BANK_SUBMIT = "question_bank.submit"
 A_BANK_REVIEW = "question_bank.review"
 A_BANK_DOWNLOAD = "question_bank.download"
 A_BANK_ARCHIVE = "question_bank.archive"
+
+
+def _assert_review_scope(operator, question) -> None:
+    """审核归属断言（决策 D3：机构管理员只审本校提交的题）。
+
+    ★ 为什么放在 service 而不只在视图：三个入口（单道审核 / 批量审核 /
+      下架）都要这一条。写在视图层就是三份，迟早有一份漏掉 ——
+      而漏掉的那份会**静默放行**，且用同一个测试账号永远测不出来
+      （那个账号只有本校数据，跨校那条分支一次都走不到）。
+    """
+    from apps.common.scoping import in_review_scope
+
+    if not in_review_scope(operator, question):
+        raise ZfError(
+            ErrorCode.AUTH_FORBIDDEN,
+            detail="只能审核本校提交的公共题；跨校审核需系统管理员",
+            extra={"question_id": getattr(question, "pk", None)},
+        )
 
 
 class QuestionBankService:
@@ -315,7 +334,10 @@ class QuestionBankService:
             来源机构的知识树。公共题上挂别人机构的知识点，对下载方
             毫无意义（他的知识点 id 完全不同），挂了还会让
             `kp_gap` / 知识体系页的计数把公共题算进本校覆盖度。
-            → 记 `source_node_codes`，下载时按 `code` 在本机构树上重新映射。
+            → 记 `source_node_codes`（只作前端「原题对应哪些知识点」的提示）。
+              ★ 2026-11-22 批次 B 起**不再按 code 自动映射**：课程按人归属后
+                同一个 code 在每位教师树里各有一份，按 code 查会静默挂到
+                别人树上（不报错）。现在由下载方显式传 `node_ids` 手动绑定。
 
           · **配图** —— `question_image.asset` 指向 `media.Asset`，
             而 Asset 是按机构授权的（签名 URL 按 org 签发）。
@@ -576,6 +598,84 @@ class QuestionBankService:
         )
 
     @staticmethod
+    def my_shares_qs(*, user):
+        """「我的共享」：我（或本机构）提交到公共库的题，含已审完的。
+
+        ★★ 为什么教师只看到**自己提交的**、管理员看到本机构全部：
+
+          教师关心的是「我那道题审到哪一步了」；管理员要回答家长/同事的
+          「我们学校交上去的题有没有被用上」。把小圈子放大到全校会让
+          教师看到同事被驳回的理由 —— 那是同事之间的对话，不该由系统广播。
+
+        ★ 返回的是**公共库那份副本**（`org_id` 是平台机构），不是本校原件：
+          状态、驳回理由都挂在副本上。前端要显示题干时，只需 `stem_text`
+          预览；点进详情走公共详情端点（已审核的教师可读）。
+        """
+        from apps.common.permissions import is_school_admin, is_system_admin
+
+        qs = QuestionBankService.public_questions()
+        if is_system_admin(user) and not getattr(user, "org_id", None):
+            # 系统管理员没有机构，这里对他就是「平台全部提交」
+            return qs
+        org_id = getattr(user, "org_id", None)
+        if not org_id:
+            return qs.none()
+        qs = qs.filter(source_ref__submitted_from_org_id=org_id)
+        if not is_school_admin(user):
+            qs = qs.filter(source_ref__submitted_by=getattr(user, "pk", None))
+        return qs
+
+    @staticmethod
+    def my_shares(
+        *, user, statuses: list[str] | None = None, limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """「我的共享」列表行。按提交时间**倒序**（最新在上的个人流水）。
+
+        ★ 默认最多 200 条：这是「我交过的题」不是「全库检索」，
+          一个教师一学期提交上百道已经很多。真要翻更多，走公共库 Tab。
+        """
+        qs = QuestionBankService.my_shares_qs(user=user)
+        if statuses:
+            qs = qs.filter(status__in=statuses)
+        qs = (
+            qs.select_related("course", "task")
+            .order_by("-created_at", "-id")[:max(1, min(limit, 500))]
+        )
+
+        now = timezone.now()
+        rows: list[dict[str, Any]] = []
+        for q in qs:
+            ref = q.source_ref or {}
+            submitted_at = ref.get("submitted_at")
+            waited = None
+            if q.created_at:
+                waited = round((now - q.created_at).total_seconds() / 3600, 1)
+            rows.append({
+                "id": q.id,
+                "stem_preview": (q.stem_text or "")[:120],
+                "type": q.type,
+                "status": q.status,
+                "status_label": q.get_status_display(),
+                "course_name": q.course.name if q.course_id else "",
+                "task_name": q.task.name if q.task_id else "",
+                "submitted_at": submitted_at or (
+                    q.created_at.isoformat() if q.created_at else None),
+                "reviewed_at": (
+                    q.reviewed_at.isoformat() if q.reviewed_at else None),
+                # ★ 驳回理由是教师收到的**唯一**反馈，必须原样返回。
+                #   它存在 `source_ref` 里（`Question.reject()` 写的），
+                #   不是独立列 —— 这里读不到就等于「不告诉你为什么」。
+                "reject_reason": ref.get("reject_reason", ""),
+                "waiting_hours": waited,
+                "submit_note": ref.get("submit_note", ""),
+                "node_codes": ref.get("source_node_codes") or [],
+                "shared_figures": ref.get("shared_figures") or 0,
+                "dropped_figures": ref.get("dropped_figures") or 0,
+                "source_question_id": ref.get("submitted_from_question_id"),
+            })
+        return rows
+
+    @staticmethod
     def review_queue(
         *,
         statuses: list[str] | None = None,
@@ -602,15 +702,22 @@ class QuestionBankService:
         return qs.select_related("course", "task", "created_by").order_by("created_at")
 
     @staticmethod
-    def review_queue_stats() -> dict[str, int]:
+    def review_queue_stats(submitting_org_id: int | None = None) -> dict[str, int]:
         """队列状态分布（审核工作台首页数字）。
 
         ★ 一个 `aggregate` 出全部，与 `mark_progress` 同思路：
           分成多次查会在「刚审完一道」的瞬间出现「待审 5 + 已过 8 ≠ 总数 12」。
+
+        ★ `submitting_org_id` 必须与列表**同一个参数**（V-173 同族）：
+          列表按本机构收窄、数字按全局算，界面就会出现
+          「待审 3」而列表里一道都没有 —— 这正是「统计与列表不同源」的经典形态。
         """
         from django.db.models import Count, Q as _Q
 
-        agg = QuestionBankService.public_questions().aggregate(
+        qs = QuestionBankService.public_questions()
+        if submitting_org_id is not None:
+            qs = qs.filter(source_ref__submitted_from_org_id=submitting_org_id)
+        agg = qs.aggregate(
             pending=Count("id", filter=_Q(status=QuestionStatus.PENDING_REVIEW)),
             approved=Count("id", filter=_Q(status=QuestionStatus.APPROVED)),
             rejected=Count("id", filter=_Q(status=QuestionStatus.REJECTED)),
@@ -646,6 +753,7 @@ class QuestionBankService:
             )
 
         q = QuestionService._must_get_public(question_id)
+        _assert_review_scope(operator, q)
         if q.status != QuestionStatus.PENDING_REVIEW:
             raise ZfError(
                 ErrorCode.QUESTION_BANK_INVALID_STATE,
@@ -716,6 +824,14 @@ class QuestionBankService:
             if q is None:
                 skipped.append({"id": qid, "why": "NOT_PUBLIC"})
                 continue
+            # ★ 别校的题在批量里**跳过**而不是整体 403：
+            #   整批失败会让审核员以为「点了没反应」，而他真正该知道的是
+            #   「这几道不归你审，其余已经处理完了」。
+            from apps.common.scoping import in_review_scope
+
+            if not in_review_scope(operator, q):
+                skipped.append({"id": qid, "why": "OTHER_ORG"})
+                continue
             if q.status != QuestionStatus.PENDING_REVIEW:
                 skipped.append({"id": qid, "why": q.status})
                 continue
@@ -745,6 +861,7 @@ class QuestionBankService:
           下架的意思是「不再对外提供」，不是「召回所有人手里的副本」。
         """
         q = QuestionService._must_get_public(question_id)
+        _assert_review_scope(operator, q)
         if q.status != QuestionStatus.APPROVED:
             raise ZfError(
                 ErrorCode.QUESTION_BANK_INVALID_STATE,
@@ -776,6 +893,7 @@ class QuestionBankService:
         course_id: int,
         task_id: int | None = None,
         bank_id: int | None = None,
+        node_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         """把一道公共题**复制**成本机构的私有草稿。
 
@@ -791,9 +909,14 @@ class QuestionBankService:
 
         知识点同理：`question_knowledge` 存的是节点 id，跨机构无意义。
         公开题在提交时把来源节点的 **code** 记进了
-        `source_ref["source_node_codes"]`，这里按 code 在本机构树上重新映射：
-          · 映射上的 → 建关联，`source=IMPORT`（系统映射，**待人工确认**）
-          · 映射不上的 → 不建，并在返回里列出来，让老师知道「知识点没带过来」
+        `source_ref["source_node_codes"]`，但那只是**给老师看的对照提示**。
+        绑定关系由调用方传 `node_ids` 显式指定（2026-11-22 批次 B 改口径）：
+          · 传了 → 校验「都属于本机构 + 都属于所选课程」，任一不符整笔拒绝
+            （绑一半会让老师以为都绑好了），然后建关联 `source=IMPORT`
+          · 不传 → 允许下载，返回 `needs_knowledge_binding=True`；
+            这类题**不进组卷池**，首页出「待绑定知识点」卡片
+          · `source_ref` 里未传的 code 不会自动猜 —— 一个人一棵树之后，
+            同一个 code 命中谁家的节点都是「合法的错」，且不报错
 
         ★ 为什么不静默丢弃未映射的知识点：知识点决定学情与个性化练习，
           静默丢会让「这道题怎么不参与学情」变成一个查不出来的问题。
@@ -973,28 +1096,52 @@ class QuestionBankService:
         if copied:
             new_q.sync_figure_counters(save=True)
 
-        # ── 知识点按 code 重映射 ──
-        codes = [
+        # ── 知识点：**手动绑定**（2026-11-22 批次 B 改口径）──
+        #
+        # ★★ 旧做法是按 `code` 在本机构树上自动匹配。它成立的前提是
+        #   「一个机构一棵树」—— 而这个前提已经不存在了：
+        #   课程按人归属后，`JXJC-C01-T01-K01` 在每位教师的树里各有一份，
+        #   按 code 查会命中**别人树上的节点**（或一个都查不到），
+        #   而两种结果都**不报错**：题目照常入库，知识点的学情统计悄悄挂错人。
+        #
+        #   现在由前端在下载弹窗里让教师逐个选「我这棵树上的对应节点」，
+        #   这里只做三件事：校验归属 + 建关联 + 记下没绑的部分。
+        #
+        # ★ 允许一个都不绑（`node_ids` 为空）直接下载：
+        #   题先落到题库里，教师慢慢绑。但这类题**不进组卷池**
+        #   （`Question.objects.usable_for_paper()` 条件 4），
+        #   并且首页会出「待绑定知识点」卡片，不会默默消失。
+        source_codes = [
             c for c in (src.source_ref or {}).get("source_node_codes") or [] if c
         ]
         mapped: list[dict[str, Any]] = []
-        unmapped: list[str] = []
         first = True
-        for code in codes:
-            node = KnowledgeNode.objects.for_org(org_id).filter(
-                code=code, course_id=course.id).first()
-            if node is None:
-                unmapped.append(code)
-                continue
-            QuestionKnowledge.objects.create(
-                org_id=org_id,
-                question=new_q,
-                knowledge_node=node,
-                is_primary=first,
-                source=KnowledgeLinkSource.IMPORT,
-            )
-            mapped.append({"code": code, "node_id": node.id})
-            first = False
+        if node_ids:
+            wanted = [int(x) for x in node_ids]
+            nodes = {
+                n.id: n for n in KnowledgeNode.objects.for_org(org_id).filter(
+                    id__in=wanted, course_id=course.id)
+            }
+            missing = [nid for nid in wanted if nid not in nodes]
+            if missing:
+                # ★ 整笔拒绝而不是部分建：绑一半的题会让教师以为「都绑好了」
+                raise ValidationFailed(
+                    detail=(
+                        "这些知识点不属于所选课程：" + "、".join(
+                            str(x) for x in missing)
+                    )
+                )
+            for nid in wanted:
+                n = nodes[nid]
+                QuestionKnowledge.objects.create(
+                    org_id=org_id,
+                    question=new_q,
+                    knowledge_node=n,
+                    is_primary=first,
+                    source=KnowledgeLinkSource.IMPORT,
+                )
+                mapped.append({"node_id": n.id, "code": n.code})
+                first = False
 
         audit_log.record(
             A_BANK_DOWNLOAD, new_q, operator_id, org_id=org_id,
@@ -1002,7 +1149,8 @@ class QuestionBankService:
                 "source_question_id": src.id,
                 "source_version": source_version,
                 "mapped_nodes": len(mapped),
-                "unmapped_node_codes": unmapped[:20],
+                "needs_knowledge_binding": not mapped,
+                "source_node_codes": source_codes[:20],
                 "copied_figures": copied,
                 "missing_figure_ids": [m["image_id"] for m in missing][:20],
                 "course_id": course.id,
@@ -1018,7 +1166,11 @@ class QuestionBankService:
             "course_id": course.id,
             "task_id": new_q.task_id,
             "mapped_nodes": mapped,
-            "unmapped_node_codes": unmapped,
+            # ★ 来源题原来挂的知识点编码（只用于前端「原题对应哪些知识点」的提示，
+            #   不再参与任何自动匹配）
+            "source_node_codes": source_codes,
+            # ★ True = 这道题还没绑知识点，**不进组卷池**，需要教师去绑定
+            "needs_knowledge_binding": not mapped,
             # ★ 跟着题一起过来的图数（B4·方案三）
             "copied_figures": copied,
             # ★ 拷失败的图（storage 里源对象不在了）。空数组 = 全都过来了。
@@ -1094,6 +1246,7 @@ class QuestionService:
         node_ids: list[int] | None = None,
         explanation: str = "",
         difficulty: float | None = None,
+        difficulty_source: str | None = None,
         cognitive_level: str | None = None,
         source_type: str = "TEACHER_INPUT",
         source_ref: dict | None = None,
@@ -1103,6 +1256,7 @@ class QuestionService:
         group_id: int | None = None,
         group_seq: int = 0,
         bank_id: int | None = None,
+        sub_questions: list[dict] | None = None,
     ) -> Question:
         """创建题目（含选项与知识点关联）。
 
@@ -1120,6 +1274,27 @@ class QuestionService:
         返回新建的题目。
         """
         from apps.common.constants import QuestionStatus as QS
+
+        # ★★ 创建人必填（2026-11-23，V-189）。
+        #
+        #   原来这里是 `created_by_id: int | None = None`，**可以不传**。
+        #   而 `Question.save()` 不跑 `full_clean()`，`null=False` 只是
+        #   Python 层声明，真正的守门人是数据库约束——约束当时也不在
+        #   （见迁移 `0015`），于是「忘了传」会**静默写出一批没有主人的题**。
+        #
+        #   后果已经发生过：本校 1992 条题 `created_by IS NULL`，
+        #   批次 E·D1 把题库列表收窄成「只看自己」之后，这批题**谁都看不见**
+        #   —— 界面上是「题目不见了」，接口一路 200。
+        #
+        #   ★ 为什么在 service 里拒、而不是直接把签名改成必填：
+        #     全项目有 80+ 处调用（多为测试夹具），改必填会一次性连锁崩，
+        #     而崩的位置和原因看不出来。这里显式拒，错误消息直接说清
+        #     「谁建的题」为什么不能空，修起来一眼就懂。
+        if created_by_id is None:
+            raise ValidationFailed(
+                detail="建题必须指定创建人（created_by_id）：题目按创建人归属，"
+                       "无主的题在题库列表里对谁都不显示"
+            )
 
         stem = (stem_text or "").strip()
         if len(stem) < 5:
@@ -1169,16 +1344,23 @@ class QuestionService:
 
         QuestionService._validate_answer(question_type, answer, labels)
 
+        # ── 整题化（分析/计算/识图题）：小问 + 派生的父题答案 ──
+        # ★★ 传了小问还传 answer 必须报错，不许「以小问为准」静默覆盖：
+        #   覆盖会让调用方以为自己的答案生效了，而它被丢掉了。
+        subs = QuestionService._validate_sub_questions(question_type, sub_questions)
+        if subs:
+            if answer:
+                raise ValidationFailed(
+                    detail="这道题带了小问，答案由小问派生；不要再传 answer"
+                           "（两处答案必然分叉，且分叉后无法判断哪份是对的）"
+                )
+            answer = QuestionService._sub_answer_of(subs)
+
         stem_hash = QuestionService.stem_hash_of(stem)
         if check_duplicate:
             # ★ 只在**本校私有库**内查重（双轨）：公共库有同一道题时，
             #   正确做法是「下载到私有库」，而不是让老师新建不了。
-            dup = (
-                Question.objects.for_org(org_id)
-                .private_only()
-                .filter(stem_hash=stem_hash)
-                .first()
-            )
+            dup = QuestionService._find_duplicate(org_id, stem_hash, subs)
             if dup is not None:
                 raise ZfError(
                     ErrorCode.QUESTION_DUPLICATE,
@@ -1208,7 +1390,17 @@ class QuestionService:
             explanation_text=explanation,
             difficulty_manual=difficulty,
             difficulty_effective=difficulty if difficulty is not None else 3.00,
-            difficulty_source="MANUAL" if difficulty is not None else "DEFAULT",
+            # ★ `difficulty_source` 显式传入时以调用方为准：导入链路里
+            #   「AI 没判断出来 → 兜底 3」必须记成 DEFAULT，不能冒充 MANUAL。
+            #   不传时才按「有值=人工、无值=兜底」推断（既有行为）。
+            difficulty_source=(
+                difficulty_source
+                or (
+                    DifficultySource.MANUAL
+                    if difficulty is not None
+                    else DifficultySource.DEFAULT
+                )
+            ),
             # ★ 不传就是 NULL（未标注），**不填默认档**：
             #   填了「理解」，教研组看到的分布就有一半是系统编的。
             cognitive_level=cognitive_level or None,
@@ -1220,6 +1412,10 @@ class QuestionService:
             # ★ 题组（材料/分析题）：小题挂到组上，`group_seq` 是 (1)(2) 的序号
             group_id=group_id,
             group_seq=group_seq if group_id else 0,
+            # ★ 整题化：小问与 `sub_count` **同时**写，且 `sub_count` 由
+            #   `len(subs)` 算 —— 不接受调用方传值，两处口径必然漂移。
+            sub_questions=subs,
+            sub_count=len(subs),
         )
 
         # 选项
@@ -1295,6 +1491,234 @@ class QuestionService:
         from apps.questionbank.stem import stem_hash
 
         return stem_hash(stem)
+
+    @staticmethod
+    def _find_duplicate(
+        org_id: int, stem_hash: str, subs: list[dict],
+    ) -> Question | None:
+        """精确查重（题干哈希），但**整题要看小问**。
+
+        ★★ 为什么整题不能只比材料题干：
+          机械制图的「识读零件图」经常是**同一张零件图**下挂不同的小问
+          （同一零件，一问标尺寸、一问说工艺）。只比材料题干的话，
+          第二道题会被判成「重复」而建不进去，老师只能改题干来绕过 ——
+          那就把材料改坏了。
+
+        ★ 所以：`stem_hash` 仍是 `stem_hash_of(stem_text)`（不掺小问，
+          这样 `dedup.py` / 去重脚本的口径不变），但命中后再比一层
+          「小问题干序列」。序列不同 = 不同题。
+        ★ 竞态下同题被建两次仍可能漏过（哈希列没有唯一约束），
+          这一点与改动前一致，不在本次扩大范围。
+        """
+        cands = (
+            Question.objects.for_org(org_id)
+            .private_only()
+            .filter(stem_hash=stem_hash)
+        )
+        if not subs:
+            return cands.filter(sub_count=0).first()
+        want = [str(s.get("stem_text") or "") for s in subs]
+        for cand in cands.filter(sub_count=len(subs)):
+            got = [str(s.get("stem_text") or "") for s in (cand.sub_questions or [])]
+            if got == want:
+                return cand
+        return None
+
+    @staticmethod
+    def _validate_sub_questions(
+        host_type: str, subs: list[dict] | None,
+    ) -> list[dict]:
+        """校验并归一「整题」的小问列表。
+
+        ★★ 为什么小问的答案要在这里归一成 `answer_text`
+          父题的 `answer` / `answer_text` 是**派生**的（`{"sub": {no: 文本}}`），
+          而 `answer_text_of()` 只认文本。若把小问的 `{"value": true}` 原样塞进
+          `sub`，展示会变成 `(2) True` —— 英文布尔值直接印在答案页上，
+          而且不报错。所以归一发生在这一个地方。
+
+        契约（每条都能反证）：
+          · 宿主题型只能是 ANALYSIS / CALCULATION / DRAWING —— 论述题在卷面上
+            没有「一题多问」的形态，允许它只会让切题层乱切。
+          · `no` 必须 1..N 连续且不重；数量不超过 `SUB_QUESTION_MAX`
+            （挂点物理上限，超限报 `SUB_OVERFLOW`）。
+          · 每个小问必须有题干与合法题型；小问题型**各自独立**，不继承父题。
+          · 客观小问（选择/判断/填空）必须有答案；文字主观小问要有参考答案；
+            作图小问允许空（答案是图，不是文字）。
+          · 小问的选项**只存这里**，不写 `question_option` 表 —— 父题是
+            ANALYSIS 时 `OPTION_COUNT_BY_TYPE` 要求 0 个选项，写进去直接 400；
+            且 `uq_question_option(question,label)` 会让两个小问的 A 撞车。
+        """
+        if not subs:
+            return []
+
+        from apps.common.constants import (
+            SUB_QUESTION_MAX,
+            SUB_QUESTION_TYPES,
+            SUB_QUESTION_HOST_TYPES,
+        )
+
+        if host_type not in SUB_QUESTION_HOST_TYPES:
+            raise ValidationFailed(
+                detail=f"{host_type} 不能承载小问：整题只允许 "
+                       f"{sorted(str(v) for v in SUB_QUESTION_HOST_TYPES)}"
+            )
+        if not isinstance(subs, list):
+            raise ValidationFailed(detail="sub_questions 必须是数组")
+        if len(subs) > SUB_QUESTION_MAX:
+            raise ValidationFailed(
+                detail=f"小问数 {len(subs)} 超过上限 {SUB_QUESTION_MAX}"
+                       f"（SUB_OVERFLOW：第 {SUB_QUESTION_MAX + 1} 问没有配图挂点）"
+            )
+
+        out: list[dict] = []
+        seen: set[int] = set()
+        for idx, raw in enumerate(subs, 1):
+            if not isinstance(raw, dict):
+                raise ValidationFailed(detail=f"第 {idx} 个小问不是对象")
+            try:
+                no = int(raw.get("no"))
+            except (TypeError, ValueError):
+                raise ValidationFailed(
+                    detail=f"第 {idx} 个小问缺少整数序号 no") from None
+            if no != idx:
+                raise ValidationFailed(
+                    detail=f"小问序号必须从 1 连续到 N：第 {idx} 项写的是 {no}")
+            if no in seen:
+                raise ValidationFailed(detail=f"小问序号 {no} 重复")
+            seen.add(no)
+
+            stem = str(raw.get("stem_text") or "").strip()
+            if not stem:
+                raise ValidationFailed(detail=f"第 {no} 个小问题干为空")
+
+            qtype = str(raw.get("qtype") or "").strip().upper()
+            if qtype not in SUB_QUESTION_TYPES:
+                raise ValidationFailed(
+                    detail=f"第 {no} 个小问题型 {qtype!r} 不在允许集合 "
+                           f"{sorted(str(t) for t in SUB_QUESTION_TYPES)}"
+                )
+
+            options = QuestionService._normalize_sub_options(no, qtype, raw)
+            answer = raw.get("answer")
+            if not isinstance(answer, dict):
+                answer = {}
+            answer = QuestionService._validate_sub_answer(no, qtype, answer, options)
+
+            try:
+                score = float(raw.get("score") or 0)
+            except (TypeError, ValueError):
+                raise ValidationFailed(
+                    detail=f"第 {no} 个小问的分值不是数字") from None
+            if score < 0:
+                raise ValidationFailed(detail=f"第 {no} 个小问的分值为负")
+
+            text = str(raw.get("answer_text") or "").strip()
+            if not text:
+                from apps.questionbank.answer_text import answer_text_of
+
+                text = answer_text_of(qtype, answer).strip()
+
+            out.append({
+                "no": no,
+                "stem_text": stem,
+                "stem_html": str(raw.get("stem_html") or ""),
+                "qtype": qtype,
+                "options": options,
+                "answer": answer,
+                "answer_text": text,
+                "score": score,
+                # ★★ 小问解析（2026-11-07）：这里是**严格白名单**，
+                #   漏了它，导入页老师填的逐问解析会在入库时静默消失 ——
+                #   保存返回 201、下次打开解析框是空的，全程不报错。
+                #   兼容 `explanation`：校对页早期形状用过这个键名，
+                #   入库统一收敛成 `explanation_text`（与 stem_text /
+                #   answer_text 成套，也与 Question 模型对齐）。
+                "explanation_text": str(
+                    raw.get("explanation_text") or raw.get("explanation") or ""
+                ).strip(),
+            })
+        return out
+
+    @staticmethod
+    def _normalize_sub_options(
+        no: int, qtype: str, raw: dict,
+    ) -> list[dict]:
+        """小问的选项归一（只校验形状，不落 `question_option` 表）。"""
+        from apps.common.constants import QuestionType
+
+        options = raw.get("options") or []
+        if not isinstance(options, list):
+            raise ValidationFailed(detail=f"第 {no} 个小问的 options 必须是数组")
+        if qtype in (QuestionType.SINGLE_CHOICE, QuestionType.MULTIPLE_CHOICE):
+            allowed = OPTION_COUNT_BY_TYPE[qtype]
+            if len(options) not in allowed:
+                raise ValidationFailed(
+                    detail=f"第 {no} 个小问是 {qtype}，需要 {allowed} 个选项，"
+                           f"收到 {len(options)} 个")
+            labels = [str(o.get("label") or "").strip().upper() for o in options]
+            if tuple(labels) != CHOICE_LABELS[: len(labels)]:
+                raise ValidationFailed(
+                    detail=f"第 {no} 个小问的选项标签必须依次为 "
+                           f"{list(CHOICE_LABELS)}，收到 {labels}")
+        elif qtype == QuestionType.TRUE_FALSE:
+            if len(options) not in (0, 2):
+                raise ValidationFailed(
+                    detail=f"第 {no} 个小问是判断题，选项只能是 0 或 2 个")
+        elif options:
+            raise ValidationFailed(
+                detail=f"第 {no} 个小问是 {qtype}，不该带选项")
+        return [
+            {
+                "label": str(o.get("label") or "").strip().upper(),
+                "content_text": str(o.get("content_text") or ""),
+                "content_html": str(o.get("content_html") or ""),
+                "is_correct": bool(o.get("is_correct")),
+            }
+            for o in options
+        ]
+
+    @staticmethod
+    def _validate_sub_answer(
+        no: int, qtype: str, answer: dict, options: list[dict],
+    ) -> dict:
+        """小问答案的形状校验（与父题 `_validate_answer` 同口径，但独立报错位）。"""
+        from apps.common.constants import QuestionType
+
+        if qtype in (QuestionType.SINGLE_CHOICE, QuestionType.MULTIPLE_CHOICE):
+            labels = [o["label"] for o in options]
+            QuestionService._validate_answer(qtype, answer, labels)
+            return answer
+        if qtype == QuestionType.TRUE_FALSE:
+            if not isinstance(answer.get("value"), bool):
+                raise ValidationFailed(
+                    detail=f"第 {no} 个小问是判断题，答案必须是布尔值")
+            return answer
+        if qtype == QuestionType.FILL_BLANK:
+            blanks = answer.get("blanks")
+            if not isinstance(blanks, list) or not blanks:
+                raise ValidationFailed(
+                    detail=f"第 {no} 个小问是填空题，答案需要 blanks 数组")
+            for b in blanks:
+                if not isinstance(b, dict) or not b.get("accepted"):
+                    raise ValidationFailed(
+                        detail=f"第 {no} 个小问的每个空需要 accepted 数组")
+            return answer
+        if qtype == QuestionType.DRAWING:
+            # 作图题的答案是图，文字可以为空（图挂 `SUB_n`）
+            return answer
+        if not str(answer.get("text") or "").strip():
+            raise ValidationFailed(
+                detail=f"第 {no} 个小问（{qtype}）缺少参考答案 text")
+        return answer
+
+    @staticmethod
+    def _sub_answer_of(subs: list[dict]) -> dict:
+        """由小问派生父题的 `answer`：`{"sub": {"1": 文本, …}}`。
+
+        ★ 形状是 `answer_text_of()` 既有约定（B3 · 2026-11-04），
+          导出与答案页**零改动**就能印出 `(1) … / (2) …`。
+        """
+        return {"sub": {str(s["no"]): s.get("answer_text") or "" for s in subs}}
 
     @staticmethod
     def _validate_answer(question_type: str, answer: dict, labels: list[str]) -> None:
@@ -1685,7 +2109,36 @@ class QuestionService:
         """
         from apps.media.models import Asset
 
-        QuestionService._must_get(org_id, question_id)
+        q = QuestionService._must_get(org_id, question_id)
+        # ★★ 小问挂点必须真的存在（2026-11-16 · V-163）：`SUB_7` 只在
+        #   「这题至少有 7 个小问」时才有意义。不校验的话挂上去保存成功、
+        #   详情页显示「第 7 问」，而卷面排版找不到这一问 —— 图会被排到
+        #   最后一个问之后（`PAPER.SUB_FIGURE_NO_MATCH`）或者干脆不印。
+        #   校验放在服务层而不只是 view/serializer：`attach_figure()` 是
+        #   挂图的唯一入口，换个调用方也得受同一条约束。
+        _point = str(attach_point or "STEM").upper()
+        if _point.startswith("SUB_"):
+            _subs = [
+                s for s in (q.sub_questions or []) if isinstance(s, dict)
+            ]
+            try:
+                _no = int(_point[len("SUB_"):])
+            except (TypeError, ValueError):
+                raise ZfError(
+                    ErrorCode.COMMON_VALIDATION_ERROR,
+                    detail=f"不支持的小问挂载点 {_point}",
+                ) from None
+            if not q.sub_questions:
+                raise ZfError(
+                    ErrorCode.COMMON_VALIDATION_ERROR,
+                    detail="这道题没有小问，不能把图挂到小问上",
+                )
+            if _no > len(_subs):
+                raise ZfError(
+                    ErrorCode.COMMON_VALIDATION_ERROR,
+                    detail=(f"这题只有 {len(_subs)} 个小问，"
+                            f"没有第 {_no} 问（挂载点 {_point}）"),
+                )
         if not Asset.objects.for_org(org_id).filter(pk=asset_id).exists():
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资源不存在")
 
@@ -2508,6 +2961,23 @@ class QuestionEditService:
         before: dict[str, Any] = {}
         changed: list[str] = []
 
+        # ★★ 整题的父题答案**不许单独改**（2026-11-07）。
+        #   `answer` 是从 `sub_questions` 派生的（`{"sub": {no: 文本}}`），
+        #   单独写它就会出现「各小问写着 3 分、父题答案写着另一套」——
+        #   展示、判分、导出各读一处，而且谁都不报错。
+        #   ★ 判据是「**改成了别的值**」而不是「传了 answer」：
+        #     编辑界面会把原值一并回传，那种情况是空操作，不该被拦。
+        if answer is not None and q.sub_questions:
+            derived = QuestionService._sub_answer_of(q.sub_questions)
+            if answer != derived and answer != q.answer:
+                raise ValidationFailed(
+                    detail=(
+                        f"这道题是整题（{len(q.sub_questions)} 个小问），"
+                        f"父题答案由各小问派生，不能单独改。"
+                        f"要改答案请改对应小问的答案（小题增删改在录入/导入页）"
+                    ),
+                )
+
         if stem_text is not None:
             stem = stem_text.strip()
             if len(stem) < 5:
@@ -3132,6 +3602,36 @@ class QuestionGroupService:
             figure_asset_ids=list(figure_asset_ids or []),
             created_by_id=created_by_id,
         )
+
+    @staticmethod
+    def answer_text(group) -> str:
+        """整组的按小问答案：`(1) A\\n(2) 3.5mm`。
+
+        ★★ B3（2026-11-04）：一题多问的答案要能**按小问读出**。
+          在「保留题组 + N 道小题」的结构下，答案本来就分存在每道小题的
+          `answer` 里；这个函数只负责按 `group_seq` 拼成一份可读文本，
+          **不复制、不改写**任何子题答案 —— 复制就是第二份事实源，
+          老师改了一处、另一处还是旧的，而且不报错。
+
+        ★ 复用 `answer_text_of()`：不另写一套「答案怎么展示」，
+          否则卷面（小题各自）与答案页（整组）会慢慢对不上。
+        ★ 没有答案的小问**整行不出**（不输出 `(2) `）：
+          空行会让老师以为那题答案是空的，而不是「还没录」。
+        """
+        from apps.questionbank.answer_text import answer_text_of
+
+        children = list(
+            group.questions.filter(deleted_at__isnull=True)
+            .order_by("group_seq", "id")
+        )
+        lines: list[str] = []
+        for i, q in enumerate(children, 1):
+            text = answer_text_of(q.type, q.answer or {}).strip()
+            if not text:
+                continue
+            seq = q.group_seq or i
+            lines.append(f"({seq}) {text}")
+        return "\n".join(lines)
 
     @staticmethod
     def list_by_task(*, org_id: int, task_id: int) -> list[QuestionGroup]:

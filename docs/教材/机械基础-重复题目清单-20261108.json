@@ -1,0 +1,1700 @@
+{
+  "course": "机械基础",
+  "total": 1945,
+  "threshold_near": 6,
+  "threshold_related": 16,
+  "counts": {
+    "DUP_FULL": 1,
+    "NEAR_STEM": 9,
+    "SAME_OPTS_ORDER": 1,
+    "SAME_STEM_DIFF_OPTIONS": 16
+  },
+  "buckets": {
+    "DUP_FULL": [
+      {
+        "a": {
+          "id": 2339,
+          "task": "JXJC-C01-T01",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "一辆汽车使用一定年限后必须强制报废，是考虑到钢的   ▲   对材料的影响。",
+          "answer": "D",
+          "bank": "PRIVATE",
+          "stem_hash": "cca8f3b2bbbd",
+          "simhash": 36055291611319527
+        },
+        "b": {
+          "id": 2727,
+          "task": "JXJC-C01-T01",
+          "type": "SINGLE_CHOICE",
+          "status": "PENDING_REVIEW",
+          "stem": "一辆汽车使用一定年限后必须强制报废，是考虑到钢的   ▲   对材料的影响。",
+          "answer": "D",
+          "bank": "PUBLIC",
+          "stem_hash": "cca8f3b2bbbd",
+          "simhash": 36055291611319527
+        },
+        "distance": 0
+      }
+    ],
+    "NEAR_STEM": [
+      {
+        "a": {
+          "id": 1657,
+          "task": "JXJC-C05-T03",
+          "type": "TRUE_FALSE",
+          "status": "APPROVED",
+          "stem": "滚动螺旋传动是指用滚动体在螺纹工作面间实现滚动摩擦的螺旋传动。",
+          "answer": "A",
+          "bank": "PRIVATE",
+          "stem_hash": "fe0d9999c6db",
+          "simhash": 5316304143078177532
+        },
+        "b": {
+          "id": 1658,
+          "task": "JXJC-C05-T03",
+          "type": "TRUE_FALSE",
+          "status": "APPROVED",
+          "stem": "滚动螺旋传动是指用滚动体在螺纹工作面间实现滑动摩擦的螺旋传动。",
+          "answer": "B",
+          "bank": "PRIVATE",
+          "stem_hash": "3f0fb7dbb5bc",
+          "simhash": 5316295346984106750
+        },
+        "distance": 3
+      },
+      {
+        "a": {
+          "id": 1329,
+          "task": "JXJC-C01-T06",
+          "type": "TRUE_FALSE",
+          "status": "APPROVED",
+          "stem": "钢的热处理一般不改变工件的形状和整体的化学成分。",
+          "answer": "A",
+          "bank": "PRIVATE",
+          "stem_hash": "dc6274a9867b",
+          "simhash": 289505606359762496
+        },
+        "b": {
+          "id": 1348,
+          "task": "JXJC-C01-T06",
+          "type": "TRUE_FALSE",
+          "status": "APPROVED",
+          "stem": "热处理一般不改变工件的形状和整体的化学成分。",
+          "answer": "A",
+          "bank": "PRIVATE",
+          "stem_hash": "7344812258d6",
+          "simhash": 289505545693349456
+        },
+        "distance": 4
+      },
+      {
+        "a": {
+          "id": 19,
+          "task": "JXJC-C01-T01",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "关于金属材料强度的说法，下列错误的是________。",
+          "answer": "C",
+          "bank": "PRIVATE",
+          "stem_hash": "abf796f42dbb",
+          "simhash": 8468403581420805521
+        },
+        "b": {
+          "id": 23,
+          "task": "JXJC-C01-T01",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "关于金属材料硬度的说法，下列错误的是________。",
+          "answer": "D",
+          "bank": "PRIVATE",
+          "stem_hash": "1ff96e1f0958",
+          "simhash": 8468439865442934145
+        },
+        "distance": 5
+      },
+      {
+        "a": {
+          "id": 389,
+          "task": "JXJC-C01-T06",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "淬火、回火一般放在工件的＿＿＿＿",
+          "answer": "C",
+          "bank": "PRIVATE",
+          "stem_hash": "3808b3aecc7e",
+          "simhash": 8100862594951177754
+        },
+        "b": {
+          "id": 390,
+          "task": "JXJC-C01-T06",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "淬火、回火一般放在工件的＿＿＿＿进行。",
+          "answer": "C",
+          "bank": "PRIVATE",
+          "stem_hash": "329cf07bcace",
+          "simhash": 8099727831305580058
+        },
+        "distance": 5
+      },
+      {
+        "a": {
+          "id": 459,
+          "task": "JXJC-C01-T06",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "下列热处理中，＿＿＿＿不属于化学热处理。",
+          "answer": "D",
+          "bank": "PRIVATE",
+          "stem_hash": "bfa28f5eaabf",
+          "simhash": 1033255210564607193
+        },
+        "b": {
+          "id": 460,
+          "task": "JXJC-C01-T06",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "下列热处理中，不属于化学热处理的是＿＿＿＿",
+          "answer": "A",
+          "bank": "PRIVATE",
+          "stem_hash": "3a21bf3ebfca",
+          "simhash": 5644941229579197657
+        },
+        "distance": 5
+      },
+      {
+        "a": {
+          "id": 752,
+          "task": "JXJC-C03-T02",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "下列关于联轴器的说法，正确的是＿＿＿＿",
+          "answer": "D",
+          "bank": "PRIVATE",
+          "stem_hash": "dd14e550e89d",
+          "simhash": 8740997534276826585
+        },
+        "b": {
+          "id": 754,
+          "task": "JXJC-C03-T02",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "下列关于凸缘联轴器的说法，正确的是＿＿＿＿",
+          "answer": "B",
+          "bank": "PRIVATE",
+          "stem_hash": "4cdd92d864f9",
+          "simhash": 8164536232216015321
+        },
+        "distance": 5
+      },
+      {
+        "a": {
+          "id": 777,
+          "task": "JXJC-C04-T01",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "滚动轴承代号由前置代号、基本代号和后置代号组成，其中基本代号表示＿＿＿＿",
+          "answer": "A",
+          "bank": "PRIVATE",
+          "stem_hash": "291f2de1cf8b",
+          "simhash": 696996077979513228
+        },
+        "b": {
+          "id": 778,
+          "task": "JXJC-C04-T01",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "滚动轴承的代号由基本代号及后置代号组成，其中基本代号表示＿＿＿＿",
+          "answer": "A",
+          "bank": "PRIVATE",
+          "stem_hash": "848e91ed57f0",
+          "simhash": 666031631518081420
+        },
+        "distance": 5
+      },
+      {
+        "a": {
+          "id": 1834,
+          "task": "JXJC-C01-T02",
+          "type": "FILL_BLANK",
+          "status": "APPROVED",
+          "stem": "碳素结构钢的标准是GB/T＿＿＿＿。",
+          "answer": "700-2006",
+          "bank": "PRIVATE",
+          "stem_hash": "59c0f65080de",
+          "simhash": 6533466060398150790
+        },
+        "b": {
+          "id": 1840,
+          "task": "JXJC-C01-T02",
+          "type": "FILL_BLANK",
+          "status": "APPROVED",
+          "stem": "优质碳素结构钢的标准是GB/T＿＿＿＿。",
+          "answer": "699-2015",
+          "bank": "PRIVATE",
+          "stem_hash": "16070d311593",
+          "simhash": 6532920702599318660
+        },
+        "distance": 6
+      },
+      {
+        "a": {
+          "id": 177,
+          "task": "JXJC-C01-T03",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "合金调质钢经淬火和高温回火后＿＿＿＿",
+          "answer": "D",
+          "bank": "PRIVATE",
+          "stem_hash": "1ef2d1b1049c",
+          "simhash": 4329717990886501210
+        },
+        "b": {
+          "id": 418,
+          "task": "JXJC-C01-T06",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "合金调质钢经淬火和高温回火后有＿＿＿＿",
+          "answer": "D",
+          "bank": "PRIVATE",
+          "stem_hash": "51106836657a",
+          "simhash": 4329700946308787034
+        },
+        "distance": 6
+      }
+    ],
+    "SAME_OPTS_ORDER": [
+      {
+        "a": {
+          "id": 958,
+          "task": "JXJC-C05-T02",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "套筒滚子链传动中，滚子的作用是＿＿＿＿",
+          "answer": "B",
+          "bank": "PRIVATE",
+          "stem_hash": "9199f62be49b",
+          "simhash": 9210643220218300509
+        },
+        "b": {
+          "id": 959,
+          "task": "JXJC-C05-T02",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "套筒滚子链传动中，滚子的作用是＿＿＿＿",
+          "answer": "D",
+          "bank": "PRIVATE",
+          "stem_hash": "422a91d4477a",
+          "simhash": 9210643220218300509
+        },
+        "distance": 0
+      }
+    ],
+    "SAME_STEM_DIFF_OPTIONS": [
+      {
+        "a": {
+          "id": 294,
+          "task": "JXJC-C01-T04",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "影响铸铁性能的主要元素是＿＿＿＿",
+          "answer": "C",
+          "bank": "PRIVATE",
+          "stem_hash": "fcbea662a365",
+          "simhash": 5843782746911051173
+        },
+        "b": {
+          "id": 295,
+          "task": "JXJC-C01-T04",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "影响铸铁性能的主要元素是＿＿＿＿",
+          "answer": "A",
+          "bank": "PRIVATE",
+          "stem_hash": "4fc444bc5cf5",
+          "simhash": 5843782746911051173
+        },
+        "distance": 0
+      },
+      {
+        "a": {
+          "id": 351,
+          "task": "JXJC-C01-T05",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "下列有关零部件选材的表述，正确的是＿＿＿＿",
+          "answer": "A",
+          "bank": "PRIVATE",
+          "stem_hash": "0c3e739e4061",
+          "simhash": 3605963498174717421
+        },
+        "b": {
+          "id": 352,
+          "task": "JXJC-C01-T05",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "下列有关零部件选材的表述，正确的是＿＿＿＿",
+          "answer": "D",
+          "bank": "PRIVATE",
+          "stem_hash": "3cf14473519a",
+          "simhash": 3605963498174717421
+        },
+        "distance": 0
+      },
+      {
+        "a": {
+          "id": 392,
+          "task": "JXJC-C01-T06",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "淬火钢进行回火的主要目的是＿＿＿＿",
+          "answer": "D",
+          "bank": "PRIVATE",
+          "stem_hash": "3e45dcbe78ef",
+          "simhash": 4960821729121896786
+        },
+        "b": {
+          "id": 393,
+          "task": "JXJC-C01-T06",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "淬火钢进行回火的主要目的是＿＿＿＿",
+          "answer": "D",
+          "bank": "PRIVATE",
+          "stem_hash": "7aa4b50f1c9c",
+          "simhash": 4960821729121896786
+        },
+        "distance": 0
+      },
+      {
+        "a": {
+          "id": 405,
+          "task": "JXJC-C01-T06",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "负载不大、断面较小的蜗杆可选用45钢制造，硬度要求达到220～250HBW，则其最终热处理应选用＿＿＿＿",
+          "answer": "C",
+          "bank": "PRIVATE",
+          "stem_hash": "1c130f57eab7",
+          "simhash": 2309804692412318397
+        },
+        "b": {
+          "id": 406,
+          "task": "JXJC-C01-T06",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "负载不大、断面较小的蜗杆可选用45钢制造，硬度要求达到220～250HBW，则其最终热处理应选用＿＿＿＿",
+          "answer": "C",
+          "bank": "PRIVATE",
+          "stem_hash": "3b02034d0be9",
+          "simhash": 2309804692412318397
+        },
+        "distance": 0
+      },
+      {
+        "a": {
+          "id": 409,
+          "task": "JXJC-C01-T06",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "钢的淬硬性主要取决于钢的＿＿＿＿",
+          "answer": "C",
+          "bank": "PRIVATE",
+          "stem_hash": "88951c58bde8",
+          "simhash": 6233445175571160171
+        },
+        "b": {
+          "id": 410,
+          "task": "JXJC-C01-T06",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "钢的淬硬性主要取决于钢的＿＿＿＿",
+          "answer": "B",
+          "bank": "PRIVATE",
+          "stem_hash": "59d21c40c57e",
+          "simhash": 6233445175571160171
+        },
+        "distance": 0
+      },
+      {
+        "a": {
+          "id": 419,
+          "task": "JXJC-C01-T06",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "合金钢淬火的冷却介质宜选用＿＿＿＿",
+          "answer": "C",
+          "bank": "PRIVATE",
+          "stem_hash": "08fde44b1a74",
+          "simhash": 907198316771541162
+        },
+        "b": {
+          "id": 420,
+          "task": "JXJC-C01-T06",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "合金钢淬火的冷却介质宜选用＿＿＿＿",
+          "answer": "B",
+          "bank": "PRIVATE",
+          "stem_hash": "edb12f4a7a23",
+          "simhash": 907198316771541162
+        },
+        "distance": 0
+      },
+      {
+        "a": {
+          "id": 484,
+          "task": "JXJC-C01-T06",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "在其他条件相同的情况下，下列钢中淬硬性最好的是＿＿＿＿",
+          "answer": "D",
+          "bank": "PRIVATE",
+          "stem_hash": "f753103c115f",
+          "simhash": 5126275571456552599
+        },
+        "b": {
+          "id": 485,
+          "task": "JXJC-C01-T06",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "在其他条件相同的情况下，下列钢中淬硬性最好的是＿＿＿＿",
+          "answer": "D",
+          "bank": "PRIVATE",
+          "stem_hash": "7ae0e19adc80",
+          "simhash": 5126275571456552599
+        },
+        "distance": 0
+      },
+      {
+        "a": {
+          "id": 491,
+          "task": "JXJC-C01-T06",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "制造手工锯条应采用＿＿＿＿",
+          "answer": "C",
+          "bank": "PRIVATE",
+          "stem_hash": "be5ae1447569",
+          "simhash": 4754112924498745554
+        },
+        "b": {
+          "id": 492,
+          "task": "JXJC-C01-T06",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "制造手工锯条应采用＿＿＿＿",
+          "answer": "C",
+          "bank": "PRIVATE",
+          "stem_hash": "d1acd3c7e6c6",
+          "simhash": 4754112924498745554
+        },
+        "distance": 0
+      },
+      {
+        "a": {
+          "id": 750,
+          "task": "JXJC-C03-T02",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "下列关于联轴器的表述，正确的是＿＿＿＿",
+          "answer": "C",
+          "bank": "PRIVATE",
+          "stem_hash": "9b7538bd2de4",
+          "simhash": 8380744749516242137
+        },
+        "b": {
+          "id": 751,
+          "task": "JXJC-C03-T02",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "下列关于联轴器的表述，正确的是＿＿＿＿",
+          "answer": "C",
+          "bank": "PRIVATE",
+          "stem_hash": "af56bcca53d7",
+          "simhash": 8380744749516242137
+        },
+        "distance": 0
+      },
+      {
+        "a": {
+          "id": 787,
+          "task": "JXJC-C04-T01",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "剖分式滑动轴承的特点是＿＿＿＿",
+          "answer": "D",
+          "bank": "PRIVATE",
+          "stem_hash": "1d768b50fa34",
+          "simhash": 3782039763170492907
+        },
+        "b": {
+          "id": 788,
+          "task": "JXJC-C04-T01",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "剖分式滑动轴承的特点是＿＿＿＿",
+          "answer": "D",
+          "bank": "PRIVATE",
+          "stem_hash": "a718873d6a44",
+          "simhash": 3782039763170492907
+        },
+        "distance": 0
+      },
+      {
+        "a": {
+          "id": 924,
+          "task": "JXJC-C05-T01",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "多根成组使用的V带，如有一根失效，这时应＿＿＿＿",
+          "answer": "B",
+          "bank": "PRIVATE",
+          "stem_hash": "92b3d179c3cd",
+          "simhash": 2506749149686541521
+        },
+        "b": {
+          "id": 925,
+          "task": "JXJC-C05-T01",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "多根成组使用的V带，如有一根失效，这时应＿＿＿＿",
+          "answer": "B",
+          "bank": "PRIVATE",
+          "stem_hash": "ff813448eef6",
+          "simhash": 2506749149686541521
+        },
+        "distance": 0
+      },
+      {
+        "a": {
+          "id": 979,
+          "task": "JXJC-C05-T03",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "普通螺旋传动＿＿＿＿",
+          "answer": "C",
+          "bank": "PRIVATE",
+          "stem_hash": "b0f978da2b04",
+          "simhash": 5009485610918862533
+        },
+        "b": {
+          "id": 980,
+          "task": "JXJC-C05-T03",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "普通螺旋传动＿＿＿＿",
+          "answer": "A",
+          "bank": "PRIVATE",
+          "stem_hash": "58fc5c250400",
+          "simhash": 5009485610918862533
+        },
+        "distance": 0
+      },
+      {
+        "a": {
+          "id": 979,
+          "task": "JXJC-C05-T03",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "普通螺旋传动＿＿＿＿",
+          "answer": "C",
+          "bank": "PRIVATE",
+          "stem_hash": "b0f978da2b04",
+          "simhash": 5009485610918862533
+        },
+        "b": {
+          "id": 981,
+          "task": "JXJC-C05-T03",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "普通螺旋传动＿＿＿＿",
+          "answer": "D",
+          "bank": "PRIVATE",
+          "stem_hash": "3e153abdef2c",
+          "simhash": 5009485610918862533
+        },
+        "distance": 0
+      },
+      {
+        "a": {
+          "id": 980,
+          "task": "JXJC-C05-T03",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "普通螺旋传动＿＿＿＿",
+          "answer": "A",
+          "bank": "PRIVATE",
+          "stem_hash": "58fc5c250400",
+          "simhash": 5009485610918862533
+        },
+        "b": {
+          "id": 981,
+          "task": "JXJC-C05-T03",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "普通螺旋传动＿＿＿＿",
+          "answer": "D",
+          "bank": "PRIVATE",
+          "stem_hash": "3e153abdef2c",
+          "simhash": 5009485610918862533
+        },
+        "distance": 0
+      },
+      {
+        "a": {
+          "id": 1076,
+          "task": "JXJC-C05-T05",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "蜗杆传动中＿＿＿＿",
+          "answer": "D",
+          "bank": "PRIVATE",
+          "stem_hash": "7feb6ababbb1",
+          "simhash": 109005657538361425
+        },
+        "b": {
+          "id": 1077,
+          "task": "JXJC-C05-T05",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "蜗杆传动中＿＿＿＿",
+          "answer": "C",
+          "bank": "PRIVATE",
+          "stem_hash": "1d1a3f552664",
+          "simhash": 109005657538361425
+        },
+        "distance": 0
+      },
+      {
+        "a": {
+          "id": 1079,
+          "task": "JXJC-C05-T05",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "蜗杆与蜗轮的轴线＿＿＿＿",
+          "answer": "B",
+          "bank": "PRIVATE",
+          "stem_hash": "a36a4dd69da2",
+          "simhash": 1695627427336579937
+        },
+        "b": {
+          "id": 1080,
+          "task": "JXJC-C05-T05",
+          "type": "SINGLE_CHOICE",
+          "status": "APPROVED",
+          "stem": "蜗杆与蜗轮的轴线＿＿＿＿",
+          "answer": "D",
+          "bank": "PRIVATE",
+          "stem_hash": "fae047e95805",
+          "simhash": 1695627427336579937
+        },
+        "distance": 0
+      }
+    ]
+  },
+  "related_pairs_count": 1303,
+  "related_pairs_sample": [
+    {
+      "a": 252,
+      "b": 253,
+      "distance": 7
+    },
+    {
+      "a": 1317,
+      "b": 1369,
+      "distance": 7
+    },
+    {
+      "a": 647,
+      "b": 1463,
+      "distance": 7
+    },
+    {
+      "a": 727,
+      "b": 732,
+      "distance": 7
+    },
+    {
+      "a": 942,
+      "b": 943,
+      "distance": 7
+    },
+    {
+      "a": 130,
+      "b": 202,
+      "distance": 8
+    },
+    {
+      "a": 130,
+      "b": 1057,
+      "distance": 8
+    },
+    {
+      "a": 1141,
+      "b": 1843,
+      "distance": 8
+    },
+    {
+      "a": 349,
+      "b": 351,
+      "distance": 8
+    },
+    {
+      "a": 349,
+      "b": 352,
+      "distance": 8
+    },
+    {
+      "a": 408,
+      "b": 409,
+      "distance": 8
+    },
+    {
+      "a": 408,
+      "b": 410,
+      "distance": 8
+    },
+    {
+      "a": 750,
+      "b": 752,
+      "distance": 8
+    },
+    {
+      "a": 751,
+      "b": 752,
+      "distance": 8
+    },
+    {
+      "a": 784,
+      "b": 908,
+      "distance": 8
+    },
+    {
+      "a": 834,
+      "b": 1570,
+      "distance": 8
+    },
+    {
+      "a": 857,
+      "b": 863,
+      "distance": 8
+    },
+    {
+      "a": 995,
+      "b": 1016,
+      "distance": 8
+    },
+    {
+      "a": 995,
+      "b": 1022,
+      "distance": 8
+    },
+    {
+      "a": 16,
+      "b": 17,
+      "distance": 9
+    },
+    {
+      "a": 18,
+      "b": 23,
+      "distance": 9
+    },
+    {
+      "a": 1165,
+      "b": 1833,
+      "distance": 9
+    },
+    {
+      "a": 197,
+      "b": 353,
+      "distance": 9
+    },
+    {
+      "a": 304,
+      "b": 1269,
+      "distance": 9
+    },
+    {
+      "a": 1268,
+      "b": 1269,
+      "distance": 9
+    },
+    {
+      "a": 1268,
+      "b": 1271,
+      "distance": 9
+    },
+    {
+      "a": 323,
+      "b": 686,
+      "distance": 9
+    },
+    {
+      "a": 391,
+      "b": 392,
+      "distance": 9
+    },
+    {
+      "a": 391,
+      "b": 393,
+      "distance": 9
+    },
+    {
+      "a": 459,
+      "b": 461,
+      "distance": 9
+    },
+    {
+      "a": 489,
+      "b": 1367,
+      "distance": 9
+    },
+    {
+      "a": 1325,
+      "b": 1326,
+      "distance": 9
+    },
+    {
+      "a": 1388,
+      "b": 1406,
+      "distance": 9
+    },
+    {
+      "a": 753,
+      "b": 837,
+      "distance": 9
+    },
+    {
+      "a": 754,
+      "b": 1009,
+      "distance": 9
+    },
+    {
+      "a": 755,
+      "b": 1521,
+      "distance": 9
+    },
+    {
+      "a": 784,
+      "b": 995,
+      "distance": 9
+    },
+    {
+      "a": 784,
+      "b": 1016,
+      "distance": 9
+    },
+    {
+      "a": 908,
+      "b": 1016,
+      "distance": 9
+    },
+    {
+      "a": 1035,
+      "b": 1085,
+      "distance": 9
+    },
+    {
+      "a": 18,
+      "b": 19,
+      "distance": 10
+    },
+    {
+      "a": 20,
+      "b": 22,
+      "distance": 10
+    },
+    {
+      "a": 76,
+      "b": 802,
+      "distance": 10
+    },
+    {
+      "a": 202,
+      "b": 1057,
+      "distance": 10
+    },
+    {
+      "a": 1269,
+      "b": 1271,
+      "distance": 10
+    },
+    {
+      "a": 340,
+      "b": 987,
+      "distance": 10
+    },
+    {
+      "a": 423,
+      "b": 431,
+      "distance": 10
+    },
+    {
+      "a": 453,
+      "b": 961,
+      "distance": 10
+    },
+    {
+      "a": 1341,
+      "b": 1342,
+      "distance": 10
+    },
+    {
+      "a": 546,
+      "b": 559,
+      "distance": 10
+    },
+    {
+      "a": 1406,
+      "b": 1408,
+      "distance": 10
+    },
+    {
+      "a": 752,
+      "b": 1009,
+      "distance": 10
+    },
+    {
+      "a": 763,
+      "b": 1872,
+      "distance": 10
+    },
+    {
+      "a": 784,
+      "b": 890,
+      "distance": 10
+    },
+    {
+      "a": 794,
+      "b": 1016,
+      "distance": 10
+    },
+    {
+      "a": 798,
+      "b": 1057,
+      "distance": 10
+    },
+    {
+      "a": 1877,
+      "b": 1880,
+      "distance": 10
+    },
+    {
+      "a": 827,
+      "b": 1567,
+      "distance": 10
+    },
+    {
+      "a": 841,
+      "b": 842,
+      "distance": 10
+    },
+    {
+      "a": 868,
+      "b": 908,
+      "distance": 10
+    },
+    {
+      "a": 1608,
+      "b": 1922,
+      "distance": 10
+    },
+    {
+      "a": 972,
+      "b": 1654,
+      "distance": 10
+    },
+    {
+      "a": 997,
+      "b": 1011,
+      "distance": 10
+    },
+    {
+      "a": 1007,
+      "b": 1016,
+      "distance": 10
+    },
+    {
+      "a": 1016,
+      "b": 1022,
+      "distance": 10
+    },
+    {
+      "a": 1092,
+      "b": 1093,
+      "distance": 10
+    },
+    {
+      "a": 17,
+      "b": 18,
+      "distance": 11
+    },
+    {
+      "a": 17,
+      "b": 19,
+      "distance": 11
+    },
+    {
+      "a": 89,
+      "b": 90,
+      "distance": 11
+    },
+    {
+      "a": 249,
+      "b": 1250,
+      "distance": 11
+    },
+    {
+      "a": 323,
+      "b": 825,
+      "distance": 11
+    },
+    {
+      "a": 340,
+      "b": 353,
+      "distance": 11
+    },
+    {
+      "a": 1386,
+      "b": 1411,
+      "distance": 11
+    },
+    {
+      "a": 663,
+      "b": 1516,
+      "distance": 11
+    },
+    {
+      "a": 750,
+      "b": 754,
+      "distance": 11
+    },
+    {
+      "a": 751,
+      "b": 754,
+      "distance": 11
+    },
+    {
+      "a": 753,
+      "b": 836,
+      "distance": 11
+    },
+    {
+      "a": 754,
+      "b": 939,
+      "distance": 11
+    },
+    {
+      "a": 1526,
+      "b": 1527,
+      "distance": 11
+    },
+    {
+      "a": 784,
+      "b": 888,
+      "distance": 11
+    },
+    {
+      "a": 797,
+      "b": 995,
+      "distance": 11
+    },
+    {
+      "a": 797,
+      "b": 1016,
+      "distance": 11
+    },
+    {
+      "a": 1872,
+      "b": 1873,
+      "distance": 11
+    },
+    {
+      "a": 877,
+      "b": 1018,
+      "distance": 11
+    },
+    {
+      "a": 893,
+      "b": 1022,
+      "distance": 11
+    },
+    {
+      "a": 908,
+      "b": 995,
+      "distance": 11
+    },
+    {
+      "a": 908,
+      "b": 1003,
+      "distance": 11
+    },
+    {
+      "a": 908,
+      "b": 1022,
+      "distance": 11
+    },
+    {
+      "a": 1607,
+      "b": 1921,
+      "distance": 11
+    },
+    {
+      "a": 928,
+      "b": 933,
+      "distance": 11
+    },
+    {
+      "a": 948,
+      "b": 966,
+      "distance": 11
+    },
+    {
+      "a": 1001,
+      "b": 1007,
+      "distance": 11
+    },
+    {
+      "a": 1001,
+      "b": 1018,
+      "distance": 11
+    },
+    {
+      "a": 1044,
+      "b": 1047,
+      "distance": 11
+    },
+    {
+      "a": 1054,
+      "b": 1702,
+      "distance": 11
+    },
+    {
+      "a": 1071,
+      "b": 1717,
+      "distance": 11
+    },
+    {
+      "a": 6,
+      "b": 17,
+      "distance": 12
+    },
+    {
+      "a": 6,
+      "b": 23,
+      "distance": 12
+    },
+    {
+      "a": 10,
+      "b": 1337,
+      "distance": 12
+    },
+    {
+      "a": 17,
+      "b": 23,
+      "distance": 12
+    },
+    {
+      "a": 20,
+      "b": 909,
+      "distance": 12
+    },
+    {
+      "a": 21,
+      "b": 24,
+      "distance": 12
+    },
+    {
+      "a": 22,
+      "b": 909,
+      "distance": 12
+    },
+    {
+      "a": 33,
+      "b": 1131,
+      "distance": 12
+    },
+    {
+      "a": 1131,
+      "b": 1805,
+      "distance": 12
+    },
+    {
+      "a": 93,
+      "b": 96,
+      "distance": 12
+    },
+    {
+      "a": 95,
+      "b": 164,
+      "distance": 12
+    },
+    {
+      "a": 95,
+      "b": 802,
+      "distance": 12
+    },
+    {
+      "a": 95,
+      "b": 1042,
+      "distance": 12
+    },
+    {
+      "a": 119,
+      "b": 1173,
+      "distance": 12
+    },
+    {
+      "a": 1137,
+      "b": 1247,
+      "distance": 12
+    },
+    {
+      "a": 1863,
+      "b": 1864,
+      "distance": 12
+    },
+    {
+      "a": 197,
+      "b": 340,
+      "distance": 12
+    },
+    {
+      "a": 197,
+      "b": 961,
+      "distance": 12
+    },
+    {
+      "a": 202,
+      "b": 349,
+      "distance": 12
+    },
+    {
+      "a": 202,
+      "b": 792,
+      "distance": 12
+    },
+    {
+      "a": 203,
+      "b": 987,
+      "distance": 12
+    },
+    {
+      "a": 1205,
+      "b": 1249,
+      "distance": 12
+    },
+    {
+      "a": 304,
+      "b": 1257,
+      "distance": 12
+    },
+    {
+      "a": 1257,
+      "b": 1268,
+      "distance": 12
+    },
+    {
+      "a": 1269,
+      "b": 1272,
+      "distance": 12
+    },
+    {
+      "a": 312,
+      "b": 1281,
+      "distance": 12
+    },
+    {
+      "a": 339,
+      "b": 1011,
+      "distance": 12
+    },
+    {
+      "a": 340,
+      "b": 453,
+      "distance": 12
+    },
+    {
+      "a": 340,
+      "b": 580,
+      "distance": 12
+    },
+    {
+      "a": 407,
+      "b": 409,
+      "distance": 12
+    },
+    {
+      "a": 407,
+      "b": 410,
+      "distance": 12
+    },
+    {
+      "a": 417,
+      "b": 603,
+      "distance": 12
+    },
+    {
+      "a": 453,
+      "b": 483,
+      "distance": 12
+    },
+    {
+      "a": 533,
+      "b": 1386,
+      "distance": 12
+    },
+    {
+      "a": 554,
+      "b": 560,
+      "distance": 12
+    },
+    {
+      "a": 589,
+      "b": 1407,
+      "distance": 12
+    },
+    {
+      "a": 1469,
+      "b": 1486,
+      "distance": 12
+    },
+    {
+      "a": 1484,
+      "b": 1728,
+      "distance": 12
+    },
+    {
+      "a": 736,
+      "b": 750,
+      "distance": 12
+    },
+    {
+      "a": 736,
+      "b": 751,
+      "distance": 12
+    },
+    {
+      "a": 747,
+      "b": 757,
+      "distance": 12
+    },
+    {
+      "a": 750,
+      "b": 1009,
+      "distance": 12
+    },
+    {
+      "a": 751,
+      "b": 1009,
+      "distance": 12
+    },
+    {
+      "a": 754,
+      "b": 1003,
+      "distance": 12
+    },
+    {
+      "a": 777,
+      "b": 1871,
+      "distance": 12
+    },
+    {
+      "a": 777,
+      "b": 1873,
+      "distance": 12
+    },
+    {
+      "a": 784,
+      "b": 868,
+      "distance": 12
+    },
+    {
+      "a": 791,
+      "b": 794,
+      "distance": 12
+    },
+    {
+      "a": 791,
+      "b": 995,
+      "distance": 12
+    },
+    {
+      "a": 791,
+      "b": 1016,
+      "distance": 12
+    },
+    {
+      "a": 792,
+      "b": 793,
+      "distance": 12
+    },
+    {
+      "a": 792,
+      "b": 798,
+      "distance": 12
+    },
+    {
+      "a": 794,
+      "b": 995,
+      "distance": 12
+    },
+    {
+      "a": 794,
+      "b": 1022,
+      "distance": 12
+    },
+    {
+      "a": 798,
+      "b": 882,
+      "distance": 12
+    },
+    {
+      "a": 802,
+      "b": 1042,
+      "distance": 12
+    },
+    {
+      "a": 813,
+      "b": 1873,
+      "distance": 12
+    },
+    {
+      "a": 1557,
+      "b": 1875,
+      "distance": 12
+    },
+    {
+      "a": 846,
+      "b": 871,
+      "distance": 12
+    },
+    {
+      "a": 868,
+      "b": 870,
+      "distance": 12
+    },
+    {
+      "a": 868,
+      "b": 1014,
+      "distance": 12
+    },
+    {
+      "a": 1576,
+      "b": 1892,
+      "distance": 12
+    },
+    {
+      "a": 1586,
+      "b": 1898,
+      "distance": 12
+    },
+    {
+      "a": 893,
+      "b": 908,
+      "distance": 12
+    },
+    {
+      "a": 895,
+      "b": 1022,
+      "distance": 12
+    },
+    {
+      "a": 912,
+      "b": 995,
+      "distance": 12
+    },
+    {
+      "a": 1611,
+      "b": 1925,
+      "distance": 12
+    },
+    {
+      "a": 926,
+      "b": 939,
+      "distance": 12
+    },
+    {
+      "a": 961,
+      "b": 987,
+      "distance": 12
+    },
+    {
+      "a": 1003,
+      "b": 1016,
+      "distance": 12
+    },
+    {
+      "a": 1003,
+      "b": 1018,
+      "distance": 12
+    },
+    {
+      "a": 1003,
+      "b": 1022,
+      "distance": 12
+    },
+    {
+      "a": 1007,
+      "b": 1018,
+      "distance": 12
+    },
+    {
+      "a": 1014,
+      "b": 1020,
+      "distance": 12
+    },
+    {
+      "a": 1055,
+      "b": 1933,
+      "distance": 12
+    },
+    {
+      "a": 1687,
+      "b": 1935,
+      "distance": 12
+    },
+    {
+      "a": 1076,
+      "b": 1710,
+      "distance": 12
+    },
+    {
+      "a": 1077,
+      "b": 1710,
+      "distance": 12
+    },
+    {
+      "a": 6,
+      "b": 18,
+      "distance": 13
+    },
+    {
+      "a": 6,
+      "b": 19,
+      "distance": 13
+    },
+    {
+      "a": 6,
+      "b": 21,
+      "distance": 13
+    },
+    {
+      "a": 6,
+      "b": 203,
+      "distance": 13
+    },
+    {
+      "a": 16,
+      "b": 22,
+      "distance": 13
+    },
+    {
+      "a": 19,
+      "b": 22,
+      "distance": 13
+    },
+    {
+      "a": 20,
+      "b": 256,
+      "distance": 13
+    },
+    {
+      "a": 62,
+      "b": 784,
+      "distance": 13
+    },
+    {
+      "a": 1129,
+      "b": 489,
+      "distance": 13
+    },
+    {
+      "a": 83,
+      "b": 85,
+      "distance": 13
+    },
+    {
+      "a": 85,
+      "b": 88,
+      "distance": 13
+    },
+    {
+      "a": 95,
+      "b": 603,
+      "distance": 13
+    },
+    {
+      "a": 95,
+      "b": 1043,
+      "distance": 13
+    },
+    {
+      "a": 128,
+      "b": 368,
+      "distance": 13
+    },
+    {
+      "a": 131,
+      "b": 259,
+      "distance": 13
+    },
+    {
+      "a": 131,
+      "b": 511,
+      "distance": 13
+    },
+    {
+      "a": 1145,
+      "b": 1830,
+      "distance": 13
+    },
+    {
+      "a": 1159,
+      "b": 363,
+      "distance": 13
+    },
+    {
+      "a": 1160,
+      "b": 1178,
+      "distance": 13
+    },
+    {
+      "a": 1823,
+      "b": 160,
+      "distance": 13
+    },
+    {
+      "a": 1839,
+      "b": 1844,
+      "distance": 13
+    },
+    {
+      "a": 1854,
+      "b": 1855,
+      "distance": 13
+    },
+    {
+      "a": 173,
+      "b": 603,
+      "distance": 13
+    },
+    {
+      "a": 197,
+      "b": 836,
+      "distance": 13
+    },
+    {
+      "a": 203,
+      "b": 514,
+      "distance": 13
+    },
+    {
+      "a": 210,
+      "b": 212,
+      "distance": 13
+    }
+  ]
+}

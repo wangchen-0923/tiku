@@ -36,6 +36,10 @@ api_v1 = [
     #   放在 `/api/v1/workbench/` 而不是 `/api/v1/common/`：
     #   它是**教师端的界面数据**，不是一个「通用工具」命名空间。
     path("workbench/", include("apps.common.urls")),
+    # ★ 资产管理（批次 B · D1）：平台管理员显式选一位教师查看其资产，**只读**。
+    #   独立命名空间是刻意的 —— 它不是一个「资源列表」，而是「某人的资产」，
+    #   混进 `/questions/`、`/papers/` 会让「日常只看自己」这条口径失去边界。
+    path("admin/assets/", include("apps.common.asset_urls")),
     # ★ 异步任务中心（U28b）：`/api/v1/tasks/{id}/` 是**前端轮询的唯一入口**。
     #   独立命名空间而不是塞进各业务 app：批改与 AI 生题共用一个「进度」
     #   概念，前端不该为两种任务写两套轮询逻辑。
@@ -67,6 +71,10 @@ api_v1 = [
     #   `PiiMapping` **没有**路由，原因见 `apps/audit/urls.py` 顶部。
     path("audit/", include("apps.audit.urls")),
     path("practice/", include("apps.practice.urls")),
+    # ★ 学生空间「我的练习」：**不用 JWT**，班级练习码认人 + 签名学生令牌。
+    #   与 `/s/` 扫码入口（单任务 session_token）物理分开：
+    #   `/p/` 跨任务发现与回看，`/s/` 单卷取题与提交。
+    path("p/", include("apps.practice.student_urls")),
     # ★ 学生端扫码入口：**不用 JWT**，用 URL 里的不可枚举 publish_token。
     #   路径极短（`/s/{token}/`）是为了扫码后少一次跳转——
     #   学生用的是手机，多一跳就多一次失败机会。

@@ -431,6 +431,16 @@ def _q4(v: Any) -> Decimal:
 #  0. 主观题载体探测（只读，不写台账）
 # ══════════════════════════════════════════════════════════════
 
+def _has_batch_endpoint() -> bool:
+    """真实探测批量录分路由是否存在（不硬编码结论）。"""
+    try:
+        from django.urls import reverse
+        reverse("v1:grading:batch-manual-score", kwargs={"pk": 1})
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def probe_subjective_carrier() -> dict[str, Any]:
     """题库 / 卷面里到底有没有主观题。★ 只用一句查询说清，不写死结论。"""
     from django.db.models import Count
@@ -458,9 +468,10 @@ def probe_subjective_carrier() -> dict[str, Any]:
         "subjective_questions": subj_q,
         "subjective_items": subj_items,
         "subjective_types": sorted(SUBJECTIVE_TYPES),
-        # ★ A39 的「每生每题独立 score_result」需要一个**批量入口**才能「整列粘贴」；
-        #   全项目只有单题入口（`grading/urls.py:42-43`）。
-        "batch_endpoint": False,
+        # ★ A39 的「每生每题独立 score_result」需要一个**批量入口**才能「整列粘贴」。
+        #   已实现 `POST /api/v1/grading/assignments/{id}/batch-manual-score/`，
+        #   这里用真实路由反查探测（不再硬编码 False）。
+        "batch_endpoint": _has_batch_endpoint(),
         "partial_rows_whole_db": AssignmentStudent.objects.filter(
             status="PARTIAL").count(),
     }

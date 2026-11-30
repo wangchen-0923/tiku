@@ -31,12 +31,15 @@ from apps.billing.selectors import account_list, ledger_qs
 from apps.billing.serializers import (
     SETTING_FIELDS,
     AdjustSerializer,
+    ApiCredentialProbeSerializer,
     ApiCredentialSerializer,
     ApiCredentialUpsertSerializer,
     CreditLedgerSerializer,
     CreditSettingsSerializer,
     CredentialStatusSerializer,
     GrantRunSerializer,
+    QuotaBulkSerializer,
+    QuotaSetSerializer,
 )
 from apps.common.config import get_config
 from apps.common.exceptions import ErrorCode, ValidationFailed, ZfError
@@ -250,14 +253,101 @@ class AdjustView(APIView):
 
 
 class OrgAccountsView(APIView):
-    """`GET /api/v1/billing/accounts/` 全校账户概览。"""
+    """`GET /api/v1/billing/org/accounts/` 全校账户概览。
+
+    `PATCH /api/v1/billing/org/accounts/` 批量设月度配额（批次 D）。
+
+    ★ 为什么批量也走这个 URL：它是「同一份集合上的同一个动作」。
+      给一个人设配额就是 `user_ids=[他]`，给全体就是 `apply_all_teachers=true`，
+      两条路在 service 里汇成同一个 `set_monthly_quota`，
+      不会出现「单人的校验和批量的校验不一样」。
+    """
 
     permission_classes = [IsAuthenticated, IsSchoolAdmin]
 
     def get(self, request: Request) -> Response:
         org_id = _org_id(request)
-        rows = account_list(org_id)
+        period = (request.query_params.get("period") or "").strip() or None
+        rows = account_list(org_id, period=period)
         return ok({"items": rows, "total": len(rows)})
+
+    def patch(self, request: Request) -> Response:
+        org_id = _org_id(request)
+        s = QuotaBulkSerializer(data=request.data or {})
+        s.is_valid(raise_exception=True)
+        v = s.validated_data
+
+        result = services.set_monthly_quota_bulk(
+            org_id=org_id,
+            user_ids=v.get("user_ids"),
+            apply_all_teachers=bool(v.get("apply_all_teachers")),
+            quota=v.get("monthly_quota"),
+            operator_id=request.user.id,
+        )
+        audit_log.record(
+            AuditAction.CREDIT_QUOTA_CHANGE,
+            ("org", org_id),
+            request.user.id,
+            org_id=org_id,
+            after={
+                "user_ids": result["updated"],
+                "monthly_quota": result["monthly_quota"],
+                "apply_all_teachers": bool(v.get("apply_all_teachers")),
+            },
+            reason=(
+                "恢复按角色默认"
+                if result["monthly_quota"] is None
+                else f"月配额设为 {result['monthly_quota']}"
+            ) + (f"（{result['updated_count']} 人）"),
+        )
+        return ok(result)
+
+
+class OrgAccountQuotaView(APIView):
+    """`PATCH /api/v1/billing/org/accounts/{user_id}/` 给单个教师设月配额。
+
+    ★ `monthly_quota: null` = 恢复「按角色默认」。
+      与「设为 0」是两件事：0 表示这个账号不发，null 表示跟随规则。
+    """
+
+    permission_classes = [IsAuthenticated, IsSchoolAdmin]
+
+    def patch(self, request: Request, user_id: int) -> Response:
+        org_id = _org_id(request)
+        s = QuotaSetSerializer(data=request.data or {})
+        s.is_valid(raise_exception=True)
+        quota = s.validated_data["monthly_quota"]
+
+        account = services.set_monthly_quota(
+            org_id=org_id,
+            user_id=user_id,
+            quota=quota,
+            operator_id=request.user.id,
+        )
+        audit_log.record(
+            AuditAction.CREDIT_QUOTA_CHANGE,
+            ("credit_account", account.id),
+            request.user.id,
+            org_id=org_id,
+            after={
+                "user_id": user_id,
+                "monthly_quota": (
+                    None if account.monthly_quota is None
+                    else str(account.monthly_quota)
+                ),
+            },
+            reason=(
+                "恢复按角色默认"
+                if account.monthly_quota is None
+                else f"月配额设为 {account.monthly_quota}"
+            ),
+        )
+        # ★ 回完整的一行（含 effective_quota / 本月已用），前端不用再拉一次列表
+        row = next(
+            (r for r in account_list(org_id) if r["user_id"] == user_id),
+            None,
+        )
+        return ok(row if row is not None else {"user_id": user_id})
 
 
 class ReconcileView(APIView):
@@ -278,6 +368,23 @@ class ReconcileView(APIView):
 # ══════════════════════════════════════════════════════════════
 #  自定义 API Key（U24）
 # ══════════════════════════════════════════════════════════════
+
+
+class ProviderCatalogView(APIView):
+    """`GET /api/v1/billing/providers/` 供应商目录。
+
+    ★ 前端「供应商」下拉的**唯一**数据源 —— 前端不许硬编码第二份目录
+      （写两份必然漂移：后端加了百炼、前端没有，老师就永远选不到）。
+      数据来自 `apps.ai.providers.catalog`（单一事实源），此处零逻辑。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request) -> Response:
+        from apps.ai.providers import catalog
+
+        items = catalog.catalog_payload()
+        return ok({"items": items, "total": len(items)})
 
 
 class ApiCredentialListView(APIView):
@@ -304,7 +411,7 @@ class ApiCredentialListView(APIView):
             )
         rows = [
             ApiCredentialSerializer(c).data
-            for c in qs.order_by("scope", "provider")
+            for c in qs.order_by("scope", "vendor")
         ]
         return ok({
             "items": rows,
@@ -327,9 +434,10 @@ class ApiCredentialListView(APIView):
             org_id=org_id,
             user_id=request.user.id if scope == CredentialScope.PERSONAL else None,
             scope=scope,
-            provider=data.get("provider") or "openai_compat",
+            vendor=data["vendor"],
             api_key=data["api_key"],
             base_url=data.get("base_url") or "",
+            model=data.get("model") or "",
         )
         audit_log.record(
             AuditAction.CREDIT_SETTINGS_CHANGE,
@@ -337,7 +445,7 @@ class ApiCredentialListView(APIView):
             request.user.id,
             org_id=org_id,
             after={
-                "scope": cred.scope, "provider": cred.provider,
+                "scope": cred.scope, "vendor": cred.vendor,
                 "key_masked": f"****{cred.key_last4}",
             },
             reason="新增/更新自定义 API Key",
@@ -370,7 +478,10 @@ class ApiCredentialDetailView(APIView):
 
 
 class ApiCredentialTestView(APIView):
-    """`POST /api/v1/billing/keys/{id}/test/` 真发一次最小请求。"""
+    """`POST /api/v1/billing/keys/{id}/test/` 真发一次最小请求。
+
+    ★ 判定实现与前置 probe 共用 `apps.billing.probe`（一份，不是两套）。
+    """
 
     permission_classes = [IsAuthenticated, IsTeacherAccount]
 
@@ -378,6 +489,49 @@ class ApiCredentialTestView(APIView):
         org_id = _org_id(request)
         cred = _owned_credential(request, org_id, pk)
         return ok(credentials.test_credential(cred))
+
+
+class ApiCredentialProbeView(APIView):
+    """`POST /api/v1/billing/keys/probe/` 先测后存的前置探测。
+
+    ★★ 与 `test/` 的差别只有三条：
+
+      1. 凭据**未落库**（老师还在对话框里填）
+      2. 结果**不写** `last_test_*`、不写 `ai_call_log`、不扣积分
+      3. 出网前过 SSRF 闸门 + 每分钟限 10 次（这是新的攻击面：
+         自填 base_url = 让服务器替用户发请求）
+
+    ★ probe 不 import 编排器/计费服务 —— 依赖上就不可能产生计费记录。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request) -> Response:
+        org_id = _org_id(request)
+        ser = ApiCredentialProbeSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        data = ser.validated_data
+
+        from apps.billing import probe as probe_mod
+
+        probe_mod.acquire_probe_rate(org_id=org_id, user_id=request.user.id)
+        result = probe_mod.probe_credential(
+            vendor=data["vendor"],
+            api_key=data["api_key"],
+            base_url=data.get("base_url") or "",
+            model=data.get("model") or "",
+        )
+        payload = result.as_dict()
+        # ★ 出站校验（第二道）：detail 里是异常原文，万一命中脱敏
+        #   模式（手机号/身份证形态）就直接撤下 —— 宁可少一条诊断，
+        #   不多一次泄漏。`audit_leak` 不抛错、只报告。
+        from apps.ai.masking import audit_leak
+
+        hits = audit_leak(payload, raise_on_hit=False)
+        if hits:
+            logger.warning("probe 响应 detail 命中出站校验：%s", hits)
+            payload["detail"] = "（已撤下：疑似包含敏感内容）"
+        return ok(payload)
 
 
 def _owned_credential(request: Request, org_id: int, pk: int):

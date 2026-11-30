@@ -82,6 +82,14 @@ class ClassroomSerializer(serializers.ModelSerializer):
     #: 归属教师（班级归个人后，前端列表要能显示「谁的班」）
     owner_name = serializers.CharField(
         source="owner.real_name", read_only=True, default="")
+    #: 当前用户能不能改这个班 —— 前端据此决定按钮显隐，**不再自己复算权限**。
+    #:
+    #: ★★ 为什么要后端给：后端判据是「L2 学校可改 / L3 系统管理员**不可改** /
+    #:    L1 教师须是 owner 或 head_teacher」。前端若按「管理员权限最高」推一遍，
+    #:    系统管理员会看到一屏能点的保存按钮，点下去 403。而**两边都不报错** ——
+    #:    界面说了假话，只有点了才知道。
+    #: ★ 判据本身只有一处：`apps.common.scoping.can_manage_classroom()`。
+    can_manage = serializers.SerializerMethodField()
 
     class Meta:
         model = Classroom
@@ -89,7 +97,7 @@ class ClassroomSerializer(serializers.ModelSerializer):
             "id", "name", "grade", "grade_band", "academic_year",
             "major_id", "major_name",
             "owner_id", "owner_name", "head_teacher_id",
-            "status", "student_count",
+            "status", "student_count", "can_manage",
             "created_at", "updated_at",
         ]
 
@@ -121,6 +129,22 @@ class ClassroomSerializer(serializers.ModelSerializer):
             return int(annotated)
         return int(obj.student_count)
 
+    def get_can_manage(self, obj) -> bool:
+        """当前登录用户能否改这个班。
+
+        ★ 拿不到 request 时返回 `False`（**往安全侧失败**）：漏传 context
+          的结果是「界面变只读」，不会变成「谁都能改」。
+          反过来的失败方式（默认 True）会让一个忘了传 context 的接口
+          把全校班级都变成可改。
+        """
+        from apps.common.scoping import can_manage_classroom
+
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        if user is None or not getattr(user, "is_authenticated", False):
+            return False
+        return can_manage_classroom(user, obj.pk)
+
 
 class ClassroomStudentSerializer(serializers.ModelSerializer):
     """名册条目输出。"""
@@ -133,7 +157,7 @@ class ClassroomStudentSerializer(serializers.ModelSerializer):
         model = ClassroomStudent
         fields = [
             "id", "classroom_id", "student_no", "name", "display_name",
-            "seat_no", "student_id", "student_name", "is_bound",
+            "seat_no", "seat_key", "student_id", "student_name", "is_bound",
             "status", "created_at", "updated_at",
         ]
 
@@ -290,3 +314,52 @@ class RosterStudentInputSerializer(serializers.Serializer):
             if not attrs.get("name"):
                 raise serializers.ValidationError({"name": "姓名必填"})
         return attrs
+
+
+# ══════════════════════════════════════════════════════════════
+#  座位表（28 文档）
+# ══════════════════════════════════════════════════════════════
+
+
+class SeatEntrySerializer(serializers.Serializer):
+    """一个人的座位变更。
+
+    ★ `seat_key` 允许 `null` 与 `""`，两者都表示「没座」——
+      前端拖到未排座条时传 `null`，清空输入框时传 `""`，不该因此 400。
+    """
+
+    roster_id = serializers.IntegerField(min_value=1)
+    seat_key = serializers.CharField(
+        required=False, allow_null=True, allow_blank=True,
+        max_length=8, default=None,
+    )
+
+
+class SeatmapSaveSerializer(serializers.Serializer):
+    """`PUT /classrooms/{id}/seatmap/` 的入参。
+
+    ★ `version` **必填**：不给就无法判断「是不是基于最新版本改的」，
+      等于关掉乐观锁。老前端不传会立刻 400，是刻意的。
+    """
+
+    version = serializers.IntegerField(min_value=0)
+    #: 不传 = 只改座位不动排布（拖座位时前端不必回传整个 layout）
+    layout = serializers.JSONField(required=False)
+    seats = SeatEntrySerializer(many=True, required=False, default=list)
+
+    def validate_layout(self, value):
+        if value in ({}, None):
+            return value
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("排布参数必须是一个对象")
+        return value
+
+
+class SeatmapAutoSerializer(serializers.Serializer):
+    """`POST /classrooms/{id}/seatmap/auto/` 的入参。"""
+
+    order = serializers.ChoiceField(
+        choices=["row", "col"], required=False, allow_null=True, default=None)
+    include_side = serializers.BooleanField(required=False, default=False)
+    keep_pinned = serializers.BooleanField(required=False, default=False)
+    dry_run = serializers.BooleanField(required=False, default=True)

@@ -187,10 +187,6 @@ onMounted(load)
     <header class="zf-page-head">
       <div>
         <h1 class="zf-page-title">个人中心</h1>
-        <p class="zf-page-desc">
-          资料、密码与我的积分。班级与试卷属于你个人，
-          <b>学校看不到</b>；积分由学校平台账户按月发放。
-        </p>
       </div>
       <div class="pf__acts">
         <el-button :loading="loading" @click="load">刷新</el-button>

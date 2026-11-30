@@ -33,6 +33,7 @@ from django.db import transaction
 
 from apps.common.constants import AssetKind
 from apps.omr.models import ScanCard, SubjectiveCrop
+from apps.sheet.constants import FILL_BOX_CROP_INSET_MM
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +77,25 @@ CROP_MAX_WIDTH = 2000
 
 #: JPEG 质量
 CROP_JPEG_QUALITY = 85
+
+# ── 填空题书写越界自适应扩张（2026-11-20）────────────────────────
+# 学生写字压着下划线往上长，常超出固定 7.6mm 的裁剪上沿。
+# 这里在**按行切图**的基础上做「检测到触边 → 单侧定向扩张」：
+# 只扩张被墨迹触碰的那一侧，且受相邻行中线**硬上限**约束——
+# 多行填空行距本就按字高设计，向上扩多了会把上一行的答案框进来。
+# 顶到上限仍切不住时，交给阅卷页「看整体」兜底（合并整道大题）。
+#: 相对几何框最多扩张的量（mm）。单行/首尾行可向题干方向扩这么多。
+FILL_INK_EXPAND_MAX_MM = 4.0
+#: 下划线下方（向下）最多扩张的量（mm）。学生字往上写，向下留白有限。
+FILL_INK_EXPAND_DOWN_MM = 1.5
+#: 左右两侧最多扩张（mm）。防串到相邻空/相邻题。
+FILL_INK_EXPAND_SIDE_MM = 1.5
+#: 检测到墨迹后，墨迹外接框外再留的空白（mm）。
+FILL_INK_PAD_MM = 0.8
+#: 连通域最小面积（px²）。300dpi 一个字约 30×30=900，取小值滤噪点。
+FILL_INK_MIN_AREA_PX = 60
+#: 判定「触边」的最小越界像素：小于它视为二值化抖动，不扩。
+FILL_INK_TOUCH_PX = 2
 
 #: 客观题题型：这些不切图。
 OBJECTIVE_TYPES: frozenset[str] = frozenset({
@@ -148,6 +168,71 @@ def _rect_of_essay_part(part: dict[str, Any]) -> dict[str, float] | None:
     }
 
 
+def _inset_box_rect(seg: dict[str, Any]) -> dict[str, float] | None:
+    """封闭小方框 → 直接裁切矩形（四边内缩，避免把印刷虚线框送进 AI）。
+
+    ★ 有 box 就**不再做墨迹扩张**：box 的四边是排版时写死的确定坐标，
+      比「检测出来的墨迹外接框」更可靠（87% 错误来自转录而非评分）。
+    ★ 坐标不合法时显式报错，绝不退回下划线逻辑——那会悄悄切错位置。
+    """
+    box = seg.get("box")
+    if not box:
+        return None
+    try:
+        x = float(box["x_mm"])
+        y = float(box["y_mm"])
+        w = float(box["w_mm"])
+        h = float(box["h_mm"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"填空 box 坐标非法：{box!r}") from exc
+    inset = FILL_BOX_CROP_INSET_MM
+    if w <= 2 * inset or h <= 2 * inset:
+        raise ValueError(
+            f"填空 box 太小（{w}×{h}mm），内缩 {inset}mm 后无有效面积")
+    return {
+        "x_mm": x + inset, "y_mm": y + inset,
+        "w_mm": w - 2 * inset, "h_mm": h - 2 * inset,
+    }
+
+
+def _rects_of_fill_line(line: dict[str, Any]) -> list[dict[str, float]]:
+    """一行里每个空的有效矩形：有 box 用 box，否则走老下划线几何。"""
+    y = line.get("y_mm")
+    rects: list[dict[str, float]] = []
+    for seg in line.get("blanks") or []:
+        r = _inset_box_rect(seg)
+        if r is not None:
+            rects.append(r)
+            continue
+        if y is None or seg.get("x1_mm") is None or seg.get("x2_mm") is None:
+            continue
+        x1, x2 = float(seg["x1_mm"]), float(seg["x2_mm"])
+        top = float(y) - FILL_BLANK_ASCENT_MM
+        rects.append({
+            "x_mm": x1, "y_mm": top,
+            "w_mm": x2 - x1,
+            "h_mm": FILL_BLANK_ASCENT_MM + FILL_BLANK_DESCENT_MM,
+        })
+    return rects
+
+
+def _union_rects(rects: list[dict[str, float]]) -> dict[str, float] | None:
+    if not rects:
+        return None
+    xs1 = [r["x_mm"] for r in rects]
+    ys1 = [r["y_mm"] for r in rects]
+    xs2 = [r["x_mm"] + r["w_mm"] for r in rects]
+    ys2 = [r["y_mm"] + r["h_mm"] for r in rects]
+    return {
+        "x_mm": min(xs1), "y_mm": min(ys1),
+        "w_mm": max(xs2) - min(xs1), "h_mm": max(ys2) - min(ys1),
+    }
+
+
+def _line_has_box(line: dict[str, Any]) -> bool:
+    return any(seg.get("box") for seg in (line.get("blanks") or []))
+
+
 def _rect_of_fill_line(line: dict[str, Any]) -> dict[str, float] | None:
     """填空题：**单行**的外接矩形（纵向已含书写高度留白）。
 
@@ -170,24 +255,7 @@ def _rect_of_fill_line(line: dict[str, Any]) -> dict[str, float] | None:
         的 8.0mm 切图高时出 `FILL_LINE_OVERLAP` 告警，UI 输入框按同一公式
         夹紧。（1.6 只是绝对下限，10pt 下真正的安全下限是 2.39 倍。）
     """
-    y = line.get("y_mm")
-    if y is None:
-        return None
-    xs1: list[float] = []
-    xs2: list[float] = []
-    for seg in line.get("blanks") or []:
-        if seg.get("x1_mm") is None or seg.get("x2_mm") is None:
-            continue
-        xs1.append(float(seg["x1_mm"]))
-        xs2.append(float(seg["x2_mm"]))
-    if not xs1:
-        return None
-    top = float(y) - FILL_BLANK_ASCENT_MM
-    bottom = float(y) + FILL_BLANK_DESCENT_MM
-    return {
-        "x_mm": min(xs1), "y_mm": top,
-        "w_mm": max(xs2) - min(xs1), "h_mm": bottom - top,
-    }
+    return _union_rects(_rects_of_fill_line(line))
 
 
 def _rect_of_fill_blank(entry: dict[str, Any]) -> dict[str, float] | None:
@@ -196,27 +264,10 @@ def _rect_of_fill_blank(entry: dict[str, Any]) -> dict[str, float] | None:
     保留这个函数是为了「一行里有多个空」与「只有一行的题」两种情况
     ——它们切出来本来就是同一块，不需要拆 part。
     """
-    xs1: list[float] = []
-    xs2: list[float] = []
-    ys: list[float] = []
+    rects: list[dict[str, float]] = []
     for line in entry.get("lines") or []:
-        y = line.get("y_mm")
-        if y is None:
-            continue
-        ys.append(float(y))
-        for seg in line.get("blanks") or []:
-            if seg.get("x1_mm") is None or seg.get("x2_mm") is None:
-                continue
-            xs1.append(float(seg["x1_mm"]))
-            xs2.append(float(seg["x2_mm"]))
-    if not xs1 or not ys:
-        return None
-    top = min(ys) - FILL_BLANK_ASCENT_MM
-    bottom = max(ys) + FILL_BLANK_DESCENT_MM
-    return {
-        "x_mm": min(xs1), "y_mm": top,
-        "w_mm": max(xs2) - min(xs1), "h_mm": bottom - top,
-    }
+        rects.extend(_rects_of_fill_line(line))
+    return _union_rects(rects)
 
 
 def blocks_for_page(
@@ -303,6 +354,14 @@ def blocks_for_page(
                 fill_before[seq] = (fill_before.get(seq, 0)
                                     + len(entry.get("lines") or []))
 
+    # ★★ 全页物理行的下划线 y（跨 seq）。答题卡上「31/35/39」各是一道独立题
+    #   却上下相邻，只按本 seq 算上限会漏掉跨题串扰，必须用全页行算。
+    page_line_ys: list[float] = []
+    for entry in page.get("fill_blanks") or []:
+        for line in entry.get("lines") or []:
+            if line.get("y_mm") is not None:
+                page_line_ys.append(float(line["y_mm"]))
+
     for seq, lines in fill_by_seq.items():
         total = fill_total.get(seq, len(lines))
         base = fill_before.get(seq, 0)
@@ -310,10 +369,15 @@ def blocks_for_page(
             # 只有一行（或一行里多个空）：切一块就够，不人为拆 part。
             rect = _rect_of_fill_blank({"lines": lines})
             if rect:
+                line_y = float(lines[0].get("y_mm")) if lines else 0.0
+                upper, lower = neighbor_limits_for_fill_y(
+                    page_line_ys, line_y, rect)
                 out.setdefault(seq, []).append({
                     "kind": SubjectiveCrop.KIND_FILL_BLANK, "rect": rect,
                     "part_index": base + 1, "part_count": max(total, 1),
                     "page_no": page_no,
+                    "top_limit_mm": upper, "bottom_limit_mm": lower,
+                    "from_box": any(_line_has_box(ln) for ln in lines),
                 })
             continue
         # ★ 多行 → 一行一个 part。老师能逐空/逐行看，前端竖向拼接还原整题。
@@ -321,11 +385,22 @@ def blocks_for_page(
             rect = _rect_of_fill_line(line)
             if not rect:
                 continue
+            upper, lower = neighbor_limits_for_fill(lines, offset, rect)
+            # 同 seq 的上限宽松时，用全页物理行上限再夹一次（防跨题串扰）
+            page_upper, page_lower = neighbor_limits_for_fill_y(
+                page_line_ys, float(line.get("y_mm") or 0), rect)
+            if page_upper is not None:
+                upper = page_upper if upper is None else min(upper, page_upper)
+            if page_lower is not None:
+                lower = page_lower if lower is None else min(lower, page_lower)
             out.setdefault(seq, []).append({
                 "kind": SubjectiveCrop.KIND_FILL_BLANK, "rect": rect,
                 "part_index": base + offset + 1,
                 "part_count": max(total, len(lines)),
                 "page_no": page_no,
+                # ★ 自适应扩张的硬上限（mm），防串到相邻行答案
+                "top_limit_mm": upper, "bottom_limit_mm": lower,
+                "from_box": _line_has_box(line),
             })
 
     return out
@@ -357,6 +432,240 @@ def rect_to_pixels(
     if bottom < top:
         bottom = top
     return left, top, right, bottom
+
+
+def detect_ink_bbox(
+    image, box: tuple[int, int, int, int], *,
+    min_area: int = FILL_INK_MIN_AREA_PX,
+) -> tuple[int, int, int, int] | None:
+    """在像素框里找**手写墨迹**的外接框 `(l,t,r,b)`（相对 image 的绝对坐标）。
+
+    ★ 关键一步：先剔除印刷的下划线。下划线是一条横贯整行的长直线，
+      若不当成背景去掉，连通域会把它和学生的字连成一片，
+      外接框就恒等于整行——既无法判断「有没有触边」，也无法定向扩张。
+      做法：Otsu 二值化 → 水平形态学开运算提取长横线 → 从墨迹里减掉。
+
+    ★ 返回 `None`（没检测到墨迹）是完全正常的结果：学生这一行可能空着，
+      此时调用方应保持原矩形，绝不"凭空扩张"。
+
+    纯函数，不写库、不改 image。cv2/numpy 延迟导入，几何调用方不受影响。
+    """
+    import cv2
+
+    left, top, right, bottom = box
+    if right <= left or bottom <= top:
+        return None
+    crop = image.crop(box)
+    gray = __import__("numpy").asarray(
+        crop.convert("L") if crop.mode != "L" else crop)
+    # 反二值：墨迹（深色）→ 255。Otsu 自动定阈值，适应深浅不同的扫描件。
+    _, bw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    # 水平长线 = 下划线：核宽取框宽的 1/3（至少 15px），只吃得下横线。
+    kw = max(15, int((right - left) / 3))
+    horizontal = cv2.morphologyEx(
+        bw, cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (kw, 1)),
+    )
+    ink = cv2.subtract(bw, horizontal)
+    # 连通域过滤：只留面积够大的（排除噪点/纸面杂点，保留字）。
+    n, labels, stats, _centers = cv2.connectedComponentsWithStats(ink, 8)
+    # ★ 用字面量 4 而不是 cv2.CC_STAT_AREA：cv2 5.x 起移除了这些别名常量，
+    #   统计列顺序（x,y,w,h,area）是 OpenCV 稳定契约，索引 4 即面积。
+    keep = None
+    for i in range(1, n):
+        if int(stats[i, 4]) < min_area:
+            continue
+        mask = labels == i
+        keep = mask if keep is None else (keep | mask)
+    if keep is None:
+        return None
+    ys, xs = __import__("numpy").where(keep)
+    if xs.size == 0:
+        return None
+    return (
+        left + int(xs.min()), top + int(ys.min()),
+        left + int(xs.max()) + 1, top + int(ys.max()) + 1,
+    )
+
+
+def expand_fill_rect_by_ink(
+    rect: dict[str, float], ink: tuple[int, int, int, int] | None,
+    *, box: tuple[int, int, int, int], scale: float,
+    page_w_mm: float, page_h_mm: float,
+    top_limit_mm: float | None = None,
+    bottom_limit_mm: float | None = None,
+) -> tuple[dict[str, float], dict[str, Any]]:
+    """按墨迹外接框**单侧定向**扩张填空矩形，返回 `(新矩形, 元信息)`。
+
+    ★ 只朝被墨迹触碰的边扩张：墨迹顶越界就扩上边、底越界就扩下边，
+      左右同理。**绝不整体等比放大**——等比放大会横向串进相邻空，
+      而"字顶被切"跟宽度毫无关系。这是对用户原始设想的关键修正。
+
+    ★ 硬上限（`top_limit_mm` / `bottom_limit_mm`）来自相邻行的中线：
+      多行填空向上扩过头会把上一行答案框进来，形成静默错分。
+      传 `None` 表示该方向无相邻行（单行题/首尾行），用 `EXPAND_MAX_MM`。
+      元信息里回传 `clamped` 标志，供日志与「看整体」提示使用。
+
+    纯函数：不读图、不写库，便于用合成墨迹框做单元测试穷举边界。
+    """
+    meta: dict[str, Any] = {
+        "ink": bool(ink), "expanded": False, "clamped": False,
+        "sides": [],
+    }
+    if not ink:
+        return dict(rect), meta
+
+    left, top, right, bottom = box
+    il, it, ir, ib = ink
+    x0 = float(rect["x_mm"])
+    y0 = float(rect["y_mm"])
+    w = float(rect["w_mm"])
+    h = float(rect["h_mm"])
+    pad_mm = FILL_INK_PAD_MM
+    touch_px = FILL_INK_TOUCH_PX
+
+    new_l, new_t, new_r, new_b = x0, y0, x0 + w, y0 + h
+
+    # 上：墨迹顶高于裁剪顶，且越界超过抖动阈值 → 向上扩
+    if top - it > touch_px:
+        cap = top_limit_mm if top_limit_mm is not None \
+            else y0 - FILL_INK_EXPAND_MAX_MM
+        want = it / scale - pad_mm
+        new_t = max(cap, min(y0, want))
+        if want < cap:
+            meta["clamped"] = True
+        meta["sides"].append("top")
+    # 下：墨迹底低于裁剪底 → 向下扩（幅度受限）
+    if ib - bottom > touch_px:
+        cap = bottom_limit_mm if bottom_limit_mm is not None \
+            else y0 + h + FILL_INK_EXPAND_DOWN_MM
+        want = ib / scale + pad_mm
+        new_b = min(cap, max(y0 + h, want))
+        if want > cap:
+            meta["clamped"] = True
+        meta["sides"].append("bottom")
+    # 左 / 右：幅度更小，防串到相邻空
+    if left - il > touch_px:
+        want = il / scale - pad_mm
+        new_l = max(x0 - FILL_INK_EXPAND_SIDE_MM, min(x0, want))
+        meta["sides"].append("left")
+    if ir - right > touch_px:
+        want = ir / scale + pad_mm
+        new_r = min(x0 + w + FILL_INK_EXPAND_SIDE_MM, max(x0 + w, want))
+        meta["sides"].append("right")
+
+    # 夹进页面 + 保底尺寸（mm 与像素口径都要守）
+    new_l = max(0.0, min(new_l, page_w_mm))
+    new_r = max(new_l, min(new_r, page_w_mm))
+    new_t = max(0.0, min(new_t, page_h_mm))
+    new_b = max(new_t, min(new_b, page_h_mm))
+    if new_r - new_l < 1.0:
+        new_r = min(page_w_mm, new_l + 1.0)
+    if new_b - new_t < 1.0:
+        new_b = min(page_h_mm, new_t + 1.0)
+
+    meta["expanded"] = bool(meta["sides"])
+    return ({
+        "x_mm": round(new_l, 2), "y_mm": round(new_t, 2),
+        "w_mm": round(new_r - new_l, 2), "h_mm": round(new_b - new_t, 2),
+    }, meta)
+
+
+def neighbor_limits_for_fill(
+    lines: list[dict[str, Any]], index: int, rect: dict[str, float],
+) -> tuple[float | None, float | None]:
+    """算某填空行的上下硬上限（mm）：相邻行下划线中点，防串到上一行答案。
+
+    ★ 用相邻行**书写区顶**（下一行 y - ASCENT）与本行底的中点作为下界，
+      用本行顶与上一行书写区底（上一行 y + DESCENT）的中点作为上界。
+      首尾行返回 None，调用方改用 `EXPAND_MAX_MM`。
+
+    ★★ 注意：这里只覆盖**同一个 seq** 的多行。答题卡上「第31、35、39题」
+       往往各占一整行、是三个独立 seq，物理上却是相邻行——那种情况
+       必须用 `neighbor_limits_for_fill_y(page_line_ys, ...)` 按全页物理行算，
+       否则跨 seq 的相邻题会被误框进来。
+    """
+    y = float(lines[index].get("y_mm") or 0)
+    top = float(rect["y_mm"])
+    bottom = top + float(rect["h_mm"])
+    upper: float | None = None
+    lower: float | None = None
+    if index > 0 and lines[index - 1].get("y_mm") is not None:
+        prev_bottom = float(lines[index - 1]["y_mm"]) + FILL_BLANK_DESCENT_MM
+        upper = (top + prev_bottom) / 2
+    if index < len(lines) - 1 and lines[index + 1].get("y_mm") is not None:
+        next_top = float(lines[index + 1]["y_mm"]) - FILL_BLANK_ASCENT_MM
+        lower = (bottom + next_top) / 2
+    return upper, lower
+
+
+def neighbor_limits_for_fill_y(
+    page_line_ys: list[float], line_y: float, rect: dict[str, float],
+    *, tol_mm: float = 0.5,
+) -> tuple[float | None, float | None]:
+    """按**全页物理行**算上下硬上限（2026-11-20 跨 seq 修复）。
+
+    ★★ 为什么必须有这个函数：`blocks_for_page` 按 `seq` 分组，而答题卡上
+       一行常常对应一道独立题（seq31/35/39 各一行）。此时同一个 seq 只有
+       一行，`neighbor_limits_for_fill` 返回 `(None, None)`，扩张就没有上限，
+       会把上一道题的答案框进来——这在成绩单上完全看不出来。
+
+    入参 `page_line_ys` 是本页所有 fill_blanks 行的下划线 `y_mm`（可重复，
+    函数内部去重排序）；`line_y` 是当前行的下划线 y。用容差匹配，匹配不到
+    就返回 `(None, None)`，由调用方按默认上限处理，绝不猜。
+    """
+    ordered = sorted(set(float(y) for y in page_line_ys))
+    if not ordered:
+        return None, None
+    idx = min(range(len(ordered)), key=lambda i: abs(ordered[i] - float(line_y)))
+    if abs(ordered[idx] - float(line_y)) > tol_mm:
+        return None, None
+    top = float(rect["y_mm"])
+    bottom = top + float(rect["h_mm"])
+    upper: float | None = None
+    lower: float | None = None
+    if idx > 0:
+        prev_bottom = ordered[idx - 1] + FILL_BLANK_DESCENT_MM
+        upper = (top + prev_bottom) / 2
+    if idx < len(ordered) - 1:
+        next_top = ordered[idx + 1] - FILL_BLANK_ASCENT_MM
+        lower = (bottom + next_top) / 2
+    return upper, lower
+
+
+def ink_search_box(
+    box: tuple[int, int, int, int], *, scale: float,
+    page_w_mm: float, page_h_mm: float,
+    top_limit_mm: float | None = None,
+    bottom_limit_mm: float | None = None,
+    image_size: tuple[int, int] | None = None,
+) -> tuple[int, int, int, int]:
+    """把裁切框扩成**墨迹检测窗**：向外扩到最大可扩张范围。
+
+    ★★ 修复的死区（2026-11-20）：
+       原来直接 `detect_ink_bbox(image, (left, top, right, bottom))`，
+       只在裁切框**内部**找墨迹。学生越界写的字在框外，根本进不了检测窗，
+       于是 `top - it > touch_px` 恒为假——「自适应扩张」永远不会触发。
+       合成单测之所以能过，是因为测试直接把框外坐标喂给了扩张函数。
+
+    检测窗的上/下边界取相邻行中线（若有）或固定 MAX_MM，左右各扩 SIDE_MM，
+    再夹进页面与图像尺寸。这样既看得见越界字，又不会把相邻行的字算进来。
+    """
+    left, top, right, bottom = box
+    y_top_mm = (top_limit_mm if top_limit_mm is not None
+                else float(top) / scale - FILL_INK_EXPAND_MAX_MM)
+    y_bot_mm = (bottom_limit_mm if bottom_limit_mm is not None
+                else float(bottom) / scale + FILL_INK_EXPAND_DOWN_MM)
+    x_left_mm = float(left) / scale - FILL_INK_EXPAND_SIDE_MM
+    x_right_mm = float(right) / scale + FILL_INK_EXPAND_SIDE_MM
+    sl = int(round(max(0.0, x_left_mm) * scale))
+    st = int(round(max(0.0, y_top_mm) * scale))
+    sr = int(round(min(page_w_mm, x_right_mm) * scale))
+    sb = int(round(min(page_h_mm, y_bot_mm) * scale))
+    if image_size:
+        sr = min(sr, image_size[0])
+        sb = min(sb, image_size[1])
+    return (max(0, sl), max(0, st), max(sl, sr), max(st, sb))
 
 
 # ══════════════════════════════════════════════════════════════
@@ -555,6 +864,53 @@ def generate_crops_for_card(
                 rect, page_w_mm=page_w_mm, scale=scale)
             right = min(right, image.size[0])
             bottom = min(bottom, image.size[1])
+
+            # ★★ 填空题书写越界自适应扩张（2026-11-20）：
+            #   在固定几何框里检测手写墨迹，只对被触碰的边定向扩张，
+            #   受相邻行中线硬上限约束。检测/扩张都是纯函数，失败就保持原矩形
+            #   （切图是降级功能，绝不让一次 cv2 异常阻断整张卡的切图）。
+            #: ★ P0.5 封闭方框：坐标是排版写死的，直接裁，不再猜墨迹边界。
+            if part.get("from_box"):
+                ink_meta = {"ink": False, "box": True}
+            else:
+                ink_meta = None
+            if (part["kind"] == SubjectiveCrop.KIND_FILL_BLANK
+                    and not part.get("from_box")):
+                try:
+                    # ★★ 检测窗必须扩到裁切框外（否则越界字看不见，
+                    #   扩张永远不触发）；上/下界取相邻行中线，防串答案。
+                    search_box = ink_search_box(
+                        (left, top, right, bottom),
+                        scale=scale, page_w_mm=page_w_mm, page_h_mm=page_h_mm,
+                        top_limit_mm=part.get("top_limit_mm"),
+                        bottom_limit_mm=part.get("bottom_limit_mm"),
+                        image_size=image.size,
+                    )
+                    ink = detect_ink_bbox(image, search_box)
+                    expanded, ink_meta = expand_fill_rect_by_ink(
+                        rect, ink,
+                        box=(left, top, right, bottom), scale=scale,
+                        page_w_mm=page_w_mm, page_h_mm=page_h_mm,
+                        top_limit_mm=part.get("top_limit_mm"),
+                        bottom_limit_mm=part.get("bottom_limit_mm"),
+                    )
+                    if ink_meta.get("expanded"):
+                        rect = expanded
+                        left, top, right, bottom = rect_to_pixels(
+                            rect, page_w_mm=page_w_mm, scale=scale)
+                        right = min(right, image.size[0])
+                        bottom = min(bottom, image.size[1])
+                        logger.info(
+                            "卡 %s 第 %s 题第 %s 段书写越界，扩张方向=%s%s",
+                            card.id, seq, part["part_index"],
+                            ",".join(ink_meta["sides"]),
+                            "（已顶到相邻行上限）" if ink_meta["clamped"] else "",
+                        )
+                except Exception as exc:      # noqa: BLE001 —— 降级，不阻断
+                    logger.warning(
+                        "%s 卡 %s 第 %s 题墨迹检测失败，用原矩形：%s",
+                        W_TOO_SMALL, card.id, seq, exc)
+                    ink_meta = None
             min_h = (CROP_MIN_PX_FILL_BLANK
                      if part["kind"] == SubjectiveCrop.KIND_FILL_BLANK
                      else CROP_MIN_PX)
@@ -585,7 +941,13 @@ def generate_crops_for_card(
                         "kind": part["kind"],
                         "page_no": int(part["page_no"]),
                         "part_count": int(part["part_count"]),
-                        "rect_json": rect,
+                        # `rect_json` 仍以 x/y/w/h 为主键供前端高亮；
+                        # `_ink` 是诊断元信息（是否被扩/方向/是否触上限），
+                        # 前端 rectStyle 只读四个 mm 键，多一个命名空间键不影响。
+                        "rect_json": {
+                            **rect,
+                            "_ink": ink_meta or {"ink": False},
+                        },
                         "asset_id": new_asset.id,
                         "template_version": int(card.template_version),
                     },

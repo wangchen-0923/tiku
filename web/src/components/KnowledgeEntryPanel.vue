@@ -72,16 +72,9 @@ async function load(): Promise<void> {
 
 watch(() => props.nodeId, load, { immediate: true })
 
-/** 按钮为什么不能点。★ 三种原因分开写，因为处理方式完全不同。 */
+/** 按钮为什么不能点。★ 2026-11-24 起只可能是归属原因：
+ *  「有题」不再是禁用理由（编辑生成新版本，旧题依据不漂移）。 */
 function whyDisabled(row: KnowledgeEntry): string {
-  if (row.blocking_nodes.length) {
-    const first = row.blocking_nodes[0]
-    const rest = row.blocking_nodes.length > 1
-      ? ` 等 ${row.blocking_nodes.length} 个知识点`
-      : ''
-    return `该条目关联的 ${first.code}（${first.name}）下已有 ${first.question_count} 题${rest}——`
-      + '知识库是 AI 生题的依据，有点在练时不允许改动依据。'
-  }
   if (row.owner === null) {
     return '这条是学校统一导入的公共条目，只有学校平台账户可以修改。'
   }
@@ -321,11 +314,14 @@ async function remove(row: KnowledgeEntry): Promise<void> {
               <span v-if="row.adopted_count" class="zf-dim">
                 被 AI 采纳 {{ row.adopted_count }} 次
               </span>
+              <!-- ★ 2026-11-24：闸门取消后这里只是「有题引用」的事实提示，
+                   编辑走版本快照不影响已有题目，不再表示「不能改」。 -->
               <span
                 v-if="row.blocking_nodes.length"
                 class="ep__blocked"
+                title="编辑会生成新版本，已引用旧版本的题目不受影响"
               >
-                有题不可改
+                被 {{ row.blocking_nodes.reduce((n, b) => n + b.question_count, 0) }} 题引用
               </span>
             </div>
           </div>

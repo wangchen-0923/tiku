@@ -17,14 +17,41 @@ class ScanBatchSelector:
     """批次查询。"""
 
     @staticmethod
+    def scope_batches(qs: QuerySet[ScanBatch], user) -> QuerySet[ScanBatch]:
+        """按「作业创建人」收窄扫描批次（与 `ScanCardSelector.scope_cards` 同口径）。
+
+        ★ 批次与答题卡是同一族：`ScanBatch` 也没有 `created_by`，
+          归属沿 `batch → assignment.created_by`。
+
+        ★ 两个 selector 的**档位必须一致**：批次收了、卡片没收（或反过来），
+          会出现「批次列表 0 个、但点卡片能打开」这类半开放状态。
+        """
+        # ★ 作业已软删 → 它的批次整体作废。
+        #   以前没有这条：清理测试数据时软删了作业，批次与答题卡
+        #   仍然挂在待办里（首页「待仲裁」照旧显示），因为
+        #   `ScanBatch`/`ScanCard` 本身没有软删字段，过滤只看机构。
+        #   删作业＝这批卡不再需要处理，与「教师看不见别人的卡」同理。
+        qs = qs.filter(assignment__deleted_at__isnull=True)
+        if user is None:
+            return qs
+
+        from apps.common.scoping import Scope, scope_of
+
+        if scope_of(user) == Scope.PLATFORM.value:
+            return qs.none()
+        return qs.filter(assignment__created_by=user)
+
+    @staticmethod
     def list_batches(
         org_id: int,
         *,
+        user=None,
         assignment_id: int | None = None,
         status: str | None = None,
     ) -> QuerySet[ScanBatch]:
         qs = ScanBatch.objects.for_org(org_id).select_related(
             "assignment", "sheet_template", "operator")
+        qs = ScanBatchSelector.scope_batches(qs, user)
         if assignment_id:
             qs = qs.filter(assignment_id=assignment_id)
         if status:
@@ -32,11 +59,11 @@ class ScanBatchSelector:
         return qs.order_by("-id")
 
     @staticmethod
-    def get(org_id: int, batch_id: int) -> ScanBatch | None:
+    def get(org_id: int, batch_id: int, *, user=None) -> ScanBatch | None:
+        qs = ScanBatch.objects.for_org(org_id).filter(pk=batch_id)
+        qs = ScanBatchSelector.scope_batches(qs, user)
         return (
-            ScanBatch.objects.for_org(org_id)
-            .filter(pk=batch_id)
-            .select_related("assignment", "sheet_template", "operator")
+            qs.select_related("assignment", "sheet_template", "operator")
             .first()
         )
 
@@ -58,6 +85,10 @@ class ScanBatchSelector:
         total = sum(by.values())
         done = by.get("AUTO_OK", 0) + by.get("REVIEWED", 0)
         b = ScanBatchSelector.get(org_id, batch_id)
+        # ★ 扫描后自动批改的结果（2026-11-21）：失败不能只躺在日志里。
+        #   `_maybe_auto_grade` 把它写进 `quality_report.auto_grade`，
+        #   这里原样透出，前端据此提示「自动批改未完成 · 重试」。
+        qr = dict(getattr(b, "quality_report", None) or {}) if b else {}
         return {
             "batch_id": batch_id,
             "status": b.status if b else None,
@@ -69,16 +100,62 @@ class ScanBatchSelector:
             "void": by.get("VOID", 0),
             "pending": by.get("PENDING", 0),
             "progress": round(done / total, 4) if total else 0.0,
+            "auto_grade": qr.get("auto_grade"),
         }
 
 
 class ScanCardSelector:
     """扫描卡查询。"""
 
+    # ── 归属收窄（★ 所有取卡的入口都必须过这里）──
+    @staticmethod
+    def scope_cards(qs: QuerySet[ScanCard], user) -> QuerySet[ScanCard]:
+        """按「作业创建人」收窄答题卡。
+
+        ★★ 为什么答题卡要这么收（2026-11-22，缺陷 V-167）：
+
+          `ScanCard` **没有 `created_by`** —— 它不是人建出来的，
+          是扫描/导入产生的。它的归属只能沿着
+          `card → assignment.created_by` 找到。
+
+          在此之前所有取卡入口只做 `for_org(org_id)`，于是**任何一个教师
+          都能看到全校的答题卡**。实测教师 `spr123`（自己 0 道题、0 份卷）
+          首页「待仲裁答题卡」显示 **8 张**，点进去还能逐张复核 ——
+          那些卡全是平台管理员名下作业的。
+
+        ★ 三个档位：
+          · `user is None`   —— 保留旧行为，仅供脚本/内部统计使用；
+          · 系统管理员（L3）—— 明细一律不给（与题目/试卷同口径）；
+          · 平台管理员与教师 —— **只看自己作业的卡**（D1 定稿：不混合视图，
+            管理员要看某位教师的资产走独立的「资产管理」页）。
+
+        ★ 用 `assignment__created_by` 而不是 `scan_batch__operator`：
+          操作人是「谁扫的」，可能是帮别人代扫；作业主人才是数据的主人。
+          两个字段在正常流程里指向同一人，但代扫场景下会分叉。
+        """
+        # ★ 作业已软删 → 卡作废（同 `scope_batches`）。
+        #   `ScanCard.assignment` 可为空（历史导入卡），不能简单用
+        #   `filter(assignment__deleted_at__isnull=True)` —— 那是 INNER JOIN，
+        #   会把「没有作业的卡」一起丢掉。
+        from django.db.models import Q
+
+        qs = qs.filter(
+            Q(assignment__isnull=True) | Q(assignment__deleted_at__isnull=True)
+        )
+        if user is None:
+            return qs
+
+        from apps.common.scoping import Scope, scope_of
+
+        if scope_of(user) == Scope.PLATFORM.value:
+            return qs.none()
+        return qs.filter(assignment__created_by=user)
+
     @staticmethod
     def list_cards(
         org_id: int,
         *,
+        user=None,
         batch_id: int | None = None,
         assignment_id: int | None = None,
         statuses: list[str] | None = None,
@@ -89,6 +166,7 @@ class ScanCardSelector:
     ) -> QuerySet[ScanCard]:
         qs = ScanCard.objects.for_org(org_id).select_related(
             "student", "raw_asset", "rectified_asset", "source_image_asset")
+        qs = ScanCardSelector.scope_cards(qs, user)
         if batch_id:
             qs = qs.filter(scan_batch_id=batch_id)
         if assignment_id:
@@ -204,18 +282,23 @@ class ScanCardSelector:
         }
 
     @staticmethod
-    def get(org_id: int, card_id: int) -> ScanCard | None:
+    def get(org_id: int, card_id: int, *, user=None) -> ScanCard | None:
+        """按 id 取卡。
+
+        ★ 传 `user` 时按归属收窄：别人的卡返回 `None` → 视图抛 404。
+          用 404 不用 403，与「跨机构读图」同口径：不泄露「这张卡存在」。
+        """
+        qs = ScanCard.objects.for_org(org_id).filter(pk=card_id)
+        qs = ScanCardSelector.scope_cards(qs, user)
         return (
-            ScanCard.objects.for_org(org_id)
-            .filter(pk=card_id)
-            .select_related("student", "raw_asset", "rectified_asset",
-                            "display_asset", "scan_batch", "assignment")
+            qs.select_related("student", "raw_asset", "rectified_asset",
+                              "display_asset", "scan_batch", "assignment")
             .first()
         )
 
     @staticmethod
     def review_queue_qs(
-        org_id: int, *, batch_id: int | None = None
+        org_id: int, *, user=None, batch_id: int | None = None
     ) -> QuerySet[ScanCard]:
         """待复核队列的**未截断**查询集（计数与分页都基于它）。
 
@@ -228,6 +311,9 @@ class ScanCardSelector:
           在切片之后 `.count()` 拿到的是 `min(limit, total)`，
           首页就会永远显示「200」或「1」。所以把**条件**和**截断**
           拆成两层，`review_queue()` 保留原行为（向后兼容）。
+
+        ★★ `user`（2026-11-22 补，V-167）：首页卡片与队列**必须传同一个 user**。
+          不传就是「本校全部卡」——教师首页因此显示 8 张别人的卡。
         """
         from django.db.models import Q
 
@@ -241,13 +327,15 @@ class ScanCardSelector:
             .exclude(status="PENDING")
             .select_related("student", "raw_asset", "rectified_asset")
         )
+        qs = ScanCardSelector.scope_cards(qs, user)
         if batch_id:
             qs = qs.filter(scan_batch_id=batch_id)
         return qs.order_by("student_id", "id")
 
     @staticmethod
     def review_queue(
-        org_id: int, *, limit: int = 200, batch_id: int | None = None
+        org_id: int, *, user=None, limit: int = 200,
+        batch_id: int | None = None,
     ) -> QuerySet[ScanCard]:
         """待复核队列（前 `limit` 条）。
 
@@ -262,4 +350,4 @@ class ScanCardSelector:
         ★ 过滤条件在 `review_queue_qs()`，本方法只负责截断。
         """
         return ScanCardSelector.review_queue_qs(
-            org_id, batch_id=batch_id)[:limit]
+            org_id, user=user, batch_id=batch_id)[:limit]

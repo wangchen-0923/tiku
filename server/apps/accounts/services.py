@@ -962,3 +962,199 @@ class StudentIdentityService:
         if nm and user.real_name != nm:
             user.real_name = nm
             user.save(update_fields=["real_name", "updated_at"])
+
+
+# ══════════════════════════════════════════════════════════════
+#  ★ 学生账号密码（身份行的「升级」：不建新表、不迁历史）
+# ══════════════════════════════════════════════════════════════
+
+
+class StudentAccountService:
+    """给既有学生身份行设密码，并用它做学生端登录。
+
+    ★★ 这里**不新建账号**：`StudentIdentityService.ensure()` 已经为每个学号
+      建了 `role=STUDENT` 的 `User` 行，七张业务表都挂它的 `student_id`。
+      「升级」就是给这一行写一份可用密码哈希，历史数据天然归位。
+
+    ★ 与教师端 `AuthService.login()` 的区别：
+      · 教师端返回 JWT；学生端只返回**学生令牌**（`/p/` 列表与结果用）；
+      · 教师端账号是 `username`；学生端允许「完整账号」或「学号 + 班级码」；
+      · 两者共用同一套限流与弱口令规则，失败提示都不泄露账号是否存在。
+    """
+
+    @staticmethod
+    @transaction.atomic
+    def activate_password(
+        *,
+        org_id: int,
+        student_identity_id: int,
+        student_no: str,
+        new_password: str,
+        old_password: str | None = None,
+        operator_id: int | None = None,
+    ) -> User:
+        """首次设密 / 已设密后改密。
+
+        ★ 已设密时**必须验旧密码**：学生令牌来自弱认人（班级码 + 学号姓名），
+          不验旧密码等于让知道同学学号的人把本人账号锁死。
+        """
+        user = User._base_manager.filter(
+            pk=student_identity_id, org_id=org_id, role=Role.STUDENT,
+            deleted_at__isnull=True,
+        ).first()
+        if user is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="学生身份不存在")
+        if not user.is_active:
+            raise ZfError(ErrorCode.AUTH_FORBIDDEN, detail="账号已停用")
+        if StudentIdentityService.student_no_from_username(user.username) \
+                != str(student_no).strip():
+            raise ZfError(ErrorCode.AUTH_FORBIDDEN, detail="身份与学号不匹配")
+
+        already = user.can_login
+        if already and not user.check_password(old_password or ""):
+            raise ZfError(ErrorCode.AUTH_INVALID_CREDENTIALS, detail="原密码不正确")
+        UserService._check_password_strength(new_password)
+        if already and user.check_password(new_password):
+            raise ValidationFailed(detail="新密码不能与原密码相同")
+
+        user.set_password_and_save(new_password)
+        audit_log.record_strict(
+            A_PASSWORD_CHANGE if already else A_PASSWORD_RESET,
+            user, operator_id or user.id,
+            after={"target_username": user.username, "activated": not already},
+            reason="学生端设置密码" if not already else "学生端修改密码",
+        )
+        return user
+
+    @staticmethod
+    def _resolve_user(
+        *, account: str, entry_code: str,
+    ) -> tuple[int, str, str]:
+        """解析登录账号 → `(org_id, username, student_no)`。
+
+        账号可以是完整身份用户名 `stu-{org_id}-{学号}`，也可以只填学号；
+        只填学号且跨机构重名时要求补班级练习码，**不靠猜**。
+        """
+        from apps.practice.tokens import InvalidCredential, verify_entry_code
+
+        raw = str(account or "").strip()
+        if not raw:
+            raise ZfError(ErrorCode.AUTH_INVALID_CREDENTIALS,
+                          detail="请输入账号与密码")
+        code = str(entry_code or "").strip()
+
+        if StudentIdentityService.is_identity_username(raw):
+            parts = raw.split("-", 2)
+            if len(parts) != 3 or not parts[1].isdigit() or not parts[2]:
+                raise ZfError(ErrorCode.AUTH_INVALID_CREDENTIALS,
+                              detail="账号或密码错误")
+            return int(parts[1]), raw, parts[2]
+
+        student_no = raw
+        if code:
+            try:
+                ctx = verify_entry_code(code)
+            except InvalidCredential as exc:
+                raise ZfError(ErrorCode.AUTH_INVALID_CREDENTIALS,
+                              detail=str(exc)) from exc
+            return ctx["org_id"], \
+                StudentIdentityService.username_for(ctx["org_id"], student_no), \
+                student_no
+
+        rows = User._base_manager.filter(
+            role=Role.STUDENT, deleted_at__isnull=True,
+            username__endswith=f"-{student_no}",
+        )
+        matches = [
+            u for u in rows
+            if StudentIdentityService.student_no_from_username(u.username)
+            == student_no
+        ]
+        if len(matches) > 1:
+            raise ValidationFailed(
+                detail="存在多个同学号账号，请同时填写班级练习码")
+        if not matches:
+            raise ZfError(ErrorCode.AUTH_INVALID_CREDENTIALS,
+                          detail="账号或密码错误")
+        return int(matches[0].org_id), matches[0].username, student_no
+
+    @staticmethod
+    def login(
+        *, account: str, password: str, entry_code: str = "",
+        ip: str | None = None, user_agent: str = "",
+    ) -> dict[str, Any]:
+        """学号/账号 + 密码 → 学生令牌（与班级码认人签发同一种令牌）。"""
+        from apps.practice.tokens import issue_student_token
+
+        pwd = str(password or "")
+        org_id, username, student_no = StudentAccountService._resolve_user(
+            account=account, entry_code=entry_code)
+        if not pwd:
+            raise ZfError(ErrorCode.AUTH_INVALID_CREDENTIALS,
+                          detail="请输入账号与密码")
+
+        if _too_many_failures(username, ip):
+            audit_log.record(
+                A_LOGIN_FAIL, ("User", 0), None, org_id=org_id,
+                after={"username": username, "ip": ip, "reason": "RATE_LIMITED"},
+            )
+            raise ZfError(
+                ErrorCode.COMMON_RATE_LIMITED,
+                f"登录失败次数过多，请 "
+                f"{int(get_config('auth.login_lock_seconds')) // 60} 分钟后再试",
+            )
+
+        user = User._base_manager.filter(
+            username=username, org_id=org_id, role=Role.STUDENT,
+            deleted_at__isnull=True,
+        ).first()
+        if user is None or not user.can_login or not user.check_password(pwd):
+            n = _bump_failures(username, ip)
+            audit_log.record(
+                A_LOGIN_FAIL, ("User", 0), None, org_id=org_id,
+                after={"username": username, "ip": ip, "attempt": n},
+            )
+            max_try = int(get_config("auth.login_max_attempts"))
+            left = max(0, max_try - n)
+            raise ZfError(
+                ErrorCode.AUTH_INVALID_CREDENTIALS,
+                "账号或密码错误"
+                + (f"（还可尝试 {left} 次）" if left <= 3 else ""),
+            )
+
+        if not user.is_active:
+            _bump_failures(username, ip)
+            audit_log.record(
+                A_LOGIN_FAIL, user, None,
+                after={"username": username, "ip": ip, "reason": "DISABLED"},
+            )
+            raise ZfError(ErrorCode.AUTH_INVALID_CREDENTIALS,
+                          detail="账号或密码错误")
+
+        from apps.org.models import ClassroomStudent
+
+        roster = (
+            ClassroomStudent.objects.for_org(org_id)
+            .filter(student_id=user.id)
+            .order_by("-id")
+            .first()
+        )
+        classroom_id = int(roster.classroom_id) if roster else 0
+        name = (roster.name if roster else "") or user.real_name or student_no
+        _clear_failures(username, ip)
+        User.objects.filter(pk=user.pk).update(
+            last_login=timezone.now(), last_login_ip=ip or None)
+        audit_log.record(
+            A_LOGIN_OK, user, user.id,
+            after={"ip": ip, "user_agent": user_agent[:200], "mode": "PASSWORD"},
+        )
+        return {
+            "token": issue_student_token(
+                org_id=org_id, classroom_id=classroom_id,
+                student_identity_id=user.id, student_no=student_no,
+            ),
+            "student_no": student_no,
+            "name": name,
+            "username": username,
+            "has_password": True,
+        }

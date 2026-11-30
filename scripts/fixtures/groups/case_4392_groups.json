@@ -1,0 +1,128 @@
+{
+ "meta": {
+  "batch": 4392,
+  "filename": "",
+  "exported_at": "2026-11-04T15:44:10",
+  "group_count": 2,
+  "child_count": 11,
+  "note": "题组（材料 + 小题）的固定夹具。材料取自 group 项的 `raw_segment.stem_text`，小题取自 `parent_group_no` 相同的 child 项。**只读导出**，不含答案（该批 answer_raw 为空）。"
+ },
+ "groups": [
+  {
+   "group_no": 2,
+   "item_seq": 42,
+   "page": 10,
+   "printed_seq": 42,
+   "group_kind": "CALCULATION",
+   "group_title": "三、分析、作图、计算题（本大题共3 小题，共40 分）",
+   "material_stem": "如图6-2-10 所示螺旋压力机，D1=40mm,D2=80mm,轮2 的直径为40mm,若电机转速为1200r/min,方向如\n图所示，构件2 只能在A、B 两点间移动，试回答下列问题。（第（3）题每空2 分，第（4）题最后一空2\n分，其余每空1 分，本题共12 分）",
+   "material_figures": [
+    {
+     "page": 10,
+     "bbox": [
+      152.63999938964844,
+      459.4799499511719,
+      458.39996337890625,
+      677.7599487304688
+     ],
+     "attach_point": "MATERIAL",
+     "binding_method": "CAPTION",
+     "confidence": null
+    }
+   ],
+   "children": [
+    {
+     "item_seq": 43,
+     "group_seq": 1,
+     "qtype": "ANALYSIS",
+     "stem_text": "该传动机构是由带传动、        传动和            传动组成。"
+    },
+    {
+     "item_seq": 44,
+     "group_seq": 2,
+     "qtype": "ANALYSIS",
+     "stem_text": "图中螺母做       运动，螺杆做          运动。（填“回转”“直线移动”“固定不动”或“既\n回转又移动”）"
+    },
+    {
+     "item_seq": 45,
+     "group_seq": 3,
+     "qtype": "ANALYSIS",
+     "stem_text": "轮2 运动到A 点的线速度为       m/s,运动到B 点的线速度为        m/s。"
+    },
+    {
+     "item_seq": 46,
+     "group_seq": 4,
+     "qtype": "ANALYSIS",
+     "stem_text": "图示状态，锤头向       运动，其中在    点锤头运速度最大且最大运动速度为        m/s。"
+    }
+   ]
+  },
+  {
+   "group_no": 3,
+   "item_seq": 47,
+   "page": 11,
+   "printed_seq": 43,
+   "group_kind": "CALCULATION",
+   "group_title": "三、分析、作图、计算题（本大题共3 小题，共40 分）",
+   "material_stem": "识读零件图，回答下列问题。（第（7）题2 分，其余每空1 分，本题共16 分）",
+   "material_figures": [
+    {
+     "page": 11,
+     "bbox": [
+      24.959999084472656,
+      82.32000732421875,
+      574.4400024414062,
+      421.67999267578125
+     ],
+     "attach_point": "MATERIAL",
+     "binding_method": "CAPTION",
+     "confidence": null
+    }
+   ],
+   "children": [
+    {
+     "item_seq": 48,
+     "group_seq": 1,
+     "qtype": "ANALYSIS",
+     "stem_text": "该零件的名称是                ，材料是             ，解释牌号含义          。"
+    },
+    {
+     "item_seq": 49,
+     "group_seq": 2,
+     "qtype": "ANALYSIS",
+     "stem_text": "该零件共用了    个图形来表达，其中主视图采用了两个相交的剖切平面剖得的              剖\n视图 ，主视图上方表示键槽型式的图形称为           ，主视图下方的两个的图形称为             。"
+    },
+    {
+     "item_seq": 50,
+     "group_seq": 3,
+     "qtype": "ANALYSIS",
+     "stem_text": "主视图右端标有3×1.5 的是        槽，其中3 表示槽的       尺寸，1.5 表示槽的       尺寸。"
+    },
+    {
+     "item_seq": 51,
+     "group_seq": 4,
+     "qtype": "ANALYSIS",
+     "stem_text": "4-M10-6H 螺纹孔定位尺寸为              和           。"
+    },
+    {
+     "item_seq": 52,
+     "group_seq": 5,
+     "qtype": "ANALYSIS",
+     "stem_text": "Φ35±0.008 外圆和孔可以形成                基准制的配合。"
+    },
+    {
+     "item_seq": 53,
+     "group_seq": 6,
+     "qtype": "ANALYSIS",
+     "stem_text": "该零件表面要求最高的表面粗糙度代号为            。"
+    },
+    {
+     "item_seq": 54,
+     "group_seq": 7,
+     "qtype": "ANALYSIS",
+     "stem_text": "解释形位公差\n的含义                                 。"
+    }
+   ]
+  }
+ ]
+}

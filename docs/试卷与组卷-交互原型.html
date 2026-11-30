@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>知否 · 试卷与组卷交互原型</title>
+<style>
+  :root {
+    --blue: #185FA5; --blue-50: #E6F1FB; --blue-border: #B5D4F4;
+    --ink: #1C1C1A; --ink-2: #6B6B66; --ink-3: #9C9C96;
+    --page: #F6F6F4; --card: #FFFFFF;
+    --line: rgba(28,28,26,.14); --line-soft: rgba(28,28,26,.08);
+    --easy-bg: #EAF3DE; --easy-fg: #3B6D11;
+    --mid-bg: #FAEEDA; --mid-fg: #854F0B;
+    --hard-bg: #FCEBEB; --hard-fg: #A32D2D;
+    --none-bg: #F1EFE8; --none-fg: #5F5E5A;
+    --pub-bg: #E1F5EE; --pub-fg: #0F6E56;
+    --r-md: 8px; --r-lg: 12px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: "PingFang SC","Microsoft YaHei",system-ui,sans-serif; background: var(--page); color: var(--ink); font-size: 14px; line-height: 1.6; }
+  .page { max-width: 1320px; margin: 0 auto; padding: 24px 24px 80px; }
+  .crumb { font-size: 13px; color: var(--ink-2); margin-bottom: 14px; display: flex; gap: 6px; align-items: center; }
+  .lnk { color: var(--blue); cursor: pointer; }
+  .lnk:hover { text-decoration: underline; }
+  .pageseg { margin-left: auto; display: flex; border: 1px solid var(--line); border-radius: var(--r-md); overflow: hidden; }
+  .pageseg button { padding: 6px 14px; font-size: 13px; background: var(--card); border: none; cursor: pointer; color: var(--ink-2); }
+  .pageseg button.on { background: var(--blue-50); color: var(--blue); font-weight: 600; }
+  .pageseg button + button { border-left: 1px solid var(--line-soft); }
+  .btn { padding: 6px 14px; border-radius: var(--r-md); font-size: 13px; background: var(--card); border: 1px solid var(--line); color: var(--ink); cursor: pointer; }
+  .btn:hover { border-color: var(--blue); color: var(--blue); }
+  .btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .btn.primary:hover { background: #12497F; }
+  .btn.danger { color: var(--hard-fg); }
+  .btn.sm { padding: 3px 10px; font-size: 12px; }
+  .pill { display: inline-block; font-size: 12px; padding: 2px 10px; border-radius: 999px; }
+  .pill.blue { background: var(--blue-50); color: var(--blue); }
+  .pill.pub { background: var(--pub-bg); color: var(--pub-fg); }
+  .pill.mid { background: var(--mid-bg); color: var(--mid-fg); }
+  .pill.hard { background: var(--hard-bg); color: var(--hard-fg); }
+  .pill.none { background: var(--none-bg); color: var(--none-fg); }
+  .tag { font-size: 12px; padding: 1px 8px; border-radius: 4px; background: var(--blue-50); color: var(--blue); }
+  .tag.dim { background: var(--none-bg); color: var(--none-fg); }
+  .card { background: var(--card); border: 1px solid var(--line-soft); border-radius: var(--r-lg); }
+  .fin, .fsel { width: 100%; padding: 7px 12px; border-radius: var(--r-md); border: 1px solid var(--line); font-size: 13px; font-family: inherit; background: var(--card); color: var(--ink); outline: none; }
+  .fin:focus, .fsel:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(24,95,165,.12); }
+  .pgview { display: none; } .pgview.on { display: block; }
+  .pt { font-size: 20px; font-weight: 600; }
+  .hint { font-size: 12px; color: var(--ink-2); }
+  .sp { flex: 1; }
+  kbd { display: inline-block; padding: 0 6px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; background: var(--none-bg); font-family: ui-monospace, monospace; font-size: 12px; line-height: 18px; }
+
+  /* ══ 试卷列表 ══ */
+  .pl-head { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
+  .pl-filters { display: flex; gap: 8px; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--line-soft); flex-wrap: wrap; }
+  .pl-filters .fin { width: 240px; }
+  .pl-filters .fsel { width: 140px; }
+  .pl-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .pl-table th { text-align: left; font-weight: 500; font-size: 12px; color: var(--ink-2); padding: 10px 16px; border-bottom: 1px solid var(--line-soft); white-space: nowrap; }
+  .pl-table td { padding: 11px 16px; border-bottom: 1px solid var(--line-soft); vertical-align: middle; }
+  .pl-table tr:hover td { background: #FAFAF8; }
+  .pl-title { font-weight: 500; }
+  .pl-id { font-family: ui-monospace, monospace; font-size: 11px; color: var(--ink-3); }
+  .pl-acts { display: flex; gap: 10px; }
+  .pl-acts .lnk { font-size: 13px; }
+
+  /* ══ 组卷工作台 ══ */
+  .pc-top { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 12px 16px; margin-bottom: 12px; }
+  .pc-top h1 { font-size: 20px; font-weight: 600; }
+  .pc-grid { display: grid; grid-template-columns: 320px minmax(0,1fr) 320px; gap: 12px; align-items: start; }
+  @media (max-width: 1240px) { .pc-grid { grid-template-columns: 300px minmax(0,1fr); } .pc-pool { grid-column: 1 / -1; } }
+  .pc-pane { padding: 14px 16px; }
+  .pc-pane h2 { font-size: 14px; font-weight: 600; margin-bottom: 12px; display: flex; align-items: center; gap: 8px; }
+  .frow { margin-bottom: 12px; }
+  .flb { display: block; font-size: 12px; color: var(--ink-2); margin-bottom: 5px; }
+  .rule-row { display: flex; gap: 8px; }
+  .rule-row > * { flex: 1; }
+  .tchiprow { display: flex; gap: 6px; flex-wrap: wrap; }
+  .tchip { display: flex; align-items: center; gap: 6px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 999px; font-size: 12px; background: var(--card); }
+  .tchip b { font-weight: 600; }
+  .tchip input { width: 34px; border: none; border-bottom: 1px solid var(--line); text-align: center; font: inherit; font-size: 12px; background: transparent; outline: none; }
+  .rangebar { display: flex; gap: 8px; align-items: center; }
+  .rangebar .fin { width: 70px; text-align: center; }
+
+  /* 当前卷面 */
+  .paper-total { display: flex; gap: 16px; font-size: 12px; color: var(--ink-2); padding: 8px 12px; background: var(--none-bg); border-radius: var(--r-md); margin-bottom: 12px; }
+  .paper-total b { color: var(--ink); font-size: 14px; }
+  .sec { border: 1px solid var(--line-soft); border-radius: var(--r-md); margin-bottom: 10px; overflow: hidden; }
+  .sec-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: #FAFAF8; font-size: 13px; }
+  .sec-head b { font-weight: 600; }
+  .qrow { display: flex; align-items: flex-start; gap: 8px; padding: 9px 12px; border-top: 1px dashed var(--line-soft); font-size: 13px; }
+  .qrow .no { width: 26px; color: var(--ink-3); font-size: 12px; flex-shrink: 0; }
+  .qrow .body { flex: 1; min-width: 0; }
+  .qrow .stem { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .qrow .meta { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--ink-3); margin-top: 2px; }
+  .qrow .acts { display: flex; gap: 6px; flex-shrink: 0; }
+  .qrow .x { border: none; background: none; color: var(--ink-3); cursor: pointer; font-size: 15px; line-height: 1; }
+  .qrow .x:hover { color: var(--hard-fg); }
+  .qrow.is-fig { background: rgba(250,238,218,.35); }
+
+  /* 定稿检查 */
+  .checkline { display: flex; gap: 8px; align-items: center; padding: 8px 12px; border: 1px solid var(--line-soft); border-radius: var(--r-md); margin-bottom: 8px; font-size: 13px; }
+  .checkline .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+  .checkline.ok .dot { background: #639922; }
+  .checkline.warn .dot { background: #EF9F27; }
+  .checkline.err .dot { background: #E5484D; }
+  .checkline .go { margin-left: auto; font-size: 12px; }
+
+  /* 候选池 */
+  .pool-search { display: flex; gap: 6px; margin-bottom: 8px; }
+  .pool-search .fin { flex: 1; min-width: 0; }
+  .pool-search .btn { flex: none; white-space: nowrap; }
+  .pool-list { max-height: 520px; overflow: auto; }
+  .pool-item { padding: 8px 10px; border-bottom: 1px solid var(--line-soft); font-size: 13px; }
+  .pool-item .meta { display: flex; gap: 6px; align-items: center; margin-top: 3px; font-size: 12px; color: var(--ink-3); }
+  .pool-item .stem { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .pool-item .add { float: right; }
+
+  /* 预览与导出 */
+  .pv-wrap { display: flex; gap: 14px; align-items: flex-start; }
+  .pv-side { width: 280px; flex-shrink: 0; padding: 14px 16px; }
+  .pv-side .frow { margin-bottom: 10px; }
+  .chk { display: flex; gap: 6px; align-items: center; font-size: 13px; margin-bottom: 8px; cursor: pointer; }
+  .sheet { flex: 1; background: #fff; border: 1px solid var(--line); border-radius: 2px; padding: 46px 54px; box-shadow: 0 2px 14px rgba(28,28,26,.06); font-family: "Songti SC", "SimSun", serif; }
+  .sheet h1 { font-size: 20px; text-align: center; font-weight: 600; margin-bottom: 6px; }
+  .sheet .sub { text-align: center; font-size: 12px; color: var(--ink-2); margin-bottom: 18px; }
+  .sheet .sec-t { font-size: 14px; font-weight: 600; margin: 16px 0 8px; }
+  .sheet .q { font-size: 13.5px; margin-bottom: 10px; line-height: 1.9; }
+  .sheet .ans { color: var(--pub-fg); font-size: 12px; }
+  .sheet .fig { height: 70px; border: 1px dashed var(--blue-border); border-radius: 6px; margin: 6px 0; display: flex; align-items: center; justify-content: center; color: var(--blue); font-size: 11px; font-family: sans-serif; }
+  .sheet .cardzone { margin-top: 18px; border-top: 2px dashed var(--line); padding-top: 12px; }
+  .blankline { border-bottom: 1px solid var(--ink-3); display: inline-block; min-width: 60px; }
+
+  /* 体检弹层 */
+  .mask { position: fixed; inset: 0; background: rgba(28,28,26,.42); display: none; z-index: 50; }
+  .mask.show { display: block; }
+  .modal { position: fixed; left: 50%; top: 50%; transform: translate(-50%,-50%); width: 560px; max-height: 82vh; overflow: auto; background: var(--card); border-radius: var(--r-lg); z-index: 51; display: none; box-shadow: 0 18px 50px rgba(0,0,0,.18); }
+  .modal.show { display: block; }
+  .modal-head { display: flex; align-items: center; padding: 14px 18px; border-bottom: 1px solid var(--line-soft); font-weight: 600; }
+  .modal-head .x { margin-left: auto; cursor: pointer; color: var(--ink-2); border: none; background: none; font-size: 18px; }
+  .modal-body { padding: 16px 18px; }
+  .modal-foot { display: flex; gap: 8px; justify-content: flex-end; padding: 12px 18px; border-top: 1px solid var(--line-soft); }
+  .toast { position: fixed; top: 24px; left: 50%; transform: translateX(-50%); background: var(--ink); color: #fff; font-size: 13px; padding: 9px 18px; border-radius: var(--r-md); z-index: 60; opacity: 0; pointer-events: none; transition: opacity 200ms; }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <div class="crumb">
+    <a class="lnk" onclick="toast('演示：返回概览')">概览</a><span>/</span>
+    <span id="crumbCur">试卷</span>
+    <div class="pageseg">
+      <button id="pg-list" class="on" onclick="switchPage('list')">试卷列表</button>
+      <button id="pg-compose" onclick="switchPage('compose')">组卷工作台</button>
+      <button id="pg-preview" onclick="switchPage('preview')">预览与导出</button>
+    </div>
+  </div>
+
+  <!-- ═══════════ 试卷列表 ═══════════ -->
+  <div class="pgview on" id="view-list">
+    <div class="pl-head">
+      <h1 class="pt">试卷</h1>
+      <button class="btn" onclick="toast('演示：打开试卷模板')">模板</button>
+      <div class="sp"></div>
+      <button class="btn primary" onclick="openCreate()">新建试卷</button>
+    </div>
+
+    <div class="card" style="overflow:hidden">
+      <div class="pl-filters">
+        <input class="fin" placeholder="搜索试卷标题" oninput="plKeyword=this.value;renderPapers()">
+        <select class="fsel" onchange="plStatus=this.value;renderPapers()">
+          <option value="">全部状态</option>
+          <option value="DRAFT">草稿</option>
+          <option value="READY">待发布</option>
+          <option value="PUBLISHED">已发布</option>
+        </select>
+        <select class="fsel">
+          <option>机械基础（JXJC）</option>
+        </select>
+        <div class="sp"></div>
+        <span class="hint" id="plCount"></span>
+      </div>
+      <table class="pl-table">
+        <thead><tr>
+          <th style="width:220px">试卷</th><th>状态</th><th>用途</th><th>组卷方式</th>
+          <th>题量</th><th>总分</th><th>更新时间</th><th style="width:150px">操作</th>
+        </tr></thead>
+        <tbody id="plBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- ═══════════ 组卷工作台 ═══════════ -->
+  <div class="pgview" id="view-compose">
+    <div class="card pc-top">
+      <h1>机械基础 · 期中考试 A 卷</h1>
+      <span class="pill mid" id="paperStatus">待发布</span>
+      <span class="hint">#10021</span>
+      <div class="sp"></div>
+      <button class="btn" onclick="toast('配置已保存')">保存配置</button>
+      <button class="btn" onclick="compose()">按规则组卷</button>
+      <button class="btn" onclick="switchPage('preview')">预览与导出</button>
+      <button class="btn primary" onclick="openCheck()">发布</button>
+    </div>
+
+    <div class="pc-grid">
+      <!-- 抽题规则 -->
+      <div class="card pc-pane">
+        <h2>抽题规则</h2>
+        <div class="frow"><span class="flb">题量 / 总分</span>
+          <div class="rule-row">
+            <input class="fin" id="ruleCount" value="20" oninput="onRule()">
+            <input class="fin" id="ruleScore" value="100" oninput="onRule()">
+          </div>
+        </div>
+        <div class="frow"><span class="flb">难度区间</span>
+          <div class="rangebar">
+            <input class="fin" value="1.0"><span class="hint">–</span><input class="fin" value="4.5">
+          </div>
+        </div>
+        <div class="frow"><span class="flb">题型分布</span>
+          <div class="tchiprow">
+            <span class="tchip">单选 <input value="10"></span>
+            <span class="tchip">多选 <input value="4"></span>
+            <span class="tchip">判断 <input value="6"></span>
+          </div>
+        </div>
+        <div class="frow"><span class="flb">知识点范围</span>
+          <button class="btn" style="width:100%;text-align:left" onclick="toast('演示：选择知识点（当前 12 个）')">
+            已选 <b>12</b> 个知识点 ▾
+          </button>
+        </div>
+        <div class="frow" style="margin-bottom:0"><span class="flb">配图</span>
+          <div class="chk"><input type="checkbox" checked> 只用配图已确认的题</div>
+        </div>
+      </div>
+
+      <!-- 当前卷面 -->
+      <div class="card pc-pane">
+        <h2>当前卷面
+          <span class="pill blue" id="paperStat">18 题 · 92 分</span>
+        </h2>
+        <div class="paper-total">
+          <span>题量 <b id="sumQ">18</b></span>
+          <span>总分 <b id="sumS">92</b></span>
+          <span>大题 <b>3</b></span>
+          <span>预计用时 <b>75</b> 分钟</span>
+        </div>
+        <div id="paperBody"></div>
+        <div class="card" style="margin-top:12px;padding:4px">
+          <div class="checkline err"><span class="dot"></span>
+            <span>配图未确认 <b>1</b> 道</span>
+            <span class="lnk go" onclick="toast('演示：跳到该题确认配图')">去确认 →</span>
+          </div>
+          <div class="checkline ok"><span class="dot"></span>
+            <span>答案缺失 <b>0</b> 道</span>
+          </div>
+          <div class="checkline warn"><span class="dot"></span>
+            <span>分值合计与设定差 <b>8</b> 分</span>
+            <span class="lnk go" onclick="toast('演示：按大题自动配分')">自动配分 →</span>
+          </div>
+          <div class="checkline ok" style="margin-bottom:0"><span class="dot"></span>
+            <span>重复题 <b>0</b> 道</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 候选池 -->
+      <div class="card pc-pane pc-pool">
+        <h2>候选池 <span class="hint" id="poolCount"></span></h2>
+        <div class="pool-search">
+          <input class="fin" placeholder="搜索题干" oninput="poolKeyword=this.value;renderPool()">
+          <button class="btn sm" onclick="toast('演示：按当前规则筛候选')">筛选</button>
+        </div>
+        <div class="pool-list" id="poolBody"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ═══════════ 预览与导出 ═══════════ -->
+  <div class="pgview" id="view-preview">
+    <div class="pv-wrap">
+      <div class="card pv-side">
+        <div class="frow"><span class="flb">导出格式</span>
+          <select class="fsel"><option>PDF（A4 双面）</option><option>Word（可编辑）</option></select>
+        </div>
+        <div class="frow"><span class="flb">卷面</span>
+          <label class="chk"><input type="checkbox" id="showAnswer" onchange="renderSheet()"> 附参考答案</label>
+          <label class="chk"><input type="checkbox" id="showCard" onchange="renderSheet()"> 附答题卡</label>
+          <label class="chk"><input type="checkbox" checked> 显示分值</label>
+        </div>
+        <div class="frow"><span class="flb">卷头</span>
+          <input class="fin" value="柳市职业技术学校 · 2026 学年第一学期">
+        </div>
+        <button class="btn primary" style="width:100%;margin-top:4px" onclick="toast('演示：导出 PDF（后台生成，完成后可下载）')">导出</button>
+      </div>
+      <div class="sheet" id="sheet"></div>
+    </div>
+  </div>
+
+</div>
+
+<!-- 新建试卷 -->
+<div class="mask" id="mask" onclick="closeModal()"></div>
+<div class="modal" id="modalCreate">
+  <div class="modal-head">新建试卷<span class="x" onclick="closeModal()">×</span></div>
+  <div class="modal-body">
+    <div class="frow"><span class="flb">课程</span>
+      <select class="fsel"><option>机械基础（JXJC）</option></select>
+    </div>
+    <div class="frow"><span class="flb">标题</span>
+      <input class="fin" id="newTitle" value="机械基础 · 期中考试 A 卷">
+    </div>
+    <div class="frow"><span class="flb">用途</span>
+      <select class="fsel"><option>期中考试</option><option>期末考试</option><option>随堂练习</option></select>
+    </div>
+    <div class="frow"><span class="flb">组卷方式</span>
+      <div class="chk"><input type="radio" name="mode" checked> 规则组卷（填规则后一键自动抽题）</div>
+      <div class="chk"><input type="radio" name="mode"> 学情组卷（只抽所选薄弱知识点的题）</div>
+      <div class="chk"><input type="radio" name="mode"> 手动组卷（自己从候选池挑）</div>
+    </div>
+    <div class="frow" style="margin-bottom:0"><span class="flb">大题</span>
+      <div class="tchiprow">
+        <span class="tchip">一、单项选择 <input value="10"></span>
+        <span class="tchip">二、多项选择 <input value="4"></span>
+        <span class="tchip">三、判断题 <input value="6"></span>
+      </div>
+    </div>
+  </div>
+  <div class="modal-foot">
+    <button class="btn" onclick="closeModal()">取消</button>
+    <button class="btn primary" onclick="createPaper()">创建并组卷</button>
+  </div>
+</div>
+
+<!-- 发布前体检 -->
+<div class="modal" id="modalCheck">
+  <div class="modal-head">发布前体检<span class="x" onclick="closeModal()">×</span></div>
+  <div class="modal-body">
+    <div class="checkline err"><span class="dot"></span><span>阻断 1 项：第 7 题配图未确认</span></div>
+    <div class="checkline warn"><span class="dot"></span><span>提醒 2 项：分值合计差 8 分；预计用时 75 分钟超过 60 分钟</span></div>
+    <div class="frow" style="margin:14px 0 0"><span class="flb">强制发布理由（必填）</span>
+      <textarea class="fin" id="forceReason" rows="3" placeholder="说明为什么可以跳过阻断项（会写入审计）"></textarea>
+    </div>
+  </div>
+  <div class="modal-foot">
+    <button class="btn" onclick="closeModal()">回去处理</button>
+    <button class="btn primary" onclick="forcePublish()">强制发布</button>
+  </div>
+</div>
+
+<div class="toast" id="toastEl"></div>
+
+<script>
+function toast(msg){const el=document.getElementById('toastEl');el.textContent=msg;el.classList.add('show');clearTimeout(window.__t);window.__t=setTimeout(()=>el.classList.remove('show'),1800)}
+function switchPage(p){
+  document.querySelectorAll('.pgview').forEach(v=>v.classList.remove('on'));
+  document.getElementById('view-'+p).classList.add('on');
+  ['list','compose','preview'].forEach(k=>document.getElementById('pg-'+k).classList.toggle('on',k===p));
+  document.getElementById('crumbCur').textContent={list:'试卷',compose:'组卷工作台',preview:'预览与导出'}[p];
+  if(p==='preview') renderSheet();
+}
+function openCreate(){document.getElementById('mask').classList.add('show');document.getElementById('modalCreate').classList.add('show')}
+function openCheck(){document.getElementById('mask').classList.add('show');document.getElementById('modalCheck').classList.add('show')}
+function closeModal(){document.getElementById('mask').classList.remove('show');document.querySelectorAll('.modal').forEach(m=>m.classList.remove('show'))}
+function createPaper(){
+  closeModal();
+  toast('已创建试卷 #10022，正在打开组卷工作台');
+  setTimeout(()=>switchPage('compose'),400);
+}
+function forcePublish(){
+  const r=document.getElementById('forceReason').value.trim();
+  if(!r){toast('强制发布必须填写理由');return}
+  closeModal();
+  document.getElementById('paperStatus').textContent='已发布';
+  document.getElementById('paperStatus').className='pill pub';
+  toast('已强制发布（理由已记入审计）');
+}
+
+/* ════ 列表 ════ */
+let PAPERS=[
+  {id:10021,title:'机械基础 · 期中考试 A 卷',status:'READY',use:'期中考试',mode:'规则组卷',q:18,s:92,at:'11-22 09:40'},
+  {id:10018,title:'机械基础 · 齿轮传动专项卷',status:'PUBLISHED',use:'随堂练习',mode:'手动组卷',q:12,s:60,at:'11-20 16:05'},
+  {id:10012,title:'零件测量 · 期末模拟卷',status:'DRAFT',use:'期末考试',mode:'学情组卷',q:25,s:100,at:'11-18 10:22'},
+  {id:10008,title:'机械基础 · 第一次月考',status:'PUBLISHED',use:'月考',mode:'规则组卷',q:22,s:100,at:'11-11 14:30'},
+];
+const ST_L={DRAFT:'草稿',READY:'待发布',PUBLISHED:'已发布'};
+const ST_C={DRAFT:'none',READY:'mid',PUBLISHED:'pub'};
+let plKeyword='',plStatus='';
+function renderPapers(){
+  const rows=PAPERS.filter(p=>(!plStatus||p.status===plStatus)&&(!plKeyword||p.title.includes(plKeyword)));
+  document.getElementById('plCount').textContent=`共 ${rows.length} 份`;
+  document.getElementById('plBody').innerHTML=rows.map(p=>`
+    <tr>
+      <td><div class="pl-title">${p.title}</div><div class="pl-id">#${p.id}</div></td>
+      <td><span class="pill ${ST_C[p.status]}">${ST_L[p.status]}</span></td>
+      <td>${p.use}</td>
+      <td><span class="tag dim">${p.mode}</span></td>
+      <td>${p.q}</td>
+      <td>${p.s}</td>
+      <td class="hint">${p.at}</td>
+      <td><div class="pl-acts">
+        <a class="lnk" onclick="switchPage('compose')">组卷</a>
+        <a class="lnk" onclick="switchPage('preview')">预览</a>
+        <a class="lnk" onclick="toast('演示：${p.status==='PUBLISHED'?'查看发布记录':'发布'}')">${p.status==='PUBLISHED'?'记录':'发布'}</a>
+      </div></td>
+    </tr>`).join('');
+}
+
+/* ════ 组卷 ════ */
+let PAPER=[
+  {type:'单选题',score:3,items:[
+    {no:1,stem:'平带传动中，带的速度过快会导致以下哪种后果？',d:'2 易',fig:false,ans:true},
+    {no:2,stem:'V 带传动中，小带轮包角一般不应小于多少度？',d:'2 易',fig:false,ans:true},
+    {no:3,stem:'标准直齿圆柱齿轮的齿形系数与哪个参数有关？',d:'3 中',fig:false,ans:true},
+    {no:4,stem:'齿轮根切发生在什么情况下？',d:'3 中',fig:false,ans:true},
+    {no:5,stem:'图中轴系结构采用的是哪种支承方式？',d:'3 中',fig:true,ans:true},
+    {no:6,stem:'蜗杆传动中，蜗轮的转向如何判断？',d:'3 中',fig:false,ans:true},
+    {no:7,stem:'关于蜗杆传动的特点，下列说法正确的有哪些？',d:'4 较难',fig:true,ans:true},
+  ]},
+  {type:'多选题',score:5,items:[
+    {no:8,stem:'斜齿轮传动相对直齿轮的优点有哪些？',d:'3 中',fig:false,ans:true},
+    {no:9,stem:'滚动轴承的失效形式包括哪些？',d:'4 较难',fig:false,ans:true},
+    {no:10,stem:'带传动中，影响承载能力的因素有？',d:'3 中',fig:false,ans:true},
+  ]},
+  {type:'判断题',score:2,items:[
+    {no:11,stem:'凸缘联轴器能补偿两轴的相对位移。',d:'1 很易',fig:false,ans:true},
+    {no:12,stem:'齿轮传动能保证瞬时传动比恒定。',d:'2 易',fig:false,ans:true},
+    {no:13,stem:'阶梯轴的截面变化处应采用圆角过渡。',d:'2 易',fig:false,ans:true},
+  ]},
+];
+let POOL=[
+  {id:2339,type:'单选题',stem:'一辆汽车使用一定年限后必须强制报废，是考虑到钢的哪种性能？',d:'1 易'},
+  {id:2338,type:'单选题',stem:'下列标准公差等级中精度最高的是哪一级？',d:'3 中'},
+  {id:2337,type:'判断题',stem:'基本偏差代号为 p 的轴与基本偏差代号为 H 的孔可以构成过渡配合。',d:'3 中'},
+  {id:2336,type:'单选题',stem:'用游标卡尺测量 20mm 的块规时，读数偏大 0.02mm，应如何调整？',d:'4 较难'},
+  {id:2335,type:'多选题',stem:'齿轮传动的失效形式包括哪些？',d:'2 易'},
+];
+let poolKeyword='';
+function onRule(){ /* 演示：规则改动后由「按规则组卷」统一重算，不即时抖 */ }
+function compose(){
+  const n=Number(document.getElementById('ruleCount').value)||20;
+  toast(`已按规则抽取 ${n} 题（配图未确认的 1 道已标出）`);
+  renderPaper();
+}
+function renderPaper(){
+  let qn=0,sc=0;
+  document.getElementById('paperBody').innerHTML=PAPER.map((sec,si)=>`
+    <div class="sec">
+      <div class="sec-head">
+        <b>${['一','二','三','四','五'][si]}、${sec.type}</b>
+        <span class="hint">每题 ${sec.score} 分 · ${sec.items.length} 题</span>
+        <div class="sp"></div>
+        <button class="btn sm" onclick="toast('演示：从候选池补一道${sec.type}')">补题</button>
+      </div>
+      ${sec.items.map((it,qi)=>`<div class="qrow ${it.fig?'is-fig':''}">
+        <span class="no">${it.no}</span>
+        <div class="body">
+          <div class="stem">${it.stem}</div>
+          <div class="meta"><span>${it.d}</span>${it.fig?'<span class="pill mid">配图待确认</span>':''}${it.ans?'':'<span class="pill hard">缺答案</span>'}</div>
+        </div>
+        <div class="acts"><button class="x" title="移出卷面" onclick="removeItem(${si},${qi})">×</button></div>
+      </div>`).join('')}
+    </div>`).join('');
+  PAPER.forEach(s=>{qn+=s.items.length;sc+=s.items.length*s.score});
+  document.getElementById('sumQ').textContent=qn;
+  document.getElementById('sumS').textContent=sc;
+  document.getElementById('paperStat').textContent=`${qn} 题 · ${sc} 分`;
+}
+function removeItem(si,qi){
+  const it=PAPER[si].items[qi];
+  PAPER[si].items.splice(qi,1);
+  POOL.unshift({id:2300+qi,type:PAPER[si].type,stem:it.stem,d:it.d});
+  renderPaper();renderPool();
+  toast('已移出卷面，回到候选池');
+}
+function renderPool(){
+  const rows=POOL.filter(p=>!poolKeyword||p.stem.includes(poolKeyword));
+  document.getElementById('poolCount').textContent=`${rows.length} 道`;
+  document.getElementById('poolBody').innerHTML=rows.map((p,i)=>`
+    <div class="pool-item">
+      <button class="btn sm add" onclick="addItem(${i})">加入</button>
+      <div class="stem">${p.stem}</div>
+      <div class="meta"><span class="tag dim">${p.type}</span><span>${p.d}</span><span>#${p.id}</span></div>
+    </div>`).join('');
+}
+function addItem(i){
+  const p=POOL[i];
+  const sec=PAPER.find(s=>s.type===p.type)||PAPER[0];
+  sec.items.push({no:0,stem:p.stem,d:p.d,fig:false,ans:true});
+  POOL.splice(i,1);
+  PAPER.forEach(s=>s.items.forEach((it,k)=>it.no=k+1));
+  renderPaper();renderPool();
+  toast('已加入卷面');
+}
+
+/* ════ 预览 ════ */
+function renderSheet(){
+  const ans=document.getElementById('showAnswer')?.checked;
+  const card=document.getElementById('showCard')?.checked;
+  const secs=PAPER.map((s,si)=>`
+    <div class="sec-t">${['一','二','三'][si]}、${s.type}（每题 ${s.score} 分）</div>
+    ${s.items.map(it=>`<div class="q">
+      <div>${it.no}. ${it.stem}${it.fig?'<div class="fig">配图（已确认后参与排版）</div>':''}</div>
+      ${ans?`<div class="ans">【答案】${s.type==='判断题'?'正确':s.type==='多选题'?'AC':'B'}</div>`:''}
+    </div>`).join('')}`).join('');
+  document.getElementById('sheet').innerHTML=`
+    <h1>2026 学年第一学期《机械基础》期中考试 A 卷</h1>
+    <div class="sub">考试时间 90 分钟 · 满分 100 分 · 闭卷</div>
+    ${secs}
+    ${card?`<div class="cardzone">
+      <div class="sec-t">答 题 卡</div>
+      <div class="q">班级：____________　姓名：____________　学号：____________</div>
+      <div class="q">一、单项选择：1 ____　2 ____　3 ____　4 ____　5 ____</div>
+      <div class="q">二、多项选择：8 ____　9 ____　10 ____</div>
+      <div class="q">三、判断题：11 ____　12 ____　13 ____</div>
+    </div>`:''}`;
+}
+
+renderPapers();
+renderPaper();
+renderPool();
+renderSheet();
+</script>
+</body>
+</html>

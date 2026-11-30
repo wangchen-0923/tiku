@@ -57,8 +57,6 @@ interface SettingEntry {
    *   那会牵动所有机构页面，单独排期。
    */
   requiresOrg?: boolean
-  /** 适合谁（显示成标签，帮用户判断「这是不是我要找的」） */
-  audience?: string
 }
 
 interface SettingGroup {
@@ -75,13 +73,28 @@ const GROUPS: SettingGroup[] = [
       {
         name: 'TeacherAccounts',
         title: '教师账号',
-        desc: '授权本校教师登录、重置密码、停用账号。学校不统一建班，班由教师自建，所以这里只管人。',
+        desc: '授权本校教师登录、重置密码、停用账号',
         // ★ 只有学校平台账户能授权教师：教师不需要给自己开账号。
         //   `requiresOrg` 再拦一层：平台管理员虽然满足 `user.create`
         //   的等级要求，但没有机构，建不了本校教师。
         requires: 'user.create',
         requiresOrg: true,
-        audience: '学校平台账户',
+      },
+      {
+        // ★★ 为什么「看教师的产出」和「开教师账号」放在同一组（2026-11-22）：
+        //   它们是同一件事的两端 —— 开学给人开账号，学期中/离职时
+        //   查这个人到底留下了什么。放「成员」组里，管理员找得到；
+        //   单开一组会让设置页变成四张各只有一条的卡。
+        //
+        //   ★ 它是**只读**的（页面与接口都只读）。要改别人的内容
+        //     不在这一页，也不该有「管理员代改」这个入口。
+        name: 'AssetManagement',
+        title: '资产管理',
+        desc: '按教师查看其名下的题目、试卷、课程、班级（只读）',
+        requires: 'asset.view',
+        // 与教师账号同理：资产是**机构内**的概念，平台管理员没机构，
+        // 进去每个请求都会 403 —— 不如不给入口。
+        requiresOrg: true,
       },
     ],
   },
@@ -92,10 +105,9 @@ const GROUPS: SettingGroup[] = [
       {
         name: 'Billing',
         title: '积分与凭证',
-        desc: '查看余额与逐笔流水、配置自己的 API Key。学校平台账户在同一页里改积分规则、发放本月额度、对账、调账。',
+        desc: '余额与流水、API Key、积分规则与发放',
         // ★ 刻意**不设** requires：设成 `org.settings` 会让教师
         //   连自己的余额都看不到。学校配置那一块在页内按能力控制。
-        audience: '全部教师',
       },
     ],
   },
@@ -106,8 +118,7 @@ const GROUPS: SettingGroup[] = [
       {
         name: 'Profile',
         title: '个人中心',
-        desc: '改姓名与手机号、修改密码（改完旧会话立即失效，手机丢了就靠这一步）。',
-        audience: '全部角色',
+        desc: '改姓名与手机号、修改密码',
       },
     ],
   },
@@ -135,57 +146,53 @@ function open(name: string): void {
     <div class="zf-row" style="justify-content: space-between">
       <div>
         <h1 class="page-title">设置</h1>
-        <p class="zf-muted page-sub">
-          一学期只动几次的东西：谁可以登录、话费还剩多少、自己的密码
-        </p>
       </div>
     </div>
 
-    <section
-      v-for="group in visibleGroups"
-      :key="group.key"
-      class="zf-card"
-    >
-      <div class="zf-card__head">
-        <h2 class="zf-card__title">{{ group.title }}</h2>
-      </div>
-      <div class="zf-card__body set-body">
-        <!-- ★ 用 `<button>` 而不是 `<div @click>`：键盘能 Tab 到、
-             Enter 能进，读屏软件会念「按钮」。整行可点也要能键盘点。 -->
-        <button
-          v-for="entry in group.entries"
-          :key="entry.name"
-          type="button"
-          class="set-row"
-          @click="open(entry.name)"
-        >
-          <span class="set-row__main">
-            <span class="set-row__t">
-              {{ entry.title }}
-              <el-tag
-                v-if="entry.audience"
-                size="small"
-                type="info"
-                class="set-row__tag"
-              >
-                {{ entry.audience }}
-              </el-tag>
+    <div class="set-grid">
+      <section
+        v-for="group in visibleGroups"
+        :key="group.key"
+        class="zf-card"
+      >
+        <div class="zf-card__head">
+          <h2 class="zf-card__title">{{ group.title }}</h2>
+        </div>
+        <div class="zf-card__body set-body">
+          <!-- ★ 用 `<button>` 而不是 `<div @click>`：键盘能 Tab 到、
+               Enter 能进，读屏软件会念「按钮」。整行可点也要能键盘点。 -->
+          <button
+            v-for="entry in group.entries"
+            :key="entry.name"
+            type="button"
+            class="set-row"
+            @click="open(entry.name)"
+          >
+            <span class="set-row__main">
+              <span class="set-row__t">{{ entry.title }}</span>
+              <span class="set-row__d">{{ entry.desc }}</span>
             </span>
-            <span class="set-row__d">{{ entry.desc }}</span>
-          </span>
-          <span class="set-row__go" aria-hidden="true">进入 ›</span>
-        </button>
-      </div>
-    </section>
-
-    <p class="zf-dim set-foot">
-      这里不提供任何表单：教师账号在「教师账号」页改、密码在「个人中心」改、
-      积分规则在「积分与凭证」页改。两处都能改，就会出现两套校验。
-    </p>
+            <span class="set-row__go" aria-hidden="true">进入 ›</span>
+          </button>
+        </div>
+      </section>
+    </div>
   </div>
 </template>
 
 <style scoped>
+/* 三组入口并排：每组只有一条，竖着堆会变成三张近乎空白的卡 */
+.set-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--zf-space-3);
+  align-items: start;
+}
+@media (max-width: 1100px) {
+  .set-grid {
+    grid-template-columns: 1fr;
+  }
+}
 .set-body {
   display: flex;
   flex-direction: column;
@@ -245,10 +252,6 @@ function open(name: string): void {
   color: var(--zf-text-primary);
 }
 
-.set-row__tag {
-  font-weight: var(--zf-weight-normal);
-}
-
 .set-row__d {
   font-size: var(--zf-text-sm);
   color: var(--zf-text-secondary);
@@ -261,8 +264,4 @@ function open(name: string): void {
   color: var(--zf-brand);
 }
 
-.set-foot {
-  font-size: var(--zf-text-xs);
-  margin: 0;
-}
 </style>

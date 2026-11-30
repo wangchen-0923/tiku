@@ -129,6 +129,67 @@ export function escapeHtml(s) {
 const cache = new Map()
 const CACHE_LIMIT = 2000
 
+/**
+ * 一侧是不是「公差数字」：**带正负号，或带小数点**，二者至少其一。
+ * （与 `web/src/utils/math.ts` 的 `isToleranceSide` 逐字同构）
+ */
+function isToleranceSide(s) {
+  if (!s || !/^[+-]?\d*(?:\.\d+)?$/.test(s)) return false
+  return /^[+-]/.test(s) || s.indexOf('.') >= 0
+}
+
+/** `^{…}_{…}`：两侧都不含花括号（含 `\frac` 这类嵌套的一律不碰） */
+const TOL_PAIR_RE = /\^\{([^{}]{1,24})\}_\{([^{}]{1,24})\}/g
+
+/**
+ * 宽侧「个位数之前」的那一段字符 —— 就是 `\phantom{}` 该填的内容。
+ *
+ *   `+0.025` → `+`      `-12.5` → `-1`      `0.025` → `''`
+ *
+ * `''` = 宽侧以个位数开头，两行本来就共用左起点，`0` 天然在个位上；
+ * `null` = 定位不到个位（`+.5`），调用方保持原样。
+ */
+function tolerancePad(wide) {
+  const m = /^([+-]?)(\d*)(?:\.\d+)?$/.exec(wide)
+  if (!m) return null
+  const sign = m[1]
+  const intPart = m[2]
+  if (!intPart) return null
+  return sign + intPart.slice(0, -1)
+}
+
+/**
+ * 尺寸公差「上/下偏差」的对齐（GB/T 4458.5）。
+ *
+ * `^{+0.025}_{0}` 里的 `0` 要落在 `+0.025` 的**个位数**（小数点前那位）下面。
+ * KaTeX 排 `^{a}_{b}` 时两行**共用左起点**，上宽下窄时 `0` 贴在 `+` 底下；
+ * 给窄的一侧补「宽侧个位之前的宽度」即可顶到个位。完整说明见
+ * `web/src/utils/math.ts` 的 `alignTolerance()`。
+ *
+ * ★ **必须与前端的实现完全一致**，否则「网页预览对齐、导出 PDF 不对齐」，
+ *   而这种不一致最难查 —— 两边各自都跑得好好的。
+ */
+export function alignTolerance(tex) {
+  if (!tex || tex.indexOf('^') < 0 || tex.indexOf('_') < 0) return tex
+  return tex.replace(TOL_PAIR_RE, (whole, up, down) => {
+    const u = String(up).trim()
+    const d = String(down).trim()
+    // `_{0}` —— 0 在下标：按上偏差的个位顶开
+    if (d === '0' && u !== '0' && isToleranceSide(u)) {
+      const pad = tolerancePad(u)
+      if (!pad) return whole
+      return `^{${up}}_{\\phantom{${pad}}0}`
+    }
+    // `^{0}` —— 0 在上标：按下偏差的个位顶开
+    if (u === '0' && d !== '0' && isToleranceSide(d)) {
+      const pad = tolerancePad(d)
+      if (!pad) return whole
+      return `^{\\phantom{${pad}}0}_{${down}}`
+    }
+    return whole
+  })
+}
+
 /** 单条 TeX → KaTeX HTML（带缓存；同一份卷子里 π、√2 这类会反复出现） */
 export function renderTex(tex, display = false) {
   const key = (display ? 'D' : 'I') + tex
@@ -137,7 +198,7 @@ export function renderTex(tex, display = false) {
 
   let html
   try {
-    html = katex.renderToString(tex, {
+    html = katex.renderToString(alignTolerance(tex), {
       displayMode: display,
       throwOnError: false,
       errorColor: '#c62828',

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 
 from django.db import transaction
@@ -48,15 +49,19 @@ from apps.knowledge.models import (
 #: ★ 为什么放在代码常量而不是数据库：这类特例是**一次性数据订正**，
 #:   不是持续变化的业务配置；放在代码里可评审、可追溯、可随版本回滚。
 #:   将来特例变多（>10 条）再考虑建表。
-CHAPTER_MAPPING_OVERRIDES: dict[str, dict[str, str]] = {
-    # 机械基础：`4.3` 是 69 道「润滑与密封」题。
-    # 编题时该内容还是**附录**，不在章号体系内，故编为 4.3；
-    # 现在它是第六章（C06），两个知识点各自成一个任务，
-    # 题目统一归到 `T01`（润滑）。
-    "JXJC": {
-        "4.3": "JXJC-C06-T01",
-    },
-}
+#:
+#: ★★ 每条映射的**目标编码必须真实存在**。这里是空表，是因为原本唯一的
+#:   一条（`JXJC` 的 `4.3 → JXJC-C06-T01`）已经失效：
+#:     旧库把「润滑与密封」编成 `4.3`（编题时它还是附录），指向新体系的
+#:     `C06-T01`；而 2026-11 按教材包重载内容库后，机械基础只有 4 章、
+#:     全库**没有任何 `JXJC-C06-*` 节点**，`4.3` 已能原生解析到
+#:     `JXJC-C04-T03`（拆装一级齿轮减速器的箱盖——润滑与密封）。
+#:
+#:   ★ 留着它比删掉更危险：映射命中后解析到不存在的节点 → 该批题
+#:     **一个知识点都不挂**，而导入流程不报错。删掉后走原生解析，
+#:     结果正确。`verify_knowledge_services.py` 现在守着
+#:     「每条映射目标都必须存在」这条不变量，防止再长出一条死映射。
+CHAPTER_MAPPING_OVERRIDES: dict[str, dict[str, str]] = {}
 
 
 def chapter_overrides_for(course_code: str) -> dict[str, str]:
@@ -243,6 +248,10 @@ class KnowledgeTreeService:
         total_hours: int | None = None,
         style_config: dict[str, Any] | None = None,
         sort_order: int = 0,
+        created_by=None,
+        kind: str | None = None,
+        source_id: int | None = None,
+        source_name: str = "",
     ) -> Course:
         """新建课程。
 
@@ -257,7 +266,13 @@ class KnowledgeTreeService:
         if not code:
             raise ValidationFailed(detail="课程编码不能为空")
         KnowledgeTreeService._assert_course_code(code)
-        if Course.objects.for_org(org_id).filter(code=code).exists():
+        # ★ 编码唯一性口径是 **(机构, 编码, 创建人)**（批次 B）。
+        #   只按机构查会让第二位建课的教师被挡在「编码已存在」外面，
+        #   而那门课根本不是他的。
+        dup = Course.objects.for_org(org_id).filter(code=code)
+        if created_by is not None:
+            dup = dup.filter(created_by=created_by)
+        if dup.exists():
             raise ValidationFailed(detail=f"课程编码 {code} 已存在")
 
         major = None
@@ -283,6 +298,18 @@ class KnowledgeTreeService:
             payload["grade_band"] = grade_band
         if level:
             payload["level"] = level
+        # ── 归属（批次 B）──
+        # ★ 不传 created_by 时**不猜**：脚本/导入会显式给，
+        #   漏传就是 None，迁移后的校验脚本会把它抓出来
+        #   （`created_by IS NULL` 必须为 0）。
+        if created_by is not None:
+            payload["created_by"] = created_by
+        if kind is not None:
+            payload["kind"] = kind
+        if source_id is not None:
+            payload["source_id"] = source_id
+        if source_name:
+            payload["source_name"] = source_name
         return Course.objects.create(**payload)
 
     #: 允许通过 PATCH 修改的字段（白名单）。
@@ -442,6 +469,11 @@ class KnowledgeTreeService:
         return Chapter.objects.create(
             org_id=org_id,
             course=course,
+            # ★ 归属跟随课程（冗余存，见模型注释）：
+            #   章自己没有「归属」概念，它永远属于某门课；
+            #   冗余是为了组卷取数能一条 SQL 收窄，不必 join 四层。
+            created_by_id=course.created_by_id,
+            kind=course.kind,
             subject=course.code,
             grade_band=course.grade_band,
             seq=seq,
@@ -488,6 +520,9 @@ class KnowledgeTreeService:
             org_id=org_id,
             course=chapter.course,
             chapter=chapter,
+            # ★ 归属跟随课程（同章，见模型注释）
+            created_by_id=chapter.course.created_by_id,
+            kind=chapter.course.kind,
             seq=seq,
             name=name,
             code=KnowledgeCodeService.task_code(
@@ -549,22 +584,30 @@ class KnowledgeTreeService:
             # 编码可能被人工改成不规则形式（不含 `-Kxx`），上面的解析就取
             # 不到序号；这里再兜一层，保证一定拿到一个没被占用的编码。
             guard = 0
-            while KnowledgeNode.objects.for_org(org_id).filter(
-                code=code
-            ).exists() and guard < 200:
+            # ★ 编码占用检查必须带 `created_by`：课程现在按人归属，
+            #   同一机构里两位教师各有一棵 `JXJC-...` 树是**正常**的；
+            #   只按机构查会让第二位教师的节点被判定为「编码已占用」，
+            #   然后一路加序号到 200 次后直接 400。
+            owner_qs = KnowledgeNode.objects.for_org(org_id).filter(
+                created_by_id=task.course.created_by_id)
+            while owner_qs.filter(code=code).exists() and guard < 200:
                 n += 1
                 guard += 1
                 code = KnowledgeCodeService.node_code(
                     task.course.code, task.chapter.seq, task.seq, n
                 )
 
-        if KnowledgeNode.objects.for_org(org_id).filter(code=code).exists():
+        if KnowledgeNode.objects.for_org(org_id).filter(
+                code=code, created_by_id=task.course.created_by_id).exists():
             raise ValidationFailed(detail=f"知识点编码 {code} 已存在")
 
         node = KnowledgeNode.objects.create(
             org_id=org_id,
             course=task.course,
             task=task,
+            # ★ 归属跟随课程（冗余存，供组卷按人收窄）
+            created_by_id=task.course.created_by_id,
+            kind=task.course.kind,
             subject=task.course.code,
             grade_band=task.course.grade_band,
             name=name,
@@ -1093,6 +1136,55 @@ class KnowledgeTreeService:
                 dfs(n)
         return cycles
 
+    # ── 章/任务改名（2026-11-24 新增）──
+    @staticmethod
+    def rename_chapter(
+        *, org_id: int, chapter_id: int, name: str
+    ) -> Chapter:
+        """章改名：按 id 原地 UPDATE **只改 name**。
+
+        ★★ 绝不动 `code` / `path` / `seq` / `part_*`：
+          `code` 是内部稳定标识（改名不变、可跨机构对齐，见 models.py 顶部约定）。
+          按 code 重跑 `load_knowledge()` 会重排 1944 条节点关联，是项目铁律禁止的。
+          这里就是一次字段更新，不触达任何子节点。
+        """
+        ch = Chapter.objects.for_org(org_id).filter(pk=chapter_id).first()
+        if ch is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="章不存在")
+        clean = (name or "").strip()
+        if not clean:
+            raise ValidationFailed(detail="章名称不能为空")
+        if len(clean) > 200:
+            raise ValidationFailed(detail="章名称最多 200 个字")
+        ch.name = clean
+        ch.save(update_fields=["name", "updated_at"])
+        return ch
+
+    @staticmethod
+    def rename_task(
+        *, org_id: int, task_id: int, name: str,
+        objectives: list[str] | None = None,
+    ) -> Task:
+        """任务改名：按 id 原地 UPDATE，只改 `name`（及显式传入的 objectives）。
+
+        ★ 与章同理：`code` / `seq` / `chapter` 一律不动。
+        """
+        t = Task.objects.for_org(org_id).filter(pk=task_id).first()
+        if t is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="任务不存在")
+        clean = (name or "").strip()
+        if not clean:
+            raise ValidationFailed(detail="任务名称不能为空")
+        if len(clean) > 200:
+            raise ValidationFailed(detail="任务名称最多 200 个字")
+        t.name = clean
+        fields = ["name", "updated_at"]
+        if objectives is not None:
+            t.objectives = list(objectives)
+            fields.append("objectives")
+        t.save(update_fields=fields)
+        return t
+
 
 # ══════════════════════════════════════════════════════════════
 #  知识库条目
@@ -1130,8 +1222,49 @@ class KnowledgeEntryService:
     #:   并列出这些字段名，而不是静默忽略。
     EDITABLE_FIELDS: frozenset[str] = frozenset({
         "title", "content", "entry_type", "source_type",
-        "source_ref", "status", "node_ids",
+        "source_ref", "status", "node_ids", "structure",
+        "change_note", "block_ids",
     })
+
+    @staticmethod
+    @transaction.atomic
+    def set_entry_blocks(
+        *, org_id: int, entry: KnowledgeEntry,
+        block_ids: list[int] | None,
+    ) -> list[int]:
+        """P3 · 知识卡编辑器「多块对照」：整体替换条目的原文块绑定。
+
+        ★ 只接受**本机构、未软删**的块；出现无效 id 报 400 并列出具体
+          id（不静默丢弃——静默丢弃会让老师以为块挂上了，出题却取不到
+          证据，是 P2 花大力气修的那类接缝）。
+        ★ 整体替换语义与 `node_ids` 一致：传 `[]` = 清空绑定。
+          传 `None`（未传）不动作，供 PATCH 局部更新。
+        ★ 写在 `KnowledgeEntryBlockRef` 中间表（块本体 PROTECT，不动原文），
+          同一事务内重算可见性；`uq_entry_block` 兜幂等。
+        """
+        if block_ids is None:
+            return []
+        from apps.knowledge.models import KnowledgeEntryBlockRef, KnowledgeSourceBlock
+
+        ids = list(dict.fromkeys(int(i) for i in block_ids if i))
+        blocks = list(KnowledgeSourceBlock.objects.filter(
+            id__in=ids, org_id=org_id, deleted_at__isnull=True,
+        ))
+        if len(blocks) != len(ids):
+            missing = sorted(set(ids) - {b.pk for b in blocks})
+            raise ValidationFailed(
+                detail="存在无效或已软删的原文块 ID：" + "、".join(str(i) for i in missing)
+            )
+        KnowledgeEntryBlockRef.objects.filter(entry=entry).exclude(
+            block_id__in=ids,
+        ).delete()
+        for block in blocks:
+            KnowledgeEntryBlockRef.objects.get_or_create(
+                entry=entry, block=block,
+                defaults={"org_id": org_id, "seq": block.seq},
+            )
+        recompute_entry_visibility(entry)
+        return ids
 
     @staticmethod
     def question_dependency(
@@ -1217,7 +1350,7 @@ class KnowledgeEntryService:
           如果按「无主 = 谁都能改」处理，任何教师都能改掉全校共用的
           AI 生题依据，而且审计里只有一个 id —— 这是必须避免的。
 
-        ★ 读取不隔离（与题目/试卷的 `scope_owned_or_public` **不同**）：
+        ★ 读取不隔离（与题目/试卷的「教师只看自己创建的」**不同**）：
           条目是全校 AI 生题的共同依据，`ai_call_log.kb_entry_ids`
           按机构记录。若列表按人收窄，老师会看到「AI 引用了一条
           我打不开的条目」，而 L1 门禁的条目计数也还是全机构的两个数——
@@ -1232,24 +1365,31 @@ class KnowledgeEntryService:
                           extra=extra or None)
 
         scope = scope_of(user)
-        if scope == Scope.ORG_ALL.value:
-            return
-        if scope != Scope.OWN_TEACHING.value:
+        if scope not in (Scope.ORG_ALL.value, Scope.OWN_TEACHING.value):
             _deny("需要教师及以上权限", scope=scope)
 
+        # ★★ 2026-11-22（批次 B）口径变了：**平台账户不再能改全机构条目**。
+        #
+        #   旧口径给 L2 放行全机构，理由是「它要为全校内容负责」。
+        #   但 D1 定稿是「管理员日常只看自己的，看别人的走资产管理页且只读」，
+        #   而条目现在会随课程树复制到每位教师名下 ——
+        #   平台账户若还能改全部，等于给了一条绕过「只读」的后门：
+        #   教师在题库页改不动别人的题，却能改掉别人知识点的条目。
+        #
+        #   公共条目（`created_by IS NULL`）仍然谁都改不了，
+        #   它们是学校统一导入的源，改动会影响所有人的 AI 生题依据。
         owner_id = entry.created_by_id
         if owner_id is None:
             _deny(
-                "这条知识库条目是学校统一导入的公共条目，只有学校平台账户"
-                "可以修改。要调整它，请联系学校平台账户；"
-                "你自己新建的条目可以自行编辑和删除。",
+                "这条知识库条目是平台统一导入的公共条目，不能修改。"
+                "你可以复制一份到自己的知识点下再改。",
                 owner="PUBLIC",
                 entry_id=entry.pk,
             )
         if owner_id != getattr(user, "pk", None):
             _deny(
-                "这条知识库条目由其他老师创建，只有创建者本人或学校平台账户"
-                "可以修改。你可以新建自己的条目。",
+                "这条知识库条目由其他老师创建，只有创建者本人可以修改。"
+                "你可以新建自己的条目。",
                 owner="OTHER",
                 entry_id=entry.pk,
                 created_by=owner_id,
@@ -1259,46 +1399,35 @@ class KnowledgeEntryService:
     def assert_entry_modifiable(
         *, org_id: int, node_ids: list[int], action: str
     ) -> None:
-        """依赖校验闸门：**任一**关联知识点下有题就拒。
+        """依赖校验闸门 —— **2026-11-24 起停用**（决策 D3/D7）。
 
-        ★ 错误信息必须**可照做**：不能只说「不允许」，要列出到底是
-          哪几个知识点有题（编码 + 名称 + 各有多少题），
-          老师才知道先去处理哪里。
+        ★★ 为什么改成放行：旧口径「条目关联的任一知识点下有题就不许改」
+          与「编辑后不影响已有题目」的诉求冲突。升级后引入不可变版本快照
+          （`KnowledgeEntryVersion`）：编辑生成 v2+，题目经 `QuestionEntryRef`
+          锁定 v1，老题依据不漂移。既然有了版本隔离，闸门就该拆除。
 
-        - `code`  = `KNOWLEDGE.ENTRY_IN_USE`（HTTP 409）
-        - `data.blocking` = 阻塞清单，供前端直接渲染成跳转链接
+        ★ 保留函数与调用点（no-op）而不是删掉：
+          · 调用点（update_entry / delete_entry）不动，减少改动面；
+          · `question_dependency` 仍保留，供「引用追溯」展示用；
+          · 将来若要做「标记受影响题目待复核」，入口就在这里，不用重新找。
+
+        ★ 归属校验（assert_entry_writable）**不受影响**，仍然生效 ——
+          本方法从来只管「有题能不能改」，不管「谁能不能改」。
         """
-        blocking = KnowledgeEntryService.question_dependency(
-            org_id=org_id, node_ids=node_ids
-        )
-        if not blocking:
-            return
-
-        head = "、".join(
-            f"{b['code']}（{b['name']}，{b['question_count']} 题）"
-            for b in blocking[:5]
-        )
-        more = f" 等 {len(blocking)} 个知识点" if len(blocking) > 5 else ""
-        raise ZfError(
-            ErrorCode.KNOWLEDGE_ENTRY_IN_USE,
-            detail=(
-                f"不能{action}：该条目关联的知识点下已有题目——{head}{more}。"
-                f"知识库是 AI 生题的依据，有点在练时不允许改动依据；"
-                f"请先处理这些知识点下的题目（或先把条目改挂到没有题的知识点上）。"
-            ),
-            extra={
-                # ★ `blocking` 这个名字与 `sheet` / `org` 两处的缺口清单一致
-                "blocking": blocking,
-                "action": action,
-            },
-        )
+        return
 
     @staticmethod
     def entry_snapshot(entry: KnowledgeEntry) -> dict[str, Any]:
-        """条目的审计快照（`before` / `after` 用）。"""
+        """条目的审计快照（`before` / `after` 用）。
+
+        ★ 补上 `structure` / `current_version_no`：升级后条目真相在六段结构，
+          审计只记 `content` 会漏掉老师实际改的定义/应用等段。
+        """
         return {
             "title": entry.title,
             "content": entry.content,
+            "structure": getattr(entry, "structure", None) or {},
+            "current_version_no": getattr(entry, "current_version_no", 0),
             "entry_type": entry.entry_type,
             "source_type": entry.source_type,
             "source_ref": entry.source_ref,
@@ -1307,6 +1436,77 @@ class KnowledgeEntryService:
                 link.node_id for link in entry.entry_links.all() if link.node_id
             ),
         }
+
+    #: 六段结构的标准键与「细节要点」的列表键名。
+    STRUCTURE_KEYS = ("definition", "classification", "principle",
+                      "explanation", "application", "key_points")
+    LIST_KEYS = frozenset({"key_points"})
+
+    @staticmethod
+    def normalize_structure(
+        structure: dict[str, Any] | None, *, content: str = "",
+    ) -> dict[str, Any]:
+        """把传入的六段结构补齐为完整形态，缺的段留空、不编造。
+
+        ★ 对存量条目的双读：调用方没传 `structure` 但传了 `content` 时，
+          把 content 归入「解释」段（与迁移回填口径一致），其余段留空。
+          这样老条目编辑一次就自然过渡到结构化，不会把原文丢掉。
+        """
+        src = structure if isinstance(structure, dict) else {}
+        out: dict[str, Any] = {}
+        for k in KnowledgeEntryService.STRUCTURE_KEYS:
+            v = src.get(k)
+            if k in KnowledgeEntryService.LIST_KEYS:
+                out[k] = list(v) if isinstance(v, (list, tuple)) else []
+            else:
+                out[k] = str(v) if v is not None else ""
+        if not any(out[k] for k in out) and content:
+            out["explanation"] = content
+        return out
+
+    @staticmethod
+    def structure_to_text(structure: dict[str, Any]) -> str:
+        """六段结构 → 纯文本快照（供向量化与全文检索，不改写 content）。"""
+        parts = []
+        for k in KnowledgeEntryService.STRUCTURE_KEYS:
+            v = structure.get(k)
+            if k in KnowledgeEntryService.LIST_KEYS:
+                if v:
+                    parts.append("细节要点：" + "；".join(str(x) for x in v))
+            elif v:
+                parts.append(f"{k}: {v}")
+        return "\n".join(parts)
+
+    @staticmethod
+    def snapshot_version(
+        entry: KnowledgeEntry, *, change_note: str,
+        operator_id: int | None = None,
+    ):
+        """为条目生成一个不可变版本快照（version_no = 当前 + 1）。
+
+        ★★ 快照一旦写下不再修改：题目经 `QuestionEntryRef` 指向具体版本，
+          改版只生成新版本，老题依据不漂移。
+        ★ 必须在 `transaction.atomic` 内调用（由 update/create 保证）。
+        """
+        from apps.knowledge.models import KnowledgeEntryVersion
+
+        structure = KnowledgeEntryService.normalize_structure(
+            getattr(entry, "structure", None) or {}, content=entry.content or "",
+        )
+        next_no = int(getattr(entry, "current_version_no", 0) or 0) + 1
+        version = KnowledgeEntryVersion.objects.create(
+            entry=entry,
+            version_no=next_no,
+            title=entry.title,
+            structure=structure,
+            content_snapshot=KnowledgeEntryService.structure_to_text(structure),
+            change_note=(change_note or "")[:300],
+            created_by_id=operator_id,
+        )
+        entry.current_version_no = next_no
+        entry.structure = structure
+        entry.save(update_fields=["current_version_no", "structure", "updated_at"])
+        return version
 
     @staticmethod
     @transaction.atomic
@@ -1320,6 +1520,12 @@ class KnowledgeEntryService:
         source_type: str = "TEACHER_INPUT",
         source_ref: str = "",
         created_by_id: int | None = None,
+        structure: dict[str, Any] | None = None,
+        change_note: str = "",
+        origin_batch_ref: str = "",
+        origin_candidate_seq: int | None = None,
+        document_id: int | None = None,
+        block_ids: list[int] | None = None,
     ) -> KnowledgeEntry:
         """录入一条知识库条目并挂到知识点。
 
@@ -1347,7 +1553,13 @@ class KnowledgeEntryService:
         node_ids = list(dict.fromkeys(int(i) for i in node_ids if i))
         if not node_ids:
             raise ValidationFailed(detail="必须至少关联一个知识点")
-        if not (content or "").strip():
+        # ★ 六段结构化：content 与 structure 至少一个有实际内容。
+        #   只传 structure 时 content 可为空（由 normalize_structure 兜底）。
+        has_structure = any(
+            (structure or {}).get(k)
+            for k in KnowledgeEntryService.STRUCTURE_KEYS
+        )
+        if not (content or "").strip() and not has_structure:
             raise ValidationFailed(detail="条目内容不能为空")
 
         nodes = list(KnowledgeNode.objects.for_org(org_id).filter(id__in=node_ids))
@@ -1380,10 +1592,30 @@ class KnowledgeEntryService:
             source_ref=source_ref,
             status="ACTIVE",
             created_by_id=created_by_id,
+            # ★ 幂等三元组在 INSERT 时一次性写入（P1-⑥ 并发必需）：
+            #   分两段写（先 create 后 save）会让并发撞键时留下 origin 为空的孤儿行。
+            origin_batch_ref=origin_batch_ref,
+            origin_candidate_seq=origin_candidate_seq,
+            document_id=document_id,
         )
         for n in nodes:
             KnowledgeEntryNode.objects.create(
                 org_id=org_id, entry=entry, node=n, weight=1.0, source="TEACHER"
+            )
+        # ★ 新建即建 v1 不可变快照（决策 D3）；六段结构没传时由 content 归入解释段。
+        initial = KnowledgeEntryService.normalize_structure(
+            structure, content=content,
+        )
+        entry.structure = initial
+        entry.save(update_fields=["structure"])
+        KnowledgeEntryService.snapshot_version(
+            entry, change_note=change_note or "初始创建",
+            operator_id=created_by_id,
+        )
+        # ★ P3 编辑器可直接挂块（不必先走导入向导）；绑定后同事务重算可见性。
+        if block_ids is not None:
+            KnowledgeEntryService.set_entry_blocks(
+                org_id=org_id, entry=entry, block_ids=block_ids,
             )
         return entry
 
@@ -1560,12 +1792,27 @@ class KnowledgeEntryService:
         )
 
         # ④ 落库
+        # ★ `change_note` 只用于版本留痕，不是条目字段，不能 setattr 上去。
+        change_note = str(payload.get("change_note") or "").strip()
         scalar_fields = [
             k for k in payload
-            if k != "node_ids" and k in KnowledgeEntryService.EDITABLE_FIELDS
+            # ★ block_ids 走中间表（不是条目字段），不能 setattr/save；
+            #   change_note 只用于版本留痕，同理。
+            if k not in ("node_ids", "change_note", "block_ids")
+            and k in KnowledgeEntryService.EDITABLE_FIELDS
         ]
         for field in scalar_fields:
             setattr(entry, field, payload[field])
+        # ★ `structure` 归一化：传了六段结构就补齐；只传 content 没传 structure
+        #   时，把 content 归入「解释」段，保证结构不残缺（不静默丢原文）。
+        if "structure" in payload or "content" in payload:
+            structure = KnowledgeEntryService.normalize_structure(
+                payload.get("structure"),
+                content=str(payload.get("content", entry.content) or ""),
+            )
+            entry.structure = structure
+            if "structure" not in scalar_fields:
+                scalar_fields.append("structure")
         if scalar_fields:
             entry.save(update_fields=[*scalar_fields, "updated_at"])
 
@@ -1591,6 +1838,13 @@ class KnowledgeEntryService:
                     entry.chapter_id = chapter_id
                     entry.save(update_fields=["course", "chapter", "updated_at"])
 
+        # ④-b P3 多块对照：整体替换 BlockRef（与 node_ids 同语义，传 [] 清空）
+        if "block_ids" in payload:
+            KnowledgeEntryService.set_entry_blocks(
+                org_id=org_id, entry=entry,
+                block_ids=[int(i) for i in (payload["block_ids"] or [])],
+            )
+
         entry.refresh_from_db()
 
         # ⑤ 审计（合规要求：失败要抛出，不能静默算了）
@@ -1614,6 +1868,15 @@ class KnowledgeEntryService:
             after=after,
             reason=f"PATCH 字段：{'、'.join(sorted(payload))}",
         )
+
+        # ⑥ 生成不可变新版本（决策 D3）：改版不影响已引用旧版本的题目。
+        # ★★ 放在审计之后：审计记的是「条目内容变了」，版本快照记的是
+        #   「新内容长什么样」，两件事分开，任一失败都在同一事务里回滚。
+        KnowledgeEntryService.snapshot_version(
+            entry, change_note=change_note or f"编辑：{'、'.join(sorted(scalar_fields))}",
+            operator_id=operator_id,
+        )
+        entry.refresh_from_db()
         return entry
 
     @staticmethod
@@ -1688,3 +1951,201 @@ class KnowledgeEntryService:
 
         entry.refresh_from_db()
         return entry
+
+
+# ══════════════════════════════════════════════════════════════
+#  独立知识库：引文校验 / 可见性重算 / 等价块定位 / 证据取数
+#  （P0 加法，v6.1a 冻结基线；R30/R55/R63/R65）
+#
+#  ★ 这一层是 P-1 垂直切片的验收对象：全部是纯函数或 service 层调用，
+#    不依赖 HTTP 端点，可用 `p1_commit --verify-*` 直接驱动。
+# ══════════════════════════════════════════════════════════════
+
+#: 引文校验状态（与 QuestionEvidenceRef.verify_state 取值一致）
+QUOTE_FOUND = "QUOTE_FOUND"
+QUOTE_NOT_FOUND = "QUOTE_NOT_FOUND"
+QUOTE_UNVERIFIED = "UNVERIFIED"
+
+
+def _norm_for_quote_match(s: str) -> str:
+    """引文比对归一化：全角转半角、小写、去空白与标点/符号。
+
+    ★ 与 `ai/generation.py::_norm_for_match` 完全同构（R65 抽取前先保持
+      行为一致），但**不**做同义词/模糊匹配——匹配上必须等于"原文有这句"。
+    """
+    if not s:
+        return ""
+    s = unicodedata.normalize("NFKC", str(s)).lower()
+    return "".join(
+        ch for ch in s
+        if not ch.isspace() and unicodedata.category(ch)[0] not in ("P", "S")
+    )
+
+
+def verify_quote(quote: str, block_text: str) -> str:
+    """校验一段引文是否逐字出现在原文块中（R65，纯函数，不经过 AI）。
+
+    返回 `QUOTE_FOUND` / `QUOTE_NOT_FOUND` / `UNVERIFIED`：
+      - 引文为空或归一化后为空 → `UNVERIFIED`（不是"编造"，是没得比）；
+      - 原文块不含引文 → `QUOTE_NOT_FOUND`（P1-④ 的断言对象）；
+      - 含引文 → `QUOTE_FOUND`。
+    """
+    nq = _norm_for_quote_match(quote)
+    if not nq:
+        return QUOTE_UNVERIFIED
+    if nq in _norm_for_quote_match(block_text):
+        return QUOTE_FOUND
+    return QUOTE_NOT_FOUND
+
+
+def recompute_entry_visibility(entry: KnowledgeEntry) -> str:
+    """重算知识卡可见性：取所有来源块所属文档的最严格值（R22/R37/R55）。
+
+    ★ 只处理 `visibility_source=DERIVED` 的卡；`MANUAL` 一律跳过。
+    ★ 三触发点（commit / BlockRef 增删 / 文档 visibility 切换）共用此函数，
+      逻辑不分叉。PERSONAL 比 ORG 严格：任一来源块是 PERSONAL 则整卡 PERSONAL。
+
+    返回重算后的 visibility 值（MANUAL 卡返回原值，不改）。
+    """
+    if entry.visibility_source == "MANUAL":
+        return entry.visibility
+
+    from apps.knowledge.models import KnowledgeEntryBlockRef
+
+    # ★ 检查修复：跨 FK join 不应用目标模型的软删 manager，软删块/软删资料的
+    #   PERSONAL 仍会被算进来 → 卡卡在 PERSONAL → collect() 的 ORG 过滤把它
+    #   的所有证据过滤掉（"块删了、卡反而取不到任何证据"）。显式排除软删。
+    doc_visibilities = list(
+        KnowledgeEntryBlockRef.objects.filter(
+            entry=entry,
+            block__deleted_at__isnull=True,
+            block__document__deleted_at__isnull=True,
+        ).values_list("block__document__visibility", flat=True)
+    )
+    new_visibility = (
+        "PERSONAL" if "PERSONAL" in doc_visibilities else "ORG"
+    )
+    if entry.visibility != new_visibility:
+        entry.visibility = new_visibility
+        entry.save(update_fields=["visibility", "updated_at"])
+    return new_visibility
+
+
+def find_equivalent_block(
+    document_id: int,
+    *,
+    page_no: int | None,
+    heading_path: str,
+    sha256: str,
+    start_offset: int | None = None,
+):
+    """在当前 revision 里定位与旧块等价的块（R30/R43/R63，只验成功分支）。
+
+    匹配优先级：`(page_no, heading_path, sha256)` → 同页多命中用 `start_offset` 排序。
+    `offset` 在整份重建后会漂移，只作同页排序参考、不作定位主键。
+    匹配不到返回 None（回退两分支由 P1 验收项 8 覆盖，不在 P-1 判据内）。
+    """
+    from apps.knowledge.models import KnowledgeDocument, KnowledgeSourceBlock
+
+    doc = KnowledgeDocument.objects.filter(pk=document_id).first()
+    if doc is None:
+        return None
+    qs = KnowledgeSourceBlock.objects.filter(
+        document_id=document_id, revision=doc.current_revision,
+        page_no=page_no, heading_path=heading_path, sha256=sha256,
+    )
+    if start_offset is not None:
+        qs = qs.order_by("start_offset", "id")
+    return qs.first()
+
+
+class EvidenceService:
+    """证据取数：collect（生成用）与 trace（审计用）两条独立路径（R29/R63）。
+
+    ★ 两条路径的删除语义相反，绝不合并：
+      - `collect` 只看当前可见、未软删的块 → 资料删了就不再注入生成；
+      - `trace` 按题目读权限追溯历史 → 资料软删后仍能读到 `block.text`。
+    """
+
+    @staticmethod
+    def collect(
+        ctx: Any, node_ids: list[int], budget: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """供生成链路取证据：只返回可见、未软删、非 DEPRECATED 的块。
+
+        ★ 两层可见性同时检查（知识卡 visibility + 块文档 visibility），
+          任一层不匹配整体排除，不返回"卡可见但块被过滤"的残缺视图（R45）。
+        ★ 第三层租户隔离（R21 ctx 含 org_id）：node_id 是全局主键，光靠
+          visibility=ORG 挡不住跨校探测——A 校传 B 校的 node_id 仍可取到
+          B 校 ORG 资料全文。org_id 显式从 ctx 取，按 entry + 知识点双重
+          收窄；ctx 无 org_id（如 P-1 验收的简化 Ctx）时不额外过滤，保持
+          service 层既有行为，跨校防护由 HTTP 端点层强制传入 org_id 兜底。
+        """
+        from apps.knowledge.models import KnowledgeEntryBlockRef
+
+        # ★ R21：ctx = (user_id, org_id)，两值都从显式上下文取，不在服务内隐式取 request。
+        org_id = getattr(ctx, "org_id", None)
+        # ★ KnowledgeEntryNode 的 related_name 是 `entry_links`（不是 node_links），
+        #   关联字段是 `node_id`（db_column=knowledge_node_id 不影响 ORM 查询名）。
+        qs = KnowledgeEntryBlockRef.objects.filter(
+            entry__entry_links__node_id__in=node_ids,
+            entry__deleted_at__isnull=True,
+            block__deleted_at__isnull=True,
+            block__document__deleted_at__isnull=True,
+            block__lifecycle__in=["ACTIVE", "FLAGGED"],
+            block__document__visibility="ORG",
+            entry__visibility="ORG",
+        )
+        if org_id is not None:
+            qs = qs.filter(entry__org_id=org_id, block__org_id=org_id)
+        rows = qs.select_related("block", "block__document", "entry").values(
+            "block_id", "block__text", "block__page_no", "block__sha256",
+            "entry_id", "weight",
+        )
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            if budget is not None and len(out) >= budget:
+                break
+            out.append({
+                "block_id": r["block_id"],
+                "text": r["block__text"],
+                "page_no": r["block__page_no"],
+                "sha256": r["block__sha256"],
+                "entry_id": r["entry_id"],
+                "weight": float(r["weight"]),
+            })
+        return out
+
+    @staticmethod
+    def trace(ctx: Any, question_ref_id: int) -> list[dict[str, Any]]:
+        """审计追溯：按 `QuestionEvidenceRef` 逐条读 `block.text`（含软删资料）。
+
+        ★ 权限绑题目：`can_read_content(ctx.user, question)` 通过才可读（R29）。
+          P-1 阶段 ctx 用简化对象（有 user / can_read 布尔），P1 接完整权限。
+        """
+        from apps.knowledge.models import QuestionEvidenceRef
+
+        refs = (
+            QuestionEvidenceRef.objects.filter(question_ref_id=question_ref_id)
+            .select_related("block")
+            .order_by("id")
+        )
+        user = getattr(ctx, "user", None)
+        can_read = getattr(ctx, "can_read", True)
+        if user is not None and not can_read:
+            return []
+        out: list[dict[str, Any]] = []
+        for ref in refs:
+            block = ref.block  # PROTECT：软删资料后块仍在
+            out.append({
+                "evidence_id": ref.pk,
+                "block_id": block.pk,
+                "block_text": block.text,
+                "evidence_quote": ref.evidence_quote,
+                "verify_state": ref.verify_state,
+                "verified_at": (
+                    ref.verified_at.isoformat() if ref.verified_at else None
+                ),
+                "verify_method": ref.verify_method,
+            })
+        return out

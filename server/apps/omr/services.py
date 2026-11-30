@@ -700,10 +700,35 @@ class ScanCardService:
 
         ★ 原图落对象存储（走 `MediaService`），`ScanCard` 只存
           `raw_asset` 外键。把图直接塞进数据库会撑爆备份。
+
+        ★★ 同批次**同图去重**（2026-11-21）：手机连拍时手指抖一下重拍、
+          或网络超时重试，会给同一个学生挂两张卡，名单里出现重复行且
+          分数互相覆盖。批量上传路径本来就有去重，单卡这条路漏了。
+          命中时**不建新卡**，直接返回已有那张（`duplicate=True`）。
         """
+        import hashlib
+
         from apps.media.services import MediaService
 
         b = ScanBatchService._must_get(org_id, batch_id)
+
+        sha = hashlib.sha256(data).hexdigest()
+        dup = (
+            ScanCard.objects.for_org(org_id)
+            .filter(scan_batch_id=batch_id, raw_asset__sha256=sha)
+            .exclude(status="VOID")
+            .order_by("id")
+            .first()
+        )
+        if dup is not None:
+            return {
+                "card_id": dup.id,
+                "batch_id": batch_id,
+                "asset_id": dup.raw_asset_id,
+                "status": dup.status,
+                "duplicate": True,
+            }
+
         asset = MediaService.upload_directly(
             org_id=org_id, kind="SCAN_RAW", filename=filename,
             data=data, mime=mime, created_by_id=operator_id,
@@ -725,6 +750,7 @@ class ScanCardService:
             "batch_id": batch_id,
             "asset_id": asset.id,
             "status": card.status,
+            "duplicate": False,
         }
 
     @staticmethod

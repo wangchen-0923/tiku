@@ -162,6 +162,7 @@ for seq, (stem, qtype, answer) in enumerate(QUESTIONS, start=1):
         stem_hash=hashlib.sha256(stem.encode("utf-8")).hexdigest(),
         answer_text=answer,
         explanation_text="",
+        created_by=teacher,
     )
     items.append(PaperItem.objects.create(
         org=org, paper=paper, question=q, seq=seq, score=Decimal("5"),

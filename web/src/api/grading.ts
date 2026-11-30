@@ -15,6 +15,17 @@
 import { fetchBlob, http } from './http'
 
 /**
+ * AI 建议的结构。
+ *
+ * ★ 直接复用 `api/subjectiveSuggest.ts` 的定义，**不在这里抄一份**：
+ *   抄一份的后果是两边字段慢慢分叉（比如这边漏了 `review`，
+ *   于是「双评是否分歧」在阅卷页永远读到 undefined，而 TS 不报错——
+ *   漏的字段在对面，这边只是个更窄的接口）。
+ */
+import type { SuggestPayload as AiSuggestPayload } from './subjectiveSuggest'
+export type { SuggestPayload as AiSuggestPayload } from './subjectiveSuggest'
+
+/**
  * 题型中文名。
  *
  * ★ 从 `paper.ts` 复用，**不在这里重复定义**——
@@ -141,7 +152,12 @@ export interface GradingRoster {
     pending_grade: number
     pending_auto: number
     pending_manual: number
+    /** 机器判不准的**题数** */
     needs_review: number
+    /** 机器判不准的**人数**（同一名学生多道题只算一人） */
+    needs_review_students?: number
+    /** 客观题已批完的人数（只剩填空/主观题要录分） */
+    auto_done?: number
   }
   scan_auto_item_count?: number
   scan_manual_item_count?: number
@@ -160,8 +176,24 @@ export interface GradingProgress {
   by_state: Record<string, number>
   done: number
   needs_review: number
+  /**
+   * ★★ 机器已落分的题数（按 `method` 统计，与状态无关）。
+   *
+   *   不能用 `by_state.AUTO_GRADED` 代替：那个口径是「还没被确认的机器分」，
+   *   一确认就归零，界面上会变成「已自动批改 0 题」——和事实相反。
+   */
+  machine?: number
   /** 0–1 小数 */
   progress: number
+  /** 已交卷人数 */
+  submitted?: number
+  /**
+   * 已交卷但客观题还没批完的**学生数**。
+   * `0` 时「批改全班」按钮不应出现——目标集合为空，点了只会提示
+   * 「没有需要自动批改的学生」。
+   */
+  pending_auto?: number
+  pending_manual?: number
 }
 
 export interface AutoGradeResult {
@@ -169,6 +201,16 @@ export interface AutoGradeResult {
   skipped_subjective: number
   no_response: number
   needs_review: number
+  /** 本批覆盖的学生数（后端 `students`；单生调用时为 1） */
+  students?: number
+  /**
+   * ★★ `true` 表示走了异步队列（`ZF_TASK_MODE=queued`）：
+   *   此时 **所有计数都是 0**，必须去轮询 `tasks/{run_id}/`，
+   *   不能拿它当「批了 0 题」宣布。
+   */
+  queued?: boolean
+  run_id?: number
+  task_id?: string
   failed: Array<{
     paper_item_id?: number
     seq?: number
@@ -230,6 +272,34 @@ export interface GradingStudentItem {
   correct_answer: string
   deduction_reasons: Array<{ detail?: string; reason?: string }>
   needs_manual: boolean
+  /**
+   * ★★ 整题的小问清单（独立题为空数组）。
+   *
+   *   与阅卷页 `ReviewStudentsResult.sub_questions` 同源
+   *   （后端 `_review_subs()`），多一个 `student_answer` ——
+   *   按人批时老师要并排看「这一问写了什么」和「这一问给几分」。
+   */
+  sub_questions: GradingSubQuestion[]
+  /**
+   * 已录的小问分 `{"1": "3.00"}`。
+   *
+   * ★ 空对象**不等于**各问 0 分：只给过总分时它也是空，
+   *   界面不能把各问渲染成 0（那等于替老师补了一份假明细）。
+   */
+  sub_scores: Record<string, string>
+}
+
+/** 工作台详情表里的一道小问（只读展示 + 给分目标）。 */
+export interface GradingSubQuestion {
+  no: number
+  qtype: string
+  type_label: string
+  stem_text: string
+  /** Decimal 字符串 */
+  score: string
+  answer_text: string
+  /** 学生这一问的作答（未作答为空串） */
+  student_answer: string
 }
 
 export async function getStudentItems(
@@ -317,14 +387,22 @@ export async function confirmClass(
   )
 }
 
-/** 人工录分（主观题：教师线下批改后录入）。 */
+/**
+ * 人工录分（主观题：教师线下批改后录入）。
+ *
+ * ★ 整题（一道题 N 个小问）两种录法，**二选一**：
+ *   · 只给总分 `score` —— 明细留空；
+ *   · 逐问给 `sub_scores` —— 总分由后端求和，明细落 `score_points.subs`。
+ *   两者混传且不等会被后端拒掉（否则「界面 8 分、库里 7 分」不会报错）。
+ */
 export async function manualScore(
   assignmentId: number,
   body: {
     student_id: number
     paper_item_id: number
-    score: number
+    score?: number
     reason?: string
+    sub_scores?: Record<string, number>
   },
 ): Promise<ScoreRow> {
   return http.post<ScoreRow>(
@@ -361,13 +439,21 @@ export interface ReviewItemProgress {
   /** ★ 分母只含**已交卷**的人：未交卷不该让进度到不了 100% */
   total_students: number
   graded: number
+  /**
+   * 批过但不敢定稿的份数（`NEEDS_REVIEW`）。
+   *
+   * ★ 与 `pending` **并列**，不是它的一部分：混进「未批」之后
+   *   左栏的「7/23」看不出有 2 份需要人看，而那 2 份正是唯一要动脑的地方。
+   *   它也不进 `graded` —— 进了会让「已批」虚高。
+   */
+  needs_review: number
   pending: number
 }
 
 export interface ReviewItemsResult {
   assignment_id: number
   items: ReviewItemProgress[]
-  overall: { graded: number; total: number }
+  overall: { graded: number; needs_review?: number; total: number }
   pending: number
 }
 
@@ -386,8 +472,14 @@ export interface ReviewStudentRow {
   submitted_at: string | null
   /** ★ 第一段切图的资产 id；为 null 时会回退整页图 */
   crop_asset_id: number | null
-  /** 切图在原页上的位置（mm）——「看整页」时按它高亮 */
+  /** 切图在原页上的位置（mm）——「看整体」时按它高亮 */
   rect: CropRect
+  /** ★ 「看整体」：整题所有同页分段的外接矩形（mm），比 rect 覆盖更全 */
+  overall_rect?: CropRect
+  /** ★★ 「看整体」放大目标：整道大题（同 section）所有小题的外接矩形（mm） */
+  section_rect?: CropRect
+  /** 当前大题标题（如「三、填空题」），提示文案用 */
+  section_title?: string
   page_no: number | null
   /** ★ 页面尺寸（mm）：把 `rect` 换成整页高亮百分比要用它，别假设 A4 */
   page_width_mm?: number
@@ -408,6 +500,46 @@ export interface ReviewStudentRow {
   /** ★ 评语：后端存在 `deduction_reasons[0].reason`，不新增字段 */
   comment: string
   graded: boolean
+  /** ★ P0-1 填空判等：评分记录 id（单条判等端点入参） */
+  score_id: number | null
+  /** ★ 题型；仅 FILL_BLANK 显示「AI 判等」按钮 */
+  question_type: string
+  /** 机器是否给出确定结论；null=存疑（判等的适用对象） */
+  is_correct: boolean | null
+  /**
+   * ★ 整题逐问给分：该学生**已录**的小问分（`{"1": "3.00"}`）。
+   *
+   *   只给总分的录法是空对象 —— 界面据此显示「未按小问给分」，
+   *   而不是把各问渲染成 0 分（那会让老师以为已经批过了）。
+   */
+  sub_scores: Record<string, string>
+  /**
+   * ★★ AI **建议**分（P1），没有就是空对象。
+   *
+   *   与 `sub_scores` 是**两个不同的东西**，读的也是库里两个不同的键：
+   *
+   *     sub_scores      `score_points.subs`        教师已确认的得分
+   *     ai_suggest      `score_points.ai_suggest`  AI 建议（尚未生效）
+   *
+   *   ★ 混读的后果不是报错，是**静默错分**：把建议当既有分数渲染，
+   *     老师一看「有分」就不再判，而库里其实一分都没落。
+   *   所以界面上建议分必须与得分**视觉可区分**，且不预填进输入框。
+   */
+  ai_suggest?: AiSuggestPayload | null
+  /**
+   * ★ 这一份最终是不是「看了 AI 建议后填的」（`score_points.ai_adopted`）。
+   *
+   *   只对已定稿的行有值：`PENDING` 空行上不可能有采纳记录。
+   *   界面上给个小标记，一周后回头看才知道哪几份是自己独立判的。
+   */
+  ai_adopted?: boolean
+  /**
+   * ★ 线上作答原文（扫描卷为空串）。
+   *
+   *   纯线上作业既没有切图也没有扫描件，若不给这段文字，
+   *   右栏只剩题干与参考答案 —— 老师是在盲判。
+   */
+  student_answer?: string
 }
 
 export interface ReviewStudentsResult {
@@ -421,9 +553,36 @@ export interface ReviewStudentsResult {
   stem_text: string
   /** ★ 参考答案（快照优先，服务端已派生为纯文本；试题库未录入时为空串） */
   answer_text: string
+  /**
+   * ★ 参考答案的**结构化** JSON（与 `answer_text` 同源同优先级）。
+   *
+   *   「更正答案」弹窗必须拿它预填，不能去反解析 `answer_text`：
+   *   `；` 分空、`/` 分同义都是**展示**分隔符，老师完全可能在某一空里
+   *   写含 `/` 的内容，反解析会把一条答案劈成两条。
+   */
+  answer: Record<string, unknown>
   /** ★ 答案解析（同上；部分老卷子没有解析，为空串） */
   explanation_text: string
   graded: number
+  /**
+   * ★★ 整题的小问清单（独立题为空数组）。
+   *
+   *   阅卷页「逐问给分」的唯一数据源：序号 / 题型 / 配分 / 参考答案
+   *   全部来自后端 —— 前端不自己算配分，也不自己派生答案文本
+   *   （两套口径必然漂移，且漂移时不抛异常）。
+   */
+  sub_questions: ReviewSubQuestion[]
+}
+
+/** 阅卷页的一个小问（只读展示 + 给分目标）。 */
+export interface ReviewSubQuestion {
+  no: number
+  qtype: string
+  type_label: string
+  stem_text: string
+  /** Decimal 字符串 */
+  score: string
+  answer_text: string
 }
 
 export interface ReviewScoreResult {
@@ -431,18 +590,28 @@ export interface ReviewScoreResult {
   state: ScoreState
   score: string
   updated_at: string
-  /** 该题最新进度（不是整卷） */
-  item_progress: { graded: number; total: number }
+  /** 该题最新进度（不是整卷）。★ 四个数一起给：前端不再自己相减 */
+  item_progress: {
+    graded: number
+    needs_review: number
+    pending: number
+    total: number
+  }
   /**
-   * ★ 下一位待批学生。
+   * ★ 下一份要老师看的。
    *
-   *   `null` 表示**这道题批完了** —— 阅卷页据此跳汇总页，
-   *   而不是弹一个「没有下一位」的提示让老师自己找。
+   *   `kind` 是关键：
+   *     `review`  = 本题还有待复核（**优先**，老师唯一要动脑的）
+   *     `pending` = 待复核清完了，给下一份未批
+   *
+   *   `null` 表示**本题真的没有可看的了**（待复核与未批都空）——
+   *   只有这时阅卷页才允许跳到下一题。
    */
   next_student: {
     student_id: number
     student_no: string
     student_name: string
+    kind: 'review' | 'pending'
   } | null
 }
 
@@ -485,8 +654,49 @@ export async function getReviewStudents(
       filter: q.filter ?? 'all',
       page: q.page ?? 1,
       page_size: q.pageSize ?? 50,
-      ensure_crops: q.ensureCrops === false ? 0 : 1,
+      // ★ 默认 0（2026-11-21）：列表现生成切图会把「打开一道题」变成
+      //   几十秒的写库风暴（每人一张整页图解码 + 裁剪）。
+      //   缺的按份补 —— 批到谁补谁，见 `ScanFillBlankService.grade_one`。
+      ensure_crops: q.ensureCrops === true ? 1 : 0,
     },
+  )
+}
+
+/**
+ * 阅卷时就地更正**这道题在这份卷上**的标准答案。
+ *
+ * ★ 写的是卷面快照，不是题库：已定稿卷子的答案被刻意冻结
+ *   （改题库对这份卷无效）。要不要顺带改题库由 `sync_to_question` 决定。
+ * ★ 不改任何已落库的成绩：返回的 `affected_scores` 是「已按旧答案判过
+ *   的份数」，供界面提示，不自动重批。
+ */
+export interface CorrectAnswerPayload {
+  answer: Record<string, unknown>
+  /** 同时把新答案写回题库（下届组卷复用）。默认 false */
+  sync_to_question?: boolean
+  /** 审计理由（可空，服务端给默认文案） */
+  reason?: string
+}
+
+export interface CorrectAnswerResult {
+  paper_item_id: number
+  answer: Record<string, unknown>
+  /** 服务端重新派生的展示文本——直接覆盖右栏，别在前端再拼一遍 */
+  answer_text: string
+  synced_to_question: boolean
+  affected_scores: number
+  corrected_at: string
+}
+
+export async function correctAnswer(
+  assignmentId: number,
+  paperItemId: number,
+  body: CorrectAnswerPayload,
+): Promise<CorrectAnswerResult> {
+  return http.post<CorrectAnswerResult>(
+    `/api/v1/grading/assignments/${assignmentId}/review/items/`
+    + `${paperItemId}/answer/`,
+    body,
   )
 }
 
@@ -498,8 +708,17 @@ export async function getReviewStudents(
  */
 export async function reviewScore(
   assignmentId: number,
-  body: { student_id: number; paper_item_id: number; score: number
-          reason?: string },
+  body: { student_id: number; paper_item_id: number; score?: number
+          reason?: string; sub_scores?: Record<string, number>
+          /**
+           * ★ 本次分数是「采纳 AI 建议」得来的。
+           *
+           *   只用于**留痕**（写 `score_points.ai_adopted` + 一条独立审计），
+           *   不改变分数本身的含义：落了 `subs` 就是教师确认过的真分。
+           *   P2 的置信度校准要靠这一对样本区分「AI 建议被原样采纳」与
+           *   「教师自己填的」，所以必须如实传，不能图省事恒为 true。
+           */
+          ai_adopted?: boolean },
 ): Promise<ReviewScoreResult> {
   return http.post<ReviewScoreResult>(
     `/api/v1/grading/assignments/${assignmentId}/review/score/`,
@@ -604,6 +823,13 @@ export function pct(v: number | null | undefined, digits = 0): string {
 }
 
 export function scoreText(row: ScoreRow): string {
+  // ★★ 待复核的记录库里存的是 0 分（因为 `SCORE_FINAL_STATES` 不含
+  //   `NEEDS_REVIEW`，它不进统计），可界面上写「0.0 / 2」会与旁边那句
+  //   「不给 0 分，转人工核对」自相矛盾 —— 老师会以为已经判了 0。
+  //   （2026-11-22 截图验收时抓到：待人工确认表 43 行全是 0.0 / 2。）
+  if (row.state === 'NEEDS_REVIEW') {
+    return `待定 / ${Number(row.max_score).toFixed(0)}`
+  }
   return `${Number(row.score).toFixed(1)} / ${Number(row.max_score).toFixed(0)}`
 }
 

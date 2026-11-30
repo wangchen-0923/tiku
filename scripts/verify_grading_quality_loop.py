@@ -95,6 +95,24 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 # ══════════════════════════════════════════════════════════════
 
 
+def _owner_id(org_id: int) -> int:
+    """该机构的题目归属人（`question.created_by_id` 为 NOT NULL，V-189）。
+
+    ★ `make_question()` 是模块级函数，引用不到 `_run()` 里的局部 `u`
+      —— 那样会 NameError。
+    """
+    from django.contrib.auth import get_user_model
+
+    user = (
+        get_user_model().objects
+        .filter(org_id=org_id, deleted_at__isnull=True)
+        .exclude(role="STUDENT").order_by("id").first()
+    )
+    if user is None:
+        raise SystemExit(f"✗ 机构 #{org_id} 没有任何可用账户，无法造题")
+    return user.pk
+
+
 def make_question(org_id: int, course, *, qtype: str, stem: str,
                   difficulty: str = "MEDIUM") -> Question:
     import hashlib
@@ -108,6 +126,7 @@ def make_question(org_id: int, course, *, qtype: str, stem: str,
         # ★ 必须 APPROVED：否则 Q6 的定稿门禁 `check_finalize`
         #   会先用 B-02 拦住，测不到采购体检（coverage）那道新门。
         status="APPROVED",
+        created_by_id=_owner_id(org_id),
     )
 
 
@@ -459,7 +478,12 @@ def _q2_crop_geometry() -> None:
 
 def _make_data(org_id: int) -> dict:
     """造一份 5 题的卷 + 3 名学生 + 已交卷状态。"""
-    course = Course.objects.for_org(org_id).get(code="JXJC")
+    # ★ 编码唯一性是 `(机构, 编码, 创建人)`（批次 B 一人一棵树之后）——
+    #   同一个机构里可能同时有平台账户的 JXJC 和教师挂载出来的 JXJC，
+    #   `get(code=)` 会抛 MultipleObjectsReturned。取 id 最小那门
+    #   （= 平台账户的公共课，即本脚本想要的种子课程）。
+    course = (Course.objects.for_org(org_id)
+              .filter(code="JXJC").order_by("id").first())
     room = Classroom.objects.create(
         org_id=org_id, name="TESTQL班", grade="2026级",
         academic_year="2026-2027")
@@ -550,8 +574,12 @@ def _q3_review(ctx: dict) -> None:
     check("简答题已批 2 / 待批 1",
           short["graded"] == 2 and short["pending"] == 1,
           f"{short['graded']}/{short['total_students']}")
-    check("overall = {graded:2, total:9}",
-          overall == {"graded": 2, "total": 9}, str(overall))
+    # ★ 2026-11-21：overall 多了一个 `needs_review`（待复核单独计数）。
+    #   断言改成「逐键比」而不是整字典相等 —— 整字典相等会让「新增一个
+    #   有用的字段」被判成回归，而那种红是假红。
+    check("overall = {graded:2, total:9, needs_review:0}",
+          overall.get("graded") == 2 and overall.get("total") == 9
+          and overall.get("needs_review") == 0, str(overall))
 
     data = review_students(
         org_id, a.id, items["SHORT_ANSWER"].id,
@@ -580,8 +608,12 @@ def _q3_review(ctx: dict) -> None:
     )
     check("录分成功，状态 MANUAL_ENTERED",
           res["state"] == "MANUAL_ENTERED", res["state"])
-    check("返回 item_progress 3/3",
-          res["item_progress"] == {"graded": 3, "total": 3},
+    # ★ 2026-11-21 起 `item_progress` 是**四件套**（graded/needs_review/
+    #   pending/total）：原来只有 graded/total，`needs_review` 被算进
+    #   「未批」里，于是左栏计数在批改过程中一直偏高（用户实测问题 3）。
+    check("返回 item_progress 四件套（本题 3 份全定稿）",
+          res["item_progress"] == {"graded": 3, "needs_review": 0,
+                                   "pending": 0, "total": 3},
           str(res["item_progress"]))
     check("没有下一位了（该题批完）", res["next_student"] is None,
           str(res["next_student"]))

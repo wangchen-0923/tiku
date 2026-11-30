@@ -39,6 +39,12 @@ class ScoreResultQuerySet(models.QuerySet):
                 GradingMethod.AUTO_FUZZY,
                 GradingMethod.AUTO_SYNONYM,
                 GradingMethod.AI_EQUIV,
+                #: ★ 扫描填空「看图转录 + 判等」也是机器判的，
+                #:   漏在这里会被 `auto_graded()` 统计成「非自动」。
+                GradingMethod.AI_TRANSCRIBE,
+                #: ★ 主观题自动批改同理。它和上面两条一样是**机器落分**，
+                #:   漏掉会让「AI 自动批改占比」这类报表少算一整类。
+                GradingMethod.AI_SUBJECTIVE,
             ]
         )
 

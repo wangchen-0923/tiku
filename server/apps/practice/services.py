@@ -59,6 +59,7 @@ logger = logging.getLogger(__name__)
 
 A_PRACTICE_GENERATE = "practice.generate"
 A_PRACTICE_APPROVE = "practice.approve"
+A_PRACTICE_PUBLISH = "practice.publish"
 
 #: 变式题的来源窗口：只看近半年的错题（更早的错题多半已不是当前弱点）
 WRONG_LOOKBACK_DAYS = 180
@@ -224,6 +225,7 @@ def build_student_context(
 
     （错题 / 近期做过 / 变式 ×2 / 同章节 / 同课程 / 节点本身）
     """
+    from apps.common.constants import SCORE_FINAL_STATES
     from apps.grading.models import ScoreResult
     from apps.questionbank.models import QuestionRelation
     from apps.response.models import Response
@@ -237,8 +239,10 @@ def build_student_context(
     wrong = set(
         ScoreResult.objects.for_org(org_id)
         .filter(student_id=student_id, is_correct=False,
-                graded_at__gte=since)
-        .exclude(state="VOID")
+                graded_at__gte=since,
+                # ★ 只取终态：`NEEDS_REVIEW` 的暂记 0 分不是「答错」，
+                #   进错题本会让个性化练习去练一道他可能答对的题。
+                state__in=list(SCORE_FINAL_STATES))
         .values_list("paper_item__question_id", flat=True)
     )
 
@@ -553,8 +557,7 @@ class PracticeService:
             .select_related("question")
             .order_by("seq")
         )
-        if not src_items:
-            raise ValidationFailed(detail="源试卷没有题目，无法生成练习")
+        if not src_items:            raise ValidationFailed(detail="源试卷没有题目，无法生成练习")
 
         # ── 2. 掌握度 → 目标知识点 ──
         mastery = load_mastery(org_id=org_id, student_id=student_id)
@@ -630,6 +633,11 @@ class PracticeService:
 
         summary = summarize_reasons([r.reason for _, r in picked])
 
+        # ── 4.5 补测配额与冷却期（超限/间隔不足 → 拒绝并给可读原因）──
+        retake_info = PracticeService._retake_status(
+            org_id=org_id, student_id=student_id,
+            source_assignment_id=source_assignment_id,
+        )
         if dry_run:
             return {
                 "dry_run": True,
@@ -649,7 +657,21 @@ class PracticeService:
                 ],
                 "summary": summary,
                 "notes": target.notes,
+                "retake": retake_info,
             }
+
+        # ★ 真正落库前才拦：预览必须能看到「为什么会被拒」，
+        #   而不是等老师点了生成才发现超限。
+        if retake_info["blocked_reason"]:
+            raise ValidationFailed(detail=retake_info["blocked_reason"])
+
+        # ★ 未下发的旧稿直接作废：同一学生同一源任务只保留最新一份草稿，
+        #   否则列表里会堆出多份「未发布」的练习，教师分不清该发哪一份。
+        PracticeSet.objects.for_org(org_id).filter(
+            student_id=student_id,
+            source_assignment_id=source_assignment_id,
+            status__in=("GENERATED", "TEACHER_APPROVED"),
+        ).update(status="CANCELLED", updated_at=timezone.now())
 
         # ── 5. 落库：新试卷（结构与源卷一致）+ 卷面题 + 练习集 ──
         # ★ 走 `PaperService.create_paper` 而不是 `Paper.objects.create`：
@@ -719,6 +741,16 @@ class PracticeService:
                 "recent_days": int(
                     get_config("practice.exclude_recent_days")
                 ),
+                # ★ 生成时掌握度快照：回流效果追踪的「练习前」基线。
+                #   只存目标知识点；值用 str 保证 JSON 可序列化。
+                "mastery_snapshot": {
+                    str(nid): str(mastery[nid].mastery)
+                    for nid in target.node_ids
+                    if nid in mastery
+                },
+                # ★ 补测参数快照：生成当时的规则写进卷子，
+                #   以后改配置不影响「这份卷当时按什么规则出的」。
+                "retake": retake_info,
             },
             serial_no=PracticeService._new_serial_no(student_id),
             status="GENERATED",
@@ -860,6 +892,265 @@ class PracticeService:
         )
         return ps
 
+    # ── 教师下发：把练习变成学生可见的专属任务 ──
+    @staticmethod
+    @transaction.atomic
+    def publish(
+        *,
+        org_id: int,
+        practice_set_id: int,
+        operator_id: int | None = None,
+        valid_days: int = 14,
+        title: str | None = None,
+    ) -> dict[str, Any]:
+        """教师确认后把练习下发为**单人专属任务**（闭环的第 3 步）。
+
+        ★★ 这是「生成 ≠ 发布」链条里此前**缺失的写入方**：
+           `approve()` 只把状态推到 `TEACHER_APPROVED`，`PUBLISHED` 与
+           `PracticeSet.assignment` 全库没有写入方，闭环因此断在半路。
+
+        设计（与方案 D1/D3/D4 一致）：
+          · 复用 `Assignment` 单人任务，继承扫码、批改、学情四套既有链路；
+          · 显式 `shuffle_questions=True` 命中 `publish()` 的「纯线上作业」
+            放行分支（`assignment/services.py:580-583`），**不绑答题卡**；
+          · `publish(student_ids=[sid])` 只建 1 行 `AssignmentStudent`，
+            并以行数断言校验名单没有扩散到全班；
+          · 幂等：已发布/已完成直接返回既有任务，不重复建。
+
+        ★ 前置态必须是 `TEACHER_APPROVED` 且未失效；非法流转抛错。
+        """
+        from apps.assignment.models import Assignment, AssignmentStudent
+        from apps.assignment.services import AssignmentService
+        from apps.paper.models import Paper
+        from apps.paper.services import PaperService
+        from apps.practice.models import PracticeSet
+
+        ps = (
+            PracticeSet.objects.for_org(org_id)
+            .filter(pk=practice_set_id)
+            .select_related("paper", "source_assignment", "student")
+            .first()
+        )
+        if ps is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="练习不存在")
+
+        # ── 幂等：已下发过直接返回既有任务 ──
+        if ps.assignment_id and ps.status in (
+            "PUBLISHED", "COMPLETED", "EXPIRED",
+        ):
+            a_exist = Assignment.objects.for_org(org_id).filter(
+                pk=ps.assignment_id).first()
+            if a_exist is not None:
+                return {
+                    "practice_set_id": ps.id,
+                    "assignment_id": a_exist.id,
+                    "publish_token": a_exist.publish_token,
+                    "status": ps.status,
+                    "student_count": AssignmentStudent.objects.for_org(
+                        org_id).filter(assignment_id=a_exist.id).count(),
+                    "idempotent": True,
+                }
+
+        if ps.status != "TEACHER_APPROVED":
+            raise ValidationFailed(
+                detail=f"只有教师已确认（TEACHER_APPROVED）的练习能下发，"
+                       f"当前状态 {ps.status}"
+            )
+        if ps.is_stale:
+            raise ValidationFailed(detail="练习已失效（成绩更正后标记），不能下发")
+
+        src = ps.source_assignment
+        if src is None:
+            raise ValidationFailed(detail="练习缺少来源任务，无法确定班级")
+
+        # ── 1. 定稿（练习卷在生成时已定稿，这里保证幂等）──
+        paper = Paper.objects.for_org(org_id).filter(pk=ps.paper_id).first()
+        if paper is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="练习试卷不存在")
+        if not paper.is_finalized:
+            PaperService.finalize_paper(org_id=org_id, paper_id=paper.id)
+
+        # ── 2. 建单人任务（纯线上：开乱序、不绑卡）──
+        now = timezone.now()
+        end_at = now + timedelta(days=int(valid_days))
+        a = AssignmentService.create_assignment(
+            org_id=org_id,
+            paper_id=paper.id,
+            classroom_id=src.classroom_id,
+            title=title or f"专属练习-{ps.serial_no}",
+            start_at=now,
+            end_at=end_at,
+            shuffle_questions=True,
+            shuffle_options=False,
+            auto_grade_on_submit=True,
+            auto_practice=True,
+            created_by_id=operator_id,
+        )
+
+        # ── 3. 只发给该生一人，并断言名单行数 == 1 ──
+        res = AssignmentService.publish(
+            org_id=org_id,
+            assignment_id=a.id,
+            operator_id=operator_id,
+            student_ids=[ps.student_id],
+        )
+        n = AssignmentStudent.objects.for_org(org_id).filter(
+            assignment_id=a.id).count()
+        if n != 1:
+            # ★ 结构性断言：名单扩散到多人是严重错误，宁可抛错回滚，
+            #   绝不能让一个学生的专属练习出现在别人名下。
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail=f"下发名单异常：期望 1 人，实际 {n} 人，已回滚",
+            )
+
+        # ── 4. 回写练习集状态与溯源 ──
+        before = ps.status
+        ps.assignment = a
+        ps.status = "PUBLISHED"
+        ps.save(update_fields=["assignment", "status", "updated_at"])
+        audit_log.record(
+            A_PRACTICE_PUBLISH, ps, operator_id,
+            before={"status": before, "assignment_id": None},
+            after={"status": ps.status, "assignment_id": a.id,
+                   "student_count": n},
+        )
+        return {
+            "practice_set_id": ps.id,
+            "assignment_id": a.id,
+            "publish_token": a.publish_token,
+            "status": ps.status,
+            "student_count": n,
+            "publish_result": res,
+            "idempotent": False,
+        }
+
+    # ── 到期扫描：PUBLISHED 超过有效期未完成 → EXPIRED ──
+    @staticmethod
+    @transaction.atomic
+    def expire_due(*, org_id: int | None = None) -> int:
+        """把有效期已过、仍未完成的练习置 `EXPIRED`。
+
+        ★ 到期扫描**不产生提交动作**，只改状态：学生没做完就是没做完，
+          不能替他交卷、也不能产生零分成绩。
+        ★ 按 `assignment.end_at` 判断有效期；无关联任务的不处理。
+        """
+        from apps.practice.models import PracticeSet
+
+        qs = PracticeSet.objects.filter(
+            status="PUBLISHED",
+            assignment__isnull=False,
+            assignment__end_at__lt=timezone.now(),
+        )
+        if org_id is not None:
+            qs = qs.filter(org_id=org_id)
+        n = 0
+        for ps in qs.select_related("assignment"):
+            before = ps.status
+            ps.status = "EXPIRED"
+            ps.save(update_fields=["status", "updated_at"])
+            audit_log.record(
+                A_PRACTICE_PUBLISH, ps, None,
+                before={"status": before},
+                after={"status": "EXPIRED", "reason": "有效期到期未完成"},
+            )
+            n += 1
+        return n
+
+    # ── 成绩回流：练习完成后写 effect_delta / COMPLETED ──
+    @staticmethod
+    @transaction.atomic
+    def record_effect(
+        *, org_id: int, student_id: int, assignment_id: int
+    ) -> dict[str, Any]:
+        """练习成绩回流（闭环第 5 步）。
+
+        ★ 由 `GradingService.after_score_change()` 在每次成绩变化后调用。
+          只有「该任务确为某份已下发练习」时才做事，其它任务直接返回
+          `not_practice`，零副作用。
+
+        完成判据：该生在该任务下的**终态评分条数 == 卷面题数**。
+          未作答的题也会由批改链路生成 0 分终态评分，所以这等价于
+          「整份练习已批完」。有主观题待复核时不置 COMPLETED，
+          但 `effect_delta` 仍按当前掌握度更新（不让反馈缺席）。
+
+        `effect_delta` 只作下一轮生成输入与教师端展示，不产任何报表。
+        """
+        from apps.analytics.models import KnowledgeMastery
+        from apps.grading.models import ScoreResult
+        from apps.paper.models import PaperItem
+        from apps.practice.models import PracticeSet
+        from apps.common.constants import SCORE_FINAL_STATES
+
+        ps = (
+            PracticeSet.objects.filter(
+                org_id=org_id, student_id=student_id,
+                assignment_id=assignment_id,
+            )
+            .exclude(status__in=("CANCELLED",))
+            .select_related("assignment", "paper")
+            .first()
+        )
+        if ps is None:
+            return {"not_practice": True}
+
+        snapshot = dict((ps.gen_config or {}).get("mastery_snapshot") or {})
+        deltas: dict[str, Any] = {}
+        for nid_str, before in snapshot.items():
+            cur = (
+                KnowledgeMastery.objects.filter(
+                    org_id=org_id, student_id=student_id,
+                    knowledge_node_id=int(nid_str),
+                )
+                .values_list("mastery", flat=True)
+                .first()
+            )
+            if cur is None:
+                continue
+            try:
+                diff = float(cur) - float(before)
+            except (TypeError, ValueError):
+                continue
+            deltas[nid_str] = {
+                "before": float(before),
+                "after": float(cur),
+                "delta": round(diff, 4),
+            }
+
+        # 完成判据：终态评分条数 == 卷面题数
+        total_items = PaperItem.objects.filter(paper_id=ps.paper_id).count()
+        final_scores = ScoreResult.objects.filter(
+            org_id=org_id, assignment_id=assignment_id,
+            student_id=student_id, state__in=SCORE_FINAL_STATES,
+        ).count()
+        completed = total_items > 0 and final_scores >= total_items
+
+        ps.effect_delta = {
+            "nodes": deltas,
+            "completed": completed,
+            "final_scores": final_scores,
+            "total_items": total_items,
+        }
+        ps.effect_measured_at = timezone.now()
+        update_fields = ["effect_delta", "effect_measured_at", "updated_at"]
+        if completed and ps.status == "PUBLISHED":
+            before_status = ps.status
+            ps.status = "COMPLETED"
+            update_fields.append("status")
+            audit_log.record(
+                A_PRACTICE_PUBLISH, ps, None,
+                before={"status": before_status},
+                after={"status": "COMPLETED", "effect_delta": ps.effect_delta},
+            )
+        ps.save(update_fields=update_fields)
+        return {
+            "not_practice": False,
+            "practice_set_id": ps.id,
+            "completed": completed,
+            "status": ps.status,
+            "nodes": len(deltas),
+        }
+
     # ── 失效标记 ──
     @staticmethod
     @transaction.atomic
@@ -884,6 +1175,186 @@ class PracticeService:
                 ps.mark_stale()
                 n += 1
         return n
+
+    # ── 练习包导出（A41/A42）──
+    @staticmethod
+    def _retake_status(
+        *, org_id: int, student_id: int, source_assignment_id: int,
+    ) -> dict[str, Any]:
+        """补测配额与冷却期状态（只读，不写库）。
+
+        ★ 口径（只算「已下发」）：
+          同一「学生 × 源任务」下，**已下发或已结束**的练习才算用过配额
+          （`PUBLISHED` / `COMPLETED` / `EXPIRED`）。未下发的
+          `GENERATED` / `TEACHER_APPROVED` 是「还没发出去的稿子」，
+          教师调整参数后重出属于正常迭代，不该占补测次数。
+          作废（`CANCELLED`）同样不占配额。
+        ★ 冷却期只在「已下发过」时生效：首次生成不受间隔限制。
+        """
+        from apps.common.constants import PracticeSetStatus
+        from apps.practice.models import PracticeSet
+
+        max_count = int(get_config("practice.retake.max_count", org=org_id))
+        interval_days = int(
+            get_config("practice.retake.interval_days", org=org_id))
+
+        issued_states = (
+            PracticeSetStatus.PUBLISHED,
+            PracticeSetStatus.COMPLETED,
+            PracticeSetStatus.EXPIRED,
+        )
+        qs = PracticeSet.objects.for_org(org_id).filter(
+            student_id=student_id,
+            source_assignment_id=source_assignment_id,
+            status__in=issued_states,
+        )
+        used = qs.count()
+        last_at = qs.order_by("-created_at").values_list(
+            "created_at", flat=True).first()
+
+        blocked = ""
+        if used >= max_count:
+            blocked = (
+                f"该生在本任务已生成 {used} 份练习（上限 {max_count} 份）。"
+                f"如需继续，请先作废其中一份再生成。"
+            )
+        elif used and last_at is not None:
+            elapsed_days = (timezone.now() - last_at).days
+            if elapsed_days < interval_days:
+                blocked = (
+                    f"距上次生成仅 {elapsed_days} 天，补测需间隔 "
+                    f"{interval_days} 天（{last_at:%Y-%m-%d} 生成）。"
+                )
+        return {
+            "used": used,
+            "max_count": max_count,
+            "interval_days": interval_days,
+            "seq": used + 1,
+            "remaining": max(0, max_count - used),
+            "last_generated_at": last_at.isoformat() if last_at else None,
+            "blocked_reason": blocked,
+        }
+
+    @staticmethod
+    @transaction.atomic
+    def export_practice_pack(
+        *, org_id: int, practice_set_ids: list[int], operator_id: int,
+        include_sheet: bool | None = None,
+    ) -> dict[str, Any]:
+        """把若干练习集导出为一个 ZIP：每人一份卷 PDF + 通用答题卡 + 对号清单。
+
+        ★ 纸质练习包走「分片 PDF + 1 份通用答题卡 + serial_no 对号」，
+          避开已下线的「由卷出卡」链路；线上作答本不需要专属卡。
+        ★ 产物存 `media.Asset`（kind=EXPORT_ZIP，24h 清理），
+          并写 `DataExportLog` 留痕，回写 PracticeSet 的四个导出字段。
+        """
+        import csv
+        import io
+        import zipfile
+
+        from apps.audit.models import ExportType
+        from apps.audit.services import DataExportService
+        from apps.common.config import get_config
+        from apps.media.services import MediaService
+        from apps.paper.export import export_pdf
+        from apps.practice.models import PracticeSet
+
+        if not practice_set_ids:
+            raise ValidationFailed(detail="没有要导出的练习集")
+        if include_sheet is None:
+            include_sheet = bool(
+                get_config("practice.export.include_generic_sheet"))
+        precheck = bool(get_config("practice.export.precheck_layout"))
+
+        sets = list(
+            PracticeSet.objects.for_org(org_id)
+            .filter(pk__in=practice_set_ids)
+            .select_related("paper", "student")
+        )
+        if not sets:
+            raise ValidationFailed(detail="练习集不存在或不属于本机构")
+
+        # ★ 同参数二次导出复用缓存：同一批练习 + 同一开关，且产物未过期时
+        #   直接返回上一次的 ZIP。避免老师连点两下就多存一份 45 份 PDF 的包。
+        cached = _reuse_export_cache(
+            org_id=org_id,
+            ids=sorted(ps.id for ps in sets),
+            include_sheet=bool(include_sheet),
+        )
+        if cached is not None:
+            return cached
+
+        buf = io.BytesIO()
+        manifest_rows: list[list[str]] = []
+        issues: list[dict[str, Any]] = []
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for ps in sets:
+                # 卷 PDF（复用试卷导出引擎；排版问题只记录、不阻断）
+                try:
+                    pdf_bytes, pdf_issues = export_pdf(ps.paper)
+                except Exception as exc:  # noqa: BLE001
+                    issues.append({"serial_no": ps.serial_no,
+                                   "error": f"PDF 导出失败：{exc}"[:200]})
+                    continue
+                for issue in pdf_issues or []:
+                    issues.append({"serial_no": ps.serial_no,
+                                   "issue": str(issue)[:200]})
+                zf.writestr(f"练习卷_{ps.serial_no}.pdf", pdf_bytes)
+                manifest_rows.append([
+                    ps.serial_no,
+                    str(ps.student_id or ""),
+                    getattr(ps.student, "username", "") if ps.student_id else "",
+                    f"练习卷_{ps.serial_no}.pdf",
+                ])
+            # 通用答题卡（一次导出只放一份，按最大题量渲染）
+            if include_sheet and sets:
+                max_items = max(
+                    (ps.items.count() for ps in sets), default=0)
+                try:
+                    from apps.sheet.render import render_sheet_pdf
+                    generic_layout = _generic_sheet_layout(max_items)
+                    zf.writestr("通用答题卡.pdf", render_sheet_pdf(generic_layout))
+                except Exception as exc:  # noqa: BLE001
+                    issues.append({"error": f"通用答题卡生成失败：{exc}"[:200]})
+            # 对号清单 CSV（UTF-8 BOM，Excel 可直接打开）
+            csv_buf = io.StringIO()
+            writer = csv.writer(csv_buf)
+            writer.writerow(["练习编号", "学生ID", "学生", "卷文件"])
+            writer.writerows(manifest_rows)
+            zf.writestr("对号清单.csv",
+                        "\ufeff" + csv_buf.getvalue())
+
+        retain_hours = int(get_config("practice.export.zip_retain_hours"))
+        asset = MediaService.upload_directly(
+            org_id=org_id, kind="EXPORT_ZIP",
+            filename=f"练习包_{timezone.now():%Y%m%d%H%M%S}.zip",
+            data=buf.getvalue(), mime="application/zip",
+            created_by_id=operator_id,
+        )
+        DataExportService.record_export(
+            org_id=org_id, export_type=ExportType.PRACTICE_PACK,
+            operator_id=operator_id,
+            scope={"practice_set_ids": list(practice_set_ids),
+                   "include_sheet": include_sheet, "precheck": precheck},
+            row_count=len(sets), file_asset_id=asset.id,
+            reason="练习包批量导出",
+        )
+        PracticeSet.objects.for_org(org_id).filter(
+            pk__in=[ps.id for ps in sets]
+        ).update(
+            export_zip_asset=asset,
+            export_generated_at=timezone.now(),
+            export_config={"include_sheet": include_sheet,
+                           "count": len(sets)},
+            layout_check_result={"issues": issues, "precheck": precheck},
+        )
+        return {
+            "asset_id": asset.id,
+            "file_name": asset.oss_key.rsplit("/", 1)[-1],
+            "count": len(sets),
+            "retain_hours": retain_hours,
+            "issues": issues,
+        }
 
     # ── 查询 ──
     @staticmethod
@@ -934,3 +1405,79 @@ class PracticeService:
                 for i in items
             ],
         }
+
+
+def _generic_sheet_layout(item_count: int) -> dict:
+    """通用答题卡 layout：把 1..N 题画成单选题填涂行，按题号对号。
+
+    ★ 必须走 `apps.sheet.layout.build_layout_json()` ——
+      渲染器吃的是**已展开坐标**的 layout（section_boxes / 题目坐标），
+      手写 `{"pages": [{"cells": ...}]}` 会渲染成一张空白页且不报错。
+    ★ 故意不生成「由卷出卡」的逐题绑定：那条链路已下线，
+      纸质练习包靠题号对号即可。
+    """
+    from apps.sheet.layout import build_layout_json
+    from apps.sheet.sections import normalize_sections
+
+    count = max(1, min(int(item_count or 1), 60))
+    sections = normalize_sections([{
+        "order": 1,
+        "title": "选择题（通用卡）",
+        "type": "SINGLE_CHOICE",
+        "start_seq": 1,
+        "count": count,
+        "score": 0,
+        "options": 4,
+        "per_row": 4,
+    }])
+    return build_layout_json(
+        style={},
+        sections=sections,
+        template_name="通用答题卡",
+    )
+
+
+def _reuse_export_cache(*, org_id: int, ids: list[int],
+                        include_sheet: bool) -> dict | None:
+    """同参数导出复用：返回上一次未过期的产物；没有则 None。
+
+    ★ 命中条件必须**完全一致**：同一批练习 id、同一 `include_sheet`。
+      只要有一个不同就必须重出——「差不多」的包发给学生就是错卷。
+    """
+    from apps.audit.models import DataExportLog, ExportType
+    from apps.common.config import get_config
+
+    if not bool(get_config("practice.export.cache_reuse", org=org_id)):
+        return None
+    retain_hours = int(get_config("practice.export.zip_retain_hours", org=org_id))
+    since = timezone.now() - timedelta(hours=retain_hours)
+    logs = (
+        DataExportLog.objects.filter(
+            org_id=org_id,
+            export_type=ExportType.PRACTICE_PACK,
+            created_at__gte=since,
+            file_asset__isnull=False,
+        )
+        .select_related("file_asset")
+        .order_by("-created_at")[:20]
+    )
+    for log in logs:
+        scope = log.scope or {}
+        if sorted(scope.get("practice_set_ids") or []) != ids:
+            continue
+        if bool(scope.get("include_sheet")) != include_sheet:
+            continue
+        asset = log.file_asset
+        if asset is None or asset.retain_until is None:
+            continue
+        if asset.retain_until <= timezone.now():
+            continue
+        return {
+            "asset_id": asset.id,
+            "file_name": asset.oss_key.rsplit("/", 1)[-1],
+            "count": log.row_count or len(ids),
+            "retain_hours": retain_hours,
+            "issues": [],
+            "cached": True,
+        }
+    return None

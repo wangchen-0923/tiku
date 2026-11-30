@@ -15,12 +15,12 @@
  *   所以对话框里有 `random_seed`，留空则由后端随机生成。
  */
 import { ElMessage } from 'element-plus'
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 
 import * as api from '@/api/paper'
 import type { ComposeMode, PaperBrief, PaperPurpose } from '@/api/paper'
-import { listCourses } from '@/api/knowledge'
+import { flattenNodes, getCourseTree, listCourses } from '@/api/knowledge'
 import type { Course } from '@/api/knowledge'
 
 const router = useRouter()
@@ -41,6 +41,8 @@ const form = reactive({
   title: '',
   purpose: 'QUIZ' as PaperPurpose,
   compose_mode: 'RULE' as ComposeMode,
+  /** 学情组卷（DIAGNOSIS）必填：本次要针对的薄弱知识点 id */
+  knowledge_nodes: [] as number[],
   difficulty_expect: undefined as number | undefined,
   random_seed: undefined as number | undefined,
   sections: [
@@ -112,6 +114,7 @@ function openCreate(): void {
   form.title = ''
   form.purpose = 'QUIZ'
   form.compose_mode = 'RULE'
+  form.knowledge_nodes = []
   form.difficulty_expect = undefined
   form.random_seed = undefined
   form.sections = [
@@ -126,13 +129,69 @@ function openCreate(): void {
   dialog.value = true
 }
 
+/**
+ * 学情组卷的知识点候选（当前课程知识树摊平成 NODE）。
+ *
+ * ★ 只在切到 `DIAGNOSIS` 时才拉 —— 规则/手动组卷用不到，
+ *   提前拉一次等于让老师等一个用不上的请求。
+ * ★ 必须摊平成 `level === 'NODE'`：把章/任务的 id 传进
+ *   `knowledge_nodes` 筛不出任何题，表现为「候选池为空」而不是报错。
+ */
+const nodeOptions = ref<Array<{ id: number; name: string; path: string }>>([])
+const nodesLoading = ref(false)
+
+async function loadNodeOptions(): Promise<void> {
+  if (!form.course_id) {
+    nodeOptions.value = []
+    return
+  }
+  nodesLoading.value = true
+  try {
+    const tree = await getCourseTree(form.course_id)
+    nodeOptions.value = flattenNodes(tree).map((n) => ({
+      id: n.id,
+      name: n.name,
+      path: `${n.chapterName} / ${n.taskName}`,
+    }))
+  } catch (e) {
+    nodeOptions.value = []
+    ElMessage.error((e as Error).message || '读取知识点失败')
+  } finally {
+    nodesLoading.value = false
+  }
+}
+
+watch(
+  () => form.compose_mode,
+  (mode) => {
+    if (mode === 'DIAGNOSIS') void loadNodeOptions()
+  },
+)
+
+watch(
+  () => form.course_id,
+  () => {
+    // 换课程后旧知识点 id 必然失效，必须清空 —— 留着就是错卷
+    form.knowledge_nodes = []
+    if (form.compose_mode === 'DIAGNOSIS') void loadNodeOptions()
+  },
+)
+
 async function handleCreate(): Promise<void> {
   if (!form.course_id || !form.title.trim()) {
     ElMessage.warning('请填写课程与标题')
     return
   }
-  if (form.compose_mode === 'RULE' && !form.sections.length) {
-    ElMessage.warning('规则组卷必须至少配置一个大题')
+  const needsSections =
+    form.compose_mode === 'RULE' || form.compose_mode === 'DIAGNOSIS'
+  if (needsSections && !form.sections.length) {
+    ElMessage.warning('该组卷方式必须至少配置一个大题')
+    return
+  }
+  if (form.compose_mode === 'DIAGNOSIS' && !form.knowledge_nodes.length) {
+    // ★ 不选知识点时后端会照常出卷、并在说明里写一个空清单 ——
+    //   那就与规则组卷完全一样了，老师却以为「按弱项出的」。
+    ElMessage.warning('学情组卷必须选择至少一个知识点，否则与规则组卷没有区别')
     return
   }
   creating.value = true
@@ -145,18 +204,22 @@ async function handleCreate(): Promise<void> {
       // ★ MANUAL 模式**不传** `compose_config`，而不是传 `{}`。
       //   传 `{}` 会存一个「有 compose_config 但没有 sections」的空壳，
       //   而 `parse_config` 见到它会报「sections 必须是非空数组」——
-      //   于是手动组卷的卷子在别处被当成「配置坏了」。
-      //   不传才是「这份卷子没有抽题规则」的正确表达。
+      //   于是手动组卷的卷子被当成「配置坏了」。
+      // ★ DIAGNOSIS 与 RULE 同构，只是多一个 `knowledge_nodes`：
+      //   后端 `parse_required_nodes()` 只认这个键（不是 `required_nodes`）。
       compose_config:
-        form.compose_mode === 'RULE'
-          ? {
+        form.compose_mode === 'MANUAL'
+          ? undefined
+          : {
               sections: form.sections.map((s) => ({
                 ...s,
                 count: Number(s.count),
                 score_each: Number(s.score_each),
               })),
-            }
-          : undefined,
+              ...(form.compose_mode === 'DIAGNOSIS'
+                ? { knowledge_nodes: [...form.knowledge_nodes] }
+                : {}),
+            },
       difficulty_expect: form.difficulty_expect ?? null,
       // ★ 留空则后端随机生成；填了就能「同 seed 复现同一份卷」
       random_seed: form.random_seed ?? null,
@@ -181,6 +244,11 @@ async function handleDelete(row: PaperBrief): Promise<void> {
   }
 }
 
+/** 行点击进组卷（与「组卷」按钮同一条路；按钮各自 stop） */
+function onRowClick(row: PaperBrief): void {
+  void router.push({ name: 'PaperCompose', params: { id: row.id } })
+}
+
 async function handleDuplicate(row: PaperBrief): Promise<void> {
   try {
     await api.duplicatePaper(row.id)
@@ -199,11 +267,9 @@ function reload(): void {
 
 <template>
   <div class="zf-stack">
-    <div class="zf-row" style="justify-content: space-between">
-      <div>
-        <h1 class="page-title">试卷</h1>
-        <p class="zf-muted page-sub">共 {{ total }} 份</p>
-      </div>
+    <div class="zf-row pp-head">
+      <h1 class="page-title">试卷</h1>
+      <div class="sp"></div>
       <el-button type="primary" @click="openCreate">新建试卷</el-button>
     </div>
 
@@ -217,13 +283,16 @@ function reload(): void {
     />
 
     <section class="zf-card">
-      <div class="zf-card__body zf-row">
+      <div class="pp-listhead">
+        <span class="pp-listhead__t">全部试卷</span>
+        <span class="zf-dim">共 {{ total }} 份</span>
+        <div class="sp"></div>
         <el-select
           v-model="filters.status"
           clearable
           placeholder="全部状态"
           size="small"
-          style="width: 150px"
+          style="width: 140px"
           @change="reload"
         >
           <el-option
@@ -238,7 +307,7 @@ function reload(): void {
           clearable
           placeholder="全部课程"
           size="small"
-          style="width: 200px"
+          style="width: 190px"
           @change="reload"
         >
           <el-option
@@ -250,19 +319,17 @@ function reload(): void {
         </el-select>
         <el-button size="small" @click="load">刷新</el-button>
       </div>
-    </section>
-
-    <section class="zf-card">
-      <el-table v-loading="loading" :data="rows" row-key="id">
-        <el-table-column prop="id" label="ID" width="70" />
-        <el-table-column label="标题" min-width="220" show-overflow-tooltip>
+      <el-table
+        v-loading="loading"
+        :data="rows"
+        row-key="id"
+        class="pp-table"
+        @row-click="onRowClick"
+      >
+        <el-table-column label="试卷" min-width="240">
           <template #default="{ row }">
-            <a
-              href="javascript:void(0)"
-              @click="router.push({ name: 'PaperCompose', params: { id: row.id } })"
-            >
-              {{ row.title }}
-            </a>
+            <div class="pp-title">{{ row.title }}</div>
+            <div class="pp-id">#{{ row.id }}</div>
           </template>
         </el-table-column>
         <el-table-column label="状态" width="92">
@@ -277,35 +344,43 @@ function reload(): void {
             {{ PURPOSE_LABEL[row.purpose] ?? row.purpose }}
           </template>
         </el-table-column>
-        <el-table-column label="组卷方式" width="100">
+        <el-table-column label="组卷方式" width="104">
           <template #default="{ row }">
             <el-tag
               size="small"
-              :type="row.compose_mode === 'RULE' ? 'success' : 'info'"
+              :type="row.compose_mode === 'RULE' ? 'success'
+                : row.compose_mode === 'DIAGNOSIS' ? 'warning' : 'info'"
             >
-              {{ row.compose_mode === 'RULE' ? '规则' : row.compose_mode === 'DIAGNOSIS' ? '学情' : '手动' }}
+              {{ api.COMPOSE_MODE_LABEL[row.compose_mode as ComposeMode] ?? row.compose_mode }}
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="题量" width="76">
+        <el-table-column label="题量" width="70">
           <template #default="{ row }">{{ row.item_count }}</template>
         </el-table-column>
-        <el-table-column label="总分" width="80">
+        <el-table-column label="总分" width="76">
           <template #default="{ row }">
             {{ Number(row.total_score).toFixed(0) }}
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="200">
+        <el-table-column label="操作" width="210">
           <template #default="{ row }">
             <el-button
               size="small"
               text
               type="primary"
-              @click="router.push({ name: 'PaperCompose', params: { id: row.id } })"
+              @click.stop="router.push({ name: 'PaperCompose', params: { id: row.id } })"
             >
               组卷
             </el-button>
-            <el-button size="small" text @click="handleDuplicate(row)">
+            <el-button
+              size="small"
+              text
+              @click.stop="router.push({ name: 'PaperExport', params: { id: row.id } })"
+            >
+              预览
+            </el-button>
+            <el-button size="small" text @click.stop="handleDuplicate(row)">
               派生
             </el-button>
             <el-button
@@ -313,7 +388,7 @@ function reload(): void {
               size="small"
               text
               type="danger"
-              @click="handleDelete(row)"
+              @click.stop="handleDelete(row)"
             >
               删除
             </el-button>
@@ -369,11 +444,41 @@ function reload(): void {
         <el-form-item label="组卷方式">
           <el-radio-group v-model="form.compose_mode">
             <el-radio value="RULE">规则组卷（填规则后一键自动抽题）</el-radio>
+            <el-radio value="DIAGNOSIS">学情组卷（只抽所选薄弱知识点的题）</el-radio>
             <el-radio value="MANUAL">手动组卷（自己从候选池挑）</el-radio>
           </el-radio-group>
         </el-form-item>
 
-        <template v-if="form.compose_mode === 'RULE'">
+        <el-form-item v-if="form.compose_mode === 'DIAGNOSIS'" label="薄弱知识点">
+          <el-select
+            v-model="form.knowledge_nodes"
+            multiple
+            filterable
+            collapse-tags
+            collapse-tags-tooltip
+            :loading="nodesLoading"
+            placeholder="选择本次要针对的知识点"
+            style="width: 100%"
+          >
+            <el-option
+              v-for="n in nodeOptions"
+              :key="n.id"
+              :label="`${n.path} / ${n.name}`"
+              :value="n.id"
+            />
+          </el-select>
+          <p
+            v-if="!nodesLoading && !nodeOptions.length"
+            class="zf-muted"
+            style="font-size: var(--zf-text-xs); margin: 4px 0 0"
+          >
+            该课程还没有知识点，学情组卷用不了；先到「知识体系」补知识点。
+          </p>
+        </el-form-item>
+
+        <template
+          v-if="form.compose_mode === 'RULE' || form.compose_mode === 'DIAGNOSIS'"
+        >
           <el-divider content-position="left">抽题规则</el-divider>
           <div
             v-for="(s, idx) in form.sections"
@@ -473,15 +578,43 @@ function reload(): void {
 </template>
 
 <style scoped>
+.pp-head {
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--zf-space-3);
+}
+.sp {
+  flex: 1;
+}
+.pp-listhead {
+  display: flex;
+  align-items: center;
+  gap: var(--zf-space-2);
+  flex-wrap: wrap;
+  padding: 10px var(--zf-space-5);
+  border-bottom: 1px solid var(--zf-border-subtle);
+}
+.pp-listhead__t {
+  font-size: var(--zf-text-sm);
+  font-weight: var(--zf-weight-semibold);
+}
+.pp-title {
+  font-size: var(--zf-text-sm);
+  color: var(--zf-text-primary);
+}
+.pp-id {
+  font-family: var(--zf-font-mono);
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-tertiary);
+}
+.pp-table :deep(.el-table__row) {
+  cursor: pointer;
+}
 .page-title {
   margin: 0;
   font-size: var(--zf-text-2xl);
   font-weight: var(--zf-weight-semibold);
   color: var(--zf-text-primary);
-}
-.page-sub {
-  margin: var(--zf-space-1) 0 0;
-  font-size: var(--zf-text-sm);
 }
 .pager {
   display: flex;

@@ -10,7 +10,7 @@
  *   ① 承载 TeX 原文（`$…$` / `$$…$$` 定界），**不改字段类型、不改库**
  *   ② 获得焦点时把自己登记为「当前活动输入框」，
  *      页面级 `<MathToolbar />` 因此知道该往哪儿插公式
- *   ③ 实时预览（可关）
+ *   ③ 实时预览（可关；`compact` 下**只有含公式才显示** —— 见 `showPreview`）
  *   ④ 定界符未闭合 / TeX 语法错的即时提示
  *
  * ══════════════════════════════════════════════════════════
@@ -51,10 +51,24 @@ const props = withDefaults(
      * （`section.title?: string`），不能因为一个空标题就让它传不进来。
      */
     modelValue?: string | null
+    /** 透传到内部 textarea 的 id：给外层 `<label for>` 用（导入页 D2） */
+    id?: string
     rows?: number
+    /**
+     * 高度随内容伸缩（2026-11-09）。
+     *
+     * 传入时忽略 `rows`、且关掉手动拖拽 —— 两者同时开的结果是
+     * 「自动算一次高度，老师又拖一次」，松手后高度由拖拽值定死，
+     * 之后再输入就不再长了。
+     *
+     * ★ **不传 = 与改造前逐字节一致**（`rows` 生效、`resize=vertical`）。
+     *   这是共用组件的兼容红线：`QuestionCreateDrawer`、组卷等既有调用
+     *   一个参数都不改，行为不许变。
+     */
+    autosize?: { minRows: number; maxRows: number }
     placeholder?: string
     disabled?: boolean
-    /** 是否显示实时预览；`compact` 下默认关 */
+    /** 是否显示实时预览；`compact` 下只在**含公式**时显示（见 `showPreview`） */
     preview?: boolean
     maxlength?: number
     /** 紧凑：用于选项这类一行一个的输入，默认不显示预览 */
@@ -66,7 +80,9 @@ const props = withDefaults(
   }>(),
   {
     modelValue: '',
+    id: undefined,
     rows: 4,
+    autosize: undefined,
     placeholder: '',
     disabled: false,
     preview: true,
@@ -85,12 +101,43 @@ const emit = defineEmits<{
 const inputRef = ref<InstanceType<typeof ElInput>>()
 const popOpen = ref(false)
 
-const showPreview = ref(props.preview && !props.compact)
+const mathCount = computed(
+  () => scanMath(props.modelValue || '').filter((s) => s.type === 'math').length,
+)
+
+/**
+ * 老师点了「隐藏」—— 只对当前实例生效。
+ *
+ * ★ 为什么不直接把 `showPreview` 做成 `ref` 初值（上一版的写法）：
+ *   初值是**一次性**的，`modelValue` 之后才从后端灌进来（校对页就是先渲染
+ *   空框、再 `loadBatch` 填值），所以「有没有公式」这件事必须在**取值时**
+ *   算，而不是在 setup 里算一次。上一版用 ref 初值 → 永远是 setup 那一瞬的
+ *   结论 → 有公式也永远不预览。
+ */
+const previewOff = ref(false)
+
+/**
+ * ★ V-129（2026-11-06 第十三轮）· `compact` 不再等于「没有预览」
+ *
+ * 校对页原本三个框都传 `compact`，理由是「多三块『还没有内容』是纯装饰」。
+ * 但这条例外顺手把**唯一能验证公式认没认对的地方**也关掉了：老师看到的是
+ * `$\varphi 80$mm` 这种原文，第一反应就是「AI 没识别出公式」（原话：
+ * 「调用了AI也无法识别到φ和上下偏差」）。规则 1 针对的是「空占位」，
+ * 不是「有内容的渲染」。
+ *
+ * 所以判据改成 **只有真的含公式才露出预览**：
+ *   · 纯文本字段 —— 与改前完全一样，零装饰；
+ *   · 含 `$…$` 的字段 —— 渲染结果直接摆在输入框下面，老师一眼能看出
+ *     φ、上下偏差、分数的排版对不对。
+ */
+const showPreview = computed(
+  () => props.preview && !previewOff.value && (!props.compact || mathCount.value > 0),
+)
 
 watch(
   () => props.preview,
   (v) => {
-    if (!v) showPreview.value = false
+    if (!v) previewOff.value = true
   },
 )
 
@@ -170,10 +217,6 @@ onBeforeUnmount(() => clearMathTarget(target))
 //  状态提示
 // ══════════════════════════════════════════════════════════
 
-const mathCount = computed(
-  () => scanMath(props.modelValue || '').filter((s) => s.type === 'math').length,
-)
-
 const unbalanced = computed(() => unclosedMath(props.modelValue || ''))
 
 /** 第一条语法错的公式（只报一条，避免刷屏） */
@@ -188,17 +231,19 @@ const firstError = computed(() => {
 </script>
 
 <template>
-  <div class="zf-minput" :class="{ 'is-disabled': disabled }">
+  <div class="zf-minput" :class="{ 'is-disabled': disabled, 'is-autosize': !!autosize }">
     <div class="zf-minput__field">
       <el-input
         ref="inputRef"
+        :id="id"
         :model-value="modelValue"
         type="textarea"
-        :rows="rows"
+        :rows="autosize ? undefined : rows"
+        :autosize="autosize"
         :placeholder="placeholder"
         :disabled="disabled"
         :maxlength="maxlength"
-        resize="vertical"
+        :resize="autosize ? 'none' : 'vertical'"
         @focus="setActiveMathTarget(target)"
         @update:model-value="(v: string | number) => emit('update:modelValue', String(v))"
         @blur="emit('blur')"
@@ -238,7 +283,7 @@ const firstError = computed(() => {
         <button
           type="button"
           class="zf-minput__link"
-          @click="showPreview = false"
+          @click="previewOff = true"
         >
           隐藏
         </button>
@@ -248,11 +293,11 @@ const firstError = computed(() => {
       </div>
       <div v-else class="zf-minput__empty">还没有内容</div>
     </div>
-    <div v-else-if="!compact" class="zf-minput__foot">
+    <div v-else-if="!compact || mathCount > 0" class="zf-minput__foot">
       <button
         type="button"
         class="zf-minput__link"
-        @click="showPreview = true"
+        @click="previewOff = false"
       >
         显示预览
       </button>
@@ -278,6 +323,15 @@ const firstError = computed(() => {
 .zf-minput__field {
   position: relative;
   width: 100%;
+}
+
+/* ★ autosize（2026-11-09）：超过 maxRows 之后要能**内部滚动**。
+   element-plus 的 autosize 会给 textarea 写一条 inline
+   `overflow-y: hidden`（`input` 组件 setup 里的 `textareaCalcStyle`），
+   于是被截掉的行既看不见也滚不到 —— 一条 200 字解析的后半段直接消失，
+   而且不报错。inline 样式只能被 `!important` 覆盖，这里是有意为之。 */
+.zf-minput.is-autosize :deep(.el-textarea__inner) {
+  overflow-y: auto !important;
 }
 
 /* 右上角的 ƒx 触发器：不占行、不挡文字 */

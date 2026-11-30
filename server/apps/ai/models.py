@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 from django.db import models
+from django.db.models import Value
 from django.utils.translation import gettext_lazy as _
 
 from apps.common.constants import (
@@ -74,6 +75,22 @@ class AITask(models.TextChoices):
     #   共用一条模板，收紧校对那侧会让润色变得畏手畏脚；
     #   放松润色那侧会让校对开始改写原文。**改一处坏两处**。
     PROOFREAD_OCR = "proofread_ocr", "OCR 校对"
+    # ── 按真题风格优化题干（A3）──
+    #
+    # ★★ 第三类，**两个都不复用**：
+    #   · `polish_stem`     —— 泛化润色，没有任何「参照对象」，改完像谁不知道
+    #   · `proofread_ocr`   —— 只许改错字，不许动措辞
+    #   本场景的目的是「让自编题读起来像真实统考卷」：**有参照样本**（来自
+    #   `exam_item.stem_text`）、允许改句式、但**保护性判据比润色更严**
+    #   （数字/单位/公式/术语序列不许变）。三者的失败语义也不同，
+    #   混用会让「改错了」和「没改成」分不清。
+    POLISH_STEM_STYLE = "polish_stem_style", "按真题风格优化题干"
+    # ── 解析优化（A4）──
+    #
+    # ★ 与 `gen_explanation` 不同：那个是「从无到有」，这个可能**已有解析**，
+    #   只补推理步骤、不删关键结论。空/非空两种行为共用这一条场景，
+    #   由 payload 的 `mode` 区分 —— 因为它们的保护性判据是同一套。
+    OPTIMIZE_EXPLANATION = "optimize_explanation", "解析优化"
     GEN_EXPLANATION = "gen_explanation", "生成解析"
     DESIGN_DISTRACTORS = "design_distractors", "生成干扰项"
     CALIBRATE_DIFFICULTY = "calibrate_difficulty", "难度校准"
@@ -95,6 +112,14 @@ class AITask(models.TextChoices):
     EXTRACT_FIGURES = "extract_figures", "配图识别"
     VERIFY_FIGURE_BINDING = "verify_figure_binding", "配图归属校验"
     FILL_BLANK_EQUIV = "fill_blank_equiv", "填空等价判定"
+    # ── P0.5 题块精确裁切接通 ──
+    # ★ 真看图：图来自 SubjectiveCrop 的精确 mm 题块（+ 大题框上下文），
+    #   归视觉组、走 vision 模型与视觉限流，绝不降到文本模型假装看过。
+    GRADING_CROP_TRANSCRIBE = "grading_crop_transcribe", "卷面题块转录（视觉）"
+    #: ★ P1：主观题逐评分点建议分。**只产建议，不落分**——
+    #:   输出写进 `ScoreResult.score_points["ai_suggest"]`，
+    #:   `score` / `state` / `method` 一律不动（教师确认后才生效）。
+    SUBJECTIVE_SCORE_SUGGEST = "subjective_score_suggest", "主观题评分建议"
     # ── 知识库运营 ──
     # ★ 需求 3 / `P1-18c`：把一份文档拆成多个条目 + 自动归类（8 种类型）
     #   + 建议知识点关联。★ 它是**知识库导入**任务，不是「编辑题目阶段」
@@ -110,6 +135,51 @@ class AITask(models.TextChoices):
     # ★★ 产出**只是待核实线索**（`tag_source=AI`），不直接进统计。
     #    见 `apps/grading/error_tags.py` 的口径表。
     JUDGE_ERROR_TAG = "judge_error_tag", "错因判定"
+    # ── 单题重切（2026-11-05 第六轮第 7 项）──
+    #
+    # ★★ **不复用 `ocr_question`**，尽管两者都是「把一段卷面文字变成题目」：
+    #
+    #   · `ocr_question` 的输入是**整份卷子的行表**，任务是「切开」——
+    #     它要决定在哪里分段，输出是 N 道题；
+    #   · 本场景的输入是**老师刚框住的一小块**，边界已经由人给定，
+    #     任务是「这一块到底是什么」——题干？带选项的整题？材料引子？
+    #     它**只输出一道题**，并且必须回答「这块里是不是还有更小的问」。
+    #
+    #   共用模板会让模型分不清「切」与「认」：实测同一条 prompt 里
+    #   既给 `questions[]` 又给单个字段，模型会把一整块拆成多题再塞回来，
+    #   而这正好是老师点「重新切题」想修的那个毛病。
+    #
+    # ★ 归 `TEXT_TASKS`：输入是**已经识别好的行表**（`IngestPage.lines`），
+    #   不重新读图 —— 与 `ocr_question` 的文本模式同源，不额外上传附件。
+    RESEGMENT_QUESTION = "resegment_question", "单题重切"
+    # ── 单题重切 · 视觉增强（2026-11-10 需求 4）──
+    #
+    # ★★ 与 `resegment_question` **分成两个任务**，不是给它加一个开关：
+    #
+    #   · `resegment_question` 读的是 `IngestPage.lines`（OCR 行表），
+    #     模型看不到图。行表里 `φ80h7` 早被拆成 `φ80` + `h7`，
+    #     上下偏差被拍成一行 —— 公式在到达模型之前就已经错了，
+    #     再聪明的提示词也补不回来；
+    #   · 本场景把**框选区域的图像**一起发给多模态模型，让它看图重认，
+    #     目标是「公式、上下偏差、公差代号、分数、根式」能写成 TeX。
+    #
+    #   两者的成本差一个量级（视觉模型单价高、限流走 vision 桶），
+    #   失败语义也不同（视觉没接通 vs 文本没接通）。混成一个任务，
+    #   成本报表看不出「增强识别花了多少」，限流也会把它算进文本桶。
+    #
+    # ★ 归 `VISION_TASKS`（队列 p0_critical、限流 vision）：
+    #   它确实读图，与 `ocr_question` 同类。
+    RESEGMENT_VISION = "resegment_vision", "单题增强识别（视觉）"
+    # ── 字段格式规范（2026-11-10 需求 2）──
+    #
+    # ★★ **不复用 `proofread_ocr`**：那个的边界是「只改不是原意的字」，
+    #   连措辞都不许动；本场景要动的恰恰是**格式**——标点、空格、
+    #   全半角、单位与数值之间的排法、公式写法（`φ` → `$\varphi$`）。
+    #   合成一条，收紧格式就没法校错字，放松又会让校对开始改格式。
+    #
+    # ★ 也**不复用 `polish_stem_style`**：那个改写**题干句式**，本场景
+    #   一个字都不许改写内容，只许统一写法。
+    FORMAT_FIELDS = "format_fields", "选项/答案格式规范"
 
     # ── 旧名别名（**只读**，新数据不许再写）──
     #
@@ -152,6 +222,9 @@ class AICallStatus(models.TextChoices):
     SCHEMA_INVALID = "SCHEMA_INVALID", "输出不符合 Schema"
     RATE_LIMITED = "RATE_LIMITED", "被限流"
     REJECTED_NO_KB = "REJECTED_NO_KB", "无知识库依据，主动拒绝"
+    #: ★ P1：单次调用超过业务给定的成本上限（`AIRequest.max_cost_yuan`）。
+    #:   必须与 `FAILED` 区分——「嫌贵不调」不是「调了失败」。
+    COST_CAP_EXCEEDED = "COST_CAP_EXCEEDED", "超出单次成本上限"
 
 
 class AIRejectReason(models.TextChoices):
@@ -393,6 +466,68 @@ class AIFeedbackAction(models.TextChoices):
     REJECTED = "REJECTED", "拒绝"
 
 
+class AIFeedbackSource(models.TextChoices):
+    """这条反馈是**谁记的**（G 组：切题训练自动化）。
+
+    ★★ 为什么必须区分（不是冗余字段）：
+      `MANUAL` = 老师在训练页逐条判定。它准确，但**只有老师专门去训练页
+      才会有** —— 而老师的时间花在「把这一批录完」上，不是在做标注。
+      于是训练页常年没数据，画像停在「样本不足」。
+      `AUTO`   = 老师在校对页改了配图归属，系统顺手记一条。它来自真实动作，
+      不额外占老师一秒钟 —— 这就是「在确认题目的过程中自动完成训练」。
+
+    ★ 两者**不许混在一个数字里**报：AUTO 的量会远大于 MANUAL，
+      混起来等于用自动记录冒充「老师认可的训练集」，而 AUTO 里必然有
+      「老师只是顺手调一下、不算判错」的噪声。训练页要分开列，
+      发布提示词时的门槛只认 MANUAL（见 `training.MIN_FIXES_FOR_DRAFT`）。
+    """
+
+    MANUAL = "MANUAL", "老师判定"
+    AUTO = "AUTO", "系统记录"
+
+
+class FeedbackReason(models.TextChoices):
+    """教师**为什么要改**（P6 切题训练的唯一原因口径）。
+
+    ★★ 为什么必须是枚举、且只有这一份定义：
+      训练页的立足点是「按原因聚合出错误画像」——「漏切 8 次」
+      这个数字只有在各类原因**互斥且穷尽**时才有意义。
+      前后端各写一份字符串表，迟早出现「前端叫 MULTI_CUT、后端叫 OVER_SPLIT」，
+      而表现只是聚合数字变小，**不报错**。
+
+    ★ 每一条都对应**一种改法**，不是一种说法：
+      `MISSED`         → 补一个框（题没被切出来）
+      `OVER_SPLIT`     → 合并（一道题被切成两半）
+      `OVER_CUT`       → 删掉多出来的题块（页脚/页眉/装饰行被当成题）
+      `BOUNDARY`       → 拖边界（题切出来了，但带上了上一题的尾巴）
+      `TYPE`           → 改题型下拉
+      `GROUP`          → 题组没识别出来（小题被当成独立题）
+      `CAPTION`        → 图注/表标题被并进题干
+      `FIGURE_ATTACH`  → 配图挂错了挂载点（G 组：题干图/选项图/材料图判错）
+      `OTHER`          → 以上都不是
+
+    ★ `OVER_SPLIT`（一道题被切成两半）与 `OVER_CUT`（多切出非题内容）
+      必须分开：前者要合并，后者要删除，处置动作相反。
+      合成一个「多切」会让训练页给出错误的修正建议。
+
+    ★★ `FIGURE_ATTACH` 是**第八类**（G 组新增）。为什么单列而不塞进
+      `CAPTION`：两者处置动作不同 —— `CAPTION` 改的是题干文字（剥掉图注），
+      `FIGURE_ATTACH` 改的是**图挂在哪**（配图归属），ground truth 也不同
+      （一个是文本，一个是 `attach_point`）。合成一类会让 few_shot 里
+      混进两种无法对齐的示例结构。
+    """
+
+    MISSED = "MISSED", "漏切（该切的没切出来）"
+    OVER_SPLIT = "OVER_SPLIT", "切碎了（一题被切成多块）"
+    OVER_CUT = "OVER_CUT", "多切了（非题内容被切成题）"
+    BOUNDARY = "BOUNDARY", "边界偏（带上别的题）"
+    TYPE = "TYPE", "题型错"
+    GROUP = "GROUP", "题组没识别"
+    CAPTION = "CAPTION", "图注/表标题干扰"
+    FIGURE_ATTACH = "FIGURE_ATTACH", "配图挂错（挂载点判错）"
+    OTHER = "OTHER", "其它"
+
+
 class AIFeedback(models.Model):
     """教师对 AI 输出的修正。
 
@@ -404,7 +539,18 @@ class AIFeedback(models.Model):
         verbose_name=_("机构"),
     )
     ai_call_log = models.ForeignKey(
-        AICallLog, on_delete=models.CASCADE, related_name="feedbacks",
+        AICallLog,
+        # ★★ P6（2026-11-02）：CASCADE → SET_NULL，并允许为空。
+        #   切题有**纯规则**通道（`segment_questions` 的 Level0/1 不调 AI），
+        #   老师在训练页判定「对 / 错」时根本没有 `AICallLog` 可挂。
+        #   原来的 `null=False` 逼着调用方二选一：要么塞一条假 call_log
+        #   （污染成本与命中率报表），要么不记反馈（训练页没有数据）。
+        #   两条都比「允许为空」糟 —— 空白的语义是「这条判定与某次 AI 调用无关」，
+        #   与「日志被清理了」（SET_NULL）可区分：前者建的时候就 null，
+        #   后者是删日志时被置空。
+        on_delete=models.SET_NULL,
+        null=True, blank=True,
+        related_name="feedbacks",
         verbose_name=_("AI 调用"),
     )
     task = models.CharField(_("任务"), max_length=40, choices=AITask.choices)
@@ -423,6 +569,55 @@ class AIFeedback(models.Model):
     )
     action = models.CharField(
         _("处置"), max_length=20, choices=AIFeedbackAction.choices
+    )
+
+    # ── 为什么改（P6 切题训练）──
+    # ★★ `db_default` 是**给窗口期兜底**的，不是多余：Django 的 `default=`
+    #   只作用于 Python 侧，列在 PG 里是 `NOT NULL` 且**没有 DEFAULT**。
+    #   「库已迁移、进程还是旧代码」时旧 ORM 的 INSERT 不带这两列 → 直接
+    #   `null value in column "reason" violates not-null constraint`
+    #   （实测：`ingest_page.symbols` 就是这么让上传切题 500 的）。
+    #   带上之后两个版本能共存，部署也不必卡在「先重启还是先迁移」上。
+    reason = models.CharField(
+        _("修正原因"), max_length=20, choices=FeedbackReason.choices,
+        blank=True, default="", db_default="", db_index=True,
+        help_text=_(
+            "★ 只有「修正」类反馈才有值。「采纳」不填原因 —— "
+            "给采纳也记原因会把错误画像算歪（没出错的样子和出错一样）"
+        ),
+    )
+    reason_note = models.CharField(
+        _("原因补充"), max_length=200, blank=True, default="", db_default="",
+        help_text=_(
+            "★ 200 字上限不是随手写的：PG 的 varchar 超长会抛 DataError "
+            "让整个事务回滚（V-83），而写入方在序列化器里就该截断"
+        ),
+    )
+    # ★★ G 组（2026-11-03）：这条反馈是谁记的（MANUAL / AUTO）。
+    #   ★ `db_default` 必须给 —— 不给的后果是**上传切题整片 500**（V-84 同型）：
+    #     PG 里该列 `NOT NULL` 且无 DEFAULT，而「库已迁移、进程还是旧代码」
+    #     的窗口期内旧 ORM 的 INSERT 不带这一列 → 违反非空约束 → 事务回滚 →
+    #     **整批题一行都不留**。给了 db_default，旧进程照旧能写，部署不必
+    #     卡在「先重启还是先迁移」上。
+    #   ★ 默认 `MANUAL`：存量记录全是老师在训练页判的，默认成 AUTO 会把
+    #     历史判定错标成自动记录（反之则只影响新数据，且新数据都会显式传）。
+    source = models.CharField(
+        _("来源"), max_length=10, choices=AIFeedbackSource.choices,
+        blank=True, default=AIFeedbackSource.MANUAL,
+        db_default=AIFeedbackSource.MANUAL, db_index=True,
+        help_text=_(
+            "★ MANUAL = 老师在训练页判定；AUTO = 系统从校对动作里自动记录。"
+            "两者在训练页分开统计，发布提示词的门槛只认 MANUAL"
+        ),
+    )
+    #: 自动记录（AUTO）经老师确认/否决后的状态。★ MANUAL 恒为空。
+    review_state = models.CharField(
+        _("复核状态"), max_length=12, blank=True, default="", db_default="",
+        db_index=True,
+        help_text=_(
+            "★ 空 = 待复核；CONFIRMED = 老师认这是判错；REJECTED = 不算判错"
+            "（顺手调整）。AUTO 记录要经复核才进画像，否则噪声会被当证据"
+        ),
     )
     teacher = models.ForeignKey(
         "accounts.User", on_delete=models.PROTECT, related_name="ai_feedbacks",

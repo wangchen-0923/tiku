@@ -310,6 +310,10 @@ def test_detail_api_returns_quality_warnings():
             {"label": "D", "content_text": "以上都对", "is_correct": False},
         ],
         check_duplicate=False,
+        # ★ 归给这位教师（2026-11-22 起「只有创建者能读/改」）。
+        #   无主题是「历史公共数据」，教师读详情会 403 —— 而这个用例
+        #   要验的是 quality_warnings 有没有带出来。
+        created_by_id=teacher.pk,
     )
 
     client = APIClient()

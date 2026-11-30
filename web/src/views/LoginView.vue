@@ -26,6 +26,10 @@ const route = useRoute()
 const form = reactive({ username: '', password: '' })
 const submitting = ref(false)
 
+/** ★ 仅开发环境显示后端地址提示；生产构建时 import.meta.env.DEV 为 false，
+ *  整段被 tree-shake 掉，不会把内部端口暴露给线上用户。 */
+const isDev = import.meta.env.DEV
+
 async function handleSubmit(): Promise<void> {
   if (!form.username || !form.password) {
     ElMessage.warning('请输入用户名与密码')
@@ -100,7 +104,7 @@ async function handleSubmit(): Promise<void> {
       </div>
     </section>
 
-    <p class="zf-dim login-foot">
+    <p v-if="isDev" class="zf-dim login-foot">
       本地开发环境 · 后端 127.0.0.1:8001
     </p>
   </div>

@@ -97,7 +97,7 @@ const RULES = {
   'platform.orgs.manage': { min: LEVEL.SYSTEM },
   'platform.quota': { min: LEVEL.SYSTEM },
   'platform.audit.global': { min: LEVEL.SYSTEM },
-  'platform.public.review': { min: LEVEL.SYSTEM },
+  'platform.public.review': { min: LEVEL.SCHOOL },
 
   // ── 学校治理（L2 起）──
   'org.settings': { min: LEVEL.SCHOOL },
@@ -112,7 +112,19 @@ const RULES = {
   'user.reset-password': { min: LEVEL.SCHOOL },
   'user.disable': { min: LEVEL.SCHOOL },
   'user.transfer': { min: LEVEL.SCHOOL },
-  'knowledge.node.manage': { min: LEVEL.SCHOOL },
+  // ★★ 课程与知识树管理（2026-11-23 口径改版，批次 B「一人一棵树」）：
+  //    从 `min: SCHOOL` 降到 **TEACHER**。
+  //
+  //    旧口径的理由是「课程是全校共用资产，教师改结构等于编号被随手改掉」——
+  //    那个前提在批次 B 之后不存在了：课程按人归属，每位教师有**自己**的树，
+  //    教师账号一开始是干净的（没有课、没有知识点、没有题）。
+  //    而全项目**唯一**的建课入口就是「知识体系管理」页（`K.createCourse` 只在这里
+  //    被调用），入口卡在 SCHOOL 等于「教师永远建不了课」——
+  //    后端 `POST /courses/` 是 `IsTeacherAccount`，早就允许了。
+  //
+  //    ★ 不会因此放开别人的树：写判据在后端 `can_write_course()`（只认创建者），
+  //      公共库课程对教师是只读 + 可挂载，「待审核」Tab 仍按 `isAdmin` 隐藏。
+  'knowledge.node.manage': { min: LEVEL.TEACHER },
   // ★★ 知识库条目的增删改（2026-10-23 口径改版）：**教师**，不是学校账户。
   //    需求方定的是「条目归属老师个人，由老师自行建立」——
   //    老师录错一个字却要等学校账户来改，这个功能等于没做。
@@ -123,6 +135,20 @@ const RULES = {
   'knowledge.entry.manage': { min: LEVEL.TEACHER },
   'question.public.review': { min: LEVEL.SCHOOL },
   'analytics.org': { min: LEVEL.SCHOOL },
+  /**
+   * 资产管理（批次 B · 决策 D1）：按教师查看其名下的题目/试卷/课程/班级。
+   *
+   * ★ 与后端 `apps/common/views_assets.py` 的 `IsSchoolAdmin` 同一条线。
+   *   这一条只用于**显示入口**（设置页那张卡 + 顶栏不出现）；
+   *   真正拦住越权的是后端每个请求上的 `assert_teacher`（本校 + TEACHER 角色）
+   *   以及「全部 GET」这个事实。
+   *
+   * ★ 为什么不复用 `user.create`：两者今天的等级恰好相同，
+   *   但语义不同 —— 「能开账号」不代表「能看别人产出的内容」，
+   *   将来若把开账号权限下放给年级组长，资产页不该跟着一起放开。
+   *   共用一条能力的代价是**改一处、两件事一起变**，而且不会有任何报错。
+   */
+  'asset.view': { min: LEVEL.SCHOOL },
 
   // ── 教学（教师专属：L2/L3 只能看，不能做）──
   'paper.compose': { only: ['TEACHER'] },

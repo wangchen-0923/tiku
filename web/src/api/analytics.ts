@@ -374,9 +374,38 @@ export interface ItemStatRow {
   option_counts: Record<string, number>
   /** ★ 零选择干扰项：有选项却没人选 —— 该选项形同虚设 */
   zero_choice_options: string[]
+  /** 本题平均作答用时（毫秒），从 Response.elapsed_ms 聚合 */
+  avg_elapsed_ms?: number
   sample_sufficient: boolean
   /** 就地提示（太难/太易/区分度差/样本不足） */
   warnings: string[]
+  /**
+   * ★★ 整题的小问明细（独立题为空数组）。
+   *
+   *   难度 p 对整题只给一个数，看不出「判断题全对、作图题全错」——
+   *   而老师要的正是后者。
+   *
+   *   ★ `n` **只算有这一问明细的份**：只给整题总分的学生在这里没有记录，
+   *     把总分按配分比例摊到各问等于编数据（比例看着还合理）。
+   *     `missing` 就是「已批但没给小问明细」的人次，界面必须如实显示。
+   */
+  sub_items: ItemSubStat[]
+}
+
+export interface ItemSubStat {
+  no: number
+  qtype: string
+  type_label: string
+  stem_text: string
+  max_score: number
+  /** 有这一问明细的份数（可能小于整题的 n） */
+  n: number
+  /** 已批人次里没有这一问明细的份数 */
+  missing: number
+  mean: number
+  /** 得分率（口径同整题 p，`null` 表示没有明细） */
+  p: number | null
+  sample_sufficient: boolean
 }
 
 export interface ItemAnalysisSummary {
@@ -422,6 +451,53 @@ export async function exportItemAnalysis(
 ): Promise<Blob> {
   return fetchBlob(
     `/api/v1/analytics/assignments/${assignmentId}/items/export/`,
+  )
+}
+
+/** 学情摘要中的一条（结论或建议）。每条必须带依据。 */
+export interface SummaryItem {
+  text: string
+  basis: string
+}
+
+/** 按干扰项标注推断的错因分布。 */
+export interface OptionReasonStats {
+  status: 'OK' | 'NO_WRONG_CHOICE' | 'NO_ANNOTATION'
+  message: string
+  annotated_labels: number
+  wrong_labels: number
+  annotation_rate: number
+  totals: Array<{ reason: string; count: number }>
+}
+
+export interface StudySummary {
+  assignment_id: number
+  title: string
+  /** STATS = 规则汇总（可核对）；AI = 模型生成 */
+  source: 'STATS' | 'AI'
+  ai_status: 'READY' | 'DISABLED'
+  conclusions: SummaryItem[]
+  suggestions: SummaryItem[]
+  metrics: {
+    graded: number
+    roster: number
+    avg_score: number
+    full_score: number
+    score_rate: number
+    avg_elapsed_s: number
+    item_count: number
+  }
+  error_reasons: OptionReasonStats
+  /** ★ 只供参考：不参与判分，也不改写掌握度 */
+  disclaimer: string
+}
+
+/** 学情摘要（3 条结论 + 3 条建议 + 干扰项错因）。 */
+export async function getStudySummary(
+  assignmentId: number,
+): Promise<StudySummary> {
+  return http.get<StudySummary>(
+    `/api/v1/analytics/assignments/${assignmentId}/summary/`,
   )
 }
 

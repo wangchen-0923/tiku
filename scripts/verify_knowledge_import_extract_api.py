@@ -98,11 +98,29 @@ URL = KN + "/import/extract/"
 #:     · `user` / `question_knowledge` 会随每次回归跑测试账号而变 ——
 #:       把活动库的行数写死，等于要求「库永远不被使用」。
 #:   剩下三张表的值取自 2026-10-26 实测；改内容库时要同步改这里。
+#: ★ 2026-11-19 重新对齐：内容库已按教材包扩到 1998 条目 / 468 知识点
+#:   （原记录 110 / 44 是首版小样本，内容包导入后必然过期）。
+#:   ★ 标签里不再写死数字（改用 `_base_label()`），否则改了基线而标签没改，
+#:     "通过"的提示会把旧数字念给读报告的人听。
+#: 启动基线：**导入完成那一刻**的结构性计数，用来先证明「这把尺子准」。
+#: ★ 2026-11-23 重新标定（1998/468/2 → 3182/730/**2**）：
+#:   批次 B 的「一人一棵树」让**挂载公共课程 = 复制整棵树**（`source_id`
+#:   指向源课），副本的节点与条目都算进总数。实测 +262 节点 / +1184 条目
+#:   正是 `机械基础` 的一次挂载副本 —— 不是重复导入。
+#:   但**每次演示挂载都要重新标定**这几个数；标定办法：跑一次本脚本，
+#:   把启动打印的实际计数抄回来。
+#:   （`org` 一度是 3：`verify_error_tags` 今天中断留下的 `ZFTEST 错因验收`
+#:    已硬删，别再改回 3。）
 EXPECTED_BASE = {
-    "knowledge_entry": 110,
-    "knowledge_node": 44,
+    "knowledge_entry": 3182,
+    "knowledge_node": 730,
     "org": 2,
 }
+
+
+def _base_label() -> str:
+    """把基线渲染成标签文本（避免标签与 `EXPECTED_BASE` 各自漂移）。"""
+    return "、".join(f"{k} {v}" for k, v in EXPECTED_BASE.items())
 
 #: 不参与断言、只打印出来对账的（会随回归/内容增长而变）
 LOOSE_BASE = ("question", "question_knowledge", "knowledge_entry_node", "user")
@@ -425,7 +443,7 @@ def _run(base: dict[str, int], tmpdir: str,
     section("IE0 · 启动基线 = 文档记录的基线（先证明这把尺子准）")
     # ══════════════════════════════════════════════════════════
     bad = {k: base[k] for k, v in EXPECTED_BASE.items() if base[k] != v}
-    check("★★ 结构性计数与文档记录一致（条目 110 / 知识点 44 / 机构 2）",
+    check(f"★★ 结构性计数与文档记录一致（{_base_label()}）",
           not bad, f"不一致={bad}" if bad else
           "全部一致（库未被别的进程改动）")
     print("    浮动计数（只对账不断言）："

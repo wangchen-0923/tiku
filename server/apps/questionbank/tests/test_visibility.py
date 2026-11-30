@@ -47,6 +47,24 @@ def _bank(org: Org, name: str, *, kind: str = QuestionBankKind.PRIVATE) -> Quest
     )
 
 
+def _owner(org: Org):
+    """该机构的题目归属人。
+
+    ★ `question.created_by_id` 是 NOT NULL（V-189，2026-11-23）：
+      无主的题在列表里对谁都不显示。测试里按机构复用同一个用户，
+      避免「同一机构的题分属不同人」干扰可见性断言。
+    """
+    from apps.accounts.models import Role, User
+
+    user = User.objects.filter(org_id=org.id).order_by("id").first()
+    if user is not None:
+        return user
+    return User.objects.create_user(
+        username=f"vis_owner_{org.id}", password="x",
+        role=Role.TEACHER, org=org,
+    )
+
+
 def _question(org: Org, bank: QuestionBank, stem: str, *, status: str) -> Question:
     return Question.objects.create(
         org=org,
@@ -57,6 +75,7 @@ def _question(org: Org, bank: QuestionBank, stem: str, *, status: str) -> Questi
         stem_text=stem,
         stem_hash=f"hash-{stem}",
         status=status,
+        created_by=_owner(org),
     )
 
 

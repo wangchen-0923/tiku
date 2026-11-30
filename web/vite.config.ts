@@ -43,6 +43,32 @@ export default defineConfig(({ mode }) => {
    */
   const host = env.VITE_DEV_HOST?.trim() || '127.0.0.1'
 
+  /**
+   * ★★ Host 白名单（Vite ≥ 5.4.12 会真的校验，不认的直接 403）。
+   *
+   *   手机扫码走 https 隧道时（`cloudflared tunnel --url http://127.0.0.1:5173`），
+   *   浏览器发出的 Host 是**隧道域名**，而隧道是**本机出站**连接 ——
+   *   dev server 完全不需要放开局域网，却仍会被这条校验拦下：
+   *
+   *       Blocked request. This host ("xxx.trycloudflare.com") is not allowed.
+   *
+   *   实测 2026-11-21：不配这一项，隧道里 `/` `/health/` `/c/<token>`
+   *   **全部 403**，而本机 `127.0.0.1:5173` 一切正常 —— 只看本机会以为隧道挂了。
+   *
+   *   ⇒ 用 `VITE_ALLOWED_HOSTS=.trycloudflare.com`（点号开头 = 放行整个子域）
+   *     既不用每次抄一遍随机域名，也不用把 `VITE_DEV_HOST` 放开到 0.0.0.0。
+   *   `*` = 全放行（只在本机开发时用）。
+   */
+  const allowedHostsEnv = env.VITE_ALLOWED_HOSTS?.trim()
+  const allowedHosts: true | string[] | undefined =
+    allowedHostsEnv === '*'
+      ? true
+      : allowedHostsEnv
+        ? allowedHostsEnv.split(',').map((s) => s.trim()).filter(Boolean)
+        : host === '127.0.0.1'
+          ? undefined
+          : true
+
   return {
     plugins: [vue()],
     resolve: {
@@ -57,8 +83,8 @@ export default defineConfig(({ mode }) => {
       //   （换端口会让「给你的链接」失效）。
       port: 5173,
       strictPort: true,
-      // ★ 放开监听时允许局域网主机名访问（Vite 默认只允许 IP/localhost）
-      allowedHosts: host === '127.0.0.1' ? undefined : true,
+      // ★ Host 白名单：隧道域名（VITE_ALLOWED_HOSTS）与局域网主机名都靠它放行
+      allowedHosts,
       watch: {
         /**
          * ★★ 忽略「原子写入」留下的临时目录/文件。

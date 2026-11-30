@@ -132,7 +132,13 @@ def purge_org(o: Org) -> None:
         _raw(Assignment.objects.for_org(o.id))
         _raw(PaperItem.objects.for_org(o.id))
         _raw(Paper.objects.for_org(o.id))
-        _raw(Question.objects.for_org(o.id))
+        # ★★ 必须用 `_base_manager`（2026-11-23）：条目里的题在测试过程中
+        #   常常已被**软删**，而 `for_org()` 走默认管理器、自动排除软删行 ——
+        #   于是「按 org 清题」一条也没删到，接着 `Org.hard_delete()` 撞上
+        #   `Question.org` 的 PROTECT，报 `ProtectedError` 并把整个机构留在库里。
+        #   每跑一次多一所「ZFTEST 错因验收」，`verify_knowledge_import_*`
+        #   的机构基线就从 2 漂到 3。
+        _raw(Question._base_manager.filter(org_id=o.id))
     except Exception as exc:  # noqa: BLE001
         print(f"  !! 清理作业/试卷/题目失败: {exc}")
 
@@ -215,6 +221,9 @@ try:
         stem_hash=hashlib.sha256(_stem.encode("utf-8")).hexdigest(),
         answer_text="螺纹升角小于当量摩擦角",
         explanation_text="自锁条件是升角小于当量摩擦角。",
+        # ★ 建题必须有主人（V-189）：原来写的是 `created_by=u`，
+        #   而 `u` 是别处的局部变量，这里根本不在作用域（NameError）。
+        created_by=teacher,
     )
     paper = Paper.objects.create(
         org=org, subject="JXJC", title="错因验收卷", purpose="HOMEWORK")
@@ -286,10 +295,20 @@ try:
           error_tags.counted_tags([capture_item]) == [])
     check("A5 评语项不算错因",
           error_tags.counted_tags([comment_item]) == [])
-    check("A6 六个合法值全部通过",
+    # ★ 判据更新（2026-11-23）：错因标签 **2026-11-21 由六类收敛为四类**
+    #   （`analytics.ErrorTag`：概念混淆 / 计算错误 / 规则遗忘 / 审题偏差；
+    #   单位缺失 → 计算错误、公式记错 → 规则遗忘、审题失误 → 审题偏差，
+    #   迁移 `0002_retag_four` 已落库）。本脚本原来按旧六类写断言，
+    #   `confirm(tags=["单位缺失"])` 现在会 400 —— 红的是词表不是代码。
+    #   同时要证「收敛后**旧值**必须被拒」，否则老前端仍能写进孤儿标签。
+    check("A6 四个合法值全部通过",
           all(error_tags.valid_learning_tag(t)
-              for t in ("概念混淆", "计算错误", "审题失误",
-                        "单位缺失", "公式记错", "空白未答")))
+              for t in ("概念混淆", "计算错误", "规则遗忘", "审题偏差")))
+    check("A6b 收敛前的旧值全部被拒（不能留后门）",
+          not any(error_tags.valid_learning_tag(t)
+                  for t in ("单位缺失", "公式记错", "审题失误")))
+    check("A6c `空白未答` 不是教师可选错因（系统自己数）",
+          not error_tags.valid_learning_tag("空白未答"))
     check("A7 常量名不被当成值（CONCEPT_CONFUSION）",
           not error_tags.valid_learning_tag("CONCEPT_CONFUSION"))
     check("A8 带空格的值不被静默接受",
@@ -354,7 +373,7 @@ try:
     check("B10 ★ 非法标签**不落库**", _reasons(sr2) == [], str(_reasons(sr2)))
 
     # ── 正常判一次 sr2，留作「待核实线索」 ──
-    arm([{"tag": "审题失误", "confidence": 0.55, "reason": "问「条件」看成「结果」"}])
+    arm([{"tag": "审题偏差", "confidence": 0.55, "reason": "问「条件」看成「结果」"}])
     ErrorTagService.judge_one(
         org_id=org.id, score_result_id=sr2.id, operator_id=teacher.id)
     check("B11 第二条也拿到了线索",
@@ -385,15 +404,16 @@ try:
     #   而不是「模型这次说了什么」—— 后者本来就该可复现。
     _ai_before = error_tags.ai_tag_of(_reasons(sr2))
     check("C5a 前置：sr2 上有一条 AI 线索", bool(_ai_before), str(_reasons(sr2)))
+    # ★ 「单位缺失」已在收敛中并入「计算错误」（2026-11-21），用现值。
     res2 = ErrorTagService.confirm(
         org_id=org.id, score_result_id=sr2.id,
-        tags=["单位缺失"], operator_id=teacher.id)
+        tags=["计算错误"], operator_id=teacher.id)
     check("C5 改判记下 AI 原判", res2["ai_original"] == _ai_before,
           f"ai_original={res2['ai_original']!r} 期望 {_ai_before!r}")
     check("C6 落库带 tag_ai_original",
           any(x.get("tag_ai_original") == _ai_before for x in _reasons(sr2)))
     check("C6b 确认后的标签是老师选的",
-          error_tags.counted_tags(_reasons(sr2)) == ["单位缺失"],
+          error_tags.counted_tags(_reasons(sr2)) == ["计算错误"],
           str(_reasons(sr2)))
 
     # ── 确认过之后 AI 不许再改 ──
@@ -459,7 +479,7 @@ try:
     # ══════════════════════════════════════════════════════════════
 
     # 先给 sr2 留一条 AI 线索，供「待核实清单」用
-    arm([{"tag": "审题失误", "confidence": 0.4, "reason": "看错问法"}])
+    arm([{"tag": "审题偏差", "confidence": 0.4, "reason": "看错问法"}])
     ErrorTagService.judge_one(
         org_id=org.id, score_result_id=sr2.id, operator_id=teacher.id)
 
@@ -505,7 +525,7 @@ try:
     d = (resp.json() or {}).get("data") or {}
     check("E5 错因分布 200", resp.status_code == 200, str(resp.status_code))
     check("E6 ★★ 分布里不含未确认的线索",
-          all(i["error_tag"] != "审题失误" for i in d.get("items") or []),
+          all(i["error_tag"] != "审题偏差" for i in d.get("items") or []),
           str([i["error_tag"] for i in d.get("items") or []]))
     check("E7 ★ 明确标注 pending 不计入",
           d.get("pending_included") is False and d.get("pending_ai") == 1,
@@ -513,10 +533,10 @@ try:
 
     # 老师确认（走 PATCH）
     resp = c.patch(f"/api/v1/grading/scores/{sr2.id}/error-tags/",
-                   {"tags": ["审题失误"], "note": "确认"}, format="json")
+                   {"tags": ["审题偏差"], "note": "确认"}, format="json")
     d = (resp.json() or {}).get("data") or {}
     check("E8 确认端点 200", resp.status_code == 200, str(resp.status_code))
-    check("E9 返回确认结果", d.get("confirmed_tags") == ["审题失误"],
+    check("E9 返回确认结果", d.get("confirmed_tags") == ["审题偏差"],
           str(d.get("confirmed_tags")))
 
     # 非法标签 → 400

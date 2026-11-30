@@ -89,6 +89,24 @@ const router = createRouter({
       meta: { title: '导入题目' },
     },
     {
+      // ★★ 切题训练（P6）—— **二级路由，不进一级导航**。
+      //
+      //   一级导航是固定 9 项，由 `scripts/verify_nav_hierarchy.py` 钉住
+      //   （1280px 下 9 项 807px 已占满，再加就要横向滚动，而滚动条是隐藏的）。
+      //   更重要的是：训练页**不是独立模块**，它是导入动线的一个环节 ——
+      //   样本就是导入批次，判定完就回去改提示词。放进一级会让它看起来
+      //   像"又一个统计页"，而它真正的入口应该在老师看到切错题的那一刻。
+      //
+      //   ★ minLevel 用 TEACHER 而不是 SCHOOL：判定是老师的专业判断，
+      //     教师本来就该能做。只有「生成草稿 / 发布」是 L2 动作，
+      //     那两条在页面里按 `auth.level` 禁用并说明原因 ——
+      //     不能靠路由把人挡在门外，那样教师连"看自己判得怎么样"都做不到。
+      path: '/import/training',
+      name: 'IngestTraining',
+      component: () => import('@/views/IngestTrainingView.vue'),
+      meta: { title: '切题训练', minLevel: LEVEL.TEACHER },
+    },
+    {
       // ★ 真题 / 考点画像（P3）。一级导航，因为它是**独立模块**：
       //   问的是「这个考点往年怎么考」，答案不挂在题库、也不挂在知识体系里——
       //   知识体系讲「教什么」，真题讲「考多深」，两者不能互相替代。
@@ -121,13 +139,35 @@ const router = createRouter({
       //   浏览页是天天打开的运营台，管理页一学期动几次。
       //   把「删除知识点」放在天天看的那一页上，迟早误点。
       //
-      //   `minLevel: SCHOOL` 与后端一致：课程/知识树是全校共用资产，
-      //   教师在它下面自由增删，等于让 44 个知识点的编号由某位老师
-      //   随手改掉（后端写接口也是 `IsSchoolAdmin`）。
+      //   ★★ 2026-11-22（批次 B）口径变了：**minLevel 从 SCHOOL 降到 TEACHER**。
+      //
+      //   旧理由「课程是全校共用资产，教师在它下面增删会让编号被随手改掉」
+      //   成立的前提是「全校只有一棵树」。现在每位教师有自己的树
+      //   （D6：教师账号一开始就是干净的），他改自己的编号不影响任何人。
+      //   而如果这一页仍然只有管理员能进，教师就**没法建自己的课**，
+      //   也就没法挂载公共课程 —— 整个批次 B 对他等于不存在。
+      // ★ 独立知识库板块（方案第七/八节）：资料 → 原文块 → 知识卡 → 题目引文。
+      //   与「知识体系」（课程树/知识点）分开：前者是上传的教材资料，
+      //   后者是结构化的知识点树，两种数据、两种动作，不混在一页。
+      path: '/knowledge/base',
+      name: 'KnowledgeBase',
+      component: () => import('@/views/KnowledgeBaseView.vue'),
+      meta: { title: '知识库', minLevel: LEVEL.TEACHER },
+    },
+    {
       path: '/knowledge/manage',
       name: 'KnowledgeManage',
       component: () => import('@/views/KnowledgeManageView.vue'),
-      meta: { title: '知识体系管理', minLevel: LEVEL.SCHOOL },
+      meta: { title: '知识体系管理', minLevel: LEVEL.TEACHER },
+    },
+    {
+      // ★ 考纲设置（知识体系升级）：一份考纲 = 一份知识点名单 = 一个组卷标签。
+      //   与 `/knowledge/manage` 分开，因为「配置组卷范围」与「维护教材结构」
+      //   是两种动作：前者随教研口径频繁变化，后者一学期动几次。
+      path: '/knowledge/syllabus',
+      name: 'SyllabusManage',
+      component: () => import('@/views/SyllabusManageView.vue'),
+      meta: { title: '考纲设置', minLevel: LEVEL.TEACHER },
     },
     {
       // ★★ 设置（2026-10-23 导航收敛）。
@@ -142,6 +182,36 @@ const router = createRouter({
       name: 'Settings',
       component: () => import('@/views/SettingsView.vue'),
       meta: { title: '设置' },
+    },
+    {
+      // ★★ 资产管理（2026-11-22 批次 B · D1）。
+      //
+      //   平台管理员看**某一位教师**名下的题目/试卷/课程/班级。
+      //   与题库页分开的理由：混合视图里分不清谁是谁的，
+      //   一页 20 条里 3 条自己的、17 条别人的，误操作就改在别人资产上。
+      //
+      //   ★ 页面级 `minLevel: SCHOOL`，但**真正的边界在后端**：
+      //     每个请求都要过 `assert_teacher(本校 + TEACHER 角色)`，
+      //     且全部是 GET（只读）。
+      //
+      //   ★★ 路径**不能**用 `/admin/assets`，也不要用 `/assets`
+      //     （2026-11-22 部署实测，两条都撞墙）：
+      //
+      //       `/admin/assets` → nginx 的 `location ^~ /admin/` 把整段代理给
+      //         Django 后台，`^~` 压过 history fallback，浏览器直接停在
+      //         「Django 管理 · 用户名/密码」页面；
+      //       `/assets`       → 与构建产物目录 `dist/assets` 同名，nginx 把
+      //         它当目录，301 跳到 `/assets/` 然后列不出东西。
+      //
+      //     本地 dev 没有这两条 nginx 规则，所以本地看着一切正常 ——
+      //     这类冲突只有真机（经 nginx 访问）才暴露。
+      //     ★ 记死：SPA 路由前缀要避开 nginx 借走的前缀（`/api/` `/admin/`
+      //       `/static/` `/staticfiles/` `/health/`）与**构建产物目录名**
+      //       （`assets/`）。
+      path: '/admin-assets',
+      name: 'AssetManagement',
+      component: () => import('@/views/AssetManagementView.vue'),
+      meta: { title: '资产管理', minLevel: LEVEL.SCHOOL },
     },
     {
       // ★★ 教师账号（2026-10-21 规则改版后新增）。
@@ -160,16 +230,17 @@ const router = createRouter({
       meta: { title: '教师账号', minLevel: LEVEL.SCHOOL },
     },
     {
-      // ★★ 公共题审核工作台（U14，2026-10-21 题库双轨）。
+      // ★★ 公共题审核工作台（U14，2026-10-21 题库双轨；批次 E 2026-11-23 放开）。
       //
-      //   `minLevel: SYSTEM` 与后端 `IsSystemAdmin` 一致：
-      //   机构管理员**不能**进来 —— 审核是平台职责，
-      //   而且队列里带来源机构名，机构管理员看到就等于
-      //   「知道同行在提交什么」。
+      //   原 `minLevel: SYSTEM` 只让系统管理员进 —— 而学校平台账户在界面上
+      //   就叫「平台管理员」，他看不到队列，于是学校提交的题**没有本校的人能审**。
+      //
+      //   放开到 `SCHOOL` 的同时后端收窄了范围：学校平台账户只看**本校提交的**，
+      //   系统管理员看全部（决策 D3）。跨校可见性靠后端，不靠路由。
       path: '/platform/public-review',
       name: 'PublicReview',
       component: () => import('@/views/PublicReviewView.vue'),
-      meta: { title: '公共题审核', minLevel: LEVEL.SYSTEM },
+      meta: { title: '公共题审核', minLevel: LEVEL.SCHOOL },
     },
     {
       // ★ 班级与名册：发布作业的前提。
@@ -263,6 +334,22 @@ const router = createRouter({
       component: () => import('@/views/AssignmentAnalyticsView.vue'),
       meta: { title: '学情' },
     },
+    {
+      // ★ 精准练习工作台（一生一卷）：教师的生成/审核/下发/班级码入口。
+      //   作为作业详情的二级页，不占一级导航。
+      path: '/assignments/:id/practice',
+      name: 'AssignmentPractice',
+      component: () => import('@/views/AssignmentPracticeView.vue'),
+      meta: { title: '精准练习' },
+    },
+    // ★★ 学生空间「我的练习」：班级码认人 + 签名令牌，跨任务发现与回看。
+    //   bare + public：不用教师端外壳、不走登录守卫（学生无账号）。
+    {
+      path: '/my-practices',
+      name: 'MyPractices',
+      component: () => import('@/views/MyPracticesView.vue'),
+      meta: { title: '我的练习', bare: true, public: true },
+    },
     // ★★ 学生端扫码入口：`/s/{publish_token}`
     //
     //   `bare: true` → **不用教师端外壳**（没有顶栏、没有导航）。
@@ -277,6 +364,21 @@ const router = createRouter({
       name: 'StudentAnswer',
       component: () => import('@/views/StudentAnswerView.vue'),
       meta: { title: '答题', bare: true, public: true },
+    },
+    {
+      // ★★ 手机扫码采集：`/c/{采集令牌}`（目标三）。
+      //
+      //   与学生答题 `/s/:token` 同款：`bare`（手机上没有侧边栏与顶栏）
+      //   + `public`（老师是扫码进来的，手机上不该有教师登录态，
+      //   也不该为了拍几张图让他输一次账号密码）。
+      //
+      //   ★ 令牌**不进请求头以外的地方**，但它在 URL 里——这是必须的：
+      //     手机扫码只能把信息放在 URL。所以令牌是「2 小时、只够传图」
+      //     的签名式窄令牌（见 `apps/omr/collect.py` 的权限边界）。
+      path: '/c/:token',
+      name: 'Collect',
+      component: () => import('@/views/CollectView.vue'),
+      meta: { title: '手机采集', bare: true, public: true },
     },
     {
       // ★★ 积分与凭证（U27）：余额 / 流水 / 自定义 Key。

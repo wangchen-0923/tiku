@@ -74,6 +74,26 @@ def cleanup(org_id: int) -> None:
         a.hard_delete()
 
 
+def _owner_id(org_id: int) -> int:
+    """建题必须带的创建人（V-189，2026-11-23）。
+
+    ★ 原来这里不传 `created_by_id`，靠「该列允许 NULL」蒙混；
+      `question.created_by_id` 现在是 NOT NULL，且产品侧
+      `create_question()` 也硬性拒绝空创建人。
+    """
+    from django.contrib.auth import get_user_model
+
+    U = get_user_model()
+    candidates = U.objects.filter(org_id=org_id, deleted_at__isnull=True)
+    user = (
+        candidates.exclude(role="STUDENT").order_by("id").first()
+        or candidates.order_by("id").first()
+    )
+    if user is None:
+        raise SystemExit(f"✗ 机构 {org_id} 没有任何用户，无法造试卷验收数据")
+    return user.pk
+
+
 def _mk_question(org_id, course, stem, node_id=None, with_pending_fig=False,
                  confirmed_fig=False):
     """造一道已审核通过的题（可选带配图）。"""
@@ -89,6 +109,7 @@ def _mk_question(org_id, course, stem, node_id=None, with_pending_fig=False,
         answer={"value": "A"},
         node_ids=[node_id] if node_id else None,
         source_type="TEST",
+        created_by_id=_owner_id(org_id),
     )
     if with_pending_fig:
         QuestionImage.objects.create(
@@ -126,7 +147,12 @@ def main() -> int:
 
 def _run(org) -> int:
     org_id = org.id
-    course = Course.objects.for_org(org_id).get(code="JXJC")
+    # ★ 编码唯一性是 `(机构, 编码, 创建人)`（批次 B 一人一棵树之后）——
+    #   同一个机构里可能同时有平台账户的 JXJC 和教师挂载出来的 JXJC，
+    #   `get(code=)` 会抛 MultipleObjectsReturned。取 id 最小那门
+    #   （= 平台账户的公共课，即本脚本想要的种子课程）。
+    course = (Course.objects.for_org(org_id)
+              .filter(code="JXJC").order_by("id").first())
     nodes = list(KnowledgeNode.objects.for_org(org_id).filter(course=course)[:4])
     cleanup(org_id)
 
@@ -340,6 +366,7 @@ def _run(org) -> int:
         stem_text="TEST 这道题还是草稿状态，不应能进入正式试卷。",
         options=[{"label": l, "content_text": f"选项{l}"} for l in "ABCD"],
         answer={"value": "A"}, source_type="TEST",
+        created_by_id=_owner_id(org_id),
     )
     draft_rejected = False
     try:

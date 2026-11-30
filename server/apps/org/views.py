@@ -41,6 +41,7 @@ from apps.org.selectors import (
     MajorSelector,
     OrgSelector,
     RosterSelector,
+    SeatmapSelector,
 )
 from apps.org.serializers import (
     ClassroomCreateSerializer,
@@ -53,13 +54,17 @@ from apps.org.serializers import (
     OrgSerializer,
     RosterStudentInputSerializer,
     RosterUploadSerializer,
+    SeatmapAutoSerializer,
+    SeatmapSaveSerializer,
 )
+from apps.audit.services import audit_log
 from apps.common.exceptions import ValidationFailed
 from apps.org.services import (
     ClassroomService,
     MajorService,
     OrgService,
     RosterService,
+    SeatmapService,
 )
 
 
@@ -209,7 +214,7 @@ class ClassroomListCreateView(APIView):
         paginator = StandardPagination()
         page = paginator.paginate_queryset(qs, request, view=self)
         return paginator.get_paginated_response(
-            ClassroomSerializer(page, many=True).data)
+            ClassroomSerializer(page, many=True, context={"request": request}).data)
 
     def post(self, request: Request) -> Response:
         org_id = _org_id(request)
@@ -228,7 +233,8 @@ class ClassroomListCreateView(APIView):
             #   那等于允许替别人建班（建出来的班他自己也看不见）。
             owner_id=request.user.id,
         )
-        return created(ClassroomSerializer(c).data, message="班级已创建")
+        return created(ClassroomSerializer(c, context={"request": request}).data,
+                       message="班级已创建")
 
 
 class ClassroomDetailView(APIView):
@@ -251,7 +257,7 @@ class ClassroomDetailView(APIView):
         # ★ 详情里带 `roster_brief`（学生姓名与学号）——
         #   教师只能看自己所教的班，不能靠改 URL 里的 id 翻别班名单。
         assert_classroom_scope(request.user, pk)
-        data = ClassroomSerializer(c).data
+        data = ClassroomSerializer(c, context={"request": request}).data
         data["roster_brief"] = _brief_payload(
             RosterSelector.brief(org_id, pk))
         return ok(data)
@@ -284,7 +290,8 @@ class ClassroomDetailView(APIView):
             status=v.get("status"),
             operator_id=request.user.id,
         )
-        return ok(ClassroomSerializer(c).data, message="已保存")
+        return ok(ClassroomSerializer(c, context={"request": request}).data,
+                     message="已保存")
 
     def delete(self, request: Request, pk: int) -> Response:
         assert_classroom_manage(request.user, pk)
@@ -549,3 +556,127 @@ class RosterDigitMismatchView(APIView):
                 for r in rows
             ],
         })
+
+
+# ══════════════════════════════════════════════════════════════
+#  座位表（28 文档）
+# ══════════════════════════════════════════════════════════════
+
+
+def _classroom_or_404(org_id: int, pk: int):
+    c = ClassroomSelector.get(org_id, pk)
+    if c is None:
+        raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="班级不存在")
+    return c
+
+
+class SeatmapView(APIView):
+    """`GET / PUT /api/v1/org/classrooms/{id}/seatmap/` 座位表。
+
+    `GET` 的响应是**前端唯一的数据源**：`slots` 是后端展开好的槽位，
+    前端照着画，不重算地址（两套地址算法必然漂移，且不抛异常）。
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        c = _classroom_or_404(org_id, pk)
+        assert_classroom_scope(request.user, pk)
+        return ok(SeatmapSelector.payload(org_id, c))
+
+    def put(self, request: Request, pk: int) -> Response:
+        # ★ 排座是**改**数据：owner 或学校账户（交接场景要能接管）。
+        assert_classroom_manage(request.user, pk)
+        org_id = _org_id(request)
+        s = SeatmapSaveSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        v = s.validated_data
+        SeatmapService.save(
+            org_id, pk,
+            layout=v.get("layout"),
+            seats=v.get("seats") or [],
+            version=v["version"],
+            operator_id=request.user.id,
+        )
+        # 回整份最新座位表：省一次往返，且前端拿到新 version 才能继续保存
+        c = _classroom_or_404(org_id, pk)
+        return ok(SeatmapSelector.payload(org_id, c), message="座位表已保存")
+
+
+class SeatmapAutoView(APIView):
+    """`POST /api/v1/org/classrooms/{id}/seatmap/auto/` 一键排座。
+
+    ★ 算法在服务端：地址编码、入座顺序只能有一份实现。
+      前端本地再算一遍，两份实现漂移时「界面按 A 排、导出的按 B 排」，
+      而且两边都不会报错。
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request: Request, pk: int) -> Response:
+        assert_classroom_manage(request.user, pk)
+        org_id = _org_id(request)
+        s = SeatmapAutoSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        v = s.validated_data
+        data = SeatmapService.auto(
+            org_id, pk,
+            order=v.get("order"),
+            include_side=v.get("include_side", False),
+            keep_pinned=v.get("keep_pinned", False),
+            dry_run=v.get("dry_run", True),
+            operator_id=request.user.id,
+        )
+        return ok(data, message="已按学号排座" if not data["dry_run"] else "")
+
+
+class SeatmapExportView(APIView):
+    """`GET /api/v1/org/classrooms/{id}/seatmap/export/` 导出座位表。
+
+    参数：`format=csv|pdf`、`style=podium|exam`、`blank=1|0`。
+
+    ★★ `blank` 默认 **1**：不印空位，贴到讲台上整排会左移，座位全错。
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request: Request, pk: int) -> Response:
+        from urllib.parse import quote
+
+        from django.http import HttpResponse
+
+        from apps.org.seatmap_export import build_csv, build_pdf
+
+        org_id = _org_id(request)
+        c = _classroom_or_404(org_id, pk)
+        assert_classroom_scope(request.user, pk)
+
+        fmt = (request.query_params.get("format") or "pdf").lower()
+        if fmt not in ("csv", "pdf"):
+            raise ValidationFailed(detail="format 只能是 csv 或 pdf")
+        style = (request.query_params.get("style") or "podium").lower()
+        if style not in ("podium", "exam"):
+            raise ValidationFailed(detail="style 只能是 podium 或 exam")
+        blank = (request.query_params.get("blank") or "1") not in ("0", "false", "False")
+
+        payload = SeatmapSelector.payload(org_id, c)
+        if fmt == "csv":
+            filename, text = build_csv(payload, style=style, blank=blank)
+            resp = HttpResponse(text, content_type="text/csv; charset=utf-8")
+        else:
+            filename, data = build_pdf(payload, style=style, blank=blank)
+            resp = HttpResponse(data, content_type="application/pdf")
+
+        # ★ 中文文件名走 RFC 5987；只写 filename="中文" 会被某些浏览器截断/乱码。
+        resp["Content-Disposition"] = (
+            f"attachment; filename=\"seatmap.{fmt}\"; "
+            f"filename*=UTF-8''{quote(filename)}"
+        )
+        # 导出是名单外流，必须留痕（与 `data.export` 同一动作码）
+        audit_log.record(
+            "data.export", c, request.user.id, org_id=org_id,
+            after={"kind": "seatmap", "format": fmt, "style": style, "blank": blank},
+            reason="导出座位表",
+        )
+        return resp

@@ -221,8 +221,7 @@ def run() -> int:
 
         creds.upsert(
             org_id=org.id, user_id=teacher.id, scope="PERSONAL",
-            provider="openai_compat", api_key="sk-" + "profselftest0001",
-            base_url="",
+            vendor="deepseek", api_key="sk-" + "profselftest0001",
         )
         r_prof2 = c.get("/api/v1/accounts/profile/")
         a2 = ((r_prof2.data or {}).get("data") or {}).get("assets") or {}

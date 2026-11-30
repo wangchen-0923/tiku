@@ -11,6 +11,7 @@ from typing import Any
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
+from django.utils import timezone
 
 from apps.common.exceptions import ErrorCode, ZfError
 
@@ -23,6 +24,8 @@ from .models import (
     FigureAssetNode,
     FigureFamily,
     FigureOptionSet,
+    FigureSourceType,
+    FigureType,
     LifecycleStatus,
     ViewKind,
 )
@@ -274,6 +277,111 @@ class FigureFamilyService:
             "is_complete": n_correct >= need_c and n_distractor >= need_d,
             "missing": missing,
         }
+
+    @classmethod
+    @transaction.atomic
+    def create_with_options(
+        cls,
+        *,
+        org_id: int,
+        course_id: int,
+        asset_ids: list[int],
+        correct_index: int,
+        view_kind: str,
+        figure_type: str,
+        subject_shape: str,
+        knowledge_node_id: int | None = None,
+        created_by_id: int | None = None,
+    ) -> FigureFamily:
+        """从四张**选项图**一次建好「1 正 3 干扰」的图族（导入页用）。
+
+        ★★ 为什么一次建而不是「建族 → 逐张 add_member」：
+          中间态会被别处的查询看到（族已存在但一张成员都没有），
+          而 `is_complete()` 是现算的 —— 老师刷新页面就会看到「族不完整」，
+          以为建失败了。
+
+        ★★★ 为什么要求**正好 4 张**：
+          单选是 1 正 3 干扰（`min_correct=1` / `min_distractor=3`，
+          两个都恒为定值）。框了 3 个框就建族，族永远不完整、永远不能出题，
+          而界面上会显示「已建族」—— 又是一次「看起来成了」。
+          宁可在这里 400 说清楚。
+
+        ★ `subject_shape` 是族的必填项（模型无 default），
+          所以调用方必须给 —— 不许在这里编一个「未命名形体」，
+          那是把「不知道」写成「有值」。
+        """
+        from apps.common.constants import AssetKind
+        from apps.media.models import Asset
+
+        if len(asset_ids) != 4:
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail=(
+                    f"四选项图要正好 4 张（当前 {len(asset_ids)} 张）。"
+                    "单选是 1 张正确 + 3 张干扰，少了那个族出不了题。"
+                ),
+            )
+        if len(set(asset_ids)) != 4:
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail="这 4 个框里出现了同一张图，请检查是否有重复框选",
+            )
+        if not 0 <= correct_index < 4:
+            raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR,
+                          detail="correct_index 必须是 0–3")
+        if view_kind not in dict(ViewKind.choices):
+            raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR,
+                          detail=f"不支持的视图种类：{view_kind}")
+        if figure_type not in dict(FigureType.choices):
+            raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR,
+                          detail=f"不支持的图形类型：{figure_type}")
+        if not (subject_shape or "").strip():
+            raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR,
+                          detail="族的共同形体必填：它是判断「这四张图能不能互为选项」的依据")
+
+        assets = list(Asset.objects.filter(
+            pk__in=asset_ids, org_id=org_id, kind=AssetKind.QUESTION_FIGURE))
+        if len(assets) != 4:
+            raise ZfError(
+                ErrorCode.COMMON_NOT_FOUND,
+                detail=f"有 {4 - len(assets)} 张图不属于本机构或不是配图资源",
+            )
+        by_id = {a.pk: a for a in assets}
+
+        view_label = dict(ViewKind.choices).get(view_kind, view_kind)
+        family = FigureFamily.objects.create(
+            org_id=org_id,
+            course_id=course_id,
+            knowledge_node_id=knowledge_node_id,
+            # ★ 族名带时间后缀：`uq_figure_family_org_name` 是 (org, name) 唯一，
+            #   同名会 IntegrityError。老师连着建两个「简单支架」很常见。
+            name=f"{subject_shape.strip()}（{view_label}）"
+                 f"-{timezone.now():%m%d-%H%M%S}",
+            view_kind=view_kind,
+            subject_shape=subject_shape.strip(),
+            status=LifecycleStatus.DRAFT,
+            note="导入页四选项图拆分生成",
+        )
+        for i, aid in enumerate(asset_ids):
+            is_correct = i == correct_index
+            FigureAsset.objects.create(
+                org_id=org_id,
+                course_id=course_id,
+                file=by_id[aid],
+                title=f"{subject_shape.strip()}-{chr(65 + i)}",
+                figure_type=figure_type,
+                view_kind=view_kind,
+                subject_shape=subject_shape.strip(),
+                family=family,
+                family_role=FamilyRole.CORRECT if is_correct else FamilyRole.DISTRACTOR,
+                # ★ 干扰图的「错法」留空：老师框选时不可能说清每张错在哪，
+                #   硬填就是编数据。留空的代价只是「不能按错法筛干扰项」，
+                #   不影响族完整性与出题。
+                defect_kind="",
+                source_type=FigureSourceType.SELF_DRAWN,
+                status=LifecycleStatus.DRAFT,
+            )
+        return family
 
 
 class FigureOptionSetService:

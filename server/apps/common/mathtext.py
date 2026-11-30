@@ -279,6 +279,14 @@ def strip_tex(tex: str) -> str:
             elif name in ("overline", "vec", "hat", "bar"):
                 a, i = _take_group(tex, i)
                 out.append(strip_tex(a))
+            elif name in ("phantom", "hphantom", "vphantom"):
+                # 占位符只为对齐，**没有任何字面含义** —— 内容必须整体丢弃。
+                # ★ 不能用 `_DROP_COMMANDS` 那条路：那条只丢命令名、会留下
+                #   花括号里的内容，于是 `^{+0.025}_{\phantom{+}0}` 会降级成
+                #   `^(+0)` —— 凭空多出一个符号，而且看着还挺像那么回事，
+                #   谁也不会怀疑它。
+                #   前端 `alignTolerance()` 给"某个偏差为 0"补的就是这个命令。
+                _, i = _take_group(tex, i)
             elif name == "begin":
                 # `\begin{cases}…\end{cases}`：环境名 + 内容原样降级
                 _, i = _take_group(tex, i)
@@ -444,6 +452,12 @@ def tex_width_em(tex: str) -> float:
             elif name in ("overline", "vec", "hat", "bar"):
                 a, i = _take_group(tex, i)
                 total += tex_width_em(a) + 0.05
+            elif name in ("phantom", "hphantom", "vphantom"):
+                # 占位符**看得见宽度、看不见内容** —— 折行时必须按内容宽度算，
+                # 否则 `^{+0.025}_{\phantom{+}0}` 会把那个 `+` 的宽度漏掉，
+                # 折行时把后半句挤到右边去（错得很隐蔽；内容越长越明显）。
+                a, i = _take_group(tex, i)
+                total += tex_width_em(a)
             elif name == "begin":
                 _, i = _take_group(tex, i)
                 end_m = re.compile(r"\\end\{[^}]*\}").search(tex, i)

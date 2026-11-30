@@ -21,6 +21,14 @@ from apps.org.models import (
     Major,
     Org,
 )
+from apps.org.seatmap import (
+    DEFAULT_LAYOUT,
+    SeatLayout,
+    SeatLayoutError,
+    find_conflicts,
+    seat_no_to_key,
+    sort_seat_key,
+)
 
 
 @dataclass(frozen=True)
@@ -179,13 +187,22 @@ class RosterSelector:
     def active_of_classroom(
         org_id: int, classroom_id: int
     ) -> QuerySet[ClassroomStudent]:
+        """在读名册。
+
+        ★★ 这里**曾经**是 `.order_by("seat_no", "student_no")`，那是字符串排序：
+          `"10"` 会排在 `"2"` 前面，座位号一过 9 号整张名册就乱了。
+          而座位表不能靠它排 —— 座位的正确顺序由 `SeatmapSelector` 用
+          `sort_seat_key()`（结构化键）在 Python 侧排，班额 ≤ 60 无性能问题。
+
+          所以本查询只按学号给一个**稳定**顺序，不假装懂座位。
+        """
         return (
             ClassroomStudent.objects.for_org(org_id)
             .filter(
                 classroom_id=classroom_id,
                 status=ClassroomStudentStatus.ACTIVE,
             )
-            .order_by("seat_no", "student_no")
+            .order_by("student_no", "id")
         )
 
     @staticmethod
@@ -279,3 +296,139 @@ class RosterSelector:
             | Q(student__password__startswith="!")
             | Q(student__password="")
         )
+
+
+# ══════════════════════════════════════════════════════════════
+#  座位表（只读装配）
+# ══════════════════════════════════════════════════════════════
+
+
+class SeatmapSelector:
+    """把「班级排布 + 名册」装配成前端直接能画的座位表。
+
+    ★★ 地址只在这里算一次：前端拿 `slots` 与 `seats` 渲染，**不重算**
+      `addr()/lanes()`。两套地址算法必然漂移，而漂移的后果是
+      「导出的座位表与屏幕上看到的不一致」，且不抛任何异常。
+
+    ★★ 推算（`SEAT_NO` / `STUDENT_NO`）只在**一个人都没排过**时启用。
+      一旦存过 `seat_key`，空就是「老师故意留空」——再按学号填满，
+      会让老师昨天拖走的人今天又坐回去，而且看起来像是自己排的。
+    """
+
+    @staticmethod
+    def layout_of(classroom: Classroom) -> tuple[SeatLayout, str, str]:
+        """返回 `(排布, 来源, 警告)`。损坏的 JSON 不 500，退回默认值并告警。"""
+        raw = classroom.seat_layout or {}
+        if not raw:
+            return SeatLayout.from_dict(DEFAULT_LAYOUT), "DEFAULT", ""
+        try:
+            return SeatLayout.from_dict(raw), "SAVED", ""
+        except SeatLayoutError as exc:
+            # ★ 存进去的参数不可能非法（写入都过校验），走到这里说明有人直接改了库。
+            #   500 会让整页打不开，退回默认值 + 明确告警才是可用的。
+            return (
+                SeatLayout.from_dict(DEFAULT_LAYOUT),
+                "DEFAULT",
+                f"已保存的排布无法识别（{exc.message}），暂按默认排布显示",
+            )
+
+    @staticmethod
+    def payload(org_id: int, classroom: Classroom) -> dict:
+        lay, source, warning = SeatmapSelector.layout_of(classroom)
+        qs = (
+            RosterSelector.active_of_classroom(org_id, classroom.id)
+            .select_related("student")
+        )
+        people = [
+            {
+                "roster_id": cs.id,
+                "name": cs.name,
+                "display_name": cs.effective_name,
+                "student_no": cs.student_no,
+                "seat_no": cs.seat_no or "",
+                "seat_key": cs.seat_key or "",
+                # ★ 学号是「人」的标识，`student_id` 是**账号**的标识。
+                #   掌握度按账号存（`knowledge_mastery.student_id`），
+                #   座位按名册行存 —— 两者必须一起给，前端才能把色条接上。
+                "student_id": cs.student_id,
+                "is_bound": bool(cs.student is not None and cs.student.can_login),
+            }
+            for cs in qs
+        ]
+
+        valid = lay.valid_keys()
+        seats: list[dict] = []
+        unplaced: list[dict] = []
+        assigned: dict[int, str] = {}
+
+        if any(p["seat_key"] for p in people):
+            # ── 已排过：只认存进去的地址，空 = 未排座 ──
+            for p in people:
+                key = p["seat_key"]
+                if key and key in valid:
+                    seats.append({"slot": key, "student": p, "source": "LAYOUT"})
+                    assigned[p["roster_id"]] = key
+                elif key:
+                    unplaced.append({**p, "reason": "OUT_OF_RANGE"})
+                else:
+                    unplaced.append({**p, "reason": "NO_SEAT"})
+        else:
+            # ── 从未排过：按座号推算，再按学号补空 ──
+            taken: set[str] = set()
+            pending: list[dict] = []
+            for p in people:
+                key = seat_no_to_key(p["seat_no"], lay)
+                if key and key in valid and key not in taken:
+                    seats.append({"slot": key, "student": p, "source": "SEAT_NO"})
+                    assigned[p["roster_id"]] = key
+                    taken.add(key)
+                else:
+                    pending.append(p)
+            free = [k for k in lay.order_keys() if k not in taken]
+            for p in pending:
+                if not free:
+                    unplaced.append({**p, "reason": "NO_SEAT"})
+                    continue
+                key = free.pop(0)
+                seats.append({"slot": key, "student": p, "source": "STUDENT_NO"})
+                assigned[p["roster_id"]] = key
+
+        names = {p["roster_id"]: p["display_name"] for p in people}
+        conflicts = find_conflicts(assigned, names)
+
+        seats.sort(key=lambda s: sort_seat_key(s["slot"]))
+        left_with_seat = [
+            {"roster_id": cs.id, "name": cs.effective_name, "seat_key": cs.seat_key}
+            for cs in ClassroomStudent.objects.for_org(org_id)
+            .filter(classroom_id=classroom.id,
+                    status=ClassroomStudentStatus.LEFT)
+            if cs.seat_key
+        ]
+
+        return {
+            "classroom": {
+                "id": classroom.id,
+                "name": classroom.name,
+                "grade": classroom.grade,
+                "academic_year": classroom.academic_year,
+                "active_count": len(people),
+            },
+            "layout": lay.to_dict(),
+            "layout_source": source,
+            "layout_warning": warning,
+            "version": classroom.seatmap_version,
+            "capacity": lay.capacity,
+            "slots": lay.slots(),
+            "seats": seats,
+            "unplaced": unplaced,
+            "conflicts": conflicts,
+            "left_with_seat": left_with_seat,
+            "summary": {
+                "capacity": lay.capacity,
+                "active": len(people),
+                "seated": len(seats),
+                "unplaced": len(unplaced),
+                "empty_slots": lay.capacity - len(seats),
+                "inferred": sum(1 for s in seats if s["source"] != "LAYOUT"),
+            },
+        }

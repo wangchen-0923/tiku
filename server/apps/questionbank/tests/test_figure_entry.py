@@ -53,13 +53,22 @@ def _org(name: str = "柳市职校") -> Org:
 
 
 def _teacher(org: Org, username: str = "fig-t1") -> User:
+    """取（或建）测试教师。
+
+    ★ 改成幂等是因为 `_question()` 也要用它 —— 而 `_question()` 在
+      fixture 与用例里都会被调，`create_user` 第二次会撞 username 唯一约束。
+    """
+    u = User.objects.filter(username=username).first()
+    if u is not None:
+        return u
     return User.objects.create_user(
         username=username, password="x", org=org,
         real_name="王老师", role=Role.TEACHER,
     )
 
 
-def _question(org: Org, stem: str = "如图所示，该机构属于（）。") -> Question:
+def _question(org: Org, stem: str = "如图所示，该机构属于（）。",
+              created_by: User | None = None) -> Question:
     # ★ `get_or_create`：`question_bank` 上有唯一约束
     #   `(org, kind, name)`，同一个 org 建第二道题时会撞上。
     bank, _ = QuestionBank.objects.get_or_create(
@@ -70,6 +79,11 @@ def _question(org: Org, stem: str = "如图所示，该机构属于（）。") -
         stem_html=f"<p>{stem}</p>", stem_text=stem,
         stem_hash=f"h-{stem}-{org.id}",
         status=QuestionStatus.APPROVED,
+        # ★★ 必须带 `created_by`：2026-11-22 起「题目只有创建者能改」
+        #   （`assert_content_writable`）。以前这里造的是无主题，
+        #   教师一 PATCH 就 403 —— 而测试断言的是 200。
+        #   无主题现在的语义是「历史公共数据，谁都不能改」，不是「谁都能改」。
+        created_by=created_by or _teacher(org),
     )
 
 
@@ -100,7 +114,7 @@ def world():
     teacher = _teacher(org)
     c = APIClient()
     c.force_authenticate(user=teacher)
-    q = _question(org)
+    q = _question(org, created_by=teacher)
     q.refresh_from_db()
     return {"org": org, "teacher": teacher, "c": c, "q": q}
 
@@ -388,7 +402,11 @@ def test_batch_confirm_rejects_foreign_figure(world):
 
     r = world["c"].post(
         BATCH, {"figure_ids": [i1.id, i_other.id]}, format="json")
-    assert r.status_code == 400, r.content
+    # ★ 400 → 403（2026-11-22）：跨机构的图必然「不是你建的」，
+    #   现在先被归属判据（`assert_content_writable`）挡在服务层之前。
+    #   语义上 403（越权）比 400（参数非法）更准：这不是格式错，
+    #   是你动了不该动的东西。**关键断言不变**：整批拒绝，不跳过那一张。
+    assert r.status_code in (400, 403), r.content
     # ★ 整批不执行：i1 不能被改
     i1.refresh_from_db()
     assert i1.review_status == FigureReviewStatus.PENDING

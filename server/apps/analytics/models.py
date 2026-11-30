@@ -311,14 +311,42 @@ class QuestionErrorStat(models.Model):
 
 
 class ErrorTag(models.TextChoices):
-    """错因标签。★ 新增标签必须回写 README。"""
+    """错因标签（2026-11-21 由六类收敛为四类）。
+
+    ★ 为什么是这四类：教师能稳定区分的是「概念不懂 / 算错 / 规矩没记住 /
+      题没读懂」，再细就变成互相重叠（单位缺失到底是算错还是没记规范），
+      填出来的数据没人敢用。四类能对齐到四种补救动作。
+
+    ★★ `BLANK`（空白未答）**不是**错因，是作答状态：
+      它由 `analytics.services.recalc_error_tag_stats()` 按「有没有作答记录」
+      自己数，既不送模型判、也不给教师选（见 `learning_choices()`）。
+      删掉它会让错因分布里少一行「空白未答」，而那一行恰恰是最客观的。
+
+    历史映射（迁移 `0002_retag_four` 已落库）：
+      审题失误 → 审题偏差（同义改名）
+      单位缺失 → 计算错误（单位换算是计算过程的一部分）
+      公式记错 → 规则遗忘（公式属于必须记住的规则）
+    """
 
     CONCEPT_CONFUSION = "概念混淆", "概念混淆"
     CALCULATION_ERROR = "计算错误", "计算错误"
-    MISREAD = "审题失误", "审题失误"
-    MISSING_UNIT = "单位缺失", "单位缺失"
-    FORMULA_ERROR = "公式记错", "公式记错"
+    RULE_FORGOTTEN = "规则遗忘", "规则遗忘"
+    MISREAD = "审题偏差", "审题偏差"
+    #: 系统专用：只进统计，不给教师选、不送模型判
     BLANK = "空白未答", "空白未答"
+
+    @classmethod
+    def learning_choices(cls) -> list[tuple[str, str]]:
+        """教师可选 / 模型可判的四类（**不含** `BLANK`）。
+
+        ★ 唯一事实源：接口返回的选项、写库前的校验、提示词里的枚举
+          全部从这里取，不在三处各写一份清单。
+        """
+        return [(str(v), str(lbl)) for v, lbl in cls.choices if v != cls.BLANK]
+
+    @classmethod
+    def learning_values(cls) -> set[str]:
+        return {v for v, _ in cls.learning_choices()}
 
 
 class ErrorTagStat(models.Model):
@@ -427,6 +455,11 @@ class ItemStat(models.Model):
     option_counts = models.JSONField(
         _("选项分布"), default=dict, blank=True,
         help_text=_('{"A": 12, "B": 3, "C": 0, "D": 1}'),
+    )
+    #: ★ 本题平均作答用时（毫秒）。从 `Response.elapsed_ms` 聚合；
+    #:   `db_default=0` 供 --noreload 迁移窗口期老进程 INSERT 用。
+    avg_elapsed_ms = models.PositiveIntegerField(
+        _("平均用时(毫秒)"), db_default=0, default=0,
     )
     sample_sufficient = models.BooleanField(_("样本充足"), default=False)
 

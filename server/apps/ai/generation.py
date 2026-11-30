@@ -10,10 +10,12 @@
 
 ## 四条不可让步的约束
 
-1. **必须走 `invoke_with_kb_gate`，不调 `invoke()`。**
-   没有知识库依据的生题一定是幻觉：模型会按常见考点编一道「像样」的题，
-   而那道题的依据不在本校教学范围里。闸门不通过时**拒绝生成是正确行为**，
-   不是功能坏了 —— 所以这里把闸门结论原样带回，由界面引导老师去补知识库。
+1. **入口仍走 `invoke_with_kb_gate`，但数量门禁已取消（D7）。**
+   `check_kb_gate()` 恒放行；0 条或少于阈值只给 `kb_warning` 软提示，
+   不再拒绝生成。条目改六段结构后，条数不再是质量信号：1 条完备条目
+   优于 4 条把同一段拆开、标题带序号的旧条目。
+   ★ 有条目时仍强制引证（P1-A）；0 条时无从引证，改由 warning 明示风险，
+   不允许靠「静默失败」变相恢复门禁。
 
 2. **落库恒 `status=DRAFT` + `source_type=AI_GENERATED`。**
    这是「DRAFT 不可组卷」保证的落点：AI 生成的题必须经老师审核才能进试卷。
@@ -81,7 +83,11 @@ from apps.ai.orchestrator import (
 from apps.ai.selectors import PromptTemplateSelector
 from apps.common import task_runs
 from apps.common.config import get_config
-from apps.common.constants import QuestionSourceType, QuestionType
+from apps.common.constants import (
+    QuestionSourceType,
+    QuestionType,
+    SUB_QUESTION_HOST_TYPES,
+)
 from apps.common.exceptions import ErrorCode, ZfError
 
 logger = logging.getLogger(__name__)
@@ -295,7 +301,13 @@ OUTPUT_SCHEMA: dict[str, Any] = {
             "description": "生成出来的题目，数量应等于要求的值",
             "items": {
                 "type": "object",
-                "required": ["stem", "answer"],
+                # ★★ 整题化（2026-11-07）：`answer` 从 required 里**移出**。
+                #   分析/计算/识图题的父题答案是各小问**派生**的，模型再给一份
+                #   就会被服务层拒（`带小问的题不要再传 answer`）。
+                #   留在 required 里，等于逼模型产出一份必然被拒的答案。
+                #   「没有小问就必须有答案」的判据移到 `_normalize`（单题失败，
+                #   不让一道题的脏字段把整批 10 道一起判成 SCHEMA_INVALID）。
+                "required": ["stem"],
                 "properties": {
                     "stem": {
                         "type": "string",
@@ -322,8 +334,80 @@ OUTPUT_SCHEMA: dict[str, Any] = {
                         "description": (
                             "选择题：{\"value\": \"A\"} 或 {\"value\": [\"A\",\"C\"]}；"
                             "判断题：{\"value\": true}；"
-                            "填空题：{\"blanks\": [{\"accepted\": [\"答案\"]}]}"
+                            "填空题：{\"blanks\": [{\"accepted\": [\"答案\"]}]}。"
+                            "★ 给了 sub_questions 就**不要**给这个字段："
+                            "父题答案由各小问派生"
                         ),
+                    },
+                    # ── 整题的小问（2026-11-07）──
+                    #
+                    # ★ 与小问相关的三条约束**不进** `items.required`：
+                    #   只有分析/计算/识图三种题型才该有小问，把它设成必填
+                    #   会让选择题也被迫编出「小问」。
+                    #   真正的强制在 payload 的 `sub_question_rule` 与
+                    #   `_normalize_sub_questions()`。
+                    "sub_questions": {
+                        "type": "array",
+                        "description": (
+                            "整题的小问（**仅**分析题/计算题/识图题使用）。"
+                            "每问各自有题型、配分与答案，父题不再单独给答案。"
+                            "题面材料写在 stem 里，小问只写「问什么」"
+                        ),
+                        "items": {
+                            "type": "object",
+                            "required": ["qtype", "stem", "score"],
+                            "properties": {
+                                "qtype": {
+                                    "type": "string",
+                                    "enum": [
+                                        "SINGLE_CHOICE", "MULTIPLE_CHOICE",
+                                        "TRUE_FALSE", "FILL_BLANK",
+                                        "SHORT_ANSWER", "CALCULATION",
+                                        "DRAWING", "ANALYSIS",
+                                    ],
+                                    "description": (
+                                        "这一问的题型。判断题=TRUE_FALSE、"
+                                        "单选=SINGLE_CHOICE、多选=MULTIPLE_CHOICE、"
+                                        "填空=FILL_BLANK、简答=SHORT_ANSWER、"
+                                        "计算=CALCULATION、作图=DRAWING、"
+                                        "分析=ANALYSIS"
+                                    ),
+                                },
+                                "stem": {
+                                    "type": "string",
+                                    "description": "小问题干（问什么），不含序号",
+                                },
+                                "score": {
+                                    "type": "number",
+                                    "description": "这一问的配分，各问之和应等于该题总分",
+                                },
+                                "options": {
+                                    "type": "array",
+                                    "description": (
+                                        "仅当这一问是选择题时给：单选 4 个、"
+                                        "多选 4–6 个；其他题型给空数组"
+                                    ),
+                                    "items": {
+                                        "type": "object",
+                                        "required": ["label", "content"],
+                                        "properties": {
+                                            "label": {"type": "string"},
+                                            "content": {"type": "string"},
+                                        },
+                                    },
+                                },
+                                "answer": {
+                                    "type": "object",
+                                    "description": (
+                                        "这一问的答案，形状同上面的 answer，"
+                                        "按 qtype 给："
+                                        "{\"value\": \"A\"} / {\"value\": true} / "
+                                        "{\"blanks\": [{\"accepted\": [\"答案\"]}]} / "
+                                        "{\"text\": \"参考答案\"}"
+                                    ),
+                                },
+                            },
+                        },
                     },
                     "explanation": {
                         "type": "string",
@@ -401,7 +485,30 @@ DEFAULT_SYSTEM_PROMPT = (
     "   entry_id（至少一条），evidence_quote 从所引条目原文**照抄**一句\n"
     "   支撑性原文（不超过 80 字，不要改写、不要拼接）。\n"
     "   只能引用 kb_entries 里出现过的 entry_id，凭印象编造 id 或原文会被服务端拒绝。\n"
+    "8. 分析题 / 计算题 / 识图题按**整题**出：材料与设备参数写进 stem，\n"
+    "   具体问什么拆成 2–6 个小问放 sub_questions（各自有 qtype、score、answer）。\n"
+    "   给了 sub_questions 之后**不要**再给顶层 answer —— 父题答案由各小问派生。\n"
+    "   各问配分之和应等于该题总分；作图小问的答案可以是空对象（答案是图）。\n"
     "只输出 JSON，不要输出任何解释性文字。"
+)
+
+
+#: 整题指令：**随 payload 下发**，不写进 system prompt。
+#:
+#: ★ 为什么不写进 system prompt：生效提示词存在库里
+#:   （`ai_scene_prompt_templates`，`_resolve_prompt` 取），代码里的
+#:   `DEFAULT_SYSTEM_PROMPT` 只是没有模板行时的兜底。把整题规则只写在
+#:   兜底里，线上那条（库里的）模板一句话都不会提到小问 ——
+#:   而现象只是「AI 生成的题永远不带小问」，没有任何报错。
+#: ★ 也不行 `sanitize()`：这段是常量中文，没有 PII；硬塞进去还要在
+#:   `TEXT_KEYS` 白名单里登记，漏登记就是「新键明文出站」（V-82）。
+SUB_QUESTION_RULE = (
+    "这道题的题型是 {qtype}，按**整题**出：材料/参数写进 stem，"
+    "把要问的东西拆成 2–6 个小问放进 sub_questions。"
+    "每个小问都要有 qtype（SINGLE_CHOICE / MULTIPLE_CHOICE / TRUE_FALSE / "
+    "FILL_BLANK / SHORT_ANSWER / CALCULATION / DRAWING / ANALYSIS 之一）、"
+    "stem、score 与 answer。选择题小问要给 options（单选 4 个、多选 4–6 个）。"
+    "给了 sub_questions 就不要再给顶层 answer；各问 score 之和等于整题总分。"
 )
 
 
@@ -634,14 +741,91 @@ def _entry_contents(org_id: int, entry_ids: list[int]) -> dict[int, str]:
 def _verify_quote(
     quote: str, cited: list[int], contents: dict[int, str],
 ) -> tuple[str, int | None]:
-    """quote 是否在所引条目的完整正文里？返回 `(状态, 命中条目 id)`。"""
-    nq = _norm_for_match(quote)
-    if not nq:
+    """quote 是否在所引条目的完整正文里？返回 `(状态, 命中条目 id)`。
+
+    ★ R65：校验逻辑已抽到 `knowledge.services.verify_quote` 纯函数，
+      这里是薄封装 —— 保持 generation 侧的状态常量与"命中条目 id"语义。
+    ★ P2：原文块校验走 `_verify_quote_p2`；本函数保留为**存量回退**——
+      没有 BlockRef 的老条目仍按正文校验，不因 P2 上线把老题判成编造。
+    """
+    from apps.knowledge.services import QUOTE_FOUND, verify_quote
+
+    if not quote or not _norm_for_match(quote):
         return CITATION_UNVERIFIED, None
     for eid in cited:
-        if nq and nq in _norm_for_match(contents.get(eid, "")):
+        state = verify_quote(quote, contents.get(eid, ""))
+        if state == QUOTE_FOUND:
             return CITATION_SUPPORTED, eid
+    # 有引文但所有候选正文都不含 → 编造；verify_quote 返回的 NOT_FOUND 即此。
     return CITATION_UNSUPPORTED, None
+
+
+def _block_evidence(
+    org_id: int, entry_ids: list[int],
+) -> dict[int, list[dict[str, Any]]]:
+    """取所引条目绑定的原文块（P2：引文改校验教材原文）。
+
+    返回 `{entry_id: [{block_id, text}, ...]}`。只取 ACTIVE/FLAGGED、
+    未软删、同机构的块——与 `EvidenceService.collect` 的可见性口径一致。
+    """
+    from apps.knowledge.models import KnowledgeEntryBlockRef
+
+    if not entry_ids:
+        return {}
+    rows = (
+        KnowledgeEntryBlockRef.objects.filter(
+            entry_id__in=entry_ids,
+            entry__org_id=org_id,
+            block__org_id=org_id,
+            block__lifecycle__in=["ACTIVE", "FLAGGED"],
+            block__deleted_at__isnull=True,
+            block__document__deleted_at__isnull=True,
+            entry__deleted_at__isnull=True,
+        )
+        .values("entry_id", "block_id", "block__text")
+    )
+    out: dict[int, list[dict[str, Any]]] = {}
+    for r in rows:
+        out.setdefault(r["entry_id"], []).append({
+            "block_id": r["block_id"],
+            "text": r["block__text"] or "",
+        })
+    return out
+
+
+def _verify_quote_p2(
+    quote: str,
+    cited: list[int],
+    block_map: dict[int, list[dict[str, Any]]],
+    fallback_contents: dict[int, str],
+) -> tuple[str, int | None, int | None, str]:
+    """引文校验（P2）：优先教材原文块，命中返回块 id。
+
+    返回 `(状态, 命中条目 id, 命中块 id, 校验方式)`。
+
+    ★ 判据（方案 4.2）：`evidence_quote` 必须是**原文块 text 子串**
+      （NFKC + 去标点）。校验原文块失败但条目正文命中 → 仍是 SUPPORTED
+      但记 `entry_text_fallback`，避免存量无块条目的题被误判为编造。
+    两条路径都失败 → UNSUPPORTED（模型自报引文无出处，触发降权）。
+    """
+    from apps.knowledge.services import QUOTE_FOUND, verify_quote
+
+    if not quote or not _norm_for_match(quote):
+        return CITATION_UNVERIFIED, None, None, ""
+    for eid in cited:
+        for blk in block_map.get(eid, []):
+            if verify_quote(quote, blk["text"]) == QUOTE_FOUND:
+                return CITATION_SUPPORTED, eid, blk["block_id"], "quote_in_source_block"
+    # ★ 检查修复：正文回退只对「确实无 BlockRef 的存量条目」生效。
+    #   有原文块的新条目若引文只在 AI 改写后的 content、不在教材原文块里，
+    #   必须判 UNSUPPORTED —— 否则 R65「引文须为原文块子串」被绕过，
+    #   连 P2-C 的 answer_unsupported 复核旗子也不会触发。
+    for eid in cited:
+        if block_map.get(eid):
+            continue  # 有块条目不走正文回退，引文必须在原文块里找到
+        if verify_quote(quote, fallback_contents.get(eid, "")) == QUOTE_FOUND:
+            return CITATION_SUPPORTED, eid, None, "entry_text_fallback"
+    return CITATION_UNSUPPORTED, None, None, "quote_not_found"
 
 
 def _empty_citation_stats() -> dict[str, int]:
@@ -1022,9 +1206,17 @@ def _normalize_answer(raw: Any, question_type: str) -> dict[str, Any]:
 
     # 主观题：答案存参考答案文本
     text = _as_text(raw.get("value") if isinstance(raw, dict) else raw)
+    if not text and isinstance(raw, dict):
+        # ★ 模型也常给 `{"text": ...}`（schema 里两种写法都出现过）。
+        #   只读 `value` 会让一份写法合规的答案被判成「缺少参考答案」。
+        text = _as_text(raw.get("text"))
     if not text:
         raise _InvalidQuestion("主观题缺少参考答案")
-    return {"value": text}
+    # ★★ 键名必须是 `text`，不是 `value`（2026-11-07）。
+    #   `answer_text_of()` 对主观题只读 `a.get("text")` —— 落成 `{"value":…}`
+    #   时答案 JSON 有内容、`answer_text` 是空串：详情页「参考答案」空白、
+    #   试卷与答案导出印不出答案、阅卷页右栏也空白，**全程不报错**。
+    return {"text": text}
 
 
 def _normalize(
@@ -1054,7 +1246,21 @@ def _normalize(
             f"截断会产生语义残缺的题")
 
     options = _normalize_options(raw.get("options"), question_type)
-    answer = _normalize_answer(raw.get("answer"), question_type)
+    # ★★ 整题（2026-11-07）：先判小问，再决定要不要答案。
+    #   分析/计算/识图题带小问时，顶层 `answer` 由各小问派生 ——
+    #   模型多给的那份**丢掉**（不是静默降级：它不携带额外信息，
+    #   父题答案 100% 由小问决定，清掉它不丢任何内容），但要留日志，
+    #   因为「模型不听话」这件事该在日志里看得见。
+    subs = _normalize_sub_questions(raw.get("sub_questions"), question_type)
+    if subs and raw.get("answer"):
+        logger.warning(
+            "生题：题型 %s 已给 %d 个小问，顶层 answer 已忽略（由小问派生）",
+            question_type, len(subs),
+        )
+    if subs:
+        answer = {}
+    else:
+        answer = _normalize_answer(raw.get("answer"), question_type)
 
     # ★ 选择题答案必须落在选项里 —— 在本地先判，
     #   错误信息比 `create_question` 抛上来的更贴题（带题号）。
@@ -1117,7 +1323,80 @@ def _normalize(
         # ★ 恒有键，值是 `None` 或字典 —— 不写成「有需求才带这个键」：
         #   两个分支的形状不同，调用方少一次 `in` 判断，也少一处会漏判的地方。
         "figure_spec": figure_spec,
+        #: 整题的小问（独立题为空列表）。★ 恒有键，理由同上。
+        "sub_questions": subs,
     }
+
+
+def _normalize_sub_questions(
+    raw: Any, question_type: str,
+) -> list[dict[str, Any]]:
+    """模型输出的整题小问 → `create_question(sub_questions=…)` 的形状。
+
+    ★★ 这一步是「AI 生题支持新分析题」的**全部意义所在**：
+      schema 里加了 `sub_questions`、prompt 里要了，但这里不读，
+      模型给了也白给 —— 而「白给」不报错，表现只是
+      「AI 生成的分析题永远是一条题干 + 一段答案」，与新题库结构对不上。
+
+    契约：
+      · 题型不在宿主题型集合（分析/计算/识图）时给了小问 → **报错**。
+        丢掉等于把「一题多问」压成「一问」：题干里的「(1)(2)(3)」还在，
+        分值与答案却少了几问，而且不会有任何提示。
+      · 序号在这里**按顺序重排**（1..N）：序号是挂点键（`SUB_n`），
+        模型写重复或跳号会让两问抢同一个配图挂点。
+      · 答案形状交给 `_normalize_answer()`（它已经宽容 7 种脏格式），
+        作图题允许空（答案是图，不是文字）。
+    """
+    from apps.common.constants import (
+        SUB_QUESTION_HOST_TYPES,
+        SUB_QUESTION_TYPES,
+        QuestionType,
+    )
+
+    if not raw:
+        return []
+    if not isinstance(raw, list):
+        raise _InvalidQuestion("sub_questions 不是数组")
+    if question_type not in SUB_QUESTION_HOST_TYPES:
+        raise _InvalidQuestion(
+            f"{question_type} 不该带小问（整题只允许 "
+            f"{sorted(str(v) for v in SUB_QUESTION_HOST_TYPES)}）")
+
+    out: list[dict[str, Any]] = []
+    for idx, s in enumerate(raw, 1):
+        if not isinstance(s, dict):
+            raise _InvalidQuestion(f"第 {idx} 个小问不是对象")
+        qtype = _as_text(s.get("qtype") or s.get("type")).upper()
+        if qtype not in SUB_QUESTION_TYPES:
+            raise _InvalidQuestion(
+                f"第 {idx} 个小问的题型 {qtype!r} 不在允许集合")
+        stem = _as_text(s.get("stem") or s.get("stem_text"))
+        if not stem:
+            raise _InvalidQuestion(f"第 {idx} 个小问缺少题干")
+        try:
+            score = float(s.get("score"))
+        except (TypeError, ValueError):
+            raise _InvalidQuestion(
+                f"第 {idx} 个小问的配分不是数字") from None
+        if score <= 0:
+            raise _InvalidQuestion(f"第 {idx} 个小问的配分必须大于 0")
+
+        options = _normalize_options(s.get("options"), qtype)
+        ans_raw = s.get("answer")
+        if qtype == QuestionType.DRAWING and not ans_raw:
+            answer: dict[str, Any] = {}
+        else:
+            answer = _normalize_answer(ans_raw, qtype)
+
+        out.append({
+            "no": idx,
+            "qtype": qtype,
+            "stem_text": stem,
+            "score": score,
+            "options": options,
+            "answer": answer,
+        })
+    return out
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1150,6 +1429,13 @@ DEFAULT_VERIFY_PROMPT = (
 ANSWER_CONFIRMED = "CONFIRMED"
 ANSWER_SUSPECT = "SUSPECT"
 ANSWER_SKIPPED = "SKIPPED"
+
+#: ★ P2-C：答案无依据标记（方案 4.2 R12）。判据**客观可判**——
+#:   模型自报引文经 `_verify_quote_p2` 校验失败（UNSUPPORTED/MISSING），
+#:   即"这道题的答案在知识库里找不到出处"。
+#:   只做 answer_unsupported，不做 conflict（"答案与教材矛盾"要模型判断，
+#:   仍带自证色彩，推下期）。
+ANSWER_UNSUPPORTED = "UNSUPPORTED"
 
 #: 可反查的题型（客观、二值可判）。
 VERIFYABLE_TYPES = frozenset({
@@ -1188,7 +1474,11 @@ VERIFY_SCHEMA: dict[str, Any] = {
 
 def _empty_answer_stats() -> dict[str, int]:
     """`answer_check` 统计的空壳（所有返回分支都带上同一个形状）。"""
-    return {"checked": 0, "confirmed": 0, "suspect": 0, "skipped": 0}
+    return {
+        "checked": 0, "confirmed": 0, "suspect": 0, "skipped": 0,
+        # ★ P2-C：答案无依据计数（引文校验失败，客观可判）。
+        "unsupported": 0,
+    }
 
 
 def empty_receipts() -> dict[str, dict[str, int]]:
@@ -1437,20 +1727,10 @@ def generate_questions(
     hit = KnowledgeGateService.retrieve(org_id=org_id, node_ids=list(node_ids))
     entry_ids = list(hit["entry_ids"])
     kb = _kb_payload(org_id, entry_ids)
-    if not kb:
-        # ★ 走到这里说明视图放行后条目被删/归档了。**不生成**：
-        #   没有依据的生题是幻觉，宁可返回明确原因。
-        return {
-            "status": "REJECTED_NO_KB",
-            "created": [], "created_count": 0,
-            "failed": [{"index": 0, "error": "知识库条目已不可用，无法生成"}],
-            "failed_count": 1,
-            "kb_entry_ids": [], "call_log_id": None,
-            "provider": "", "model": "", "cost_yuan": 0.0,
-            "citation": _empty_citation_stats(),
-            "answer_verify": _empty_answer_stats(),
-            "figure_needed": _empty_figure_stats(),
-        }
+    # ★ D7：0 条不再拒绝，只留软提示。老师看到黄条后可自行判断要不要继续。
+    kb_warning = AIOrchestrator.kb_gate_warning(
+        task=TASK, kb_hit_count=len(entry_ids),
+    )
 
     # ── 章节校验：不传错的 id 给外键 ──
     task_id = _validated_task_id(org_id, chapter_id)
@@ -1458,8 +1738,8 @@ def generate_questions(
     # ── 已有题目：喂给模型「别重复这些」（在花钱之前约束，而不是落库才拦） ──
     existing = _existing_questions(org_id, list(node_ids))
 
-    # ── 引证契约开关：默认强制（见 `require_citation` 的注释）──
-    require_cite = require_citation(org_id)
+    # ── 引证契约开关：默认强制；0 条注入时无从引证，转为软提示（D7）──
+    require_cite = require_citation(org_id) and bool(entry_ids)
     # ── 答案反查开关（P1-B）：默认开 ──
     verify_answers = _ai_flag(org_id, "ai.answer_verify", default=True)
 
@@ -1482,6 +1762,14 @@ def generate_questions(
         grade_band=grade_band,
         persist_mapping=False,
     )
+
+    # ★ 整题指令随 payload 下发（见 `SUB_QUESTION_RULE` 的注释：
+    #   生效提示词在库里，代码里的 DEFAULT_SYSTEM_PROMPT 只是兜底）。
+    #   ★★ 放在 `sanitize()` **之后**加：这段是常量中文、没有 PII，
+    #   塞进去还要在 `TEXT_KEYS` 白名单登记，漏登记就是「新键明文出站」（V-82）。
+    if question_type in SUB_QUESTION_HOST_TYPES:
+        payload["sub_question_rule"] = SUB_QUESTION_RULE.format(
+            qtype=question_type)
 
     template_key, system_prompt, prompt_version = _resolve_prompt(
         org_id, grade_band)
@@ -1536,7 +1824,7 @@ def generate_questions(
             "failed_count": want,
             "call_log_id": None, "provider": "", "model": "",
             "prompt_template": template_key, "prompt_version": prompt_version,
-            "kb_entry_ids": entry_ids, "cost_yuan": 0.0,
+            "kb_entry_ids": entry_ids, "kb_warning": kb_warning, "cost_yuan": 0.0,
             "citation": _empty_citation_stats(),
             "answer_verify": _empty_answer_stats(),
             "figure_needed": _empty_figure_stats(),
@@ -1549,6 +1837,7 @@ def generate_questions(
         "prompt_template": template_key,
         "prompt_version": prompt_version,
         "kb_entry_ids": entry_ids,
+        "kb_warning": kb_warning,
         "cost_yuan": float(result.cost_yuan or 0.0),
         "latency_ms": result.latency_ms,
         "retries": result.retries,
@@ -1618,19 +1907,24 @@ def generate_questions(
             continue
         prepared.append((idx, norm))
 
-    # ── ② 一次取齐被引条目的完整正文，逐题判 quote ──
+    # ── ② 一次取齐被引条目的完整正文 + 原文块，逐题判 quote ──
     cited_all = sorted({
         eid for _, n in prepared for eid in n["citation"]["entry_ids"]
     })
     contents = _entry_contents(org_id, cited_all)
+    # P2：原文块证据图。没有 BlockRef 的存量条目这里为空，自动走正文回退。
+    block_map = _block_evidence(org_id, cited_all)
+    p2_block_hits = sum(len(v) for v in block_map.values())
 
-    cite_states: dict[int, tuple[str, int | None]] = {}
+    # cite_states: idx → (状态, 命中条目 id, 命中块 id, 校验方式)
+    cite_states: dict[int, tuple[str, int | None, int | None, str]] = {}
     for idx, norm in prepared:
         citation = norm["citation"]
-        state, hit_id = _verify_quote(
-            citation["quote"], citation["entry_ids"], contents)
+        state, hit_id, hit_block_id, verify_method = _verify_quote_p2(
+            citation["quote"], citation["entry_ids"], block_map, contents)
         if not citation["entry_ids"]:
             state = CITATION_MISSING
+            verify_method = "no_cited_entry"
         if state == CITATION_UNSUPPORTED:
             # ★ 不丢题：模型可能是合理转述，也可能在编。降权后交给老师
             #   优先复核 —— 直接毙掉会把「换了个说法但依据成立」的题也毙了。
@@ -1640,7 +1934,7 @@ def generate_questions(
                 org_id, idx, citation["entry_ids"], citation["quote"][:40],
             )
             norm["confidence"] = round(norm["confidence"] * 0.7, 4)
-        cite_states[idx] = (state, hit_id)
+        cite_states[idx] = (state, hit_id, hit_block_id, verify_method)
 
     # ── ③ 答案反查（P1-B）：不含答案再问一遍模型，逐题比对 ──
     #
@@ -1659,8 +1953,17 @@ def generate_questions(
     figure_stats = _empty_figure_stats()
     for idx, norm in prepared:
         citation = norm["citation"]
-        state, hit_id = cite_states[idx]
+        state, hit_id, hit_block_id, verify_method = cite_states[idx]
         check = checks.get(idx) or {}
+        # ★★ P2-C：答案无依据（answer_unsupported）。
+        #   判据是**引文校验失败**（UNSUPPORTED / MISSING）——模型自报的
+        #   依据在知识库里找不到出处。不引入新 LLM 调用，不改 check 的
+        #   三态（CONFIRMED/SUSPECT/SKIPPED 保持不变，既有脚本依赖它），
+        #   只加一个正交标记 + 复核入口（DRAFT 状态 + 置信度降权已在上面）。
+        answer_unsupported = state in (CITATION_UNSUPPORTED, CITATION_MISSING)
+        # ★ 不往 check 里塞键：check 为空表示"没做反查"，若塞入标记会让
+        #   `if check:` 误判为反查过、随后读 check["state"] 触发 KeyError。
+        #   标记走独立的 answer_unsupported 变量，与 check 三态正交。
         # ★ 配图需求摘要：给界面用的那句中文由后端拼（见 `_figure_brief`），
         #   前端只负责显示，不自己解释 `kind`。
         figure = _figure_brief(norm["figure_spec"])
@@ -1673,6 +1976,11 @@ def generate_questions(
                 stem_text=norm["stem_text"],
                 answer=norm["answer"],
                 options=norm["options"],
+                # ★★ 整题：小问必须在这里传下去（2026-11-07）。
+                #   `create_question` 早就支持，`_normalize` 现在也解析了，
+                #   唯独这一行不传的话，模型给的小问会被**静默丢掉**：
+                #   题照样落库，只是从「一题三问」变成「一段题干」。
+                sub_questions=norm.get("sub_questions") or None,
                 node_ids=list(node_ids),
                 explanation=norm["explanation"],
                 difficulty=norm["difficulty"],
@@ -1692,6 +2000,13 @@ def generate_questions(
                     "evidence_quote": citation["quote"],
                     "citation_state": state,
                     **({"citation_hit_entry_id": hit_id} if hit_id else {}),
+                    # ★ P2：引文校验的真实来源（原文块 / 条目正文回退 / 无出处）。
+                    #   有命中块才写 id，没命中不写键——避免「有 key 但空值」被
+                    #   前端当成有效依据。
+                    **({"citation_hit_block_id": hit_block_id}
+                       if hit_block_id else {}),
+                    **({"citation_verify_method": verify_method}
+                       if verify_method else {}),
                     **({"cited_entry_ids_dropped": citation["dropped"]}
                        if citation["dropped"] else {}),
                     # ★ 答案反查结论（P1-B）。没有反查就不写这个键 ——
@@ -1720,10 +2035,16 @@ def generate_questions(
                 "difficulty": norm["difficulty"],
                 "confidence": norm["confidence"],
                 "has_explanation": bool(norm["explanation"]),
+                # ★ 整题的小问数（2026-11-07）。界面据此显示「整题 · 3 问」，
+                #   否则一条 3 问的分析题与一条单问主观题在结果列表里长得一样。
+                "sub_count": len(norm.get("sub_questions") or []),
                 "citation_state": state,
                 # ★ 界面上「答案待复核」的那面小旗子就靠这个字段。
                 #   没有反查的题不带这个键（不是 SKIPPED）。
                 **({"answer_state": check["state"]} if check else {}),
+                # ★ P2-C：答案无依据标记 + 复核入口。为 true 时前端应提示
+                #   「依据不足，请复核」并给出复核入口（复用 DRAFT 待复核流程）。
+                **({"answer_unsupported": True} if answer_unsupported else {}),
                 # ★ 需不需要配图（B5）。不需要图的题**不带这个键** ——
                 #   写成 `{"kind": ""}` 会让界面给每道题都挂一个空标签。
                 **({"figure": figure} if figure else {}),
@@ -1735,6 +2056,9 @@ def generate_questions(
                     ANSWER_SUSPECT: "suspect",
                     ANSWER_SKIPPED: "skipped",
                 }[check["state"]]] += 1
+            # ★ P2-C：无依据题计数（不管有没有反查，引文校验失败就算）。
+            if answer_unsupported:
+                answer_stats["unsupported"] += 1
             # ★ 统计只在**落库成功**后累加：查重命中的题没有进题库，
             #   算进「引用非空率」会把一次失败的生成算成有效引用。
             #
@@ -1769,6 +2093,68 @@ def generate_questions(
             except Exception:  # noqa: BLE001
                 logger.exception(
                     "引用计数失败 org=%s question=%s cited=%s",
+                    org_id, q.id, citation["entry_ids"])
+            # ★ 2026-11-24 条目级引用（决策 D4/D6）：题目锁定生成时的
+            #   条目版本快照，条目以后改版不影响这道题的依据。
+            # ★ 引用登记失败只记日志、不让老师丢题 —— 与上面的计数同理，
+            #   追溯是派生能力，题目才是产物。
+            try:
+                from apps.knowledge.entry_versions import EntryVersionService
+                from apps.knowledge.services import (
+                    QUOTE_FOUND,
+                    verify_quote as _verify_quote_pure,
+                )
+
+                question_evidence_count = 0
+                for entry_id in citation["entry_ids"]:
+                    version = EntryVersionService.latest_version_of(int(entry_id))
+                    if version is None:
+                        # 存量条目若还没回填空版本，跳过而不是报错
+                        continue
+                    # ★★ P2：逐条证据回写（判据 4/5）。
+                    #   对这条自报条目绑定的**每一个原文块**独立校验引文，
+                    #   各自落一条 QuestionEvidenceRef。预算内注入的每条块
+                    #   证据都留痕；校验失败不丢题，只把 verify_state 记成
+                    #   NOT_FOUND 供审计/降权（模型自报引文不可信）。
+                    #   存量无 BlockRef 的条目 → evidences 为空，行为同 P1
+                    #   （只写 QuestionEntryRef），老题不受影响。
+                    evidences: list[dict[str, Any]] = []
+                    for blk in block_map.get(int(entry_id), []):
+                        ev_state = (
+                            "QUOTE_FOUND"
+                            if _verify_quote_pure(citation["quote"], blk["text"])
+                            == QUOTE_FOUND else "QUOTE_NOT_FOUND"
+                        )
+                        evidences.append({
+                            "block_id": blk["block_id"],
+                            "evidence_quote": citation["quote"],
+                            "verify_state": ev_state,
+                            # ★ 检查修复：verify_method 必须与 verify_state 自洽——
+                            #   NOT_FOUND 时写"引文在原文块"会误导 trace 阅读者。
+                            "verify_method": (
+                                "quote_in_source_block"
+                                if ev_state == "QUOTE_FOUND"
+                                else "quote_not_found"
+                            ),
+                        })
+                    question_evidence_count += len(evidences)
+                    EntryVersionService.add_reference(
+                        org_id=org_id, question_id=q.id,
+                        entry_version_id=version.pk,
+                        section="EXPLANATION", source="AI",
+                        evidences=evidences,
+                    )
+                # ★ P2 观测：多块引用占比（不作门槛，只记日志）。
+                #   真实模型引用率/多块占比是 P2 观测指标（方案第十节前注），
+                #   只在此记录，不参与题目成功判定。
+                if question_evidence_count > 1:
+                    logger.info(
+                        "P2 多块引用 org=%s question=%s evidence_count=%s",
+                        org_id, q.id, question_evidence_count,
+                    )
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "条目级引用登记失败 org=%s question=%s cited=%s",
                     org_id, q.id, citation["entry_ids"])
             _bump_many(run_id, ok=1, bad=0)
         except ZfError as exc:

@@ -64,9 +64,15 @@ logger = logging.getLogger(__name__)
 #: 本功能的 AI 任务名（`AITask` 与 `routing.ALL_TASKS` 里有这个值）
 TASK = AITask.JUDGE_ERROR_TAG
 
-#: 提示词模板 key。★ 模板中心没有这一行时**回落内置提示词**，
-#: 但仍把 key 记进 `ai_call_log` —— 「这次用的哪版提示词」必须可复现。
-PROMPT_KEY = "judge_error_tag.v1"
+#: 提示词模板 key，走 `scene_key()` 统一命名（与库里 seed 的基线一致）。
+#: ★ 2026-11-20（P0-3）：删掉旧的「judge_error_tag.v1」命名与内置 prompt
+#:   回落——prompt 只从模板表来，缺模板时显式失败（`_resolve_prompt`
+#:   返回 None → `status=FAILED`），不静默降级。这次用的哪版提示词
+#:   仍由 `ai_call_log.prompt_template_key` / `prompt_version` 记录，
+#:   可复现性不变。
+from apps.ai.prompts import load_template, scene_key  # noqa: E402
+
+PROMPT_KEY = scene_key(AITask.JUDGE_ERROR_TAG.value)
 
 #: 题干 / 标准答案 / 学生答案 / 解析 的截断长度。
 #: ★ 学生答案截得最短：错因判定的信息量集中在「他怎么写的」，
@@ -107,28 +113,18 @@ OUTPUT_SCHEMA: dict[str, Any] = {
     "properties": {
         "tag": {
             "type": ["string", "null"],
+            # ★ 四类（2026-11-21 收敛）且**不含「空白未答」**：
+            #   空白由 `is_blank_answer()` 在调用模型前就判掉，
+            #   让模型有资格输出它等于给「有作答却判空白」开了口子
+            #   （代码里有专门的兜底把这种情况当「判不出来」处理）。
             "enum": [
-                "概念混淆", "计算错误", "审题失误",
-                "单位缺失", "公式记错", "空白未答", None,
+                "概念混淆", "计算错误", "规则遗忘", "审题偏差", None,
             ],
         },
         "confidence": {"type": "number", "minimum": 0, "maximum": 1},
         "reason": {"type": "string"},
     },
 }
-
-#: 模板中心没有 `judge_error_tag` 这一行时用的内置系统提示词。
-#: ★ 与 `prompt_baseline.JUDGE_ERROR_TAG` 的 system 段**必须同步**：
-#:   两份不同步时，没 seed 模板的机构会拿到一套更弱的约束，
-#:   表现为「同一个模型，别处判得准、这里判得乱」。
-DEFAULT_SYSTEM_PROMPT = """你正在看一道学生答错的题，判断**他为什么错**。
-
-只能从这六个标签里选一个，原样照抄，不许自造、不许组合：
-概念混淆 / 计算错误 / 审题失误 / 单位缺失 / 公式记错 / 空白未答
-
-学生没有作答时返回 tag=null（这一类由系统自己数，不归模型判）。
-`reason` 必须引用学生答案里的具体内容；写不出具体依据就返回 null。"""
-
 
 # ══════════════════════════════════════════════════════════════
 #  空白判定（不调模型的那一半）
@@ -159,22 +155,32 @@ def is_blank_answer(text: str | None) -> bool:
 # ══════════════════════════════════════════════════════════════
 
 
-def _resolve_prompt(org_id: int, grade_band: str) -> tuple[str, str, int | None]:
-    """取生效模板；没有模板行时回落内置提示词。
+def _resolve_prompt(
+    org_id: int, grade_band: str
+) -> tuple[str, str, int | None] | None:
+    """取生效模板；取不到返回 `None`（由调用方显式报失败）。
 
-    ★ 回退时 `version` 必须是 `None` 而不是 `0`/`1`——
-      语义是「这次没取到模板」，与「用了一版模板」必须可区分。
+    ★ 2026-11-20（P0-3）：不再回落内置常量。prompt 是判定的约束来源，
+      缺模板时用一份「更弱的内置提示词」静默顶上，表现为同一模型
+      在这里判得乱、别处判得准，且无任何异常可查。现在缺模板即失败。
+
+    ★ 学段精确档落空时按 key 再取一次（`load_template` 不带学段过滤，
+      能命中 seed 出来的 SECONDARY_VOCATIONAL 模板）——拿到的仍是
+      模板表里的正式 prompt，不是代码里的字符串。
     """
     tpl = PromptTemplateSelector.get_active(
         org_id, task=TASK, grade_band=grade_band or "")
     if tpl is None:
-        return PROMPT_KEY, DEFAULT_SYSTEM_PROMPT, None
+        tpl = load_template(PROMPT_KEY, org_id=org_id)
+    if tpl is None:
+        return None
     body = (getattr(tpl, "system_prompt", "") or "").strip()
     if not body:
-        body = (getattr(tpl, "content", "") or "").strip()
+        # 模板行存在但正文为空 → 视为无效模板，显式失败而非回退代码常量。
+        return None
     return (
         getattr(tpl, "key", "") or PROMPT_KEY,
-        body or DEFAULT_SYSTEM_PROMPT,
+        body,
         getattr(tpl, "version", None),
     )
 
@@ -225,8 +231,16 @@ def judge(
         persist_mapping=False,
     )
 
-    template_key, system_prompt, prompt_version = _resolve_prompt(
-        org_id, grade_band)
+    resolved = _resolve_prompt(org_id, grade_band)
+    if resolved is None:
+        logger.error(
+            "错因判定缺少生效提示词模板 org=%s task=%s key=%s",
+            org_id, TASK.value, PROMPT_KEY)
+        return _result(
+            STATUS_FAILED,
+            error=f"缺少提示词模板 {PROMPT_KEY}，请先运行 seed_prompt_templates",
+        )
+    template_key, system_prompt, prompt_version = resolved
 
     idem = ""
     if score_result_id:
@@ -307,7 +321,27 @@ def judge(
 
     tag = str(raw_tag).strip()
 
-    # ── ③ 校验：`ErrorTag` 之外的值得拒收（JSON 字段零约束）──
+    # ── ③-a 「空白未答」单独判，先于合法性校验 ──
+    #
+    # ★ 模型不该判「空白未答」：输入里已经有内容。走到这里说明它
+    #   在敷衍，按「判不出来」处理——不能让一个敷衍的结论变成线索。
+    #
+    # ★★ 顺序不能反（2026-11-21 四类收敛后）：`valid_learning_tag` 现在
+    #    只认四类，`空白未答` 在它眼里就是「非法标签」。先跑校验的话，
+    #    这条会被判成 `UNKNOWN_TAG`（「不在错因表里」），把
+    #    「模型敷衍」误报成「模型自造标签」——两种原因要采取的动作不同：
+    #    前者该重判，后者该改提示词。所以空白判定必须排在前面。
+    if tag == "空白未答":
+        forget_idempotent(req)
+        return _result(
+            STATUS_NO_TAG,
+            tag=tag,
+            note="模型把有作答的题判成了空白未答，按判不出来处理",
+            confidence=_as_confidence(data.get("confidence")),
+            meta=base,
+        )
+
+    # ── ③-b 校验：`ErrorTag` 之外的值得拒收（JSON 字段零约束）──
     #
     # ★★ 这一条不能省。模型偶尔会把标签「讲得更清楚」——
     #    写「概念混淆（未区分屈服强度与抗拉强度）」或英文常量名
@@ -329,18 +363,6 @@ def judge(
             STATUS_UNKNOWN_TAG,
             tag=tag,
             note=f"模型返回了不在错因表里的标签：{tag}"[:MAX_REASON_CHARS],
-            confidence=_as_confidence(data.get("confidence")),
-            meta=base,
-        )
-
-    # ★ 模型不该判「空白未答」：输入里已经有内容。走到这里说明它
-    #   在敷衍，按「判不出来」处理——不能让一个敷衍的结论变成线索。
-    if tag == "空白未答":
-        forget_idempotent(req)
-        return _result(
-            STATUS_NO_TAG,
-            tag=tag,
-            note="模型把有作答的题判成了空白未答，按判不出来处理",
             confidence=_as_confidence(data.get("confidence")),
             meta=base,
         )

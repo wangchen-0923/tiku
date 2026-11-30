@@ -378,6 +378,17 @@ class StudentAnswerItemSerializer(serializers.Serializer):
     blanks = serializers.ListField(
         child=serializers.CharField(max_length=200, allow_blank=True),
         required=False, default=list)
+    #: ★ 整题（材料 + N 个小问）的**逐问作答**：`{"1": {"value": "A"},
+    #:   "2": {"blanks": ["甲"]}, "3": {"text": "…"}}`，键是小问序号。
+    #:
+    #:   ★ 这里只保证值是 JSON 对象/标量；**按题型校验与归一在服务层**
+    #:     （`ResponseService._normalize_sub_answers`）。放在序列化器里
+    #:     会把「小问序号→题型」的查库逻辑塞进校验层，而那一层拿不到卷面题。
+    subs = serializers.DictField(
+        child=serializers.JSONField(), required=False, default=dict)
+    #: ★ 本题累计作答用时（毫秒）。前端分段计时上报；仅 final=true 时落正式作答。
+    elapsed_ms = serializers.IntegerField(
+        min_value=0, required=False, default=0)
 
 
 class StudentSubmitSerializer(serializers.Serializer):

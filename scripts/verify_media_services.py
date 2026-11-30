@@ -141,9 +141,21 @@ def main() -> int:
 
 
 def cleanup(org_id: int) -> None:
-    Asset._base_manager.filter(org_id=org_id).delete()
-    for u in User._base_manager.filter(username__startswith="test_md_"):
-        User._base_manager.filter(pk=u.pk).delete()
+    # ★ 2026-11-24：用 raw SQL 删除，不走 ORM 级联收集器。
+    #   P-1 给 KnowledgeDocument.asset 等加了 FK，Django 删除 Asset 时会
+    #   级联收集所有引用方；但 sqlite 自检库长期停在 0006（0007–0013 未迁移），
+    #   knowledge_document 等新表根本不存在 → 收集器查询直接
+    #   `OperationalError: no such table: knowledge_document`。
+    #   本脚本是 U30 豁免、只在 sqlite 自检库跑，删的是自己造的 asset 行，
+    #   那些引用表在自检库里本就为空；raw DELETE 绕过级联即可，不碰表结构、
+    #   不改测试数据。硬护栏（上面）确保绝不会在真库上走到这里。
+    from django.db import connection
+
+    with connection.cursor() as cur:
+        user_tbl = connection.ops.quote_name(User._meta.db_table)
+        cur.execute("DELETE FROM asset WHERE org_id = %s", [org_id])
+        for u in User._base_manager.filter(username__startswith="test_md_"):
+            cur.execute(f"DELETE FROM {user_tbl} WHERE id = %s", [u.pk])
 
 
 def _run(org_id: int, tmp: str) -> int:

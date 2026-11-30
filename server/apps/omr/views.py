@@ -57,11 +57,31 @@ def _org_id(request: Request) -> int:
     return int(org_id)
 
 
-def _must_card(org_id: int, card_id: int):
-    c = ScanCardSelector.get(org_id, card_id)
+def _must_card(org_id: int, card_id: int, user=None):
+    """取卡，取不到就 404。
+
+    ★ 必须传 `user`：不传就退化成「本校任意卡」，教师可以凭 id 打开
+      别人作业的答题卡（V-167）。用 404 不用 403，不泄露「这张卡存在」。
+    """
+    c = ScanCardSelector.get(org_id, card_id, user=user)
     if c is None:
         raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="扫描卡不存在")
     return c
+
+
+def _must_batch(org_id: int, batch_id: int, user=None):
+    """取批次，取不到就 404（与 `_must_card` 同口径）。
+
+    ★ 必须只在**视图层**做归属校验、服务层不做：
+      服务层会被异步任务与内部调用复用，那里没有 `request.user`；
+      把判据放视图层，是唯一能保证「所有入口都过一遍」的位置。
+      （代价：新增视图必须记得调它 —— 所以本模块统一用 `_must_*` 前缀，
+        review 时 grep `_must_` 与 `Selector.get` 就能看出谁漏了。）
+    """
+    b = ScanBatchSelector.get(org_id, batch_id, user=user)
+    if b is None:
+        raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="扫描批次不存在")
+    return b
 
 
 # ══════════════════════════════════════════════════════════════
@@ -78,7 +98,7 @@ class ScanBatchListCreateView(APIView):
         org_id = _org_id(request)
         q = request.query_params
         qs = ScanBatchSelector.list_batches(
-            org_id,
+            org_id, user=request.user,
             assignment_id=int(q["assignment_id"]) if q.get("assignment_id")
             else None,
             status=q.get("status") or None,
@@ -111,9 +131,7 @@ class ScanBatchDetailView(APIView):
 
     def get(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        b = ScanBatchSelector.get(org_id, pk)
-        if b is None:
-            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="扫描批次不存在")
+        b = _must_batch(org_id, pk, request.user)
         data = ScanBatchSerializer(b).data
         # ★ 进度实时算，不读批次上的计数器——见 Selector 的注释
         data["progress"] = ScanBatchService.progress(org_id, pk)
@@ -121,12 +139,19 @@ class ScanBatchDetailView(APIView):
 
 
 class ScanBatchProgressView(APIView):
-    """`GET /api/v1/omr/batches/{id}/progress/` 进度（轮询用）。"""
+    """`GET /api/v1/omr/batches/{id}/progress/` 进度（轮询用）。
+
+    ★★ 这个端点最容易漏：它只返回计数，看起来「没有内容」，
+      但计数本身会泄露「别人有多少张卡、识别成功多少」。
+      实测（V-167）教师请求别人的批次，本接口原先返 200。
+      现在与详情同口径：先 `_must_batch`，取不到就 404。
+    """
 
     permission_classes = [IsAuthenticated, IsTeacherAccount]
 
     def get(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
+        _must_batch(org_id, pk, request.user)
         return ok(ScanBatchService.progress(org_id, pk))
 
 
@@ -151,9 +176,7 @@ class ScanBatchUploadView(APIView):
         if not uploads:
             raise ValidationFailed(detail="请选择 PDF / JPG / PNG 文件")
 
-        batch = ScanBatchSelector.get(org_id, pk)
-        if batch is None:
-            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="扫描批次不存在")
+        batch = _must_batch(org_id, pk, request.user)
         res = import_uploads(
             org_id=org_id, assignment_id=batch.assignment_id,
             files=[(f.name, f.read()) for f in uploads],
@@ -180,9 +203,7 @@ class ScanBatchRecognizeView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        b = ScanBatchSelector.get(org_id, pk)
-        if b is None:
-            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="扫描批次不存在")
+        b = _must_batch(org_id, pk, request.user)
         mode = _enqueue_batch(org_id, pk)
         messages = {
             "THREAD": "已开始后台识别",
@@ -202,6 +223,7 @@ class ScanBatchCompleteView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
+        _must_batch(org_id, pk, request.user)
         prog = ScanBatchService.refresh_counters(org_id=org_id, batch_id=pk)
         return ok(prog, message=(
             f"已收尾：{prog['auto_ok']} 张自动通过，"
@@ -223,7 +245,7 @@ class ScanCardListView(APIView):
         org_id = _org_id(request)
         q = request.query_params
         qs = ScanCardSelector.list_cards(
-            org_id,
+            org_id, user=request.user,
             batch_id=int(q["batch_id"]) if q.get("batch_id") else None,
             assignment_id=int(q["assignment_id"]) if q.get("assignment_id")
             else None,
@@ -246,7 +268,7 @@ class ScanCardDetailView(APIView):
 
     def get(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        return ok(ScanCardSerializer(_must_card(org_id, pk)).data)
+        return ok(ScanCardSerializer(_must_card(org_id, pk, request.user)).data)
 
 
 class ScanCardUploadView(APIView):
@@ -262,6 +284,7 @@ class ScanCardUploadView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
+        _must_batch(org_id, pk, request.user)
         f = request.FILES.get("file")
         if f is None:
             raise ValidationFailed(
@@ -298,6 +321,7 @@ class ScanCardRegisterView(APIView):
         s = RegisterCardSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         v = dict(s.validated_data)
+        _must_batch(org_id, pk, request.user)
         raw_id = v.pop("raw_asset_id")
         rect_id = v.pop("rectified_asset_id", None)
         display_id = v.pop("display_asset_id", None)
@@ -326,7 +350,7 @@ class ScanCardDisplayView(APIView):
 
     def get(self, request: Request, pk: int):
         org_id = _org_id(request)
-        _must_card(org_id, pk)
+        _must_card(org_id, pk, request.user)
         from apps.omr.services import ScanDisplayService
 
         data, mime = ScanDisplayService.ensure_display_asset(org_id, pk)
@@ -346,7 +370,7 @@ class ScanCardAnnotatedView(APIView):
 
     def get(self, request: Request, pk: int):
         org_id = _org_id(request)
-        card = _must_card(org_id, pk)
+        card = _must_card(org_id, pk, request.user)
         from apps.omr.services import ScanAnnotatedService
 
         version = ScanAnnotatedService.version(org_id, card)
@@ -372,7 +396,7 @@ class ScanCardReviewView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        _must_card(org_id, pk)
+        _must_card(org_id, pk, request.user)
         s = CardReviewSerializer(data=request.data or {})
         s.is_valid(raise_exception=True)
         v = s.validated_data
@@ -427,6 +451,7 @@ class ScanCardRescanView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
+        _must_card(org_id, pk, request.user)
         from apps.omr.scan_service import rescan_card
 
         card = rescan_card(org_id=org_id, card_id=pk,
@@ -449,7 +474,7 @@ class ScanReviewQueueView(APIView):
         q = request.query_params
         limit = int(q.get("limit") or 200)
         rows = list(ScanCardSelector.review_queue(
-            org_id, limit=limit + 1,
+            org_id, user=request.user, limit=limit + 1,
             batch_id=int(q["batch_id"]) if q.get("batch_id") else None,
         ))
         truncated = len(rows) > limit
@@ -466,3 +491,149 @@ def _strs(raw: str | None) -> list[str] | None:
         return None
     return [p.strip() for p in str(raw).replace("，", ",").split(",")
             if p.strip()] or None
+
+
+# ══════════════════════════════════════════════════════════════
+#  手机扫码采集（2026-11-21）
+#
+#  ★★ 除「建会话」用教师 JWT 外，其余四个用**采集令牌**（签名式）：
+#     手机浏览器里没有 JWT（老师是扫二维码进来的），也不该为了拍几张图
+#     让他登录一次——登录页在手机上要输账号密码，现场体验很差。
+#
+#  ★ 令牌只放在 `X-Collect-Token` 头里，**不进 URL**：
+#     URL 会进浏览器历史、进反代 access log、进老师转发的截图。
+#     前端从 `/c/:token` 路由参数拿到后立刻放内存，请求时带头。
+# ══════════════════════════════════════════════════════════════
+
+
+def _collect_token(request: Request) -> str:
+    token = (request.headers.get("X-Collect-Token")
+             or request.query_params.get("t") or "")
+    if not token:
+        raise ZfError(ErrorCode.AUTH_FORBIDDEN, detail="缺少采集令牌")
+    return token
+
+
+def _scope_of(request: Request):
+    from apps.omr.collect import scope_from_token
+
+    return scope_from_token(_collect_token(request))
+
+
+class CollectSessionView(APIView):
+    """`POST /api/v1/omr/collect/session/` 建采集会话（教师 JWT）。
+
+    请求：`{batch_id, assignment_id}`；返回 `{token, expires_at, ...}`。
+    前端把 `token` 拼成 `/c/{token}` 二维码。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request) -> Response:
+        from apps.omr import collect
+
+        org_id = _org_id(request)
+        body = request.data or {}
+        try:
+            batch_id = int(body.get("batch_id"))
+            assignment_id = int(body.get("assignment_id"))
+        except (TypeError, ValueError) as exc:
+            raise ValidationFailed(
+                detail="需要 batch_id 与 assignment_id") from exc
+
+        res = collect.issue(
+            org_id=org_id, assignment_id=assignment_id, batch_id=batch_id,
+            operator_id=request.user.id,
+        )
+        # ★ 相对路径由前端拼（部署可能挂在子路径下），后端只给 token
+        return ok({**res, "path": f"/c/{res['token']}"},
+                  message="采集会话已创建，2 小时内有效")
+
+
+class CollectSessionInfoView(APIView):
+    """`GET /api/v1/omr/collect/session/info/` 手机端进场自检（采集令牌）。
+
+    ★ 与上面的 `CollectSessionView` 是两件事：
+      创建会话要教师 JWT（在电脑上点二维码），自检只能用采集令牌
+      （手机上根本没有 JWT）。合成一个视图会让权限判断变成
+      「有 JWT 就走 A 分支」的**静默降级**——那是最容易漏掉一条路的地方。
+    """
+
+    permission_classes = []
+    authentication_classes = []
+
+    def get(self, request: Request) -> Response:
+        from apps.omr import collect
+
+        return ok(collect.session_info(_scope_of(request)))
+
+
+class CollectUploadView(APIView):
+    """`POST /api/v1/omr/collect/cards/` 传一张卡（采集令牌）。
+
+    **multipart**：`file` 字段。命中重复图返回 `duplicate=true`。
+    """
+
+    permission_classes = []          # 由采集令牌鉴权，见 `_scope_of`
+    authentication_classes = []
+
+    def post(self, request: Request) -> Response:
+        from apps.omr import collect
+
+        scope = _scope_of(request)
+        f = request.FILES.get("file")
+        if f is None:
+            raise ValidationFailed(detail="缺少 file 字段")
+        res = collect.upload_card(
+            scope, filename=f.name or "card.jpg", data=f.read(),
+            mime=getattr(f, "content_type", "") or "image/jpeg")
+        return created(res, message=(
+            "这张图已经传过了" if res.get("duplicate") else "已接收，正在识别"))
+
+
+class CollectCardView(APIView):
+    """`GET /api/v1/omr/collect/cards/{card_id}/` 查这张卡的识别状态。"""
+
+    permission_classes = []
+    authentication_classes = []
+
+    def get(self, request: Request, card_id: int) -> Response:
+        from apps.omr import collect
+
+        return ok(collect.card_status(_scope_of(request), card_id))
+
+
+class CollectRosterView(APIView):
+    """`GET /api/v1/omr/collect/roster/` 名册（**只有姓名学号**）。"""
+
+    permission_classes = []
+    authentication_classes = []
+
+    def get(self, request: Request) -> Response:
+        from apps.omr import collect
+
+        return ok(collect.roster(_scope_of(request)))
+
+
+class CollectAssignView(APIView):
+    """`POST /api/v1/omr/collect/cards/{card_id}/student/` 手动指派学生。
+
+    ★ 学号认不出（涂改、定位偏了）时，手机端从名册里点一个人。
+      没有这条，那张卡只能等老师回电脑上处理——现场就得重拍。
+    """
+
+    permission_classes = []
+    authentication_classes = []
+
+    def post(self, request: Request, card_id: int) -> Response:
+        from apps.omr import collect
+
+        scope = _scope_of(request)
+        body = request.data or {}
+        try:
+            student_id = int(body.get("student_id"))
+        except (TypeError, ValueError) as exc:
+            raise ValidationFailed(detail="需要 student_id") from exc
+        return ok(collect.assign_student(
+            scope, card_id=card_id, student_id=student_id),
+            message="已指派")

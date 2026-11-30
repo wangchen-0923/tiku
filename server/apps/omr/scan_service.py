@@ -307,7 +307,17 @@ def recognize_batch(*, org_id: int, batch_id: int,
         assignment_id=batch.assignment_id,
     )
 
-    _maybe_auto_grade(org_id=org_id, assignment_id=batch.assignment_id)
+    # ★ 只批**本批**学生（2026-11-21）：原来每张卡都遍历全任务重批。
+    #   手机逐张上传时，第 N 张要重批前 N-1 张 → 整体 O(n²)，最后几张
+    #   明显变慢。批次内的学生就是「这一批新写进来的作答」，批这个集合
+    #   既等价又线性。
+    batch_sids = list(
+        ScanCard.objects.for_org(org_id)
+        .filter(scan_batch_id=batch_id, student__isnull=False)
+        .values_list("student_id", flat=True).distinct()
+    )
+    _maybe_auto_grade(org_id=org_id, assignment_id=batch.assignment_id,
+                      batch_id=batch_id, student_ids=batch_sids)
     # 幂等兜底：自动批改之后再确认一次，保证学生状态仍是 SCANNED，
     # 不会因为批改侧的状态写入被退回。
     mark_scanned_students(
@@ -588,23 +598,74 @@ def mark_scanned_students(
     return marked
 
 
-def _maybe_auto_grade(*, org_id: int, assignment_id: int) -> None:
-    try:
-        from apps.grading.services import GradingService
-        from apps.omr.models import ScanCard
+def _maybe_auto_grade(
+    *,
+    org_id: int,
+    assignment_id: int,
+    batch_id: int | None = None,
+    student_ids: Iterable[int] | None = None,
+) -> dict[str, Any]:
+    """落库后自动批改客观题。
 
-        sids = list(
-            ScanCard.objects.for_org(org_id)
-            .filter(assignment_id=assignment_id, student__isnull=False,
-                    responses_written_at__isnull=False)
-            .values_list("student_id", flat=True).distinct()
-        )
-        for sid in sids:
+    ★★ 失败**必须落到批次上**（2026-11-21）：原来只有 `logger.warning`，
+      老师在界面上什么也看不到，只能反复点「批改全班」——而重试恰好
+      是能修好的动作，界面上却没有入口。`quality_report` 是批次
+      serializer 原样返回的字段，写进去界面才看得见。
+
+    ★ 单个学生失败**不中断**其余学生：原实现把整个 for 包在一个 try 里，
+      第一个学生抛错就整班不批了，而后面的学生本来是能批的。
+
+    ★ `student_ids` 用于「只批本批新生」：手机逐张上传时若每次都重批
+      全任务，第 N 张要重批前 N-1 张，整体 O(n²)，最后几张明显变慢。
+    """
+    from apps.grading.services import GradingService
+
+    qs = ScanCard.objects.for_org(org_id).filter(
+        assignment_id=assignment_id,
+        student__isnull=False,
+        responses_written_at__isnull=False,
+    )
+    if student_ids is not None:
+        qs = qs.filter(student_id__in=list(student_ids))
+    sids = sorted(set(qs.values_list("student_id", flat=True)))
+
+    failed: list[dict[str, Any]] = []
+    graded = 0
+    for sid in sids:
+        try:
             GradingService.auto_grade_assignment(
                 org_id=org_id, assignment_id=assignment_id, student_id=sid)
-    except Exception:      # noqa: BLE001 —— 自动批改失败不阻断扫描结果
-        logger.warning("扫描后自动批改失败 assignment=%s", assignment_id,
-                       exc_info=True)
+            graded += 1
+        except Exception as exc:      # noqa: BLE001 —— 单人失败不拖垮整班
+            logger.warning("自动批改失败 assignment=%s student=%s",
+                           assignment_id, sid, exc_info=True)
+            failed.append({
+                "student_id": sid,
+                "error": f"{type(exc).__name__}: {exc}"[:200],
+            })
+
+    report: dict[str, Any] = {
+        "at": timezone.now().isoformat(),
+        "students": len(sids),
+        "graded": graded,
+        "failed": len(failed),
+        "failed_items": failed[:20],
+        "ok": not failed,
+    }
+    if batch_id:
+        batch = ScanBatch.objects.for_org(org_id).filter(pk=batch_id).first()
+        if batch is not None:
+            qr = dict(batch.quality_report or {})
+            qr["auto_grade"] = report
+            batch.quality_report = qr
+            # ★ 只写这一个字段：`ScanBatch` 不是 `BaseModel` 子类，没有
+            #   `updated_at`，列进 update_fields 会 ValueError。
+            batch.save(update_fields=["quality_report"])
+    if failed:
+        logger.warning(
+            "扫描后自动批改未完成 assignment=%s：%s/%s 人失败",
+            assignment_id, len(failed), len(sids))
+    return report
 
 
 def rescan_card(*, org_id: int, card_id: int,
