@@ -114,6 +114,9 @@ MAX_SECTION_CHARS = 4000
 #: ★ 超出时**拒绝**（400 + 可照做的文案），不静默截断：
 #:   静默截断会让老师以为「整份都解析了」，而实际后半份根本没进模型——
 #:   这正是「有内容说成没内容」那一类错误。
+#: ★ 资料域（`library_service.parse_document_candidates`）会自动按本上限
+#:   分批（最多 5 批）后再逐批调用本函数；直接调 `/import/parse/` 的调用方
+#:   仍需自己拆到 40 块以内。
 MAX_BLOCKS = 40
 
 #: 单个块最多接受多少条候选（模型有时把一整个表格铺成几十条）。
@@ -554,6 +557,7 @@ def parse_document(
     node_hints: Any = None,
     operator_id: int | None = None,
     batch_ref: str = "",
+    sections: list[Section] | None = None,
 ) -> dict[str, Any]:
     """把一段文档文本拆成候选条目（**不写任何 `KnowledgeEntry`**）。
 
@@ -568,6 +572,9 @@ def parse_document(
                 真实存在的知识点后再送给模型
     operator_id 发起人（写 `ai_call_log.user_id`）
     batch_ref   批次标识（原样回显，便于 commit 与审计对账）
+    sections    已切好的块（可选）。传入时跳过 `split_document()`；
+                资料域用它把 >40 块的文档按批调用，**每批保留原始 index**，
+                候选的 `section_no` 才能继续和 `KnowledgeSourceBlock.seq` 对上
 
     ★★ `suggested_node_ids` 的过滤判据是「**在本次 `node_hints` 里**」，
       而不是「在本机构存在」：模型不可能知道我们没告诉它的 id，
@@ -605,7 +612,10 @@ def parse_document(
             )
         )
 
-    sections = split_document(text)
+    if sections is None:
+        sections = split_document(text)
+    else:
+        sections = list(sections)
     if not sections:
         raise ValidationFailed(detail="text 里没有可解析的内容（全是空白或空行）")
     if len(sections) > MAX_BLOCKS:

@@ -463,12 +463,14 @@ P4 的目标只有一个：**把「资料 → AI 拆解 → 老师确认 → 入
 | 3 | 并发解析 | 同一资料同时只允许一个 parse；进程崩溃留下的 PARSING 超过 15 分钟可重试 |
 | 4 | parse 是否写知识卡 | 不写。只写 `parse_status` / `analysis_batch_ref` / `ai_call_log`；入库必须老师确认 |
 | 5 | 重复提交 | 按 `(document, batch_ref, candidate_seq)` upsert；条目数、BlockRef 数不增 |
+| 6 | 超过 40 块 | **自动分批**（40 块/批，最多 5 批 = 200 块）；候选序号跨批全局重编，`section_no` 保持原文 seq；超过 200 块才要求拆文档 |
 
 ### 13.4 验证结果
 
-- **P4 专项** `scripts/verify_p4_document_flow.py`：**35/35**。覆盖上传抽取、空全文 400、
-  并发 409、parse 不落卡、候选 seq 1..N、commit 绑 2 块、`collect` 命中绑定块、
-  重复 commit 条目/绑定数不增、他人 403、全失败 `PARSE_FAILED`。真库回滚，活库零污染。
+- **P4 专项** `scripts/verify_p4_document_flow.py`：**43/43**（追加 P4-9 自动分批后）。
+  覆盖上传抽取、空全文 400、并发 409、parse 不落卡、候选 seq 1..N、commit 绑 2 块、
+  `collect` 命中绑定块、重复 commit 条目/绑定数不增、他人 403、全失败 `PARSE_FAILED`、
+  **45 块自动分 2 批（40+5）且候选序号全局 1..45**。真库回滚，活库零污染。
 - **专项回归全绿**：`verify_p1_http` 38/38、`verify_p2_evidence` 27/27、
   `verify_p3_frontend` 26/26、`verify_knowledge_syllabus_p0` 21/21、`verify_api_contracts` 22/22、
   `verify_knowledge_services` 30/30、`verify_knowledge_write_api` 56/56、
@@ -523,3 +525,38 @@ P4 的目标只有一个：**把「资料 → AI 拆解 → 老师确认 → 入
 - `commit_entry_count` 仍按 `len(created)` 累加，重复 upsert 会重复计数（P1-23 未关）；
   `entry.document/source_block` 主来源字段仍未写（P1-29）；P0 物理删 `structure/section` 仍未做。
 - 零件测量 203 个零题知识点、批量打标 UI、合并历史/回滚 UI 仍是 **P6** 范围。
+
+### 13.8 追加修复：44 块资料被整份拒绝（2026-11-30）
+
+**现象**：老师用真实 docx（44 块）点「AI 拆解」，返回
+「按标题/段落切出了 44 块，超过单次上限 40 块」——整份资料被拒，老师只能手工拆文档。
+
+**根因**：`parse_document()` 的单批护栏 `MAX_BLOCKS=40` 同时承担了「限流/成本」与
+「这份资料能不能解析」两个职责；资料域把整份 `full_text` 交给它，44 > 40 直接 400。
+
+**修法**（不放松单批护栏，只把「资料」与「批次」解耦）：
+
+- `parse_document(..., sections=...)`：允许调用方传入已切好的块，跳过内部
+  `split_document()`；每批仍 ≤ 40 块。`section.index` 保持原文序号，
+  候选的 `section_no` 继续与 `KnowledgeSourceBlock.seq` 同源。
+- `library_service.parse_document_candidates()`：先切块，按 40 块分批（最多 5 批 = 200 块），
+  逐批调用后合并 `candidates / dropped / errors / blocks / ai.calls / warnings`；
+  **候选 `candidate_seq` 跨批全局重编**（否则第二批又从 1 开始，commit 幂等键会撞）。
+  响应新增 `batch_count`，前端抽屉显示「共 44 块 · 2 批」。
+- 超过 200 块才拒绝，文案改为「单份资料最多解析 200 块（40 块/批 × 5 批）」。
+
+**验证**：
+
+- `verify_p4_document_flow.py` P4-9：上传 45 块 → `parse_document` 被调用 2 次
+  （**40 + 5**）→ 候选 45 条、`candidate_seq` **1..45 全局唯一**、`blocks_total=45`、
+  `batch_count=2`、状态 `PARSED`、不写知识卡。专项 **43/43**。
+- 真实 HTTP（doc 26，44 块 / 4271 字）：**2 批、44 次调用、91 条候选、0 错误**，
+  `candidate_seq` 1..91，`cost=0`。测试后已把 doc 26 复位为 `EXTRACTED`、
+  清空 `analysis_batch_ref` 与 44 条 `parse_kb_document` 日志；库基线仍为
+  3055 在用 / 3182 含软删 / BlockRef 0。
+- **真机界面**（doc 63，老师实际上传的 44 块 docx）：抽屉显示「共 44 块 · 2 批」
+  「拆出 93 条」「本次调用 44 次」，顶部有「批量设置知识点 → 应用到全部」，
+  默认只渲染前 20 条、点「显示全部」后 DOM 93 张候选卡；未提交任何知识卡。
+  截图：`artifacts/p4_batch_screens/`（01 抽屉首屏、02 展开全部）。
+- 旧端点 `/knowledge/import/parse/` 仍按单批 40 块拒绝——它没有资料上下文，
+  不应替调用方猜怎么拆；自动分批只在资料域生效。

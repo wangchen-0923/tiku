@@ -354,7 +354,8 @@ class KnowledgeDocumentParseView(APIView):
         )
         n = len(result.get("candidates") or [])
         message = (
-            f"AI 拆出 {n} 条候选（{result.get('blocks_total', 0)} 块）；"
+            f"AI 拆出 {n} 条候选（{result.get('blocks_total', 0)} 块"
+            f" / {result.get('batch_count', 1)} 批）；"
             "尚未入库，请逐条确认后提交"
         )
         if result.get("errors"):

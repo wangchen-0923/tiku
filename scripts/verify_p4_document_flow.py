@@ -22,6 +22,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -318,6 +319,91 @@ def main() -> int:
               f"status={r.status_code}")
         check("P4-8 状态 PARSE_FAILED", d2.get("parse_status") == "PARSE_FAILED",
               d2.get("parse_status", ""))
+
+        print("\n【P4-9 · >40 块自动分批（44/45 块的资料不再被整份拒绝）】")
+        many = "\n".join(
+            f"# 第{i}节 标题\n第{i}节正文，用于验证自动分批。" for i in range(1, 46)
+        )
+        upload2 = SimpleUploadedFile(
+            f"{TAG}_many.txt", many.encode("utf-8"), content_type="text/plain",
+        )
+        r = tc.post("/api/v1/knowledge/documents/", {
+            "file": upload2, "title": f"{TAG}多块资料", "visibility": "ORG",
+        }, format="multipart")
+        d2 = data_of(r)
+        doc2_id = d2.get("id")
+        blocks2 = list(
+            KnowledgeSourceBlock.objects.filter(document_id=doc2_id).order_by("seq")
+        )
+        check("P4-9 上传得到 45 块", len(blocks2) == 45, f"blocks={len(blocks2)}")
+        tc.put(f"/api/v1/knowledge/documents/{doc2_id}/nodes/",
+               {"node_ids": [node.pk]}, format="json")
+
+        batch_sizes: list[int] = []
+
+        def _batch_mock(**kwargs):
+            secs = kwargs["sections"]
+            batch_sizes.append(len(secs))
+            cands = []
+            for i, sec in enumerate(secs):
+                cands.append({
+                    "index": i,
+                    "candidate_seq": i + 1,
+                    "section_no": sec.index,
+                    "heading_path": sec.heading_path,
+                    "title": f"候选{sec.index}",
+                    "content": f"第{sec.index}节知识点",
+                    "entry_type": "CONCEPT",
+                    "source_ref": f"{TAG}#{sec.index}",
+                    "suggested_node_ids": [node.pk],
+                    "confidence": 0.9,
+                    "warnings": [],
+                })
+            return {
+                "task": "knowledge_entry_extract",
+                "batch_ref": kwargs.get("batch_ref") or "",
+                "filename": kwargs.get("filename") or "",
+                "prompt_template_key": "knowledge.entry.extract",
+                "prompt_source": "BUILTIN",
+                "text_chars": len(kwargs.get("text") or ""),
+                "blocks_total": len(secs),
+                "blocks_called": len(secs),
+                "blocks": [s.as_dict() for s in secs],
+                "node_hints": {
+                    "used": [], "dropped": [], "requested": 1, "over_cap": False,
+                },
+                "candidates": cands,
+                "dropped": [],
+                "errors": [],
+                "ai": {
+                    "calls": [], "status_counts": {"SUCCESS": len(secs)},
+                    "cost_yuan_total": 0.0, "all_ok": True,
+                },
+                "warnings": [],
+                "persisted": False,
+            }
+
+        before_entries = KnowledgeEntry._base_manager.count()
+        with patch("apps.knowledge.import_service.parse_document",
+                   side_effect=_batch_mock):
+            r = tc.post(f"/api/v1/knowledge/documents/{doc2_id}/parse/", {},
+                        format="json")
+        d3 = data_of(r)
+        seqs3 = [c.get("candidate_seq") for c in d3.get("candidates") or []]
+        check("P4-9 自动分 2 批（40+5）", batch_sizes == [40, 5], str(batch_sizes))
+        check("P4-9 候选合并 45 条", len(d3.get("candidates") or []) == 45,
+              f"n={len(d3.get('candidates') or [])}")
+        check("P4-9 候选序号全局唯一 1..45",
+              seqs3 == list(range(1, 46)), f"seqs={seqs3[:5]}...{seqs3[-3:]}")
+        check("P4-9 blocks_total=45", d3.get("blocks_total") == 45,
+              f"total={d3.get('blocks_total')}")
+        check("P4-9 batch_count=2", d3.get("batch_count") == 2,
+              f"batches={d3.get('batch_count')}")
+        check("P4-9 状态 PARSED", d3.get("parse_status") == "PARSED",
+              d3.get("parse_status", ""))
+        check("P4-9 分批 parse 也不写知识卡",
+              KnowledgeEntry._base_manager.count() == before_entries,
+              f"before={before_entries} after={KnowledgeEntry._base_manager.count()}")
 
         print("\n[rollback] P4 造数已回滚，活库未污染")
         transaction.set_rollback(True)

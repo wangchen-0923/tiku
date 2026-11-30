@@ -1210,6 +1210,8 @@ export interface KnowledgeParseResult {
   text_chars: number
   blocks_total: number
   blocks_called: number
+  /** 自动分批数（每批 ≤ 40 块；44 块 = 2 批）。 */
+  batch_count: number
   candidates: KnowledgeCandidate[]
   dropped: Array<{ section_no: number; reason: string; title: string }>
   errors: Array<{

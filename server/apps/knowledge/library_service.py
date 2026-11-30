@@ -46,6 +46,11 @@ logger = logging.getLogger(__name__)
 #: 中断留下的僵死状态，允许重新解析；否则并发点击会被永久挡住。
 PARSE_STALE_MINUTES = 15
 
+#: 单份资料最多自动分几批（每批 `import_service.MAX_BLOCKS` 块）。
+#: 44 块的 docx 会走 40+4 两批，老师不必手工拆文档；
+#: 超过 5 批（200 块）仍拒绝——那是「整本书」而不是「一章资料」，成本护栏不能让一次点击悄悄花掉几块钱。
+MAX_PARSE_BATCHES = 5
+
 
 def _sha(text: str) -> str:
     return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
@@ -271,7 +276,11 @@ class KnowledgeLibraryService:
         ③ **node_hints 默认取资料已挂知识点**：parse 的 suggested_node_ids
            只在 node_hints 里挑（不传则必然为空），不替老师猜。
         """
-        from apps.knowledge.import_service import parse_document
+        from apps.knowledge.import_service import (
+            MAX_BLOCKS,
+            parse_document,
+            split_document,
+        )
 
         now = timezone.now()
         with transaction.atomic():
@@ -314,10 +323,26 @@ class KnowledgeLibraryService:
                         ErrorCode.COMMON_INVALID_STATE_TRANSITION,
                         detail="这份资料正在 AI 拆解中，请等待本次完成",
                     )
-            doc.parse_status = DocumentParseStatus.PARSING.value
-            doc.save(update_fields=["parse_status", "updated_at"])
             text = doc.full_text
             filename = doc.source_filename or doc.title or ""
+            # ★ 先切块再改状态：块数超总上限时直接 400，不把资料停在 PARSING。
+            #   分批只改变「每次 AI 调用看多少块」，候选的 section_no 仍是
+            #   split_document 的原始 index，和 KnowledgeSourceBlock.seq 同源。
+            sections = split_document(text)
+            if not sections:
+                raise ValidationFailed(detail="资料全文中没有可解析的内容")
+            max_total = MAX_BLOCKS * MAX_PARSE_BATCHES
+            if len(sections) > max_total:
+                raise ValidationFailed(
+                    detail=(
+                        f"单份资料最多解析 {max_total} 块"
+                        f"（{MAX_BLOCKS} 块/批 × {MAX_PARSE_BATCHES} 批），"
+                        f"当前切出 {len(sections)} 块；请拆分资料后再上传"
+                    ),
+                    extra={"blocks": len(sections), "max_blocks": max_total},
+                )
+            doc.parse_status = DocumentParseStatus.PARSING.value
+            doc.save(update_fields=["parse_status", "updated_at"])
 
         if node_hints is None:
             node_hints = list(
@@ -326,15 +351,53 @@ class KnowledgeLibraryService:
             )
         batch = (batch_ref or "").strip() or f"doc-{document_id}-{uuid.uuid4().hex[:12]}"
 
+        # ★ 自动分批：每批 ≤ MAX_BLOCKS，批内 section.index 保持原文序号。
+        batches = [
+            sections[i:i + MAX_BLOCKS]
+            for i in range(0, len(sections), MAX_BLOCKS)
+        ]
         try:
-            data = parse_document(
-                org_id=org_id,
-                text=text,
-                filename=filename,
-                node_hints=node_hints,
-                operator_id=operator_id,
-                batch_ref=batch,
-            )
+            merged_candidates: list[dict[str, Any]] = []
+            merged_dropped: list[dict[str, Any]] = []
+            merged_errors: list[dict[str, Any]] = []
+            merged_blocks: list[dict[str, Any]] = []
+            merged_calls: list[dict[str, Any]] = []
+            merged_warnings: list[str] = []
+            status_counts: dict[str, int] = {}
+            cost_total = 0.0
+            blocks_called = 0
+            all_ok = True
+            first: dict[str, Any] | None = None
+
+            for batch_sections in batches:
+                part = parse_document(
+                    org_id=org_id,
+                    text=text,
+                    filename=filename,
+                    node_hints=node_hints,
+                    operator_id=operator_id,
+                    batch_ref=batch,
+                    sections=batch_sections,
+                )
+                if first is None:
+                    first = part
+                # ★ 候选序号必须全局唯一：parse 每批从 1 重新编号，
+                #   直接拼会让 commit 的 (document,batch_ref,seq) 撞键。
+                for cand in part.get("candidates") or []:
+                    cand["index"] = len(merged_candidates)
+                    cand["candidate_seq"] = len(merged_candidates) + 1
+                    merged_candidates.append(cand)
+                merged_dropped.extend(part.get("dropped") or [])
+                merged_errors.extend(part.get("errors") or [])
+                merged_blocks.extend(part.get("blocks") or [])
+                merged_warnings.extend(part.get("warnings") or [])
+                ai = part.get("ai") or {}
+                merged_calls.extend(ai.get("calls") or [])
+                for key, value in (ai.get("status_counts") or {}).items():
+                    status_counts[key] = status_counts.get(key, 0) + int(value)
+                cost_total += float(ai.get("cost_yuan_total") or 0)
+                blocks_called += int(part.get("blocks_called") or 0)
+                all_ok = all_ok and bool(ai.get("all_ok"))
         except Exception:
             # 失败也要落状态，否则资料永远停在 PARSING（下一次要等 stale 才能重试）。
             logger.exception("资料 %s AI 拆解失败", document_id)
@@ -346,6 +409,34 @@ class KnowledgeLibraryService:
                     updated_at=timezone.now(),
                 )
             raise
+
+        head = first or {}
+        data: dict[str, Any] = {
+            "task": head.get("task", ""),
+            "batch_ref": batch,
+            "filename": filename,
+            "prompt_template_key": head.get("prompt_template_key", ""),
+            "prompt_source": head.get("prompt_source", ""),
+            "text_chars": len(text or ""),
+            "blocks_total": len(sections),
+            "blocks_called": blocks_called,
+            "batch_count": len(batches),
+            "blocks": merged_blocks,
+            "node_hints": head.get("node_hints") or {
+                "used": [], "dropped": [], "requested": 0, "over_cap": False,
+            },
+            "candidates": merged_candidates,
+            "dropped": merged_dropped,
+            "errors": merged_errors,
+            "ai": {
+                "calls": merged_calls,
+                "status_counts": status_counts,
+                "cost_yuan_total": round(cost_total, 6),
+                "all_ok": bool(all_ok and blocks_called),
+            },
+            "warnings": merged_warnings,
+            "persisted": False,
+        }
 
         # 全部块都失败（有 errors、零候选）才判 PARSE_FAILED；
         # 「解析成功但模型没拆出条目」是业务结果，不是故障，仍记 PARSED。

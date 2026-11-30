@@ -88,6 +88,17 @@ const allCandidatesSelected = computed(
   () => candidateRows.value.length > 0
     && candidateRows.value.every((c) => c.selected),
 )
+// ★ 91 条候选一次全渲染会明显拖慢抽屉；先显示前 20 条，可一键展开。
+//   提交用的是 candidateRows（含未显示的已勾选项），不是 visibleCandidates。
+const showAllCandidates = ref(false)
+const visibleCandidates = computed(
+  () => (showAllCandidates.value
+    ? candidateRows.value
+    : candidateRows.value.slice(0, 20)),
+)
+// 批量设置知识点：一份没挂点的资料拆出几十条时，逐条选点不可用。
+const bulkNodeIds = ref<number[]>([])
+const bulkNodeOptions = ref<NodeOption[]>([])
 
 function parseText(d: KnowledgeDocumentItem): string {
   if (d.is_complete) return '已完成'
@@ -255,6 +266,34 @@ function filterCandidateNodes(row: CandidateRow, query: string): void {
   row.nodeOptions = base.slice(0, 60)
 }
 
+function filterBulkNodes(query: string): void {
+  const kw = (query || '').trim().toLowerCase()
+  const base = kw
+    ? allNodes.value.filter(
+      (n) => n.name.toLowerCase().includes(kw) || n.code.toLowerCase().includes(kw),
+    )
+    : allNodes.value
+  bulkNodeOptions.value = base.slice(0, 60)
+}
+
+function applyBulkNodes(): void {
+  if (!bulkNodeIds.value.length) {
+    ElMessage.warning('先选择要批量应用的知识点')
+    return
+  }
+  for (const c of candidateRows.value) {
+    c.node_ids = [...bulkNodeIds.value]
+    // 把批量点并进该行的候选项，保证已选值有 label 可显示。
+    for (const id of bulkNodeIds.value) {
+      const n = allNodes.value.find((x) => x.id === id)
+      if (n && !c.nodeOptions.some((o) => o.id === id)) c.nodeOptions.unshift(n)
+    }
+  }
+  ElMessage.success(
+    `已把 ${bulkNodeIds.value.length} 个知识点应用到 ${candidateRows.value.length} 条候选`,
+  )
+}
+
 function toggleAllCandidates(value: boolean): void {
   for (const c of candidateRows.value) c.selected = value
 }
@@ -270,6 +309,9 @@ async function openParseDialog(): Promise<void> {
   parsing.value = true
   parseResult.value = null
   candidateRows.value = []
+  showAllCandidates.value = false
+  bulkNodeIds.value = []
+  bulkNodeOptions.value = buildNodeOptions([])
   try {
     const r = await parseKnowledgeDocument(detail.value.id)
     parseResult.value = r
@@ -665,7 +707,9 @@ async function onDelete(id: number): Promise<void> {
           提交按候选序号幂等，重复提交不会重复建卡。
         </p>
         <div v-if="parseResult" class="kb-parse__meta">
-          <el-tag size="small" type="info">共 {{ parseResult.blocks_total }} 块</el-tag>
+          <el-tag size="small" type="info">
+            共 {{ parseResult.blocks_total }} 块 · {{ parseResult.batch_count || 1 }} 批
+          </el-tag>
           <el-tag size="small" type="info">拆出 {{ candidateRows.length }} 条</el-tag>
           <el-tag v-if="parseResult.errors.length" size="small" type="danger">
             {{ parseResult.errors.length }} 块失败
@@ -680,6 +724,20 @@ async function onDelete(id: number): Promise<void> {
           :title="`块 ${e.section_no}：${e.code} ${e.detail}`"
           type="warning" :closable="false" show-icon class="kb-parse__alert"
         />
+        <div class="kb-parse__bulk">
+          <span class="kb-parse__bulk-label">批量设置知识点</span>
+          <el-select
+            v-model="bulkNodeIds" multiple filterable remote reserve-keyword
+            :remote-method="filterBulkNodes" :loading="nodeLoading"
+            style="flex: 1" placeholder="选一次，应用到全部候选"
+          >
+            <el-option
+              v-for="n in bulkNodeOptions" :key="n.id"
+              :label="`${n.name}（${n.code}）`" :value="n.id"
+            />
+          </el-select>
+          <el-button size="small" @click="applyBulkNodes">应用到全部</el-button>
+        </div>
         <div class="kb-parse__toolbar">
           <el-checkbox
             :model-value="allCandidatesSelected"
@@ -688,7 +746,7 @@ async function onDelete(id: number): Promise<void> {
           <span>已选 {{ selectedCandidateCount }} / {{ candidateRows.length }}</span>
         </div>
         <article
-          v-for="c in candidateRows" :key="c.candidate_seq"
+          v-for="c in visibleCandidates" :key="c.candidate_seq"
           class="kb-candidate" :class="{ 'kb-candidate--off': !c.selected }"
         >
           <div class="kb-candidate__head">
@@ -723,6 +781,14 @@ async function onDelete(id: number): Promise<void> {
             class="kb-candidate__warn"
           >{{ w }}</p>
         </article>
+        <div
+          v-if="!showAllCandidates && candidateRows.length > 20"
+          class="kb-parse__more"
+        >
+          <el-button link type="primary" @click="showAllCandidates = true">
+            显示全部 {{ candidateRows.length }} 条（当前显示前 20 条）
+          </el-button>
+        </div>
         <el-empty
           v-if="!parsing && !candidateRows.length"
           description="没有候选：看上方错误明细，或关闭后重新拆解"
@@ -776,7 +842,10 @@ async function onDelete(id: number): Promise<void> {
 .kb-parse__meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
 .kb-parse__cost { margin-left: auto; font-size: 12px; color: var(--el-text-color-secondary); }
 .kb-parse__alert { margin-bottom: 8px; }
+.kb-parse__bulk { display: flex; align-items: center; gap: 10px; padding: 10px 12px; margin-bottom: 8px; background: var(--el-fill-color-lighter); border-radius: 6px; }
+.kb-parse__bulk-label { flex-shrink: 0; font-size: 13px; color: var(--el-text-color-regular); }
 .kb-parse__toolbar { display: flex; align-items: center; justify-content: space-between; margin: 6px 0 10px; font-size: 13px; color: var(--el-text-color-secondary); }
+.kb-parse__more { text-align: center; margin: 4px 0 12px; }
 .kb-candidate { border: 1px solid var(--el-border-color-lighter); border-radius: 8px; padding: 12px; margin-bottom: 12px; }
 .kb-candidate--off { opacity: 0.55; }
 .kb-candidate__head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
