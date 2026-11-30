@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * P0.5 真实界面截图：① 封闭小方框设计器预览 ② 精确题块 AI 转录。
  * Edge CDP 真实登录/点击，不构造假界面。
@@ -112,7 +113,7 @@ async function login(c) {
   const userPh = placeholders.find((p) => p && (p.includes('用户名') || p.includes('账号')));
   const passPh = placeholders.find((p) => p && p.includes('密码'));
   await setPlaceholder(c, userPh, 'admin');
-  await setPlaceholder(c, passPh, 'zhifou@2026');
+  await setPlaceholder(c, passPh, DEV_ADMIN_PASS);
   await clickText(c, '登录');
   await sleep(2200);
 }

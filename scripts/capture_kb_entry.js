@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * 「教师能不能进知识体系管理」的真机截图验收（2026-11-23 · V-187）。
  *
@@ -31,7 +32,7 @@ const API = process.env.API || 'http://127.0.0.1:8001';
 const CDP = process.env.CDP || 'http://127.0.0.1:9222';
 const OUT = path.resolve(process.env.OUT || 'D:/tiku/artifacts/kb_entry');
 const USER = process.env.ZF_USER || 'spr123';
-const PASS = process.env.ZF_PASS || 'zhifou@2026';
+const PASS = process.env.ZF_PASS || DEV_ADMIN_PASS;
 
 const DEMO_CODE = 'ZFKBDEMO';
 const DEMO_NAME = '演示课程（截图用）';

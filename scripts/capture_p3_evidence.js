@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 // P3 题目依据区补拍：用题库深链 ?open=<id> 直达演示题（避开列表搜索时序）。
 const fs = require('node:fs');
 const path = require('node:path');
@@ -12,7 +13,7 @@ const js = (v) => JSON.stringify(v);
 async function login() {
   const r = await fetch(`${API}/api/v1/auth/login/`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'admin', password: 'zhifou@2026' }),
+    body: JSON.stringify({ username: 'admin', password: DEV_ADMIN_PASS }),
   });
   return (await r.json()).data.access_token;
 }

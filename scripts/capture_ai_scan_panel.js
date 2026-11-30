@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * AI 批改窗口 —— 真实界面截图验收。
  *
@@ -269,7 +270,7 @@ async function main() {
         };
         const inputs = [...document.querySelectorAll('input')]
           .filter((e) => e.type !== 'checkbox');
-        set(inputs[0], 'admin'); set(inputs[1], 'zhifou@2026');
+        set(inputs[0], 'admin'); set(inputs[1], DEV_ADMIN_PASS);
         return inputs.length;
       })()`);
       await sleep(400);

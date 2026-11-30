@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * 手机采集页（`/c/:token`）的真实界面验收 + 截图。
  *
@@ -68,7 +69,7 @@ async function main() {
   // ── 1. 造一条可复跑的演示数据：新批次 + 采集令牌 ──
   const login = await api('/api/v1/auth/login/', {
     method: 'POST',
-    body: { username: 'admin', password: 'zhifou@2026' },
+    body: { username: 'admin', password: DEV_ADMIN_PASS },
   })
   const token = login.access_token
 

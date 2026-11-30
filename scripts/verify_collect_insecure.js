@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * 采集页「非安全连接」分支的验收（判据 6）。
  *
@@ -48,7 +49,7 @@ async function main() {
   //   看上去像文案坏了，其实是令牌没了。
   const login = await api('/api/v1/auth/login/', {
     method: 'POST',
-    body: { username: 'admin', password: 'zhifou@2026' },
+    body: { username: 'admin', password: DEV_ADMIN_PASS },
   })
   const batch = await api('/api/v1/omr/batches/', {
     method: 'POST',

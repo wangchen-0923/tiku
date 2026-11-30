@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * 填空判等（P0-1）真实界面截图验收（2026-11-20）。
  * Edge CDP 真实登录 + 操作：造数 → 进阅卷页 → 定位存疑填空 → 点 AI 判等 → 截图结果。
@@ -157,7 +158,7 @@ async function main() {
   const userPh = placeholders.find((p) => p && (p.includes('用户名') || p.includes('账号')));
   const passPh = placeholders.find((p) => p && p.includes('密码'));
   await setPlaceholder(c, userPh, 'admin');
-  await setPlaceholder(c, passPh, 'zhifou@2026');
+  await setPlaceholder(c, passPh, DEV_ADMIN_PASS);
   await clickText(c, '登录');
   await sleep(2000);
 

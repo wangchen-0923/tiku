@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * 服务器部署后真机验收（走 18080 隧道访问 124.220.77.198）。
  *
@@ -141,7 +142,7 @@ async function fillLogin(c) {
       Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, v);
       el.dispatchEvent(new Event('input', { bubbles: true }));
     };
-    set(user, 'admin'); set(pass, 'zhifou@2026');
+    set(user, 'admin'); set(pass, DEV_ADMIN_PASS);
     return true;
   })()`);
 }

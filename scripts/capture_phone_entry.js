@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * 扫描页「用手机拍」入口的界面验收（PC 端）。
  *
@@ -29,7 +30,7 @@ async function main() {
   const login = await fetch(`${API}/api/v1/auth/login/`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'admin', password: 'zhifou@2026' }),
+    body: JSON.stringify({ username: 'admin', password: DEV_ADMIN_PASS }),
   }).then((r) => r.json())
   const token = login.data.access_token
 

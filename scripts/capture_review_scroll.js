@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * 右栏「内容过多能不能滚」专项验收（2026-11-21）。
  *
@@ -112,7 +113,7 @@ async function main() {
       return true;
     })()`);
     await set(ph.find((p) => p && (p.includes('用户名') || p.includes('账号'))), 'admin');
-    await set(ph.find((p) => p && p.includes('密码')), 'zhifou@2026');
+    await set(ph.find((p) => p && p.includes('密码')), DEV_ADMIN_PASS);
     await evaluate(c, `(() => {
       const b = [...document.querySelectorAll('button')]
         .find(e => e.textContent.trim().includes('登录'));

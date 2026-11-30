@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * 阅卷页「整页不滚、右栏自滚」验收（2026-11-21 二次返工）。
  *
@@ -134,7 +135,7 @@ async function main() {
     })()`);
     const phs = await evaluate(c, '[...document.querySelectorAll("input")].map(e => e.getAttribute("placeholder"))');
     await set(phs.find((p) => p && (p.includes('用户名') || p.includes('账号'))), 'admin');
-    await set(phs.find((p) => p && p.includes('密码')), 'zhifou@2026');
+    await set(phs.find((p) => p && p.includes('密码')), DEV_ADMIN_PASS);
     await evaluate(c, `(() => { const b = [...document.querySelectorAll('button')].find(e => e.textContent.trim().includes('登录')); if (b) b.click(); return true; })()`);
     await sleep(2500);
   }

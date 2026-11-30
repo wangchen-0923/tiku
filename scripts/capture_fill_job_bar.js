@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * 填空题「一键后台批改」任务条的真实界面验收（2026-11-21）。
  *
@@ -114,7 +115,7 @@ async function login(c) {
   const phs = await evaluate(
     c, '[...document.querySelectorAll("input")].map(e => e.getAttribute("placeholder"))');
   await set(phs.find((p) => p && (p.includes('用户名') || p.includes('账号'))), 'admin');
-  await set(phs.find((p) => p && p.includes('密码')), 'zhifou@2026');
+  await set(phs.find((p) => p && p.includes('密码')), DEV_ADMIN_PASS);
   await evaluate(c, `(() => {
     const b = [...document.querySelectorAll('button')]
       .find(e => e.textContent.trim().includes('登录'));

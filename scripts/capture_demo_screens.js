@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * 用 Edge CDP 真实操作页面并采集「五步精准作业闭环」截图。
  * 不引入新依赖：Node 22 内置 fetch / WebSocket。
@@ -175,7 +176,7 @@ async function main() {
   await goto(c, '/login');
   await sleep(1000);
   await setPlaceholder(c, '请输入用户名', 'admin');
-  await setPlaceholder(c, '请输入密码', 'zhifou@2026');
+  await setPlaceholder(c, '请输入密码', DEV_ADMIN_PASS);
   await clickText(c, '登录');
   await sleep(2500);
   const token = await evaluate(c, "localStorage.getItem('zf.access_token') || ''");

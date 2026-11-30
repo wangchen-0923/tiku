@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 // P3 截图补拍：03 标记错误对话框（无叠加）、05 题目依据区（演示题）、06 知识卡编辑器。
 // 前置同 capture_p3_screens.js（后端 P3 已重启、Edge 9222、p3_demo.json 已生成）。
 const fs = require('node:fs');
@@ -8,7 +9,7 @@ const WEB = process.env.WEB || 'http://127.0.0.1:5173';
 const API = process.env.API || 'http://127.0.0.1:8001';
 const OUT = process.env.OUT || path.resolve('D:/tiku/artifacts/p3_screens');
 const USER = process.env.USER_NAME || 'admin';
-const PASS = process.env.PASS || 'zhifou@2026';
+const PASS = process.env.PASS || DEV_ADMIN_PASS;
 const DEMO = JSON.parse(fs.readFileSync('D:/tiku/artifacts/p3_demo.json', 'utf8'));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const js = (v) => JSON.stringify(v);

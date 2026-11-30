@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 // admin 题库恢复验证：登录 → 题库页 → 截图
 //
 // 用法：
@@ -13,7 +14,7 @@ const APP = process.env.APP || 'http://127.0.0.1:5173';
 const API = process.env.API || 'http://127.0.0.1:8001';
 const OUT = process.env.OUT || path.join(process.cwd(), 'artifacts', 'admin_qb');
 const USER = process.env.ZF_USER || 'admin';
-const PASS = process.env.ZF_PASS || 'zhifou@2026';
+const PASS = process.env.ZF_PASS || DEV_ADMIN_PASS;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

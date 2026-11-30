@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * 「阅卷时更正标准答案」的真实界面验收（2026-11-21）。
  *
@@ -199,7 +200,7 @@ async function main() {
   const ph = await evaluate(c,
     '[...document.querySelectorAll("input")].map(e => e.getAttribute("placeholder"))');
   await setPlaceholder(c, ph.find((p) => p && (p.includes('用户名') || p.includes('账号'))), 'admin');
-  await setPlaceholder(c, ph.find((p) => p && p.includes('密码')), 'zhifou@2026');
+  await setPlaceholder(c, ph.find((p) => p && p.includes('密码')), DEV_ADMIN_PASS);
   await clickText(c, '登录');
   await sleep(2200);
 

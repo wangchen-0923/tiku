@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * 「看整体」裁到大题区域的真实界面验收截图（2026-11-20）。
  * 目标：点「看整体」后显示的是整道大题答题区（如填空题 seq31~40 全范围），
@@ -115,7 +116,7 @@ async function main() {
   const userPh = ph.find((p) => p && (p.includes('用户名') || p.includes('账号')));
   const passPh = ph.find((p) => p && p.includes('密码'));
   await setPlaceholder(c, userPh, 'admin');
-  await setPlaceholder(c, passPh, 'zhifou@2026');
+  await setPlaceholder(c, passPh, DEV_ADMIN_PASS);
   await clickText(c, '登录');
   await sleep(2200);
   console.log('[INFO] logged in');

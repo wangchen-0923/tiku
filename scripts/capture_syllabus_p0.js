@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * 知识体系升级 P0+P1 真实界面截图验收。
  *
@@ -147,7 +148,7 @@ async function main() {
   await goto(c, '/login');
   await sleep(800);
   await setPlaceholder(c, '请输入用户名', 'admin');
-  await setPlaceholder(c, '请输入密码', 'zhifou@2026');
+  await setPlaceholder(c, '请输入密码', DEV_ADMIN_PASS);
   await clickText(c, '登录');
   await sleep(2500);
   const token = await evaluate(c, "localStorage.getItem('zf.access_token') || ''");

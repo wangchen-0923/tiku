@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * 题库抽屉改版 · 真实界面验收截图（2026-11-22）
  * 覆盖：新建题目（选项卡片、题干配图、填空多空、整题小问）+ AI 生题表单。
@@ -124,7 +125,7 @@ async function login(c) {
   await goto(c, '/login');
   await sleep(700);
   await setPlaceholder(c, '请输入用户名', 'admin');
-  await setPlaceholder(c, '请输入密码', 'zhifou@2026');
+  await setPlaceholder(c, '请输入密码', DEV_ADMIN_PASS);
   await clickText(c, 'button', '登录');
   await sleep(2400);
   const token = await evaluate(c, "localStorage.getItem('zf.access_token') || ''");

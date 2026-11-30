@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * 阅卷页右栏滚动返工：修前 / 修后对照截图（2026-11-21）。
  *
@@ -123,7 +124,7 @@ async function main() {
     })()`);
     const phs = await evaluate(c, '[...document.querySelectorAll("input")].map(e => e.getAttribute("placeholder"))');
     await set(phs.find((p) => p && (p.includes('用户名') || p.includes('账号'))), 'admin');
-    await set(phs.find((p) => p && p.includes('密码')), 'zhifou@2026');
+    await set(phs.find((p) => p && p.includes('密码')), DEV_ADMIN_PASS);
     await evaluate(c, `(() => { const b = [...document.querySelectorAll('button')].find(e => e.textContent.trim().includes('登录')); if (b) b.click(); return true; })()`);
     await sleep(2500);
   }

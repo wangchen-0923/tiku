@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * P1 真实界面截图验收：主观题建议分 / 采纳留痕 / 双评仲裁 / 答案聚类。
  *
@@ -311,7 +312,7 @@ async function main() {
   const userPh = phs.find((p) => p && (p.includes('用户名') || p.includes('账号')));
   const passPh = phs.find((p) => p && p.includes('密码'));
   await setPlaceholder(c, userPh, 'admin');
-  await setPlaceholder(c, passPh, 'zhifou@2026');
+  await setPlaceholder(c, passPh, DEV_ADMIN_PASS);
   await clickText(c, '登录');
   await sleep(2200);
 

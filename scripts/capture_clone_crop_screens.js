@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * 测试1020副本（作业3277）新裁剪方案验收截图。
  * Edge CDP 真实登录 → 进阅卷页 → 逐题看切图 / 看整体 → 截图。
@@ -115,7 +116,7 @@ async function main() {
   const userPh = ph.find((p) => p && (p.includes('用户名') || p.includes('账号')));
   const passPh = ph.find((p) => p && p.includes('密码'));
   await setPlaceholder(c, userPh, 'admin');
-  await setPlaceholder(c, passPh, 'zhifou@2026');
+  await setPlaceholder(c, passPh, DEV_ADMIN_PASS);
   await clickText(c, '登录');
   await sleep(2000);
   console.log('[INFO] logged in');

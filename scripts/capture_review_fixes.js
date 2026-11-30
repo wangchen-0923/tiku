@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * 主观题阅卷四项修复的真实界面截图验收（2026-11-20）。
  * 用 Edge CDP 真实登录 + 操作，不引入新依赖。
@@ -118,7 +119,7 @@ async function main() {
   const userPh = loginPlaceholders.find((p) => p && (p.includes('用户名') || p.includes('账号')));
   const passPh = loginPlaceholders.find((p) => p && p.includes('密码'));
   await setPlaceholder(c, userPh, 'admin');
-  await setPlaceholder(c, passPh, 'zhifou@2026');
+  await setPlaceholder(c, passPh, DEV_ADMIN_PASS);
   await clickText(c, '登录');
   await sleep(2000);
 

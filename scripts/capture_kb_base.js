@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 // 独立知识库 · 资料板块真机截图验收（P1 HTTP 闭环）
 //
 // 前置：
@@ -17,7 +18,7 @@ const WEB = process.env.WEB || 'http://127.0.0.1:5173';
 const API = process.env.API || 'http://127.0.0.1:8001';
 const OUT = process.env.OUT || path.join(process.cwd(), 'artifacts', 'kb_base_screens');
 const USER = process.env.USER_NAME || 'admin';
-const PASS = process.env.PASS || 'zhifou@2026';
+const PASS = process.env.PASS || DEV_ADMIN_PASS;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

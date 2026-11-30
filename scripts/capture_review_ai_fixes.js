@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * 阅卷页 AI 批改区 17 条实测问题的真实界面验收（2026-11-21）。
  *
@@ -266,7 +267,7 @@ async function main() {
   const userPh = ph.find((p) => p && (p.includes('用户名') || p.includes('账号')));
   const passPh = ph.find((p) => p && p.includes('密码'));
   await setPlaceholder(c, userPh, 'admin');
-  await setPlaceholder(c, passPh, 'zhifou@2026');
+  await setPlaceholder(c, passPh, DEV_ADMIN_PASS);
   await clickText(c, '登录');
   await sleep(2000);
 

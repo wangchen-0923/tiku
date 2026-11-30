@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * 批改与学情改版 · 真实界面验收（2026-11-22）
  */
@@ -83,7 +84,7 @@ async function main() {
   await goto(c, '/login');
   await sleep(700);
   await setPh(c, '请输入用户名', 'admin');
-  await setPh(c, '请输入密码', 'zhifou@2026');
+  await setPh(c, '请输入密码', DEV_ADMIN_PASS);
   await ev(c, `(() => { const b=[...document.querySelectorAll('button')].find(x=>x.textContent.trim().includes('登录')); b&&b.click(); return true })()`);
   await sleep(2400);
   ok(Boolean(await ev(c, "localStorage.getItem('zf.access_token')")), '登录成功');

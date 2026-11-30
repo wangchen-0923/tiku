@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 // P3 前端独立板块 · 真机截图验收。
 //
 // 前置：后端 8001（P3 代码已重启）、前端 5173、Edge --remote-debugging-port=9222，
@@ -13,7 +14,7 @@ const WEB = process.env.WEB || 'http://127.0.0.1:5173';
 const API = process.env.API || 'http://127.0.0.1:8001';
 const OUT = process.env.OUT || path.resolve('D:/tiku/artifacts/p3_screens');
 const USER = process.env.USER_NAME || 'admin';
-const PASS = process.env.PASS || 'zhifou@2026';
+const PASS = process.env.PASS || DEV_ADMIN_PASS;
 const DEMO = JSON.parse(fs.readFileSync('D:/tiku/artifacts/p3_demo.json', 'utf8'));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

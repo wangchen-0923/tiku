@@ -1,3 +1,4 @@
+const { adminPass: DEV_ADMIN_PASS, sysadminPass: DEV_SYSADMIN_PASS } = require('./devcreds');
 /**
  * 题库二级页改版 · 真实界面验收（难度打标 / 知识点补标 / 图库）
  */
@@ -95,7 +96,7 @@ async function main() {
   await goto(c, '/login');
   await sleep(700);
   await setPlaceholder(c, '请输入用户名', 'admin');
-  await setPlaceholder(c, '请输入密码', 'zhifou@2026');
+  await setPlaceholder(c, '请输入密码', DEV_ADMIN_PASS);
   await clickText(c, 'button', '登录');
   await sleep(2400);
   assert(Boolean(await evaluate(c, "localStorage.getItem('zf.access_token')")), '登录成功');
