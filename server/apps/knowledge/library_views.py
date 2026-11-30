@@ -28,6 +28,7 @@ from apps.common.pagination import StandardPagination
 from apps.common.permissions import IsSchoolAdmin, IsTeacherAccount
 from apps.common.responses import created, ok
 from apps.common.scoping import (
+    can_read_content,
     can_write_content,
     scope_assets,
     scope_of,
@@ -361,6 +362,71 @@ class KnowledgeDocumentParseView(APIView):
         if result.get("errors"):
             message += f"；{len(result['errors'])} 块未解析成功，见 errors"
         return ok(result, message=message)
+
+
+class KnowledgeDocumentParseAsyncView(APIView):
+    """`POST /documents/{id}/parse-async/` 后台 AI 拆解，立即返回 `run_id`。
+
+    ★ 为什么要有它：44 块资料 = 44 次模型调用，同步跑必然超过网关 60s，
+      超时后老师会重试 → 同一批调用付两遍钱。受理与执行分离后，
+      关掉抽屉也不会中断，回来还能接着看结果。
+    ★ 判据与同步端点**共用** `parse_job.submit` → `assert_parseable`，
+      不存在「同步拦住、异步放过」。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        from apps.knowledge import parse_job
+
+        org_id = _org_id(request)
+        doc = _get_document(org_id, pk)
+        _assert_writable(request, doc)
+        s = KnowledgeDocumentParseSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        v = s.validated_data
+
+        r = parse_job.submit(
+            org_id=org_id,
+            document_id=pk,
+            teacher_id=getattr(request.user, "id", None),
+            node_hints=v.get("node_hints"),
+            batch_ref=v.get("batch_ref") or "",
+        )
+        if not r.get("submitted"):
+            raise ZfError(
+                ErrorCode.COMMON_INTERNAL_ERROR,
+                detail=f"后台任务投递失败：{r.get('error') or '未知原因'}",
+            )
+        return ok(
+            {
+                "run_id": r["run_id"],
+                "status": "PENDING",
+                "blocks_total": r.get("blocks_total", 0),
+            },
+            message="已开始后台拆解，可以关掉页面，回来再看结果",
+        )
+
+
+class KnowledgeDocumentParseJobView(APIView):
+    """`GET /documents/{id}/parse-job/` 拆解进度；成功时一并返回候选。
+
+    ★ 轮询期间只返回进度（体积小）；终态成功才带 `candidates` 整包。
+      缓存过期时返回 `expired: true`，前端提示「重跑」——
+      不给一个空数组让老师以为「AI 一条都没拆出」。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        from apps.knowledge import parse_job
+
+        org_id = _org_id(request)
+        doc = _get_document(org_id, pk)
+        # ★ 读进度也要判读权限：候选正文就是资料内容。
+        if not can_read_content(request.user, doc):
+            raise ZfError(ErrorCode.AUTH_FORBIDDEN, detail="没有查看这份资料的权限")
+        return ok(parse_job.progress(org_id=org_id, document_id=pk))
 
 
 class KnowledgeDocumentCommitView(APIView):

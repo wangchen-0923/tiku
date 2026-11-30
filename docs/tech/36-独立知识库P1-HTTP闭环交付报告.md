@@ -609,3 +609,73 @@ P4 的目标只有一个：**把「资料 → AI 拆解 → 老师确认 → 入
    `{batch_ref, blocks_total, candidate_count}` 摘要；
 3. 前端 `POST parse-async/` → 轮询 `GET parse-job/{run_id}/`，成功后再打开候选抽屉。
    线程方案只适合本地单进程，不作为生产方案。
+
+### 13.10 P4.5 · 拆解异步化（2026-11-30）
+
+**为什么做**：P4 的 parse 是同步端点。44 块资料 = 44 次模型调用，实测 14 块
+也要 ~125s；44 块约 3–5 分钟。同步跑的后果不是「慢」：
+
+- 网关 60s 超时后老师以为没跑，再点一次 → 同一批调用**付两遍钱**；
+- 关掉抽屉或刷新，浏览器断连，服务端还在跑，回来什么都看不到。
+
+**改法（复用既有任务中心，不引入新机制）**：
+
+| 层 | 改动 |
+|---|---|
+| `TaskKind` | 新增 `KNOWLEDGE_PARSE`（`common/0007` choices-only 迁移）；理由与 `EXAM_PROOFREAD` / `INGEST_AI` 同构 |
+| `import_service` | `parse_document(..., progress_cb=)`：每解析完一块回调一次 `(delta, total)` |
+| `library_service` | `parse_document_candidates(..., progress_cb=)`：跨批累加，报**全局块号**（不按批回 0）；状态判据抽成 `assert_parseable()` 单一真源 |
+| `knowledge/parse_job.py`（新） | `submit()` 先校验再建凭据（不留「刚建就失败」的任务行）→ `ThreadPoolExecutor(2)` 投递；候选整包进缓存 `kb_parse:{org}:{run}`（TTL 1h），`TaskRun.result` 只放摘要；`progress()` 提供阶段/块数/百分比 + 僵死判定（10 分钟无 tick 判中断） |
+| 端点 | `POST documents/{id}/parse-async/`（立即返回 run_id）、`GET documents/{id}/parse-job/`（轮询；终态才带候选；`expired:true` 表示缓存过期需重跑） |
+| 前端 | 点「AI 拆解」→ 抽屉立即显示进度条（`done/total` 块 + 阶段名）→ 2s 轮询 → 终态灌候选；重开抽屉先探在跑任务，**接上而不是重发**；关抽屉/离开页面停轮询 |
+
+**关键口径**：
+
+1. 同步端点 `POST /documents/{id}/parse/` **保留**（脚本、验收集、单块资料）。
+   两条路走同一个 service 方法，候选逐字节一致。
+2. 进度只报真实块数：`total=0` 时 `percent=None`，前端显示「已拆解 N 块」，
+   **不许**用 0 做除数补一个假百分比。
+3. `expired:true` 是明确状态，不是空结果——不给 `candidates: []` 让老师
+   以为「AI 一条都没拆出」。
+4. 失败分两段：受理阶段（无知识点 / 正在解析 / 状态不对）立即 400/409，
+   不留任务行；执行阶段失败 → `TaskRun.FAILED` + 资料 `PARSE_FAILED`。
+
+**验证**：
+
+- `scripts/verify_p4_async_parse.py` **29/29**（自建自清，`try/finally` + `atexit` 双保险）：
+  受理 <3s、进度 100%、候选整包与 seq 连续、资料 PARSED、**不写知识卡**、
+  缓存过期 `expired`、无知识点 400 且不留任务、并发 409、越权 403、无任务 `run_id=None`。
+- 真机（doc 63 / 14 块 / 真实 DeepSeek）：点按钮后 **1.5s** 出现「0 / 14 块」，
+  21s 时「3 / 14 块」，**125s** 后终态给 80 条候选（调用 14 次）。
+  截图 `artifacts/p4_async_screens/`（画廊 + `p45_fullflow.png`）。
+  本次未提交知识卡：库仍 3055 在用 / 3182 含软删 / BlockRef 0。
+- 回归：P4 44/44、切块 18/18、`verify_task_runs` 46/46、契约 22/22、
+  P1 HTTP 38/38；`vue-tsc` 0、`vite build` 通过、`django check` 0、
+  `makemigrations --check` 无漂移。
+
+**截图抓到的真问题（第 2 条）**：
+
+| 现象 | 根因 | 修法 |
+|---|---|---|
+| 重开抽屉仍重新解析（每次多花 14 次调用） | 模板写 `@click="openParseDialog"`，Vue 把 **MouseEvent 当第一个实参**传给 `force`；事件对象恒为真 → 每次都走「强制重跑」，缓存分支永远进不去 | 绑定改成 `openParseDialog()`，并在模板里写注释锁住这条（同类写法在 `openDocument`/`openReextract` 上无参所以无害） |
+
+修完后真机复验：重开抽屉 **2.06s** 载入上次 77 条候选，显示
+「已载入上次拆解结果（缓存 1 小时）· 重新拆解」，无进度条、无新增模型调用。
+缓存过期时只提示「需重新拆解」，**不静默重跑**（重跑=再花一次钱）。
+
+**为什么缓存会过期**：本地 `ZF_CACHE=locmem`，缓存随进程走且默认 300 条会淘汰；
+生产用 Redis 则是共享且可配容量的。这不是正确性问题——过期有明确提示，
+只是同一份候选看第二次要重跑。若后续要「入库前反复核对也不花钱」，
+应把候选落一张 `KnowledgeParseDraft` 表（P6 之后再评估，本轮不做）。
+
+**全量验收**（`artifacts/verify-all-p45-20261130.md`）：**190/198 跑通、0 真故障、53.2 分钟**。
+本次新脚本 `verify_p4_async_parse` 在全量里 **31/31**；`verify_p4_document_flow` 44/44、
+`verify_knowledge_chunking` 18/18、`verify_task_runs` 46/46、`verify_api_contracts` 22/22、
+`verify_repo_hygiene` OK（上一轮修的口令问题已关闭）。
+
+8 条「如实判红」中 5 条是既定基线（a1_a42 / ai_practice / crop_vision /
+knowledge_import_parse D7 / p1_regression 连带）。另外 3 条
+（`acceptance_resilience_perf_security` / `acceptance_student_concurrency` /
+`acceptance_practice_loop`）在全量跑时与本次的**真机截图测试并发**，被它们自己的
+「清理后计数回到基线」判据抓到（两次采样相同但仍有差异 = 需人工确认）。
+**空闲状态下单跑三条全部通过**：75/0、6/0、19/0 —— 属并发测试噪音，不是回归。

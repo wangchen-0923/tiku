@@ -1422,6 +1422,43 @@ export async function parseKnowledgeDocument(
     `/api/v1/knowledge/documents/${id}/parse/`, body || {})
 }
 
+/** P4.5 · 后台拆解任务进度。
+ *  ★ 轮询期间 `candidates` 恒为 `null`（体积小）；终态成功才带整包结果。
+ *  ★ `expired: true` = 候选缓存已过期（1 小时），需要重跑——不是「一条都没拆出」。 */
+export interface KnowledgeParseJob {
+  run_id: number | null
+  status: '' | 'PENDING' | 'RUNNING' | 'SUCCESS' | 'PARTIAL' | 'FAILED' | 'CANCELLED'
+  stage: string
+  stage_label: string
+  done: number
+  total: number
+  /** `total > 0` 才是真百分比；否则 null，前端不许自己补一个数。 */
+  percent: number | null
+  stale: boolean
+  error: string
+  result: Record<string, unknown>
+  candidates: KnowledgeParseResult | null
+  expired?: boolean
+  started_at: string | null
+  finished_at: string | null
+}
+
+/** P4.5 · 发起后台拆解，立即返回 run_id（不等 AI）。 */
+export async function parseKnowledgeDocumentAsync(
+  id: number, body?: { node_hints?: number[]; batch_ref?: string },
+): Promise<{ run_id: number; status: string; blocks_total: number }> {
+  return http.post<{ run_id: number; status: string; blocks_total: number }>(
+    `/api/v1/knowledge/documents/${id}/parse-async/`, body || {})
+}
+
+/** P4.5 · 查后台拆解进度；成功时一并拿候选。 */
+export async function getKnowledgeParseJob(
+  id: number,
+): Promise<KnowledgeParseJob> {
+  return http.get<KnowledgeParseJob>(
+    `/api/v1/knowledge/documents/${id}/parse-job/`)
+}
+
 /** P4 · 老师确认后的候选逐条入库；带 document_id 才会绑原文块。 */
 export async function commitKnowledgeDocument(
   id: number, body: { candidates: KnowledgeCandidate[]; batch_ref?: string },

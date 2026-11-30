@@ -76,6 +76,13 @@ class TaskKind(models.TextChoices):
     #   ★ 有投递方（`grading.scan_fill_blank_job.submit`）与消费者（同模块
     #     `_run`），不会留下永远 PENDING 的幽灵行。
     SCAN_FILL_BLANK = "SCAN_FILL_BLANK", "扫描填空批改"
+    # ★★ P4.5（2026-11-30）资料 AI 拆解：一份 44 块教材资料 = 44 次模型调用，
+    #   同步跑必然超过网关 60s，而超时的后果不是「慢」——老师会重试，
+    #   同一批调用付两遍钱（与 `EXAM_PROOFREAD` / `INGEST_AI` 完全同构的理由）。
+    #   ★ 同步端点 `POST /documents/{id}/parse/` 保留（脚本与单块资料用），
+    #     异步端点 `parse-async/` 才建本类型任务 —— 两条路走同一个 service 方法，
+    #     差别只在「谁来等结果」。
+    KNOWLEDGE_PARSE = "KNOWLEDGE_PARSE", "资料 AI 拆解"
 
 
 class TaskRunStatus(models.TextChoices):

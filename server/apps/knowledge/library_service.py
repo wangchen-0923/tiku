@@ -21,7 +21,7 @@ import hashlib
 import logging
 import uuid
 from datetime import timedelta
-from typing import Any
+from typing import Any, Callable
 
 from django.db import transaction
 from django.utils import timezone
@@ -55,6 +55,46 @@ MAX_PARSE_BATCHES = 5
 
 def _sha(text: str) -> str:
     return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def assert_parseable(doc: KnowledgeDocument, now=None) -> None:
+    """资料是否允许进入 AI 拆解 —— **状态判据的唯一真源**。
+
+    ★ 同步端点、异步投递（`parse_job.submit`）、以及 service 内部
+      三处共用它。异步必须在建 `TaskRun` **之前**调用：
+      否则老师会先拿到一条 run_id，几秒轮询后才看到同样的 400。
+    ★ `PARSING` 超过 `PARSE_STALE_MINUTES` 视为上次进程中断，允许重试；
+      否则一次崩溃会让这份资料永久不能解析，只能改库。
+    """
+    now = now or timezone.now()
+    if doc.parse_status in (
+        DocumentParseStatus.PENDING.value,
+        DocumentParseStatus.EXTRACTING.value,
+    ):
+        raise ZfError(
+            ErrorCode.COMMON_INVALID_STATE_TRANSITION,
+            detail="资料尚未抽取完成，请先完成抽取切块",
+        )
+    if doc.parse_status == DocumentParseStatus.EXTRACT_FAILED.value:
+        raise ZfError(
+            ErrorCode.COMMON_INVALID_STATE_TRANSITION,
+            detail="上次抽取失败，请先重新抽取再解析",
+        )
+    if doc.parse_status == DocumentParseStatus.CANCELED.value:
+        raise ZfError(
+            ErrorCode.COMMON_INVALID_STATE_TRANSITION,
+            detail="该资料已取消，请重新抽取后再解析",
+        )
+    if doc.parse_status == DocumentParseStatus.PARSING.value:
+        stale = (
+            doc.updated_at is None
+            or doc.updated_at < now - timedelta(minutes=PARSE_STALE_MINUTES)
+        )
+        if not stale:
+            raise ZfError(
+                ErrorCode.COMMON_INVALID_STATE_TRANSITION,
+                detail="这份资料正在 AI 拆解中，请等待本次完成",
+            )
 
 
 # ══════════════════════════════════════════════════════════════
@@ -262,6 +302,7 @@ class KnowledgeLibraryService:
     def parse_document_candidates(
         *, org_id: int, document_id: int, operator_id: int | None = None,
         node_hints: list[int] | None = None, batch_ref: str = "",
+        progress_cb: Callable[[int, int], None] | None = None,
     ) -> dict[str, Any]:
         """AI 拆解资料全文 → 候选知识卡（**不落库**，P4 主链第 3 环）。
 
@@ -277,6 +318,8 @@ class KnowledgeLibraryService:
         ③ **node_hints 默认取资料已挂知识点；空则 400**：parse 的
            suggested_node_ids 只在 node_hints 里挑，空 hints 必然空建议，
            不把「入口没给范围」伪装成「AI 匹配不到知识点」。
+        ④ **progress_cb 报的是全局块号**：跨批累加 `done_blocks`，
+           前端进度条按「已拆解 20/44 块」显示，不按批重置成 0。
         """
         from apps.knowledge.import_service import (
             MAX_BLOCKS,
@@ -297,34 +340,7 @@ class KnowledgeLibraryService:
                 raise ValidationFailed(
                     detail="资料还没有抽取文本：请先抽取切块，再做 AI 拆解"
                 )
-            if doc.parse_status in (
-                DocumentParseStatus.PENDING.value,
-                DocumentParseStatus.EXTRACTING.value,
-            ):
-                raise ZfError(
-                    ErrorCode.COMMON_INVALID_STATE_TRANSITION,
-                    detail="资料尚未抽取完成，请先完成抽取切块",
-                )
-            if doc.parse_status == DocumentParseStatus.EXTRACT_FAILED.value:
-                raise ZfError(
-                    ErrorCode.COMMON_INVALID_STATE_TRANSITION,
-                    detail="上次抽取失败，请先重新抽取再解析",
-                )
-            if doc.parse_status == DocumentParseStatus.CANCELED.value:
-                raise ZfError(
-                    ErrorCode.COMMON_INVALID_STATE_TRANSITION,
-                    detail="该资料已取消，请重新抽取后再解析",
-                )
-            if doc.parse_status == DocumentParseStatus.PARSING.value:
-                stale = (
-                    doc.updated_at is None
-                    or doc.updated_at < now - timedelta(minutes=PARSE_STALE_MINUTES)
-                )
-                if not stale:
-                    raise ZfError(
-                        ErrorCode.COMMON_INVALID_STATE_TRANSITION,
-                        detail="这份资料正在 AI 拆解中，请等待本次完成",
-                    )
+            assert_parseable(doc, now)
             text = doc.full_text
             filename = doc.source_filename or doc.title or ""
             # ★ node_hints 必须先有值：parse 的 suggested_node_ids 只会在
@@ -405,6 +421,17 @@ class KnowledgeLibraryService:
             all_ok = True
             first: dict[str, Any] | None = None
 
+            # ★ 跨批累加：progress_cb 报的是「整份资料已拆完多少块」。
+            #   按批重置会让前端进度条从 40/44 跳回 0/44（第二批），
+            #   老师看到的是「越跑越回去」。
+            done_blocks = 0
+
+            def _on_block(delta: int, _batch_total: int) -> None:
+                nonlocal done_blocks
+                done_blocks += delta
+                if progress_cb is not None:
+                    progress_cb(done_blocks, len(sections))
+
             for batch_sections in batches:
                 part = parse_document(
                     org_id=org_id,
@@ -414,6 +441,7 @@ class KnowledgeLibraryService:
                     operator_id=operator_id,
                     batch_ref=batch,
                     sections=batch_sections,
+                    progress_cb=_on_block if progress_cb is not None else None,
                 )
                 if first is None:
                     first = part

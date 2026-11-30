@@ -16,16 +16,18 @@
  *   「挂节点」只是资料↔知识点的反向导航索引，不等于已入库出题依据。
  */
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import {
   commitKnowledgeDocument, deleteKnowledgeDocument, getKnowledgeBlock,
   getKnowledgeDocument, listBlockQuestions, listKnowledgeDocuments,
-  markSegmentError, parseKnowledgeDocument, reextractDocument,
-  setDocumentNodes, setDocumentVisibility, uploadKnowledgeDocument,
+  markSegmentError, parseKnowledgeDocumentAsync, getKnowledgeParseJob,
+  reextractDocument, setDocumentNodes, setDocumentVisibility,
+  uploadKnowledgeDocument,
   type KnowledgeBlockFlagItem, type KnowledgeCandidate,
-  type KnowledgeDocumentItem, type KnowledgeParseResult,
-  type KnowledgeSourceBlockItem, type KnowledgeVisibility,
+  type KnowledgeDocumentItem, type KnowledgeParseJob,
+  type KnowledgeParseResult, type KnowledgeSourceBlockItem,
+  type KnowledgeVisibility,
 } from '@/api/knowledge'
 import { flattenNodes, getCourseTree, listCourses } from '@/api/knowledge'
 
@@ -81,6 +83,13 @@ const parseVisible = ref(false)
 const parsing = ref(false)
 const committing = ref(false)
 const parseResult = ref<KnowledgeParseResult | null>(null)
+/** P4.5：后台拆解任务快照。有值且 parsing=true 时抽屉显示进度而不是空列表。 */
+const parseJob = ref<KnowledgeParseJob | null>(null)
+const parseFailed = ref('')
+/** 本次候选是「上次拆解的缓存」还是新跑的结果。缓存命中有「重新拆解」入口。 */
+const parseFromCache = ref(false)
+let parseTimer: ReturnType<typeof setTimeout> | null = null
+let parseDocId: number | null = null
 const candidateRows = ref<CandidateRow[]>([])
 const selectedCandidateCount = computed(
   () => candidateRows.value.filter((c) => c.selected).length,
@@ -128,6 +137,13 @@ function statusType(d: KnowledgeDocumentItem): string {
 }
 
 onMounted(async () => { await load() })
+
+// ★ 离开页面必须停轮询：否则定时器会一直在后台打接口，
+//   而老师已经走了（vite 热更新时尤其明显，一个页面能挂十几个定时器）。
+onBeforeUnmount(() => {
+  stopParsePolling()
+  parseDocId = null
+})
 
 async function load(): Promise<void> {
   loading.value = true
@@ -299,7 +315,69 @@ function toggleAllCandidates(value: boolean): void {
   for (const c of candidateRows.value) c.selected = value
 }
 
-async function openParseDialog(): Promise<void> {
+function stopParsePolling(): void {
+  if (parseTimer) {
+    clearTimeout(parseTimer)
+    parseTimer = null
+  }
+}
+
+/** 把一次解析结果灌进候选行（同步端点与轮询终态共用同一段映射）。 */
+function applyParseResult(r: KnowledgeParseResult): void {
+  parseResult.value = r
+  candidateRows.value = (r.candidates || []).map((c) => ({
+    ...c,
+    selected: true,
+    node_ids: [...(c.suggested_node_ids || [])],
+    nodeOptions: buildNodeOptions(c.suggested_node_ids || []),
+  }))
+  if (!candidateRows.value.length) {
+    ElMessage.warning('AI 没有拆出候选，先看错误明细再重试')
+  }
+}
+
+/**
+ * 轮询后台拆解任务。
+ * ★ 用 `setTimeout` 链而不是 `setInterval`：一次请求慢于间隔时，
+ *   interval 会叠加出并发请求，回来后乱序覆盖（进度倒退）。
+ */
+async function pollParseJob(docId: number): Promise<void> {
+  if (parseDocId !== docId) return
+  try {
+    const job = await getKnowledgeParseJob(docId)
+    parseJob.value = job
+    if (job.status === 'SUCCESS' || job.status === 'PARTIAL') {
+      parsing.value = false
+      stopParsePolling()
+      if (job.candidates) {
+        applyParseResult(job.candidates)
+        await openDetail(docId)
+        await load()
+      } else if (job.expired) {
+        // ★ 缓存过期是明确状态，不是空结果；给老师「重跑」而不是「AI 没拆出」。
+        parseFailed.value = '候选已过期（缓存保留 1 小时），请重新点击 AI 拆解'
+        ElMessage.warning(parseFailed.value)
+      }
+      return
+    }
+    if (job.status === 'FAILED' || job.status === 'CANCELLED') {
+      parsing.value = false
+      stopParsePolling()
+      parseFailed.value = job.error || 'AI 拆解失败'
+      await openDetail(docId)
+      await load()
+      return
+    }
+    // PENDING / RUNNING：继续等
+    parseTimer = setTimeout(() => void pollParseJob(docId), 2000)
+  } catch (e) {
+    parsing.value = false
+    stopParsePolling()
+    parseFailed.value = (e as Error).message || '查询拆解进度失败'
+  }
+}
+
+async function openParseDialog(force = false): Promise<void> {
   if (!detail.value) return
   if (!(detail.value.block_count ?? blocks.value.length)) {
     ElMessage.warning('这份资料还没有原文块，请先完成抽取切块')
@@ -315,32 +393,64 @@ async function openParseDialog(): Promise<void> {
     return
   }
   await loadAllNodes()
+  const docId = detail.value.id
+  stopParsePolling()
+  parseDocId = docId
   parseVisible.value = true
   parsing.value = true
+  parseFailed.value = ''
+  parseFromCache.value = false
   parseResult.value = null
+  parseJob.value = null
   candidateRows.value = []
   showAllCandidates.value = false
   bulkNodeIds.value = []
   bulkNodeOptions.value = buildNodeOptions([])
   try {
-    const r = await parseKnowledgeDocument(detail.value.id)
-    parseResult.value = r
-    candidateRows.value = (r.candidates || []).map((c) => ({
-      ...c,
-      selected: true,
-      node_ids: [...(c.suggested_node_ids || [])],
-      nodeOptions: buildNodeOptions(c.suggested_node_ids || []),
-    }))
-    if (!candidateRows.value.length) {
-      ElMessage.warning('AI 没有拆出候选，先看错误明细再重试')
+    // ★★ 先探一次「有没有正在跑的任务」：有就接着看，**不重复发起**。
+    //   重复发起不仅白等，还会把同一批模型调用付第二遍钱。
+    //   （后端也会拦 `PARSING`，但那时老师看到的是一句报错而不是进度条。）
+    const existing = await getKnowledgeParseJob(docId).catch(() => null)
+    if (existing && (existing.status === 'PENDING'
+      || existing.status === 'RUNNING')) {
+      parseJob.value = existing
+      parseTimer = setTimeout(() => void pollParseJob(docId), 1200)
+      return
     }
-    await openDetail(detail.value.id)
-    await load()
+    // ★ 上次结果还在缓存（1 小时）且没要求重跑：直接载入，不再花钱。
+    //   老师关掉抽屉又打开，最常见的意思是「再看一眼」，不是「再花 14 次调用」。
+    if (!force && existing
+      && (existing.status === 'SUCCESS' || existing.status === 'PARTIAL')
+      && existing.candidates) {
+      parsing.value = false
+      parseFromCache.value = true
+      applyParseResult(existing.candidates)
+      return
+    }
+    // ★★ 上次跑成功但缓存过期（服务重启 / 超过 1 小时）：**不许静默重跑**。
+    //   重跑 = 再花一次模型钱，必须老师自己点「重新拆解」。
+    //   这里只把状态说清楚，不走下面的 submit。
+    if (!force && existing && existing.expired) {
+      parsing.value = false
+      parseFailed.value = '上次拆解结果已过期（缓存 1 小时），要看结果需要重新拆解'
+      return
+    }
+    const r = await parseKnowledgeDocumentAsync(docId)
+    // ★ 受理成功就立刻开始轮询：44 块要跑几分钟，老师可以关掉抽屉去做别的，
+    //   回来点「AI 拆解」会接上同一条任务（进度端点取的是最新一次 run）。
+    parseJob.value = {
+      run_id: r.run_id, status: 'PENDING', stage: 'AI_PARSE',
+      stage_label: 'AI 拆解', done: 0, total: r.blocks_total || 0,
+      percent: 0, stale: false, error: '', result: {},
+      candidates: null, started_at: null, finished_at: null,
+    }
+    parseTimer = setTimeout(() => void pollParseJob(docId), 1200)
   } catch (e) {
-    parseVisible.value = false
-    ElMessage.error((e as Error).message || 'AI 拆解失败')
-  } finally {
+    // ★ 受理阶段失败（无知识点 / 正在解析 / 状态不对）要立刻说清楚，
+    //   不能留一个转圈的抽屉让老师等。
     parsing.value = false
+    parseFailed.value = (e as Error).message || 'AI 拆解失败'
+    ElMessage.error(parseFailed.value)
   }
 }
 
@@ -548,9 +658,12 @@ async function onDelete(id: number): Promise<void> {
                 <el-option label="机构可见" value="ORG" />
                 <el-option label="仅自己" value="PERSONAL" />
               </el-select>
+              <!-- ★ 必须写 `openParseDialog()`：Vue 的 `@click="fn"` 会把
+                   MouseEvent 当第一个实参传进去，而第一个参数是 `force`，
+                   事件对象恒为真 → 每次都当成「强制重跑」，缓存分支永远进不去。 -->
               <el-button
                 size="small" type="primary" plain :loading="parsing"
-                @click="openParseDialog"
+                @click="openParseDialog()"
               >AI 拆解</el-button>
               <el-button size="small" @click="openNodeDialog">挂知识点</el-button>
               <el-button size="small" @click="openReextract">重新切块</el-button>
@@ -707,13 +820,46 @@ async function onDelete(id: number): Promise<void> {
     <!-- P4：AI 拆解候选 → 老师逐条确认 → 入库并绑原文块 -->
     <el-drawer
       v-model="parseVisible" title="AI 拆解候选" size="760px"
-      :close-on-click-modal="false"
+      :close-on-click-modal="false" @closed="stopParsePolling"
     >
-      <div v-loading="parsing" class="kb-parse">
+      <div class="kb-parse">
         <p class="kb-dialog__hint">
           AI 只产出候选，不会自动入库。逐条核对正文与知识点后提交；
           提交按候选序号幂等，重复提交不会重复建卡。
         </p>
+        <!-- P4.5：后台拆解进度。关掉抽屉不影响任务，回来点「AI 拆解」可接上。 -->
+        <div v-if="parsing" class="kb-parse__progress">
+          <div class="kb-parse__progress-head">
+            <span>{{ parseJob?.stage_label || 'AI 拆解' }}中</span>
+            <span v-if="parseJob?.total">
+              {{ parseJob.done }} / {{ parseJob.total }} 块
+            </span>
+            <span v-else>正在准备…</span>
+          </div>
+          <el-progress
+            :percentage="Math.round(parseJob?.percent || 0)"
+            :indeterminate="!parseJob?.percent"
+            :stroke-width="10" :show-text="false"
+          />
+          <p class="kb-parse__progress-tip">
+            可以关掉这个窗口去做别的：任务在后台跑，回来点「AI 拆解」接着看结果。
+          </p>
+        </div>
+        <el-alert
+          v-if="parseFailed" :title="parseFailed" type="error"
+          :closable="false" show-icon class="kb-parse__alert"
+        >
+          <template #default>
+            <el-button size="small" @click="openParseDialog(true)">重新拆解</el-button>
+          </template>
+        </el-alert>
+        <template v-if="!parsing">
+        <div v-if="parseFromCache" class="kb-parse__cache">
+          <span>已载入上次拆解结果（缓存 1 小时）</span>
+          <el-button link type="primary" size="small" @click="openParseDialog(true)">
+            重新拆解
+          </el-button>
+        </div>
         <div v-if="parseResult" class="kb-parse__meta">
           <el-tag size="small" type="info">
             共 {{ parseResult.blocks_total }} 块 · {{ parseResult.batch_count || 1 }} 批
@@ -798,10 +944,11 @@ async function onDelete(id: number): Promise<void> {
           </el-button>
         </div>
         <el-empty
-          v-if="!parsing && !candidateRows.length"
+          v-if="!candidateRows.length && !parseFailed"
           description="没有候选：看上方错误明细，或关闭后重新拆解"
           :image-size="60"
         />
+        </template>
       </div>
       <template #footer>
         <el-button @click="parseVisible = false">取消</el-button>
@@ -847,6 +994,11 @@ async function onDelete(id: number): Promise<void> {
 .kb-detail-context--main { border-color: var(--el-color-primary-light-5); }
 .kb-detail-q { margin: 4px 0; font-size: 12px; color: var(--el-text-color-regular); }
 .kb-parse { min-height: 240px; }
+.kb-parse__progress { padding: 14px 0 18px; }
+.kb-parse__progress-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; font-size: 13px; color: var(--el-text-color-regular); }
+.kb-parse__progress-head span:last-child { color: var(--el-text-color-secondary); font-variant-numeric: tabular-nums; }
+.kb-parse__progress-tip { margin: 10px 0 0; font-size: 12px; color: var(--el-text-color-secondary); }
+.kb-parse__cache { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 12px; color: var(--el-text-color-secondary); }
 .kb-parse__meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
 .kb-parse__cost { margin-left: auto; font-size: 12px; color: var(--el-text-color-secondary); }
 .kb-parse__alert { margin-bottom: 8px; }

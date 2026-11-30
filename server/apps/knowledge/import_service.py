@@ -49,7 +49,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from decimal import Decimal
 
@@ -643,6 +643,7 @@ def parse_document(
     operator_id: int | None = None,
     batch_ref: str = "",
     sections: list[Section] | None = None,
+    progress_cb: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     """把一段文档文本拆成候选条目（**不写任何 `KnowledgeEntry`**）。
 
@@ -660,6 +661,9 @@ def parse_document(
     sections    已切好的块（可选）。传入时跳过 `split_document()`；
                 资料域用它把 >40 块的文档按批调用，**每批保留原始 index**，
                 候选的 `section_no` 才能继续和 `KnowledgeSourceBlock.seq` 对上
+    progress_cb 进度回调 `(done_delta, total_in_batch)`，**每解析完一块调一次**。
+                ★ 异步任务（`parse_job`）用它写 `TaskRun.done`；
+                  同步路径不传，行为完全不变
 
     ★★ `suggested_node_ids` 的过滤判据是「**在本次 `node_hints` 里**」，
       而不是「在本机构存在」：模型不可能知道我们没告诉它的 id，
@@ -855,6 +859,12 @@ def parse_document(
                 })
                 continue
             candidates.append(cand)
+
+        # ★ 每块结束回调一次（P4.5 异步解析的进度源）。
+        #   放在块尾而不是块首：块内失败也计一格，否则进度条永远差最后一格
+        #   （与 `task_runs.bump` 把失败也计入 done 同一条口径）。
+        if progress_cb is not None:
+            progress_cb(1, len(sections))
 
     for i, cand in enumerate(candidates):
         cand["index"] = i
