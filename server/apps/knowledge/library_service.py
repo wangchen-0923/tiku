@@ -35,6 +35,7 @@ from apps.knowledge.models import (
     KnowledgeDocumentNode,
     KnowledgeEntry,
     KnowledgeEntryBlockRef,
+    KnowledgeNode,
     KnowledgeSourceBlock,
     QuestionEvidenceRef,
 )
@@ -273,13 +274,14 @@ class KnowledgeLibraryService:
            前端轮询永远看不到「解析中」，并发点击也挡不住。
         ② **并发闸门用 select_for_update**：同一份资料同时只允许一个解析。
            上一个进程崩了会留下 PARSING，超过 `PARSE_STALE_MINUTES` 允许重试。
-        ③ **node_hints 默认取资料已挂知识点**：parse 的 suggested_node_ids
-           只在 node_hints 里挑（不传则必然为空），不替老师猜。
+        ③ **node_hints 默认取资料已挂知识点；空则 400**：parse 的
+           suggested_node_ids 只在 node_hints 里挑，空 hints 必然空建议，
+           不把「入口没给范围」伪装成「AI 匹配不到知识点」。
         """
         from apps.knowledge.import_service import (
             MAX_BLOCKS,
+            Section,
             parse_document,
-            split_document,
         )
 
         now = timezone.now()
@@ -325,12 +327,51 @@ class KnowledgeLibraryService:
                     )
             text = doc.full_text
             filename = doc.source_filename or doc.title or ""
-            # ★ 先切块再改状态：块数超总上限时直接 400，不把资料停在 PARSING。
-            #   分批只改变「每次 AI 调用看多少块」，候选的 section_no 仍是
-            #   split_document 的原始 index，和 KnowledgeSourceBlock.seq 同源。
-            sections = split_document(text)
-            if not sections:
-                raise ValidationFailed(detail="资料全文中没有可解析的内容")
+            # ★ node_hints 必须先有值：parse 的 suggested_node_ids 只会在
+            #   传进去的知识点里挑，空 hints 必然得到空建议——老师看到的是
+            #   「所有块都匹配不到知识点」，其实是入口没给范围。
+            if node_hints is None:
+                node_hints = list(
+                    KnowledgeDocumentNode.objects.filter(document_id=document_id)
+                    .values_list("node_id", flat=True)
+                )
+            valid_node_ids = set(
+                KnowledgeNode.objects.filter(
+                    pk__in=node_hints, org_id=org_id, deleted_at__isnull=True,
+                ).values_list("id", flat=True)
+            )
+            node_hints = [nid for nid in node_hints if nid in valid_node_ids]
+            if not node_hints:
+                raise ValidationFailed(
+                    detail=(
+                        "这份资料还没有可用知识点：AI 只会在你选的知识点里建议。"
+                        "请先挂 1–3 个知识点，再回来拆解"
+                    )
+                )
+
+            # ★ 解析必须用**已落库的原文块**，不能重新 split_document：
+            #   存量资料的块是旧版切块算法落的，重新切会得到另一套 seq，
+            #   commit 时 `_bind_entry_blocks` 按 seq 找不到块 → 静默不绑。
+            blocks = list(
+                KnowledgeSourceBlock.objects.filter(
+                    document_id=document_id,
+                    revision=doc.current_revision,
+                    deleted_at__isnull=True,
+                ).order_by("seq")
+            )
+            if not blocks:
+                raise ValidationFailed(
+                    detail="资料没有原文块：请先完成抽取切块，再做 AI 拆解"
+                )
+            sections = [
+                Section(
+                    index=block.seq,
+                    heading_path=block.heading_path or "",
+                    text=block.text or "",
+                    chars=block.char_count or len(block.text or ""),
+                )
+                for block in blocks
+            ]
             max_total = MAX_BLOCKS * MAX_PARSE_BATCHES
             if len(sections) > max_total:
                 raise ValidationFailed(
@@ -344,11 +385,6 @@ class KnowledgeLibraryService:
             doc.parse_status = DocumentParseStatus.PARSING.value
             doc.save(update_fields=["parse_status", "updated_at"])
 
-        if node_hints is None:
-            node_hints = list(
-                KnowledgeDocumentNode.objects.filter(document_id=document_id)
-                .values_list("node_id", flat=True)
-            )
         batch = (batch_ref or "").strip() or f"doc-{document_id}-{uuid.uuid4().hex[:12]}"
 
         # ★ 自动分批：每批 ≤ MAX_BLOCKS，批内 section.index 保持原文序号。

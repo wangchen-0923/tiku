@@ -3,9 +3,10 @@
  * 独立知识库 · 资料板块（P1 HTTP 闭环的前端落点）。
  *
  * ★★ 「资料 → 原文块 → 知识卡 → 题目引文」是独立知识库的主链。
- *   本页承载前两环：上传教材资料、看抽取切块结果、切共享范围。
- *   AI 拆解候选与知识卡确认沿用既有 import 向导（S-2/S-3 同档权限），
- *   不在这里重造六段编辑器（那是 P3，与 P0 删字段耦合）。
+ *   本页承载前四环：上传教材资料、看抽取切块结果、AI 拆解候选、
+ *   老师逐条确认后入库；再往后的题目引文在题库详情抽屉里追溯。
+ *   ★ P4：解析必须带知识点范围（node_hints），否则 AI 只在空集合里挑，
+ *     候选必然没有建议——0 个知识点时本页先弹「挂知识点」，不白跑 AI。
  *
  * ★ 状态展示口径（R58/R59/P1-11）：不显示裸 PARSED，拆成
  *   「解析：已完成 / 提交进度：N 条已入库（M 次提交）」两行语义。
@@ -304,6 +305,15 @@ async function openParseDialog(): Promise<void> {
     ElMessage.warning('这份资料还没有原文块，请先完成抽取切块')
     return
   }
+  if (!nodes.value.length) {
+    // ★ AI 只会在 node_hints 里建议；0 个知识点时调用 44 次也只会拿回
+    //   44 条「无建议」候选。先让老师选 1–3 个点，再花 AI 调用。
+    ElMessage.warning(
+      '这份资料还没挂知识点：AI 只会在你选的点里建议。请先选 1–3 个知识点，再回来拆解。',
+    )
+    await openNodeDialog()
+    return
+  }
   await loadAllNodes()
   parseVisible.value = true
   parsing.value = true
@@ -435,10 +445,8 @@ async function openReextract(): Promise<void> {
 
 async function submitReextract(): Promise<void> {
   if (!detail.value) return
-  if (!reextractText.value.trim()) {
-    ElMessage.warning('重新切块需要提供整份文本（留空不动作）')
-    return
-  }
+  // ★ 留空 = 用资料当前全文重新切块（新切块算法上线后，存量资料靠这一步
+  //   从「44 个碎片」降到「13 个完整小节」）；只有修正原文时才需要粘贴。
   reextracting.value = true
   try {
     const r = await reextractDocument(detail.value.id, reextractText.value)
@@ -684,11 +692,11 @@ async function onDelete(id: number): Promise<void> {
     <el-dialog v-model="reextractVisible" title="整份重新切块" width="640px">
       <p class="kb-dialog__hint">
         重新切块会升版本并重建原文块；旧块转入历史但仍可被题目引用追溯。
-        请粘贴**修正后的整份原文**（上传文件不再重复上传）。
+        **留空则用资料当前全文重新切块**（推荐）；只有需要修正原文时才粘贴。
       </p>
       <el-input
         v-model="reextractText" type="textarea" :rows="10"
-        placeholder="整份教材文本（留空不动作）"
+        placeholder="留空 = 用当前全文重新切块（推荐）；只有修正原文时才粘贴"
       />
       <template #footer>
         <el-button @click="reextractVisible = false">取消</el-button>

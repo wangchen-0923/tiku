@@ -225,6 +225,9 @@ def main() -> int:
         check("P4-3 候选带 section_no/heading_path",
               all(c.get("section_no") and c.get("heading_path")
                   for c in d.get("candidates") or []))
+        check("P4-3 blocks_total 等于已落库块数（parse 用块不重切）",
+              d.get("blocks_total") == len(blocks),
+              f"total={d.get('blocks_total')} blocks={len(blocks)}")
         check("P4-3 parse 不写知识卡",
               KnowledgeEntry._base_manager.count() == before_entries,
               f"before={before_entries} after={KnowledgeEntry._base_manager.count()}")

@@ -101,6 +101,16 @@ VALID_ENTRY_TYPES: tuple[str, ...] = tuple(t.value for t in KnowledgeEntryType)
 #:   它倾向输出一坨摘要），而拆条质量正是这个功能的全部价值。
 MAX_SECTION_CHARS = 4000
 
+#: 合并小块的目标上限（字符）。★ 不是硬上限，是「同一父级下的小节尽量并成一块」。
+#: 44 块 / 4271 字的资料实测：不合并平均 97 字/块，AI 每块都要单独调用一次；
+#: 合并到约 1200 字/块后降到 13 块，调用次数与等待时间约降 70%，且一块仍是
+#: 一个完整小节（不是跨任务硬拼）。
+BLOCK_TARGET_CHARS = 1200
+
+#: 「纯标题块」判定：正文去掉空白后就是标题本身，且长度不超过这个值。
+#: 这类块没有任何可拆的知识内容，进 AI 只会得到「无可用信息」。
+HEADING_ONLY_MAX_CHARS = 30
+
 #: 一次 parse 最多切出多少块（= 最多多少次 AI 调用）。
 #:
 #: ★★ 为什么是 40 而不是「不限」：
@@ -234,6 +244,79 @@ class Section:
         }
 
 
+def _leaf_title(heading_path: str) -> str:
+    return (heading_path or "").split(" / ")[-1].strip()
+
+
+def _is_heading_only(section: Section) -> bool:
+    """只有标题、没有正文的块（如「任务一　认识互换性」5–18 字）。"""
+    leaf = _leaf_title(section.heading_path)
+    return (
+        bool(leaf)
+        and section.text.strip() == leaf
+        and section.chars <= max(HEADING_ONLY_MAX_CHARS, len(leaf) + 4)
+    )
+
+
+def _parent_path(heading_path: str) -> str:
+    return heading_path.rsplit(" / ", 1)[0] if " / " in heading_path else ""
+
+
+def _combine_sections(a: Section, b: Section, path: str) -> Section:
+    text = (a.text.rstrip() + "\n\n" + b.text.lstrip()).strip()
+    return Section(index=0, heading_path=path, text=text, chars=len(text))
+
+
+def _merge_sections(
+    sections: list[Section], *, target_chars: int = BLOCK_TARGET_CHARS,
+) -> list[Section]:
+    """把「纯标题块」与「同一父级下的小节」合并，减少低信息块。
+
+    三步，顺序固定：
+    ① 丢掉纯标题块——它的标题已经在下一块的 `heading_path` 里，正文为空；
+    ② 短父块吸收紧跟的子块（如「〇、总览」+「符号速查表」）；
+    ③ 连续同父级的小节合并到 `target_chars` 以内；跨父级不合并，
+       避免把「任务一」和「任务二」硬拼成一块。
+
+    ★ 不跨父级合并是刻意约束：块的 `heading_path` 是引文定位的一部分，
+      跨任务拼块会让「这句话出自哪一节」变得不可回答。
+    """
+    if not sections:
+        return []
+
+    kept = [s for s in sections if not _is_heading_only(s)]
+    if not kept:
+        return []
+
+    # ★ 不做「父块吸收子块」：父块自己有正文时（如「第一章」下只有「1.1」），
+    #   并成一块会丢掉「1.1」这个可引用的定位；只合并**同父级的兄弟小节**，
+    #   heading_path 仍然指向它们的共同父级。
+    merged: list[Section] = []
+    i = 0
+    while i < len(kept):
+        parent = _parent_path(kept[i].heading_path)
+        j = i + 1
+        while j < len(kept) and _parent_path(kept[j].heading_path) == parent:
+            j += 1
+        group = kept[i:j]
+        if (
+            parent
+            and len(group) > 1
+            and sum(s.chars for s in group) <= target_chars
+        ):
+            cur = group[0]
+            for nxt in group[1:]:
+                cur = _combine_sections(cur, nxt, parent)
+            merged.append(cur)
+        else:
+            merged.extend(group)
+        i = j
+
+    for idx, section in enumerate(merged, 1):
+        section.index = idx
+    return merged
+
+
 def _chunk_text(body: str, max_chars: int) -> list[str]:
     """把一段正文按**段落**切成 ≤ `max_chars` 的若干块。
 
@@ -321,7 +404,9 @@ def split_document(
                 text=chunk,
                 chars=len(chunk),
             ))
-    return sections
+    # ★ 出口统一合并：上传切块与 legacy parse 用的是同一份块，
+    #   否则「资料块 seq」与「parse 候选 section_no」会各按一套粒度编号。
+    return _merge_sections(sections)
 
 
 # ══════════════════════════════════════════════════════════════

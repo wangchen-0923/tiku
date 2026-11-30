@@ -560,3 +560,52 @@ P4 的目标只有一个：**把「资料 → AI 拆解 → 老师确认 → 入
   截图：`artifacts/p4_batch_screens/`（01 抽屉首屏、02 展开全部）。
 - 旧端点 `/knowledge/import/parse/` 仍按单批 40 块拒绝——它没有资料上下文，
   不应替调用方猜怎么拆；自动分批只在资料域生效。
+
+### 13.9 切块粒度与知识点入口修复（2026-11-30）
+
+**现象**：老师上传的 44 块 docx，原文块里混着 5–18 字的纯标题块
+（「任务一　认识互换性」「二、互换性」），平均每块仅约 97 字；
+点「AI 拆解」后所有候选都没有建议知识点。
+
+**根因（两条独立的错）**：
+
+1. `split_document()` 在**每个标题**处都切一块，标题行本身成为一块正文；
+   它只做「切」，不做「并」，44 个标题就得到 44 块，AI 逐块调用 44 次。
+2. 解析的 `suggested_node_ids` **只从 `node_hints` 里挑**；doc 63 没有挂任何
+   知识点，`node_hints=[]`，模型给什么 id 都会被过滤掉——不是 AI 调用故障，
+   是入口没给范围。
+
+**修法**：
+
+| 项 | 改动 |
+|---|---|
+| 切块合并 | `_merge_sections()`：① 丢掉纯标题块（标题已在下一块的 `heading_path` 里）；② 连续同父级的小节合并到 `BLOCK_TARGET_CHARS=1200` 以内；③ 不跨父级、不把有正文的父块与子块硬拼，保留子标题的可引用定位 |
+| 解析取块 | `parse_document_candidates()` 改为读**已落库的原文块**（当前 revision、未软删），不再重新 `split_document`。存量资料按旧粒度解析，commit 时 `section_no` 仍能对上 `KnowledgeSourceBlock.seq`；要换新粒度走 `reextract` |
+| 无知识点闸门 | 资料域 parse 在 `node_hints` 解析后为空 → **400**「这份资料还没有可用知识点…请先挂 1–3 个知识点」；前端点「AI 拆解」时同样先弹「挂知识点」，不再白跑 44 次 |
+| 一键重切 | 「重新切块」允许留空：留空 = 用资料当前全文按新算法重建；只有修正原文时才粘贴 |
+
+**验证**：
+
+- 切块专项 `verify_knowledge_chunking.py` **18/18**：无纯标题块、同父级合并、
+  不跨父级、父块不吸收子块、无空块/超长块、碎片资料 15 块以内、空文本返回 []。
+- `doc 63` 实测：**44 块 → 14 块**（4271 字，平均 305 字/块），
+  旧 44 块软删保留在 revision 1，可追溯。
+- 真机界面：资料详情显示「原文块 14 / 第 2 版」；点 AI 拆解（已挂 1 个知识点）→
+  抽屉「共 14 块 · 1 批」「拆出 82 条」「本次调用 14 次」，候选带知识点与
+  批量设置入口；**未提交任何知识卡**（库仍 3055 在用 / 3182 含软删 / BlockRef 0）。
+  截图：`artifacts/p4_chunk_screens/`。
+- 回归：P4 **44/44**（新增「blocks_total 等于已落库块数」）、P1 HTTP 38/38、
+  `verify_knowledge_extract` 39/39、`verify_knowledge_import_extract_api` 103/103、
+  `verify_knowledge_import_parse` 97/10（D7 陈旧断言，未变）、契约 22/22。
+
+**异步解析（P4.5，本轮未做）**：
+
+切块合并后同一份 44 块资料从 44 次调用降到 14 次，等待时间约降 2/3；
+但真实长文档仍可能上百次调用。真异步需要三件套，当前 `ZF_TASK_MODE=inline`
+且没有常驻 worker，不能只加一个 `async=True`：
+
+1. `TaskKind.KNOWLEDGE_PARSE` + `parse_dispatch()`（`queued` 走 Celery，`inline` 保持同步）；
+2. 候选暂存：Redis key `kb_parse:{run_id}`（TTL 1h），`TaskRun.result` 只放
+   `{batch_ref, blocks_total, candidate_count}` 摘要；
+3. 前端 `POST parse-async/` → 轮询 `GET parse-job/{run_id}/`，成功后再打开候选抽屉。
+   线程方案只适合本地单进程，不作为生产方案。
