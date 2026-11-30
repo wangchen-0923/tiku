@@ -18,9 +18,13 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+import uuid
+from datetime import timedelta
 from typing import Any
 
 from django.db import transaction
+from django.utils import timezone
 
 from apps.common.constants import AssetKind
 from apps.common.exceptions import ErrorCode, ValidationFailed, ZfError
@@ -35,6 +39,12 @@ from apps.knowledge.models import (
     QuestionEvidenceRef,
 )
 from apps.knowledge.services import recompute_entry_visibility
+
+logger = logging.getLogger(__name__)
+
+#: AI 解析是同步请求（可能几分钟）。超过这个时长仍是 PARSING，视为上一次进程
+#: 中断留下的僵死状态，允许重新解析；否则并发点击会被永久挡住。
+PARSE_STALE_MINUTES = 15
 
 
 def _sha(text: str) -> str:
@@ -241,6 +251,175 @@ class KnowledgeLibraryService:
             "full_text_sha256": full_hash,
             "parse_status": doc.parse_status,
         }
+
+    @staticmethod
+    def parse_document_candidates(
+        *, org_id: int, document_id: int, operator_id: int | None = None,
+        node_hints: list[int] | None = None, batch_ref: str = "",
+    ) -> dict[str, Any]:
+        """AI 拆解资料全文 → 候选知识卡（**不落库**，P4 主链第 3 环）。
+
+        状态机（R58）：
+            EXTRACTED / PARSED / PARSE_FAILED / RETRYING
+                → PARSING → PARSED（有候选）或 PARSE_FAILED（全部块失败）
+
+        三个刻意的设计：
+        ① **先提交 PARSING，再调 AI**：同步请求可能跑几分钟，状态不先落库
+           前端轮询永远看不到「解析中」，并发点击也挡不住。
+        ② **并发闸门用 select_for_update**：同一份资料同时只允许一个解析。
+           上一个进程崩了会留下 PARSING，超过 `PARSE_STALE_MINUTES` 允许重试。
+        ③ **node_hints 默认取资料已挂知识点**：parse 的 suggested_node_ids
+           只在 node_hints 里挑（不传则必然为空），不替老师猜。
+        """
+        from apps.knowledge.import_service import parse_document
+
+        now = timezone.now()
+        with transaction.atomic():
+            doc = (
+                KnowledgeDocument.objects.select_for_update()
+                .filter(pk=document_id, org_id=org_id, deleted_at__isnull=True)
+                .first()
+            )
+            if doc is None:
+                raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资料不存在")
+            if not (doc.full_text or "").strip():
+                raise ValidationFailed(
+                    detail="资料还没有抽取文本：请先抽取切块，再做 AI 拆解"
+                )
+            if doc.parse_status in (
+                DocumentParseStatus.PENDING.value,
+                DocumentParseStatus.EXTRACTING.value,
+            ):
+                raise ZfError(
+                    ErrorCode.COMMON_INVALID_STATE_TRANSITION,
+                    detail="资料尚未抽取完成，请先完成抽取切块",
+                )
+            if doc.parse_status == DocumentParseStatus.EXTRACT_FAILED.value:
+                raise ZfError(
+                    ErrorCode.COMMON_INVALID_STATE_TRANSITION,
+                    detail="上次抽取失败，请先重新抽取再解析",
+                )
+            if doc.parse_status == DocumentParseStatus.CANCELED.value:
+                raise ZfError(
+                    ErrorCode.COMMON_INVALID_STATE_TRANSITION,
+                    detail="该资料已取消，请重新抽取后再解析",
+                )
+            if doc.parse_status == DocumentParseStatus.PARSING.value:
+                stale = (
+                    doc.updated_at is None
+                    or doc.updated_at < now - timedelta(minutes=PARSE_STALE_MINUTES)
+                )
+                if not stale:
+                    raise ZfError(
+                        ErrorCode.COMMON_INVALID_STATE_TRANSITION,
+                        detail="这份资料正在 AI 拆解中，请等待本次完成",
+                    )
+            doc.parse_status = DocumentParseStatus.PARSING.value
+            doc.save(update_fields=["parse_status", "updated_at"])
+            text = doc.full_text
+            filename = doc.source_filename or doc.title or ""
+
+        if node_hints is None:
+            node_hints = list(
+                KnowledgeDocumentNode.objects.filter(document_id=document_id)
+                .values_list("node_id", flat=True)
+            )
+        batch = (batch_ref or "").strip() or f"doc-{document_id}-{uuid.uuid4().hex[:12]}"
+
+        try:
+            data = parse_document(
+                org_id=org_id,
+                text=text,
+                filename=filename,
+                node_hints=node_hints,
+                operator_id=operator_id,
+                batch_ref=batch,
+            )
+        except Exception:
+            # 失败也要落状态，否则资料永远停在 PARSING（下一次要等 stale 才能重试）。
+            logger.exception("资料 %s AI 拆解失败", document_id)
+            with transaction.atomic():
+                KnowledgeDocument.objects.filter(
+                    pk=document_id, org_id=org_id,
+                ).update(
+                    parse_status=DocumentParseStatus.PARSE_FAILED.value,
+                    updated_at=timezone.now(),
+                )
+            raise
+
+        # 全部块都失败（有 errors、零候选）才判 PARSE_FAILED；
+        # 「解析成功但模型没拆出条目」是业务结果，不是故障，仍记 PARSED。
+        status = (
+            DocumentParseStatus.PARSE_FAILED.value
+            if data.get("errors") and not data.get("candidates")
+            else DocumentParseStatus.PARSED.value
+        )
+        with transaction.atomic():
+            KnowledgeDocument.objects.filter(
+                pk=document_id, org_id=org_id,
+            ).update(
+                parse_status=status,
+                analysis_batch_ref=batch,
+                updated_at=timezone.now(),
+            )
+        data["document_id"] = document_id
+        data["batch_ref"] = batch
+        data["parse_status"] = status
+        return data
+
+    @staticmethod
+    def commit_document_candidates(
+        *, org_id: int, document_id: int, candidates: Any,
+        batch_ref: str = "", operator_id: int | None = None,
+    ) -> dict[str, Any]:
+        """把老师确认的候选逐条入库，并推进资料提交进度（P4 主链第 4 环）。
+
+        ★ 委托 `commit_candidates(document_id=...)`：候选幂等、BlockRef 绑定、
+          DERIVED 可见性重算、提交计数全部复用同一条已验证路径。
+        ★ 与 `/import/commit/` 的唯一差别是**强制带文档上下文**：
+          没有 document_id，`_bind_entry_blocks` 会静默返回空——
+          这正是 P4 之前真实库 BlockRef = 0 的原因。
+        ★ 逐条独立事务的语义保留：部分候选失败不影响其余成功条。
+        """
+        from apps.knowledge.import_service import commit_candidates
+
+        doc = KnowledgeDocument.objects.filter(
+            pk=document_id, org_id=org_id, deleted_at__isnull=True,
+        ).first()
+        if doc is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资料不存在")
+        if not (doc.full_text or "").strip():
+            raise ValidationFailed(detail="资料还没有抽取文本，无法入库")
+
+        batch = (batch_ref or doc.analysis_batch_ref or "").strip()
+        if not batch:
+            raise ValidationFailed(
+                detail="缺少 batch_ref：请先做 AI 拆解，再提交老师确认后的候选"
+            )
+
+        result = commit_candidates(
+            org_id=org_id,
+            candidates=candidates,
+            batch_ref=batch,
+            operator_id=operator_id,
+            document_id=document_id,
+        )
+        if result.get("created"):
+            with transaction.atomic():
+                doc.refresh_from_db()
+                doc.parse_status = DocumentParseStatus.PARSED.value
+                doc.analysis_batch_ref = batch
+                doc.save(update_fields=[
+                    "parse_status", "analysis_batch_ref", "updated_at",
+                ])
+        doc.refresh_from_db()
+        result.update({
+            "document_id": doc.pk,
+            "parse_status": doc.parse_status,
+            "commit_batch_count": doc.commit_batch_count,
+            "commit_entry_count": doc.commit_entry_count,
+        })
+        return result
 
     @staticmethod
     @transaction.atomic

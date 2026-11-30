@@ -18,11 +18,12 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, ref } from 'vue'
 
 import {
-  deleteKnowledgeDocument, getKnowledgeBlock, getKnowledgeDocument,
-  listBlockQuestions, listKnowledgeDocuments, markSegmentError,
-  reextractDocument, setDocumentNodes, setDocumentVisibility,
-  uploadKnowledgeDocument,
-  type KnowledgeBlockFlagItem, type KnowledgeDocumentItem,
+  commitKnowledgeDocument, deleteKnowledgeDocument, getKnowledgeBlock,
+  getKnowledgeDocument, listBlockQuestions, listKnowledgeDocuments,
+  markSegmentError, parseKnowledgeDocument, reextractDocument,
+  setDocumentNodes, setDocumentVisibility, uploadKnowledgeDocument,
+  type KnowledgeBlockFlagItem, type KnowledgeCandidate,
+  type KnowledgeDocumentItem, type KnowledgeParseResult,
   type KnowledgeSourceBlockItem, type KnowledgeVisibility,
 } from '@/api/knowledge'
 import { flattenNodes, getCourseTree, listCourses } from '@/api/knowledge'
@@ -65,6 +66,28 @@ const blockQuestions = ref<Array<{ id: number; stem_text: string; verify_state: 
 const reextractVisible = ref(false)
 const reextractText = ref('')
 const reextracting = ref(false)
+
+// ── P4：AI 拆解候选（parse 不落库，老师确认后 commit）──
+type NodeOption = { id: number; name: string; code: string }
+type CandidateRow = KnowledgeCandidate & {
+  selected: boolean
+  /** 老师最终选择的知识点（提交时写回 suggested_node_ids）。 */
+  node_ids: number[]
+  /** 当前展开的候选项（只放 60 个，避免 700+ 节点 × N 条候选卡死）。 */
+  nodeOptions: NodeOption[]
+}
+const parseVisible = ref(false)
+const parsing = ref(false)
+const committing = ref(false)
+const parseResult = ref<KnowledgeParseResult | null>(null)
+const candidateRows = ref<CandidateRow[]>([])
+const selectedCandidateCount = computed(
+  () => candidateRows.value.filter((c) => c.selected).length,
+)
+const allCandidatesSelected = computed(
+  () => candidateRows.value.length > 0
+    && candidateRows.value.every((c) => c.selected),
+)
 
 function parseText(d: KnowledgeDocumentItem): string {
   if (d.is_complete) return '已完成'
@@ -200,6 +223,121 @@ async function onSaveNodes(): Promise<void> {
   }
 }
 
+function buildNodeOptions(ids: number[]): NodeOption[] {
+  const out: NodeOption[] = []
+  const seen = new Set<number>()
+  for (const id of ids) {
+    const n = allNodes.value.find((x) => x.id === id)
+    if (n && !seen.has(id)) {
+      out.push(n)
+      seen.add(id)
+    }
+  }
+  // ★ 只放前 60 个：727 个知识点 × N 条候选同时渲染会显著拖慢抽屉。
+  //   老师要别的点直接在 select 里输入关键字，remote-method 会重算这 60 个。
+  for (const n of allNodes.value) {
+    if (out.length >= 60) break
+    if (!seen.has(n.id)) {
+      out.push(n)
+      seen.add(n.id)
+    }
+  }
+  return out
+}
+
+function filterCandidateNodes(row: CandidateRow, query: string): void {
+  const kw = (query || '').trim().toLowerCase()
+  const base = kw
+    ? allNodes.value.filter(
+      (n) => n.name.toLowerCase().includes(kw) || n.code.toLowerCase().includes(kw),
+    )
+    : allNodes.value
+  row.nodeOptions = base.slice(0, 60)
+}
+
+function toggleAllCandidates(value: boolean): void {
+  for (const c of candidateRows.value) c.selected = value
+}
+
+async function openParseDialog(): Promise<void> {
+  if (!detail.value) return
+  if (!(detail.value.block_count ?? blocks.value.length)) {
+    ElMessage.warning('这份资料还没有原文块，请先完成抽取切块')
+    return
+  }
+  await loadAllNodes()
+  parseVisible.value = true
+  parsing.value = true
+  parseResult.value = null
+  candidateRows.value = []
+  try {
+    const r = await parseKnowledgeDocument(detail.value.id)
+    parseResult.value = r
+    candidateRows.value = (r.candidates || []).map((c) => ({
+      ...c,
+      selected: true,
+      node_ids: [...(c.suggested_node_ids || [])],
+      nodeOptions: buildNodeOptions(c.suggested_node_ids || []),
+    }))
+    if (!candidateRows.value.length) {
+      ElMessage.warning('AI 没有拆出候选，先看错误明细再重试')
+    }
+    await openDetail(detail.value.id)
+    await load()
+  } catch (e) {
+    parseVisible.value = false
+    ElMessage.error((e as Error).message || 'AI 拆解失败')
+  } finally {
+    parsing.value = false
+  }
+}
+
+async function submitCandidates(): Promise<void> {
+  if (!detail.value || !parseResult.value) return
+  const chosen = candidateRows.value.filter((c) => c.selected)
+  if (!chosen.length) {
+    ElMessage.warning('至少勾选一条候选再入库')
+    return
+  }
+  if (chosen.some((c) => !c.content.trim())) {
+    ElMessage.warning('勾选的候选里存在空正文，请补全或取消勾选')
+    return
+  }
+  if (chosen.some((c) => !c.node_ids.length)) {
+    ElMessage.warning('每条候选至少挂一个知识点；没有建议时请手动选择')
+    return
+  }
+  committing.value = true
+  try {
+    const r = await commitKnowledgeDocument(detail.value.id, {
+      candidates: chosen.map((c) => ({
+        index: c.index,
+        candidate_seq: c.candidate_seq,
+        section_no: c.section_no,
+        heading_path: c.heading_path,
+        title: c.title,
+        content: c.content,
+        entry_type: c.entry_type,
+        source_ref: c.source_ref,
+        suggested_node_ids: c.node_ids,
+        confidence: c.confidence,
+        warnings: c.warnings,
+      })),
+      batch_ref: parseResult.value.batch_ref,
+    })
+    const message = `入库 ${r.created} 条，跳过 ${r.skipped} 条，失败 ${r.failed} 条；累计 ${r.commit_entry_count} 条已入库`
+    if (r.failed) ElMessage.warning(message)
+    else ElMessage.success(message)
+    parseVisible.value = false
+    await openDetail(detail.value.id)
+    await load()
+  } catch (e) {
+    ElMessage.error((e as Error).message || '确认入库失败')
+  } finally {
+    committing.value = false
+  }
+}
+
 async function onMarkFlag(block: KnowledgeSourceBlockItem): Promise<void> {
   flagBlock.value = block
   flagReason.value = ''
@@ -307,7 +445,7 @@ async function onDelete(id: number): Promise<void> {
       <div>
         <h1>独立知识库</h1>
         <p class="kb-page__sub">
-          上传教材资料 → AI 抽取切块 → 确认入库 → 关联知识点 → 题目引文可追溯
+          上传教材资料 → 抽取切块 → AI 拆解候选 → 确认入库 → 题目引文可追溯
         </p>
       </div>
       <el-button type="primary" @click="uploadVisible = true">上传资料</el-button>
@@ -360,6 +498,10 @@ async function onDelete(id: number): Promise<void> {
                 <el-option label="机构可见" value="ORG" />
                 <el-option label="仅自己" value="PERSONAL" />
               </el-select>
+              <el-button
+                size="small" type="primary" plain :loading="parsing"
+                @click="openParseDialog"
+              >AI 拆解</el-button>
               <el-button size="small" @click="openNodeDialog">挂知识点</el-button>
               <el-button size="small" @click="openReextract">重新切块</el-button>
               <el-button size="small" type="danger" plain @click="onDelete(detail.id)">删除</el-button>
@@ -406,8 +548,8 @@ async function onDelete(id: number): Promise<void> {
     <!-- 上传对话框 -->
     <el-dialog v-model="uploadVisible" title="上传教材资料" width="480px">
       <p class="kb-dialog__hint">
-        支持 .docx / .pdf / .txt，上传后自动抽取文本并按标题切块；
-        AI 拆解候选需到「导入题目」向导确认后才入库。
+        支持 .docx / .pdf / .txt，上传后自动抽取文本并按标题切块。
+        入库下一步：在资料详情点「AI 拆解」，逐条确认候选后提交。
       </p>
       <el-upload
         class="kb-dialog__upload"
@@ -439,8 +581,8 @@ async function onDelete(id: number): Promise<void> {
     <!-- 挂知识点（导航索引；不自动生成出题依据） -->
     <el-dialog v-model="nodeDialogVisible" title="关联知识点" width="560px">
       <p class="kb-dialog__hint">
-        这里只建立「资料 ↔ 知识点」的反向导航索引。真正的出题依据来自导入向导确认入库的知识卡，
-        挂节点本身不会提升出题质量。
+        这里只建立「资料 ↔ 知识点」的反向导航索引。真正的出题依据来自
+        「AI 拆解 → 确认入库」的知识卡，挂节点本身不会提升出题质量。
       </p>
       <el-input v-model="nodeKeyword" placeholder="按知识点名称或编码筛选" clearable style="margin-bottom: 10px" />
       <el-select
@@ -511,6 +653,91 @@ async function onDelete(id: number): Promise<void> {
         <el-button type="primary" :loading="reextracting" @click="submitReextract">确认重新切块</el-button>
       </template>
     </el-dialog>
+
+    <!-- P4：AI 拆解候选 → 老师逐条确认 → 入库并绑原文块 -->
+    <el-drawer
+      v-model="parseVisible" title="AI 拆解候选" size="760px"
+      :close-on-click-modal="false"
+    >
+      <div v-loading="parsing" class="kb-parse">
+        <p class="kb-dialog__hint">
+          AI 只产出候选，不会自动入库。逐条核对正文与知识点后提交；
+          提交按候选序号幂等，重复提交不会重复建卡。
+        </p>
+        <div v-if="parseResult" class="kb-parse__meta">
+          <el-tag size="small" type="info">共 {{ parseResult.blocks_total }} 块</el-tag>
+          <el-tag size="small" type="info">拆出 {{ candidateRows.length }} 条</el-tag>
+          <el-tag v-if="parseResult.errors.length" size="small" type="danger">
+            {{ parseResult.errors.length }} 块失败
+          </el-tag>
+          <span class="kb-parse__cost">
+            本次调用 {{ parseResult.ai.calls.length }} 次 ·
+            ¥{{ parseResult.ai.cost_yuan_total.toFixed(4) }}
+          </span>
+        </div>
+        <el-alert
+          v-for="e in (parseResult?.errors || [])" :key="`e${e.section_no}`"
+          :title="`块 ${e.section_no}：${e.code} ${e.detail}`"
+          type="warning" :closable="false" show-icon class="kb-parse__alert"
+        />
+        <div class="kb-parse__toolbar">
+          <el-checkbox
+            :model-value="allCandidatesSelected"
+            @change="(v: any) => toggleAllCandidates(Boolean(v))"
+          >全选</el-checkbox>
+          <span>已选 {{ selectedCandidateCount }} / {{ candidateRows.length }}</span>
+        </div>
+        <article
+          v-for="c in candidateRows" :key="c.candidate_seq"
+          class="kb-candidate" :class="{ 'kb-candidate--off': !c.selected }"
+        >
+          <div class="kb-candidate__head">
+            <el-checkbox v-model="c.selected" />
+            <el-tag size="small" effect="plain">#{{ c.candidate_seq }}</el-tag>
+            <el-tag size="small" type="info" effect="plain">块 {{ c.section_no ?? '?' }}</el-tag>
+            <span class="kb-candidate__path">{{ c.heading_path }}</span>
+            <el-tag
+              v-if="c.confidence != null" size="small" type="success" effect="plain"
+            >{{ Math.round((c.confidence || 0) * 100) }}%</el-tag>
+          </div>
+          <el-input
+            v-model="c.content" type="textarea" :rows="3"
+            placeholder="知识卡正文（可直接改）"
+          />
+          <div class="kb-candidate__nodes">
+            <span class="kb-candidate__label">知识点</span>
+            <el-select
+              v-model="c.node_ids" multiple filterable remote reserve-keyword
+              :remote-method="(q: string) => filterCandidateNodes(c, q)"
+              :loading="nodeLoading" style="flex: 1"
+              placeholder="选择这条卡所属知识点"
+            >
+              <el-option
+                v-for="n in c.nodeOptions" :key="n.id"
+                :label="`${n.name}（${n.code}）`" :value="n.id"
+              />
+            </el-select>
+          </div>
+          <p
+            v-for="(w, wi) in (c.warnings || [])" :key="`w${wi}`"
+            class="kb-candidate__warn"
+          >{{ w }}</p>
+        </article>
+        <el-empty
+          v-if="!parsing && !candidateRows.length"
+          description="没有候选：看上方错误明细，或关闭后重新拆解"
+          :image-size="60"
+        />
+      </div>
+      <template #footer>
+        <el-button @click="parseVisible = false">取消</el-button>
+        <el-button
+          type="primary" :loading="committing"
+          :disabled="parsing || !candidateRows.length"
+          @click="submitCandidates"
+        >确认入库 {{ selectedCandidateCount }} 条</el-button>
+      </template>
+    </el-drawer>
   </div>
 </template>
 
@@ -545,5 +772,17 @@ async function onDelete(id: number): Promise<void> {
 .kb-detail-context p { margin: 4px 0 0; line-height: 1.6; white-space: pre-wrap; }
 .kb-detail-context--main { border-color: var(--el-color-primary-light-5); }
 .kb-detail-q { margin: 4px 0; font-size: 12px; color: var(--el-text-color-regular); }
+.kb-parse { min-height: 240px; }
+.kb-parse__meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.kb-parse__cost { margin-left: auto; font-size: 12px; color: var(--el-text-color-secondary); }
+.kb-parse__alert { margin-bottom: 8px; }
+.kb-parse__toolbar { display: flex; align-items: center; justify-content: space-between; margin: 6px 0 10px; font-size: 13px; color: var(--el-text-color-secondary); }
+.kb-candidate { border: 1px solid var(--el-border-color-lighter); border-radius: 8px; padding: 12px; margin-bottom: 12px; }
+.kb-candidate--off { opacity: 0.55; }
+.kb-candidate__head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.kb-candidate__path { flex: 1; font-size: 12px; color: var(--el-text-color-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kb-candidate__nodes { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+.kb-candidate__label { width: 44px; flex-shrink: 0; font-size: 12px; color: var(--el-text-color-secondary); }
+.kb-candidate__warn { margin: 6px 0 0; font-size: 12px; color: var(--el-color-warning); }
 @media (max-width: 1024px) { .kb-layout { grid-template-columns: 1fr; } }
 </style>

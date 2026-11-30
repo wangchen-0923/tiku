@@ -46,9 +46,11 @@ from apps.knowledge.models import (
     QuestionEvidenceRef,
 )
 from apps.knowledge.serializers import (
+    KnowledgeDocumentCommitSerializer,
     KnowledgeDocumentCreateSerializer,
     KnowledgeDocumentExtractSerializer,
     KnowledgeDocumentNodesSerializer,
+    KnowledgeDocumentParseSerializer,
     KnowledgeDocumentVisibilitySerializer,
     KnowledgeEvidenceTraceSerializer,
     KnowledgeSegmentErrorSerializer,
@@ -322,6 +324,80 @@ class KnowledgeDocumentReextractView(APIView):
             org_id=org_id, document_id=pk, full_text=full_text,
         )
         return ok(result, message=f"已重建到第 {result['revision']} 版")
+
+
+class KnowledgeDocumentParseView(APIView):
+    """`POST /documents/{id}/parse/` AI 拆解资料全文 → 候选知识卡。
+
+    ★ 本端点**不落库知识卡**：只写 `parse_status` / `analysis_batch_ref` 与
+      `ai_call_log`（调用台账）。入库必须老师确认后调 `/commit/`。
+    ★ 权限与 extract 同档：`IsTeacherAccount` + `can_write_content`，
+      教师能把自己上传的资料走完整条链，不再要求机构管理员。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        doc = _get_document(org_id, pk)
+        _assert_writable(request, doc)
+        s = KnowledgeDocumentParseSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        v = s.validated_data
+
+        result = KnowledgeLibraryService.parse_document_candidates(
+            org_id=org_id,
+            document_id=pk,
+            operator_id=getattr(request.user, "id", None),
+            node_hints=v.get("node_hints"),
+            batch_ref=v.get("batch_ref") or "",
+        )
+        n = len(result.get("candidates") or [])
+        message = (
+            f"AI 拆出 {n} 条候选（{result.get('blocks_total', 0)} 块）；"
+            "尚未入库，请逐条确认后提交"
+        )
+        if result.get("errors"):
+            message += f"；{len(result['errors'])} 块未解析成功，见 errors"
+        return ok(result, message=message)
+
+
+class KnowledgeDocumentCommitView(APIView):
+    """`POST /documents/{id}/commit/` 老师确认后的候选逐条入库。
+
+    ★ 必须带资料上下文：`commit_candidates(document_id=...)` 才会把知识卡
+      绑到原文块（P2-A）。这是 P4 之前真实库 BlockRef=0 的根因。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        doc = _get_document(org_id, pk)
+        _assert_writable(request, doc)
+        s = KnowledgeDocumentCommitSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        v = s.validated_data
+
+        result = KnowledgeLibraryService.commit_document_candidates(
+            org_id=org_id,
+            document_id=pk,
+            candidates=v["candidates"],
+            batch_ref=v.get("batch_ref") or "",
+            operator_id=getattr(request.user, "id", None),
+        )
+        bound = sum(
+            1 for item in result.get("created_items") or []
+            if item.get("block_ids")
+        )
+        message = (
+            f"入库完成：新增 {result.get('created', 0)} 条，"
+            f"跳过 {result.get('skipped', 0)} 条，失败 {result.get('failed', 0)} 条；"
+            f"其中 {bound} 条已绑定原文块"
+        )
+        if result.get("failed"):
+            message += "；失败原因见 failed_items"
+        return ok(result, message=message)
 
 
 # ══════════════════════════════════════════════════════════════

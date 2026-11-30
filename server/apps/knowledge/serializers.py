@@ -1009,3 +1009,65 @@ class KnowledgeEvidenceTraceSerializer(serializers.Serializer):
     """`GET /evidence/{ref_id}/trace/` 的查询参数（保留占位，契约显式）。"""
 
     question_ref_id = serializers.IntegerField(required=False, min_value=1)
+
+
+class KnowledgeDocumentParseSerializer(serializers.Serializer):
+    """`POST /documents/{id}/parse/`：AI 拆解资料全文，产出候选（不落库）。
+
+    ★ 与 `/import/parse/` 的差别只有一处：**文本不再由前端传**，而是取资料
+      已抽取的 `full_text`——这样 parse 与切块用的是同一份文本、同一套
+      `split_document`，候选的 `section_no` 才能和原文块 `seq` 对上（P2-A）。
+    ★ `node_hints` 不传时，服务层回落到「资料已挂的知识点」；传了则以传入为准。
+    """
+
+    node_hints = serializers.ListField(
+        child=serializers.IntegerField(
+            min_value=1,
+            error_messages={"invalid": "node_hints 的元素必须是知识点 id（正整数）"},
+        ),
+        required=False, default=None, allow_null=True,
+        error_messages={"not_a_list": "node_hints 必须是知识点 id 的数组"},
+    )
+    batch_ref = serializers.CharField(
+        required=False, allow_blank=True, default="", max_length=200,
+        error_messages={"max_length": "batch_ref 最长 200 个字符"},
+    )
+
+    def validate_node_hints(self, value):
+        if value is None:
+            return None
+        from apps.knowledge.import_service import MAX_NODE_HINTS
+
+        out: list[int] = []
+        for v in value:
+            if v not in out:
+                out.append(v)
+        if len(out) > MAX_NODE_HINTS:
+            raise serializers.ValidationError(
+                f"node_hints 最多 {MAX_NODE_HINTS} 个知识点，收到 {len(out)} 个"
+            )
+        return out
+
+
+class KnowledgeDocumentCommitSerializer(serializers.Serializer):
+    """`POST /documents/{id}/commit/`：老师确认后的候选逐条入库。
+
+    ★ 与 `/import/commit/` 同口径：候选字段级校验在服务层逐条做，
+      坏的那条进 `failed` 桶，不因一条坏候选 400 打断整批。
+    ★ `batch_ref` 允许省略：省略时用资料最近一次 parse 的 `analysis_batch_ref`，
+      前端不必自己记住它（但仍原样回传更稳妥）。
+    """
+
+    candidates = serializers.ListField(
+        child=serializers.DictField(),
+        allow_empty=False,
+        error_messages={
+            "required": "缺少 candidates 字段：请把 parse 返回、老师确认后的候选数组提交",
+            "empty": "candidates 不能为空：没有要入库的候选条目",
+            "not_a_list": "candidates 必须是数组",
+        },
+    )
+    batch_ref = serializers.CharField(
+        required=False, allow_blank=True, default="", max_length=200,
+        error_messages={"max_length": "batch_ref 最长 200 个字符"},
+    )

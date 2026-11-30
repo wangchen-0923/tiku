@@ -109,7 +109,7 @@ P-1 垂直切片已完成：模型层（0013 迁移）、service 层（`verify_q
 ## 五、真实界面截图验收（用户铁律）
 
 - 环境：后端 8001（重启后 code_stamp `1795531825 → 1795532767`，确认新代码加载）、前端 5173、
-  Edge 无头 1366×768，admin/zhifou@2026 登录。
+  Edge 无头 1366×768，admin 登录（口令见本机环境配置，不写入仓库）。
 - 演示数据：以 admin 身份**走真实 HTTP API** 上传 `机械基础·第三章 齿轮传动`（doc id=8，
   created_by=1，3 个原文块，block 16 标记切块错误）——幂等、可复跑、可追溯。
 - 截图 3 张，**3/3 目视质检通过**（无空白/加载态/发白/错位）：
@@ -424,3 +424,102 @@ P3 交付后按用户要求对**整个独立知识库板块（P1+P2+P3）**做�
 补 8 条专项断言，清 1 条存量孤儿绑定 + 1 批演示造数残留；
 全量零真故障、零回归，真机界面闭环可见。3 项验证脚本卫生问题（事务外造数/假绿跳过/硬编码路径）
 如实登记为下一轮技术债，未改判据刷绿。
+
+---
+
+## 十三、P4 · 资料 → 知识卡闭环（2026-11-30）
+
+### 13.1 为什么先做这一步
+
+P3 交付后，真实库的 `KnowledgeEntryBlockRef` 仍是 **0 行**：资料能上传、能切块，
+但文档域没有 `parse` / `commit` 两个端点；唯一能调 `commit_candidates()` 的
+`/knowledge/import/commit/` 又不传 `document_id`，`_bind_entry_blocks()` 拿到 None
+直接返回空。结果是 3055 条知识卡没有任何原文块依据，`EvidenceService.collect()`
+对任何节点都取不到块——P2 的引文校验只能回退条目正文，证明不了「引文在教材原文里」。
+
+P4 的目标只有一个：**把「资料 → AI 拆解 → 老师确认 → 入库并绑块」变成系统可走的 HTTP 链路**。
+
+### 13.2 改动清单
+
+| 层 | 文件 | 改动 |
+|---|---|---|
+| Service | `library_service.py` | 新增 `parse_document_candidates()` / `commit_document_candidates()`；状态机 `EXTRACTED/PARSED/PARSE_FAILED → PARSING → PARSED/PARSE_FAILED`；并发用 `select_for_update`，僵死 PARSING 超过 15 分钟允许重试；`node_hints` 缺省取资料已挂知识点；commit 强制传 `document_id` |
+| View | `library_views.py` | 新增 `KnowledgeDocumentParseView` / `KnowledgeDocumentCommitView`；权限 `IsTeacherAccount` + `_assert_writable`，教师能把自己上传的资料走完整条链，不再要求机构管理员 |
+| Serializer | `serializers.py` | 新增 `KnowledgeDocumentParseSerializer` / `KnowledgeDocumentCommitSerializer`（候选字段级校验仍在服务层逐条做，一条坏候选不打断整批） |
+| URL | `urls.py` | 新增 `POST documents/{id}/parse/`、`POST documents/{id}/commit/` |
+| Frontend API | `web/src/api/knowledge.ts` | 新增 `KnowledgeCandidate` / `KnowledgeParseResult` / `KnowledgeCommitResult` 类型与 `parseKnowledgeDocument()` / `commitKnowledgeDocument()` |
+| Frontend UI | `web/src/views/KnowledgeBaseView.vue` | 资料详情新增「AI 拆解」；候选抽屉逐条显示块号/路径/置信度/知识点，正文可改、可勾选、可全选；确认入库后刷新状态与计数；替换「到导入题目向导确认」的错误文案 |
+| 验证 | `scripts/verify_p4_document_flow.py` | 35 项断言，真库回滚事务 |
+| 截图 | `scripts/capture_p4_screens.js` / `build_p4_album.py` | 真实 AI 解析 + 界面全流程截图、画廊与长图 |
+| 清理 | `scripts/cleanup_p4_demo.py` | dry-run 默认，按 `analysis_batch_ref` 精确回收演示卡/绑定/审计/AI 日志并恢复 doc 8 |
+| 存量迁移 | `server/apps/audit/migrations/0018_alter_auditlog_action.py` | 顺手补齐 `AuditAction` 枚举的存量漂移（choices-only，无列变更），使 `makemigrations --check` 归零 |
+
+### 13.3 关键口径（按方案默认值自行拍板）
+
+| # | 事项 | 本次口径 |
+|---|---|---|
+| 1 | 谁能拆解/入库 | `IsTeacherAccount` + `can_write_content`：教师只能操作自己上传的资料；管理员也只认创建者 |
+| 2 | 全部块 AI 失败 | `PARSE_FAILED`（不是 200 假成功）；有候选、个别块失败仍 `PARSED`，失败块进 `errors` |
+| 3 | 并发解析 | 同一资料同时只允许一个 parse；进程崩溃留下的 PARSING 超过 15 分钟可重试 |
+| 4 | parse 是否写知识卡 | 不写。只写 `parse_status` / `analysis_batch_ref` / `ai_call_log`；入库必须老师确认 |
+| 5 | 重复提交 | 按 `(document, batch_ref, candidate_seq)` upsert；条目数、BlockRef 数不增 |
+
+### 13.4 验证结果
+
+- **P4 专项** `scripts/verify_p4_document_flow.py`：**35/35**。覆盖上传抽取、空全文 400、
+  并发 409、parse 不落卡、候选 seq 1..N、commit 绑 2 块、`collect` 命中绑定块、
+  重复 commit 条目/绑定数不增、他人 403、全失败 `PARSE_FAILED`。真库回滚，活库零污染。
+- **专项回归全绿**：`verify_p1_http` 38/38、`verify_p2_evidence` 27/27、
+  `verify_p3_frontend` 26/26、`verify_knowledge_syllabus_p0` 21/21、`verify_api_contracts` 22/22、
+  `verify_knowledge_services` 30/30、`verify_knowledge_write_api` 56/56、
+  `verify_knowledge_entry_crud` 98/98、`verify_ai_generation` 56/56、
+  `verify_nav_hierarchy` 52/52、`verify_question_bank` 137/137。
+- **静态检查**：`vue-tsc --noEmit` 0 错误；`django check` 0 问题；
+  `makemigrations --check` **No changes detected**（补 0018 后）。
+- **真实 AI 解析**（doc 8，3 块）：DeepSeek Flash 3 次调用全部 `SUCCESS`，拆出 4 条候选，
+  `errors=[]`，成本 0 元（额度内）。
+- **真机截图 4/4 目视通过**：`artifacts/p4_screens/`（画廊 `index.html` + 长图 `p4_fullflow.png`），
+  后端 `code_stamp 1796035806` 确认加载 P4 代码。四张图分别是：资料待解析（3 块/0 入库）、
+  候选抽屉（4 条/块定位/知识点）、候选可编辑（正文追加“老师已核对”）、
+  确认入库（状态 4 条已入库、入库条目 4）。
+- **演示数据已回收**：执行 `cleanup_p4_demo.py --apply` 后，`KnowledgeEntry` 回到
+  **3055 在用 / 3182 含软删**、`KnowledgeEntryBlockRef=0`、doc 8 回到 `EXTRACTED`、
+  资料↔知识点恢复节点 1、今日 6 条 `parse_kb_document` AI 日志与 4 条导入审计已删。
+- **全量验收**：见 §13.6。
+
+### 13.5 截图抓到的真问题
+
+1. 首次截图时前端 5173 已随旧 `start.py` 进程退出——`--backend-only` 重启只保后端。
+   这不是产品 bug，但说明「后端就绪 ≠ 界面可验」，截图前置必须同时探 5173 与 8001。
+2. 候选抽屉首版把 727 个知识点全量塞进每条候选的 `el-select`，渲染会明显拖慢。
+   已改为每条候选只保留 60 个候选项（建议节点优先 + 其余补齐），输入关键字时
+   `remote-method` 重算——老师仍能选到全部节点，但 DOM 不随节点总数膨胀。
+
+### 13.6 全量验收
+
+- 证据：`artifacts/verify-all-p4-20261130.md`，真库 postgres:15433，串行 **196 个脚本 / 50.4 分钟**。
+- **190/196 跑通，0 脚本崩溃、0 真故障**；`verify_p4_document_flow.py` 在全量中 **PASS 35/35**。
+- 6 个判红：
+  | 脚本 | 自报 | 归属 |
+  |---|---|---|
+  | `verify_acceptance_a1_a42.py` | PASS 23 / FAIL 1 / NODATA 18 | 基线既有（PARTIAL 状态层未实现） |
+  | `verify_ai_practice_api.py` | 98 / 6 | 基线既有（课程级覆盖率未实现） |
+  | `verify_crop_vision_input.py` | 11 / 1 | 演示数据未备（需 `prepare_fill_equiv_demo.py`） |
+  | `verify_knowledge_import_parse.py` | 97 / 10 | D7/Q7 陈旧断言（P3 遗留，非本轮） |
+  | `verify_p1_regression.py` | 145 / 0 | 仅因连带执行 `crop_vision_input` 的 FAIL |
+  | `verify_repo_hygiene.py` | H3 口令字面量 | **本轮当场修复**（见下） |
+- **仓库卫生当场修复**：H3 扫描出 6 份文档 + 39 个截图脚本硬编码开发口令。
+  文档改为「口令见本机环境配置，不写入仓库」；脚本统一改为
+  `require('./devcreds')` 读取 `scripts/.devcreds.local`（`.gitignore` 已忽略），
+  源码零口令字面量。`node --check` 39/39 通过、本地凭据登录实测成功；
+  单脚本复验 `verify_repo_hygiene.py` **23/23 全绿**。
+  该修复发生在全量第 171 项之后，证据文件里该项仍显示旧红——如实说明，未改判据刷绿。
+  因此**有效结果为 191/196**，剩余 5 项均为上述既定基线。
+
+### 13.7 边界与下一步
+
+- 真实库存量 3055 条知识卡仍没有 BlockRef——P4 只解决「新资料走完链路」。
+  存量回填（按 node→document→heading/正文匹配 + 人工确认）是 **P5**。
+- `commit_entry_count` 仍按 `len(created)` 累加，重复 upsert 会重复计数（P1-23 未关）；
+  `entry.document/source_block` 主来源字段仍未写（P1-29）；P0 物理删 `structure/section` 仍未做。
+- 零件测量 203 个零题知识点、批量打标 UI、合并历史/回滚 UI 仍是 **P6** 范围。

@@ -1182,6 +1182,71 @@ export interface KnowledgeDocumentItem {
   created_at: string | null
 }
 
+/** P4 · AI 拆解产出的候选知识卡（尚未入库）。 */
+export interface KnowledgeCandidate {
+  index: number
+  /** 幂等键的一部分：同一 batch 内从 1 递增，commit 原样回传。 */
+  candidate_seq: number
+  /** 来源原文块 seq（与 KnowledgeSourceBlock.seq 同源）。 */
+  section_no: number | null
+  heading_path: string
+  title: string
+  content: string
+  entry_type: string
+  source_ref: string
+  suggested_node_ids: number[]
+  confidence?: number
+  warnings?: string[]
+  /** commit 后回写的实际绑定块 id（parse 阶段没有）。 */
+  block_ids?: number[]
+}
+
+export interface KnowledgeParseResult {
+  document_id: number
+  batch_ref: string
+  parse_status: DocumentParseStatus
+  task: string
+  filename: string
+  text_chars: number
+  blocks_total: number
+  blocks_called: number
+  candidates: KnowledgeCandidate[]
+  dropped: Array<{ section_no: number; reason: string; title: string }>
+  errors: Array<{
+    section_no: number; code: string; detail: string; call_log_id: number
+  }>
+  ai: {
+    calls: Array<Record<string, unknown>>
+    status_counts: Record<string, number>
+    cost_yuan_total: number
+    all_ok: boolean
+  }
+  node_hints: {
+    used: Array<{ node_id: number; node_name?: string }>
+    dropped: Array<Record<string, unknown>>
+    requested: number
+    over_cap: boolean
+  }
+  warnings: string[]
+  persisted: false
+}
+
+export interface KnowledgeCommitResult {
+  document_id: number
+  batch_ref: string
+  requested: number
+  created: number
+  skipped: number
+  failed: number
+  created_items: Array<KnowledgeCandidate & { entry_id: number }>
+  skipped_items: Array<Record<string, unknown>>
+  failed_items: Array<Record<string, unknown>>
+  created_entry_ids: number[]
+  parse_status: DocumentParseStatus
+  commit_batch_count: number
+  commit_entry_count: number
+}
+
 export interface KnowledgeBlockFlagItem {
   id: number
   reason: string
@@ -1345,6 +1410,22 @@ export async function reextractDocument(
   previous_sha256: string | null
 }> {
   return http.post(`/api/v1/knowledge/documents/${id}/reextract/`, { text: fullText })
+}
+
+/** P4 · AI 拆解资料全文 → 候选知识卡（不落库；node_hints 省略时用资料已挂知识点）。 */
+export async function parseKnowledgeDocument(
+  id: number, body?: { node_hints?: number[]; batch_ref?: string },
+): Promise<KnowledgeParseResult> {
+  return http.post<KnowledgeParseResult>(
+    `/api/v1/knowledge/documents/${id}/parse/`, body || {})
+}
+
+/** P4 · 老师确认后的候选逐条入库；带 document_id 才会绑原文块。 */
+export async function commitKnowledgeDocument(
+  id: number, body: { candidates: KnowledgeCandidate[]; batch_ref?: string },
+): Promise<KnowledgeCommitResult> {
+  return http.post<KnowledgeCommitResult>(
+    `/api/v1/knowledge/documents/${id}/commit/`, body)
 }
 
 /** P3 · 题目「依据」区逐条证据（含原文块定位、上下文、当前+历史标记）。 */
