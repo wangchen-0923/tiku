@@ -784,7 +784,7 @@ knowledge_import_parse D7 / p1_regression 连带）。另外 3 条
 |---|---|---|
 | 批量打标 | 后端 `bulkApplyTags` 零前端调用 | 管理页新增「结构操作」面板：范围（本任务全部 / 仅当前）、动作（加/去）、跳过量与原因原样展示 |
 | 合并 + 历史回滚 | `mergeNodes` / `listMerges` / `rollbackMerge` 三个 API 全零调用 | 面板内「合并到…」（同任务内选目标 + 原因 + 可回滚提示）与「合并历史」（表格 + 逐条回滚） |
-| 考纲 | 路由存在但**导航没有入口**，只能猜 URL | 顶栏「知识库」后新增「考纲」，直达 `/knowledge/syllabus`（该页成员配置早已具备） |
+| 考纲 | 路由存在但**没有任何入口**，只能猜 URL | 知识体系页头新增「考纲设置」直达 `/knowledge/syllabus`（该页成员配置早已具备）。★ 没放顶栏：`verify_nav_hierarchy` 守着「一级 ≤ 11 项」，加第 12 项在 1440 宽会横向滚动 |
 
 新组件 `web/src/components/NodeOpsPanel.vue`（约 300 行），挂在知识点详情
 「个性标签」下方；合并/回滚后重新载入课程树，源节点被合并则清空选中。
@@ -802,3 +802,15 @@ knowledge_import_parse D7 / p1_regression 连带）。另外 3 条
 ### 14.5 全量验收
 
 见 `artifacts/verify-all-p567-20261201.md`（本轮跑完后补）。
+
+**全量验收**（`artifacts/verify-all-p567-20261201.md`）：**194/200 跑通、39.4 分钟**。
+其中两条判红是**跑全量时尚未应用的两处修复**（跑完后已单脚本复验全绿）：
+
+| 脚本 | 全量时 | 修复后单跑 | 原因 |
+|---|---|---|---|
+| `verify_knowledge_import_extract_api` | 102/1 | **103/0** | 另一处 `EXPECTED_BASE` 仍写 3182，与 import_parse 的 3255 不同步 |
+| `verify_nav_hierarchy` | VERDICT | **52/52** | 顶栏加第 12 项「考纲」触发「一级 ≤ 11」硬约束 → 改为挂在知识体系页头「考纲设置」，顶栏还原 |
+
+**有效结果 196/200**，剩 4 条为既定基线（a1_a42 / ai_practice / crop_vision 演示数据 /
+p1_regression 连带）。所有知识库脚本全绿：p1 38、p2 27、p3 26、p4 44、p4.5 31、
+p4.6 28、p5 9、切块 18、import_parse **107/0**、task_runs 46、契约 22、repo_hygiene OK。

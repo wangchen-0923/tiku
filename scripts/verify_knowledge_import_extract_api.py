@@ -112,7 +112,10 @@ URL = KN + "/import/extract/"
 #:   （`org` 一度是 3：`verify_error_tags` 今天中断留下的 `ZFTEST 错因验收`
 #:    已硬删，别再改回 3。）
 EXPECTED_BASE = {
-    "knowledge_entry": 3182,
+    # ★ 2026-12-01 重新标定（3182 → 3255）：老师用 doc 63 真机确认入库 73 条。
+    #   与 `verify_knowledge_import_parse.py` 的同名常量必须同步，
+    #   否则两个脚本会对同一张表给出两个基线。
+    "knowledge_entry": 3255,
     "knowledge_node": 730,
     "org": 2,
 }

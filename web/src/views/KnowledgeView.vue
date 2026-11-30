@@ -327,6 +327,13 @@ function metricTag(n: KnowledgeNodeRow): {
         >
           知识体系管理
         </el-button>
+        <!-- ★ 考纲（P6）：一份考纲 = 一份知识点名单 = 组卷标签。
+             页面与后端早就有，但没有任何入口——老师只能靠猜 URL。
+             ★ 不放顶栏：一级导航有「≤ 11 项」的硬约束（verify_nav_hierarchy
+               守着，超了 1440 宽就要横向滚动），所以挂在这个页头。 -->
+        <el-button @click="$router.push({ name: 'SyllabusManage' })">
+          考纲设置
+        </el-button>
         <el-select
           v-model="courseId"
           placeholder="选择课程"
