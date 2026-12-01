@@ -1007,3 +1007,103 @@ version 1），按 `(question, entry_version)` **无重复** → 新唯一键不
 本轮全量全程与前端 dev server / 无头浏览器同机跑，Word 转换与并发周转被拖慢，
 属环境噪音。**有效结果 199/203，0 个真故障**；4 条既定基线不变。
 新增 `verify_citation_no_section` 在全量里 **13/13**；知识库全链仍全绿。
+
+---
+
+## 十八、知识库效率专项 · 待匹配入库 + 自动匹配 + AI 体检（2026-12-01 夜）
+
+### 18.1 改的是什么问题
+
+老师上传资料后卡在三处：
+
+1. **没有合适知识点就入不了库**（候选没有 `suggested_node_ids` → 进 `failed`；
+   `create_entry` 也直接 400）。课程树是先建的、资料是后传的，顺序反过来时
+   老师只能放弃入库。
+2. **匹配全靠模型临场判断**：模型没给点就是空，老师要一条条手选。
+3. **资料本身可能不完整/不准确**，但系统只做「拆条」，不告诉老师原文哪里有问题。
+
+### 18.2 现在的链路
+
+```
+上传（必选课程）
+  → 抽取切块
+  → AI 拆解（顺带资料体检 + 候选校准）
+  → 候选确认：能挂就挂，挂不上就「待匹配」
+  → 入库
+      → 待匹配列表（带建议分）
+          → 一键自动匹配（只挂有把握的）
+          → 点建议 / 手选知识点（挂点不产版本）
+      → 新建知识点时自动认领同课程待匹配卡
+```
+
+### 18.3 关键判据（都不是「尽量」，是硬规则）
+
+| 规则 | 实现 | 为什么 |
+|---|---|---|
+| 无点条目必须显式允许 | `allow_unmatched=True` + 必须带课程 | 不给默认兜底：没有课程的无点条目在按课程过滤的列表里永远看不到 |
+| 待匹配是**派生**状态 | `entry_links__isnull=True`，不加 `is_unmatched` 字段 | 加字段就有两份真相，删关联忘了改标记会互相打架 |
+| 待匹配卡不进 AI 检索 | `by_node()` 走关联表，无关联取不到 | 「先存着」不能变成「没挂点也在被引用」 |
+| 自动只挂有把握的 | `AUTO_FILL_SCORE=85` 且领先第二名 ≥10 | 90 对 90 这种并列硬选等于抛硬币，挂错要老师先摘才能重挂 |
+| 挂点必须同课程 | `bind_nodes` 校验，冲突 400 + `conflict_course_ids` | 组卷覆盖与 AI 候选池都按课程走，跨课程挂点两边对不上 |
+| 挂点不产版本 | `bind_nodes` 只写关联 + 重算可见性 | 版本记的是**内容**；已锁版本的老题依据不该因为挂点而变 |
+| 旧口径可复原 | commit 传 `allow_unmatched=false` → 无点候选仍进 `failed` | 严格模式留给需要它的调用方与回归 |
+
+### 18.4 AI：体检与校准并入拆解（不新增调用）
+
+`parse_kb_document` 提示词升到 **v2**（`seed_prompt_templates --bump`），输出多了两块：
+
+- **`audit`（资料体检，块级）**：`ERROR / MISSING / INCONSISTENT / OUTDATED` ×
+  `HIGH / MEDIUM / LOW`，给 `quote`、`issue`、`suggestion`。
+  ★ 只报「能从原文判断」的问题，缺什么就写缺什么，不许编数值。
+- **`calibration_notes`（候选级）**：模型对原文做过的补全/改正逐条说明依据
+  （补单位、改术语、补前置步骤），最多 3 条；没改就是空数组。
+
+界面：候选抽屉顶部显示「资料体检 N 处问题」（可展开，按严重度排序，
+带原文引用与建议），每条候选下方显示「校准：…」。
+**原文不改**——原文是引文逐字校验的依据；校准只体现在知识卡正文并留说明，
+老师确认后才入库。
+
+★ 顺带修掉一个入口限制：**没挂知识点的资料也能拆解**（旧逻辑直接 400）。
+此时用「课程内全部知识点」做确定性兜底匹配，匹配不上就标待匹配。
+
+### 18.5 改动清单
+
+| 层 | 文件 | 改动 |
+|---|---|---|
+| 服务 | `knowledge/services.py` | `create_entry(allow_unmatched, course)`；新增 `bind_nodes`（挂点唯一写入口，同课程校验、不产版本） |
+| 服务 | `knowledge/entry_match.py`（新） | `suggest_for_entry(s)` / `auto_match_entries` / `auto_match_for_node` / `is_confident_match` |
+| 匹配 | `knowledge/node_match.py` | 新增 `match_entry_nodes`（标题+首句当小节名，复用 `_name_score/_task_score`） |
+| 入库 | `import_service.py` | commit 支持 `allow_unmatched`、`pending` 桶、空点不清空已挂点；候选带 `calibration_notes`；schema 加 `audit` |
+| 拆解 | `library_service.py` | 空 hints 不再 400；课程内兜底匹配；跨批合并 `material_audit` + 计数 |
+| 接口 | `views.py` / `urls.py` / `serializers.py` | `GET entries?unmatched=1`（带 suggestions）、`POST entries/{id}/match/`、`POST entries/auto-match/`、建点返回 `auto_matched_entries` |
+| 提示词 | `ai/prompt_baseline.py` | `parse_kb_document` v2：体检 + 校准规则与 schema |
+| 前端 | `KnowledgeBaseView.vue` | 待匹配角标/抽屉/建议/手动挂点/一键自动匹配；候选抽屉体检面板与校准备注；提交时缺知识点改为确认而非拦死 |
+| 前端 | `KnowledgeManageView.vue` | 建点提示「自动匹配 N 张待匹配知识卡」 |
+
+### 18.6 验证
+
+- 新增 `scripts/verify_pending_match.py` **29/29**（必定回滚事务）：
+  无点候选入库进 pending、列表带建议、预演不写库、建同名点自动认领 1 张、
+  跨课程挂点 400 并点名、本课程挂上后 needs_match 解除、
+  `allow_unmatched=false` 回到旧口径、提示词/schema 含体检与校准、体检去重排序、
+  校准备注原样带出。
+- 回归：import_parse 107/0（契约补 `calibration_notes` 后）、node_match 28/28、
+  P4 44/44、P4.5 31/31、prompt_templates 52/52、entry_crud 98/98、契约 22/22。
+- 真机 4 张截图：`artifacts/pending_match/`，画廊 `artifacts/pending_match_album/`。
+  演示卡（entry 8769）拍完已硬删，`零件测量` 待匹配数回到 0。
+- 全量见下。
+
+### 18.7 已知边界（下一轮再做）
+
+1. **体检只在拆解时产出**，没有「资料体检」独立入口：避免多一次模型调用与第二套结果口径。
+2. **自动匹配是确定性名称匹配**，不做向量/语义相似：同义改写（「间隙配合」vs「间隙」）
+   可能漏匹配，会留在待匹配列表里由老师点；这是「宁可不挂」的取舍。
+3. 待匹配卡**不参与组卷覆盖统计**（覆盖按已有题的标注算），也不进 AI 检索——
+   与「暂不挂点」的语义一致。
+
+**全量验收**（`artifacts/verify-all-pending-20261201.md`）：204 个脚本、**198/204、38.2 分钟**。
+`verify_knowledge_import_extract_api`（102/1）与 `verify_knowledge_import_parse`（105/2）
+判的是「结构性计数回到 3255」——本轮截图用的演示卡（entry 8769）是软删，仍占
+`_base_manager` 计数。**硬删后单跑 103/0、107/0 全绿**，与代码无关。
+4 条既定基线不变（`a1_a42` / `ai_practice` / `crop_vision` / `p1_regression` 连带）。
+**有效结果 200/204、0 个代码故障**；新增 `verify_pending_match` 在全量里 29/29。

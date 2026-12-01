@@ -31,6 +31,8 @@ from apps.knowledge.views import (
     CoverageView,
     EntryAdoptView,
     EntryArchiveView,
+    EntryAutoMatchView,
+    EntryMatchView,
     EntryDetailView,
     EntryListCreateView,
     EntryReferencesView,
@@ -205,6 +207,12 @@ urlpatterns: list = [
     path("nodes/<int:pk>/tags/", NodeTagsView.as_view(), name="node-tags"),
     # ── 知识库条目 ──
     path("entries/", EntryListCreateView.as_view(), name="entries"),
+    # ★ 2026-12-01 待匹配：自动匹配必须排在 `entries/<int:pk>/` 之前
+    #   （静态段优先，避免 `auto-match` 被当成 pk 解析失败）。
+    path("entries/auto-match/", EntryAutoMatchView.as_view(),
+         name="entries-auto-match"),
+    path("entries/<int:pk>/match/", EntryMatchView.as_view(),
+         name="entry-match"),
     path("entries/<int:pk>/archive/", EntryArchiveView.as_view(),
          name="entry-archive"),
     path("entries/<int:pk>/versions/", EntryVersionsView.as_view(),

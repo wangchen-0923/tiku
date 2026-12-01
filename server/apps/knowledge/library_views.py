@@ -500,6 +500,7 @@ class KnowledgeDocumentCommitView(APIView):
             candidates=v["candidates"],
             batch_ref=v.get("batch_ref") or "",
             operator_id=getattr(request.user, "id", None),
+            allow_unmatched=bool(v.get("allow_unmatched", True)),
         )
         bound = sum(
             1 for item in result.get("created_items") or []
@@ -510,6 +511,13 @@ class KnowledgeDocumentCommitView(APIView):
             f"跳过 {result.get('skipped', 0)} 条，失败 {result.get('failed', 0)} 条；"
             f"其中 {bound} 条已绑定原文块"
         )
+        # ★ 待匹配不是失败：入库成功但暂时没有知识点，必须单独说出来，
+        #   否则老师看到「新增 12 条」却不知道 5 条没归属。
+        if result.get("pending_count"):
+            message += (
+                f"；{result['pending_count']} 条待匹配知识点"
+                "（可在知识库「待匹配知识卡」里自动或手动匹配）"
+            )
         if result.get("failed"):
             message += "；失败原因见 failed_items"
         return ok(result, message=message)

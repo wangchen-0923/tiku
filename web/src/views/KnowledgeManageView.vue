@@ -551,13 +551,18 @@ async function saveNode(): Promise<void> {
       }
       // ★ 建节点走的是既有端点（`POST /knowledge/nodes/`），
       //   它的必填项是 task_id + name + seq_in_task。
-      await K.createNode({
+      const createdNode = await K.createNode({
         task_id: nodeForm.task_id,
         name: nodeForm.name.trim(),
         seq_in_task: nodeForm.seq_in_task ?? 1,
         exam_weight: nodeForm.exam_weight,
       })
-      ElMessage.success('知识点已创建')
+      const adopted = createdNode.auto_matched_entries || 0
+      ElMessage.success(
+        adopted
+          ? `知识点已创建，并自动匹配 ${adopted} 张待匹配知识卡`
+          : '知识点已创建',
+      )
     } else if (selected.value?.type === 'NODE') {
       const body: K.NodeWriteBody = {
         name: nodeForm.name.trim(),

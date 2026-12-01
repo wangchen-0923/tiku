@@ -550,6 +550,11 @@ export interface KnowledgeEntry {
   editable: boolean
   /** 不能改的原因（有题的知识点）。空数组 = 没被 Q7 拦住 */
   blocking_nodes: EntryBlockingNode[]
+  /** ★ 仅待匹配列表返回：该卡在所属课程里的候选知识点（确定性匹配）。 */
+  suggestions?: Array<{
+    node_id: number; name: string; code: string
+    score: number; label: string; reason: string
+  }>
   /** ★ 2026-12-01：`structure` 已删，正文只看 `content`（单段） */
   current_version_no?: number
   /** ★ P3 多块对照：知识卡绑定的原文块（含页码、正文、标记态） */
@@ -1105,8 +1110,10 @@ export async function createNode(body: {
   name: string
   seq_in_task: number
   exam_weight?: number
-}): Promise<KnowledgeNodeDetail> {
-  return http.post<KnowledgeNodeDetail>('/api/v1/knowledge/nodes/', body)
+}): Promise<KnowledgeNodeDetail & { auto_matched_entries?: number }> {
+  // ★ 后端会在建点后顺手认领「标题/正文明显指向它」的待匹配知识卡，
+  //   回传 `auto_matched_entries`，前端据此提示，别让老师以为多了几张卡是 bug。
+  return http.post('/api/v1/knowledge/nodes/', body)
 }
 
 export async function deleteNode(id: number): Promise<void> {
@@ -1175,11 +1182,29 @@ export interface KnowledgeCandidate {
   source_ref: string
   suggested_node_ids: number[]
   /** 知识点来源：MODEL=模型选的 / HEADING=按标题兜底补的 / NONE=没有。 */
-  node_match_source?: 'MODEL' | 'HEADING' | 'NONE'
+  node_match_source?: 'MODEL' | 'HEADING' | 'COURSE' | 'NONE'
   confidence?: number
   warnings?: string[]
+  /** ★ 2026-12-01：模型对原文的补全/改正，逐条说明依据（没有校准就是空）。 */
+  calibration_notes?: string[]
+  /** 未挂点的候选：课程内确定性匹配出的候选点（老师手动挂点时直接可选）。 */
+  match_candidates?: Array<{
+    node_id: number; name: string; code: string
+    score: number; label: string; reason: string
+  }>
   /** commit 后回写的实际绑定块 id（parse 阶段没有）。 */
   block_ids?: number[]
+}
+
+/** 资料体检的一条结论（AI 拆解时顺带产出）。 */
+export interface KnowledgeAuditItem {
+  section_no: number
+  heading_path?: string
+  kind: 'ERROR' | 'MISSING' | 'INCONSISTENT' | 'OUTDATED'
+  severity: 'HIGH' | 'MEDIUM' | 'LOW'
+  quote: string
+  issue: string
+  suggestion: string
 }
 
 export interface KnowledgeParseResult {
@@ -1194,6 +1219,12 @@ export interface KnowledgeParseResult {
   /** 自动分批数（每批 ≤ 40 块；44 块 = 2 批）。 */
   batch_count: number
   candidates: KnowledgeCandidate[]
+  /** ★ 2026-12-01 资料体检：原文的错误/缺失/矛盾（只读，不改原文）。 */
+  material_audit?: KnowledgeAuditItem[]
+  audit_counts?: Record<'HIGH' | 'MEDIUM' | 'LOW', number>
+  /** 拆解时资料还没挂知识点：候选由课程内匹配兜底。 */
+  no_node_hints?: boolean
+  candidates_matched_by_course?: number
   dropped: Array<{ section_no: number; reason: string; title: string }>
   errors: Array<{
     section_no: number; code: string; detail: string; call_log_id: number
@@ -1233,6 +1264,9 @@ export interface KnowledgeCommitResult {
   skipped_items: Array<Record<string, unknown>>
   failed_items: Array<Record<string, unknown>>
   created_entry_ids: number[]
+  /** ★ 已入库但没有任何知识点（进入待匹配）。 */
+  pending?: Array<KnowledgeCandidate & { entry_id: number; needs_match: boolean }>
+  pending_count?: number
   parse_status: DocumentParseStatus
   commit_batch_count: number
   commit_entry_count: number
@@ -1335,6 +1369,43 @@ export async function getKnowledgeDocument(
   id: number,
 ): Promise<KnowledgeDocumentItem & { blocks: KnowledgeSourceBlockItem[]; nodes: Array<{ id: number; name: string; source: string }> }> {
   return http.get(`/api/v1/knowledge/documents/${id}/`)
+}
+
+/** 待匹配知识卡（没有任何知识点，先入库后挂点）。 */
+export async function listUnmatchedEntries(params: {
+  courseId?: number; pageSize?: number
+} = {}): Promise<{ items: KnowledgeEntry[]; total: number }> {
+  return http.get('/api/v1/knowledge/entries/', {
+    unmatched: 1,
+    course_id: params.courseId,
+    page_size: params.pageSize ?? 50,
+  })
+}
+
+/** 手动给待匹配卡挂知识点（不产版本）。 */
+export async function matchEntry(
+  entryId: number, nodeIds: number[],
+): Promise<KnowledgeEntry> {
+  return http.post<KnowledgeEntry>(
+    `/api/v1/knowledge/entries/${entryId}/match/`, { node_ids: nodeIds })
+}
+
+/** 批量自动匹配待匹配卡；`dryRun` 只算不写。 */
+export async function autoMatchEntries(params: {
+  courseId?: number; dryRun?: boolean; entryIds?: number[]
+} = {}): Promise<{
+  checked: number
+  matched: Array<{ entry_id: number; title: string; node_id: number; node_name: string; score: number }>
+  matched_count: number
+  skipped: Array<{ entry_id: number; title: string; reason: string; candidates: unknown[] }>
+  skipped_count: number
+  dry_run: boolean
+}> {
+  return http.post('/api/v1/knowledge/entries/auto-match/', {
+    course_id: params.courseId,
+    dry_run: Boolean(params.dryRun),
+    entry_ids: params.entryIds,
+  })
 }
 
 /** 改资料所属课程（存量未归类资料归位；已挂点必须都属于目标课程）。 */

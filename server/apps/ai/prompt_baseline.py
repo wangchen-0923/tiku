@@ -1475,6 +1475,28 @@ PARSE_KB_DOCUMENT = _scene(
 3. `kp_suggestions` 给出可能的知识点名称（**名称**，不是 node_id——
    节点由系统按名称匹配，模型编造 id 会全部落空）。
 4. 不要输出目录、前言、致谢、版权页。
+
+## 资料体检（`audit`）—— 老师上传的资料常常不完整、不准确
+
+每块先当审校员看一遍，把问题写进 `audit` 数组，不要只在心里知道：
+- `kind`：`ERROR` 事实/术语/公式写错；`MISSING` 缺关键要素（定义缺条件、
+  公式缺单位、步骤缺前置）；`INCONSISTENT` 前后矛盾；`OUTDATED` 与现行标准不符。
+- `severity`：`HIGH` 会教错学生（必须改）；`MEDIUM` 不完整但不致错；`LOW` 表述可优化。
+- `quote` 引用原文中的那句话（最多 60 字），`issue` 说清错在哪，
+  `suggestion` 给出可直接采用的正确表述或补全内容。
+- ★ 只报**能从原文判断**的问题。原文没给的信息不要猜「应该是多少」；
+  拿不准就写进 `MISSING` 并说明缺什么，不要编一个数字填进去。
+
+## 候选校准（`calibration_notes`）
+
+`content` 以原文为底，允许做三件事，但必须在 `calibration_notes` 里逐条说明：
+1. **补全指代**：把「上述方法」「该参数」换成具体名词（不改事实）。
+2. **补齐要素**：原文缺单位/条件/前置步骤时，补上**行业通行的标准表述**，
+   并注明「原文未给出，按 GB/T … 补」或「按本课程惯例补」。
+3. **改正显错**：术语写错、公式符号错、数值明显矛盾（如公差为负）时改正，
+   并注明「原文写作 X，按 … 改为 Y」。
+★ 不要为了「看起来完整」而扩写原文；没有依据的内容宁可不补。
+★ `calibration_notes` 最多 3 条，每条一句话；没有校准就返回空数组。
 """,
     user_prompt="""
 课程：{{subject}}
@@ -1507,6 +1529,32 @@ PARSE_KB_DOCUMENT = _scene(
                             "type": "array",
                             "items": {"type": "string"},
                         },
+                        "calibration_notes": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "对原文做的补全/改正，逐条说明依据；没改就是空数组",
+                        },
+                    },
+                },
+            },
+            "audit": {
+                "type": "array",
+                "description": "资料体检：原文的错误、缺失与前后矛盾",
+                "items": {
+                    "type": "object",
+                    "required": ["kind", "severity", "issue"],
+                    "properties": {
+                        "kind": {
+                            "type": "string",
+                            "enum": ["ERROR", "MISSING", "INCONSISTENT", "OUTDATED"],
+                        },
+                        "severity": {
+                            "type": "string",
+                            "enum": ["HIGH", "MEDIUM", "LOW"],
+                        },
+                        "quote": {"type": "string"},
+                        "issue": {"type": "string"},
+                        "suggestion": {"type": "string"},
                     },
                 },
             },

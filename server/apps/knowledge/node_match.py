@@ -409,3 +409,94 @@ def auto_fill_nodes(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if (not has_task or c.get("task_matched"))
         and (c.get("name_score", 0) >= AUTO_FILL_SCORE or c.get("prefix_hit"))
     ]
+
+
+# ══════════════════════════════════════════════════════════════
+#  待匹配知识卡 → 知识点（2026-12-01）
+# ══════════════════════════════════════════════════════════════
+
+def _entry_segments(title: str, content: str) -> list[str]:
+    """知识卡的「标题 + 首句」当作小节名来打分。
+
+    ★ 知识卡没有 `heading_path`，但它有标题和正文首句；这两处正是
+      老师写卡时给出的语义线索。只用**开头一两句**：整段正文的二元组
+      重合会让「凡是提到公差」的卡都命中「尺寸公差」，那是噪音。
+    """
+    segs: list[str] = []
+    if str(title or "").strip():
+        segs.append(str(title).strip())
+    text = str(content or "").strip()
+    if text:
+        head = re.split(r"[。；;！!？?\n]", text, maxsplit=2)
+        for part in head[:2]:
+            part = part.strip()
+            if part:
+                segs.append(part[:60])
+    return segs
+
+
+def match_entry_nodes(
+    *,
+    title: str,
+    content: str,
+    nodes: Iterable[Any],
+    limit: int = DEFAULT_LIMIT,
+) -> list[dict[str, Any]]:
+    """待匹配知识卡 → 候选知识点（确定性，不调模型）。
+
+    ★ 复用 `_name_score` / `_task_score` / `_text_ratio`，与资料块的
+      标题匹配**同一套口径**：两处各写一套分数，老师会看到同一句话
+      在两个界面得到不同归属。
+
+    返回按分数降序，每项：
+        {node_id, name, code, score, label, reason}
+    """
+    segs = _entry_segments(title, content)
+    body = str(content or "")
+    out: list[dict[str, Any]] = []
+    for node in nodes:
+        name_score, prefix = _name_score(segs, node.name)
+        task_score = (
+            _task_score(segs, node.task.name) if getattr(node, "task", None) else 0
+        )
+        text = _text_ratio(node.name, body)
+        score = min(100, name_score + int(round(TEXT_BONUS_MAX * text)))
+        # 只命中任务名：同任务的点都算候选，但停在 TASK 档，不自动挂。
+        if score < TASK_FLOOR_SCORE and task_score >= 80:
+            score = TASK_FLOOR_SCORE
+        if score < MIN_SCORE:
+            continue
+        reason = (
+            "标题完全一致" if name_score >= 100
+            else "标题包含该知识点" if name_score >= 90
+            else "标题与知识点高度重合" if name_score >= 80
+            else "正文多处出现该知识点" if score >= TASK_FLOOR_SCORE
+            else "弱相关"
+        )
+        out.append({
+            "node_id": node.pk,
+            "name": node.name,
+            "code": node.code,
+            "score": score,
+            "label": match_label(score),
+            "reason": reason,
+            "prefix_hit": bool(prefix),
+        })
+    out.sort(key=lambda x: (-x["score"], x["node_id"]))
+    return out[:limit]
+
+
+def is_confident_match(candidates: list[dict[str, Any]]) -> bool:
+    """能否**自动挂接**：最高分达到自动线，且明显高于第二名。
+
+    ★ 只差 1-5 分就自动挂，等于把「二选一」交给随机数；宁可不挂，
+      让老师一眼看到两个候选。
+    """
+    if not candidates:
+        return False
+    top = candidates[0]
+    if top["score"] < AUTO_FILL_SCORE:
+        return False
+    if len(candidates) > 1 and top["score"] - candidates[1]["score"] < 10:
+        return False
+    return True

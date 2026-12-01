@@ -409,13 +409,11 @@ class KnowledgeLibraryService:
                 ).values_list("id", flat=True)
             )
             node_hints = [nid for nid in node_hints if nid in valid_node_ids]
-            if not node_hints:
-                raise ValidationFailed(
-                    detail=(
-                        "这份资料还没有可用知识点：AI 只会在你选的知识点里建议。"
-                        "请先挂 1–3 个知识点，再回来拆解"
-                    )
-                )
+            # ★ 2026-12-01：没挂知识点**不再拒绝拆解**。旧口径「空 hints 必然空建议，
+            #   不把入口问题伪装成 AI 匹配不到」仍然对，但代价是老师必须先想清楚
+            #   挂哪个点 —— 而新流程正是允许「先不挂」。改为：课程内确定性匹配兜底，
+            #   匹配不上的候选以待匹配状态入库。
+            no_node_hints = not node_hints
 
             # ★ 解析必须用**已落库的原文块**，不能重新 split_document：
             #   存量资料的块是旧版切块算法落的，重新切会得到另一套 seq，
@@ -467,6 +465,7 @@ class KnowledgeLibraryService:
             merged_blocks: list[dict[str, Any]] = []
             merged_calls: list[dict[str, Any]] = []
             merged_warnings: list[str] = []
+            merged_audit: list[dict[str, Any]] = []
             status_counts: dict[str, int] = {}
             cost_total = 0.0
             blocks_called = 0
@@ -513,6 +512,7 @@ class KnowledgeLibraryService:
                 merged_errors.extend(part.get("errors") or [])
                 merged_blocks.extend(part.get("blocks") or [])
                 merged_warnings.extend(part.get("warnings") or [])
+                merged_audit.extend(part.get("material_audit") or [])
                 # ★ 知识点匹配口径跨批累加：候选池大小取任一批（各批相同），
                 #   命中块数与补挂条数相加。不累加的话跨批资料会显示 0。
                 nm = part.get("node_match") or {}
@@ -541,6 +541,44 @@ class KnowledgeLibraryService:
                 )
             raise
 
+        # ★ 没挂知识点的资料：用「课程内全部知识点」做确定性匹配兜底。
+        #   只在有把握时自动填（分数达自动线且明显高于第二名），
+        #   其余留给老师，入库后进入待匹配列表。
+        course_matched = 0
+        if no_node_hints and merged_candidates and doc.course_id:
+            from apps.knowledge.node_match import is_confident_match, match_entry_nodes
+
+            course_nodes = list(
+                KnowledgeNode.objects.for_org(org_id)
+                .filter(
+                    course_id=doc.course_id, status="ACTIVE",
+                    deleted_at__isnull=True,
+                )
+                .select_related("task")
+            )
+            for cand in merged_candidates:
+                if cand.get("suggested_node_ids"):
+                    continue
+                cands = match_entry_nodes(
+                    title=str(cand.get("title") or ""),
+                    content=str(cand.get("content") or ""),
+                    nodes=course_nodes, limit=3,
+                )
+                # ★ 候选永远回传：老师手动挂点时不用再等一次模型。
+                cand["match_candidates"] = cands
+                if is_confident_match(cands):
+                    top = cands[0]
+                    cand["suggested_node_ids"] = [top["node_id"]]
+                    cand["node_match_source"] = "COURSE"
+                    cand.setdefault("warnings", []).append(
+                        f"按课程内知识点名称自动匹配「{top['name']}」，请核对"
+                    )
+                    course_matched += 1
+                else:
+                    cand.setdefault("warnings", []).append(
+                        "未匹配到知识点：入库后进入「待匹配」，可稍后自动或手动挂点"
+                    )
+
         head = first or {}
         data: dict[str, Any] = {
             "task": head.get("task", ""),
@@ -557,6 +595,16 @@ class KnowledgeLibraryService:
                 "used": [], "dropped": [], "requested": 0, "over_cap": False,
             },
             "candidates": merged_candidates,
+            # ★ 2026-12-01 资料体检：原文的错误/缺失/矛盾（只读，不改原文）。
+            "material_audit": merged_audit[:50],
+            "audit_counts": {
+                "HIGH": sum(1 for a in merged_audit if a["severity"] == "HIGH"),
+                "MEDIUM": sum(1 for a in merged_audit if a["severity"] == "MEDIUM"),
+                "LOW": sum(1 for a in merged_audit if a["severity"] == "LOW"),
+            },
+            # ★ 没挂知识点就拆解时：候选由课程内匹配兜底，命中数单独回传。
+            "no_node_hints": no_node_hints,
+            "candidates_matched_by_course": course_matched,
             "dropped": merged_dropped,
             "errors": merged_errors,
             "ai": {
@@ -602,6 +650,7 @@ class KnowledgeLibraryService:
     def commit_document_candidates(
         *, org_id: int, document_id: int, candidates: Any,
         batch_ref: str = "", operator_id: int | None = None,
+        allow_unmatched: bool = True,
     ) -> dict[str, Any]:
         """把老师确认的候选逐条入库，并推进资料提交进度（P4 主链第 4 环）。
 
@@ -634,6 +683,8 @@ class KnowledgeLibraryService:
             batch_ref=batch,
             operator_id=operator_id,
             document_id=document_id,
+            # ★ 2026-12-01：没有知识点的候选不再判失败，入库后进入待匹配。
+            allow_unmatched=allow_unmatched,
         )
         if result.get("created"):
             with transaction.atomic():

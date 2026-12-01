@@ -254,6 +254,8 @@ class KnowledgeEntrySerializer(serializers.ModelSerializer):
     blocking_nodes = serializers.SerializerMethodField()
     # ★ P3「单段知识卡 + 多块对照」：读回绑定的原文块（含页码/正文/标记态）。
     block_refs = serializers.SerializerMethodField()
+    #: ★ 2026-12-01 待匹配：一个知识点都没有的条目。前端据此显示「待匹配」并给挂点入口。
+    needs_match = serializers.SerializerMethodField()
 
     class Meta:
         model = KnowledgeEntry
@@ -265,7 +267,15 @@ class KnowledgeEntrySerializer(serializers.ModelSerializer):
             "current_version_no",
             "created_at", "updated_at",
             "owner", "editable", "blocking_nodes", "block_refs",
+            "needs_match",
         ]
+
+    def get_needs_match(self, obj) -> bool:
+        """没有任何知识点关联 = 待匹配。
+
+        ★ 用预取的 `entry_links`（列表视图已 prefetch），避免每行一次 SQL。
+        """
+        return not list(obj.entry_links.all())
 
     def get_block_refs(self, obj) -> list[dict[str, Any]]:
         """多块对照：条目绑定的原文块（P3）。
@@ -688,6 +698,34 @@ class EntryAdoptSerializer(serializers.Serializer):
 
     entry_ids = serializers.ListField(
         child=serializers.IntegerField(), allow_empty=False)
+
+
+class EntryMatchSerializer(serializers.Serializer):
+    """`POST /entries/{id}/match/`：待匹配卡挂知识点。
+
+    ★ 独立于 `PATCH`：挂点**不产版本**（版本记内容，不记关联）。
+    """
+
+    node_ids = serializers.ListField(
+        child=serializers.IntegerField(), allow_empty=False,
+        error_messages={
+            "required": "缺少 node_ids",
+            "empty": "node_ids 不能为空：至少挂一个知识点",
+        },
+    )
+
+
+class EntryAutoMatchSerializer(serializers.Serializer):
+    """`POST /entries/auto-match/`：批量自动匹配待匹配卡。
+
+    ★ `dry_run=True` 只算不写：前端可先让老师看「会挂到哪」再确认。
+    """
+
+    course_id = serializers.IntegerField(required=False)
+    entry_ids = serializers.ListField(
+        child=serializers.IntegerField(), required=False, allow_empty=True,
+    )
+    dry_run = serializers.BooleanField(required=False, default=False)
 
 
 class EntryUpdateSerializer(serializers.Serializer):
@@ -1122,3 +1160,6 @@ class KnowledgeDocumentCommitSerializer(serializers.Serializer):
         required=False, allow_blank=True, default="", max_length=200,
         error_messages={"max_length": "batch_ref 最长 200 个字符"},
     )
+    #: ★ 2026-12-01 待匹配入库：默认允许（老师不该因为「没有合适的点」入不了库）。
+    #:   `False` 时回到旧口径（无点候选进 failed），给需要严格的调用方留开关。
+    allow_unmatched = serializers.BooleanField(required=False, default=True)

@@ -739,6 +739,8 @@ def _run(base: dict[str, int], live: bool) -> int:  # noqa: C901
         "node_match_source",
         # R54：候选序号（commit 幂等键），parse 阶段从 1 递增。
         "candidate_seq",
+        # 2026-12-01：模型对原文的补全/改正说明（没有校准就是空数组）。
+        "calibration_notes",
     }
     check("★★ 候选字段与契约一致（不多不少）",
           bool(cands) and all(set(c) == expect_fields for c in cands),

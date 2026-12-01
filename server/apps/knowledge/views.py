@@ -22,6 +22,7 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.common.constants import KnowledgeEntryStatus
 from apps.common.exceptions import ErrorCode, ValidationFailed, ZfError
 from apps.common.pagination import StandardPagination
 from apps.common.permissions import require_school_admin, IsSchoolAdmin, IsTeacherAccount
@@ -644,7 +645,17 @@ class NodeListCreateView(APIView):
             seq_in_task=v["seq_in_task"],
             exam_weight=v.get("exam_weight", 1.0),
         )
-        return created(KnowledgeNodeSerializer(n).data, message="知识点已创建")
+        # ★ 2026-12-01：新建点顺手认领同课程里「标题/正文明显指向它」的待匹配卡。
+        #   只挂有把握的；没把握的仍留在待匹配列表里等老师选。
+        from apps.knowledge.entry_match import auto_match_for_node
+
+        matched = auto_match_for_node(n)
+        data = KnowledgeNodeSerializer(n).data
+        data["auto_matched_entries"] = matched
+        message = "知识点已创建"
+        if matched:
+            message += f"，并自动匹配 {matched} 张待匹配知识卡"
+        return created(data, message=message)
 
 
 class NodeDetailView(APIView):
@@ -819,9 +830,19 @@ class EntryListCreateView(APIView):
                 org_id, int(q["chapter_id"])), request.user)
             qs = KnowledgeEntrySelector.by_chapter(
                 org_id, int(q["chapter_id"]))
+        elif str(q.get("unmatched") or "") in ("1", "true"):
+            # ★ 2026-12-01 待匹配列表：知识卡先入库、后挂点。
+            #   `course_id` 选填但建议传：不传就是全机构（管理员排查用）。
+            course_id = q.get("course_id")
+            if course_id:
+                _must_course(org_id, int(course_id), request.user)
+            qs = KnowledgeEntrySelector.unmatched(
+                org_id, course_id=int(course_id) if course_id else None,
+                status=q.get("status") or KnowledgeEntryStatus.ACTIVE,
+            )
         else:
             raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR,
-                          detail="需要传 node_id 或 chapter_id")
+                          detail="需要传 node_id / chapter_id / unmatched=1")
         # ★ 预取关联与归属人：否则序列化时每行都要查 `entry_links`
         #   和 `created_by`（一页 100 行 ≈ 300 次 SQL）。
         qs = qs.select_related("created_by").prefetch_related(
@@ -829,11 +850,18 @@ class EntryListCreateView(APIView):
         )
         paginator = StandardPagination()
         page = paginator.paginate_queryset(qs, request, view=self)
-        return paginator.get_paginated_response(
-            KnowledgeEntrySerializer(
-                page, many=True, context=_entry_context(request, page)
-            ).data
-        )
+        data = KnowledgeEntrySerializer(
+            page, many=True, context=_entry_context(request, page)
+        ).data
+        # ★ 2026-12-01 待匹配列表：顺手给每条卡算候选（确定性、不调模型），
+        #   老师不用点进每张卡才知道能挂哪儿。只对待匹配模式算，正常列表不加成本。
+        if str(q.get("unmatched") or "") in ("1", "true") and page:
+            from apps.knowledge.entry_match import suggest_for_entries
+
+            sug = suggest_for_entries(list(page), org_id=org_id, limit=3)
+            for item in data:
+                item["suggestions"] = sug.get(item["id"], [])
+        return paginator.get_paginated_response(data)
 
     def post(self, request: Request) -> Response:
         org_id = _org_id(request)
@@ -958,6 +986,73 @@ class EntryArchiveView(APIView):
                 e, context=_entry_context(request, [e])
             ).data,
             message="已归档")
+
+
+class EntryMatchView(APIView):
+    """`POST /entries/{id}/match/` 待匹配卡挂知识点（手动）。
+
+    ★ 与 `/auto-match/` 同一写入口（`bind_nodes`），只是候选由老师选。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        from apps.knowledge.serializers import EntryMatchSerializer
+
+        org_id = _org_id(request)
+        e = KnowledgeEntrySelector.get(org_id, pk)
+        if e is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="条目不存在")
+        KnowledgeEntryService.assert_entry_writable(e, request.user)
+        s = EntryMatchSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        ids = KnowledgeEntryService.bind_nodes(
+            org_id=org_id, entry=e, node_ids=s.validated_data["node_ids"],
+        )
+        e.refresh_from_db()
+        data = KnowledgeEntrySerializer(
+            e, context=_entry_context(request, [e]),
+        ).data
+        return ok(data, message=f"已挂到 {len(ids)} 个知识点，待匹配状态解除")
+
+
+class EntryAutoMatchView(APIView):
+    """`POST /entries/auto-match/` 批量自动匹配待匹配卡。
+
+    ★ 只自动挂「有把握」的（分数达自动线且明显高于第二名）；其余原样返回
+      候选，让老师手动选。`dry_run=True` 时只算不写。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request) -> Response:
+        from apps.knowledge.entry_match import auto_match_entries
+        from apps.knowledge.serializers import EntryAutoMatchSerializer
+
+        org_id = _org_id(request)
+        s = EntryAutoMatchSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        v = s.validated_data
+        course_id = v.get("course_id")
+        if course_id:
+            _must_course(org_id, int(course_id), request.user)
+        result = auto_match_entries(
+            org_id=org_id,
+            course_id=int(course_id) if course_id else None,
+            entry_ids=v.get("entry_ids") or None,
+            dry_run=bool(v.get("dry_run")),
+        )
+        if result["dry_run"]:
+            msg = (
+                f"预演：{result['checked']} 条待匹配，"
+                f"{result['matched_count']} 条可自动挂接"
+            )
+        else:
+            msg = (
+                f"已自动匹配 {result['matched_count']} 条；"
+                f"{result['skipped_count']} 条需要手动选知识点"
+            )
+        return ok(result, message=msg)
 
 
 class EntryDetailView(APIView):

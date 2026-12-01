@@ -596,6 +596,27 @@ class KnowledgeEntrySelector:
         return KnowledgeEntry.objects.for_org(org_id).filter(chapter_id=chapter_id)
 
     @staticmethod
+    def unmatched(
+        org_id: int, *, course_id: int | None = None,
+        status: str = KnowledgeEntryStatus.ACTIVE,
+    ) -> QuerySet[KnowledgeEntry]:
+        """**待匹配**（没有任何知识点关联）的条目。
+
+        ★ 2026-12-01：知识卡允许先入库再挂点。这里的判据是「关联表里一行都没有」——
+          不给条目加 `is_unmatched` 字段：那会与 `entry_links` 形成两份真相，
+          删关系时忘了改标记就会互相打架。
+        ★ 待匹配条目不会被 `by_node()` 取到，因此不会进入 AI 生题检索。
+        """
+        qs = KnowledgeEntry.objects.for_org(org_id).filter(
+            entry_links__isnull=True,
+        )
+        if course_id:
+            qs = qs.filter(course_id=course_id)
+        if status:
+            qs = qs.filter(status=status)
+        return qs
+
+    @staticmethod
     def count_active_for_node(org_id: int, node_id: int) -> int:
         """某知识点的 ACTIVE 条目数。★ KB 门禁判据。"""
         return KnowledgeEntrySelector.by_node(org_id, node_id).count()

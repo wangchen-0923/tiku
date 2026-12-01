@@ -22,11 +22,12 @@ import {
   commitKnowledgeDocument, deleteKnowledgeDocument, getKnowledgeBlock,
   getKnowledgeDocument, listBlockQuestions, listKnowledgeDocuments,
   markSegmentError, parseKnowledgeDocumentAsync, getKnowledgeParseJob,
+  autoMatchEntries, listUnmatchedEntries, matchEntry,
   reextractDocument, setDocumentCourse, setDocumentNodes, setDocumentVisibility,
   uploadKnowledgeDocument,
   type KnowledgeBlockFlagItem, type KnowledgeCandidate,
   type KnowledgeDocumentItem, type KnowledgeParseJob,
-  type KnowledgeParseResult, type KnowledgeSourceBlockItem,
+  type KnowledgeEntry, type KnowledgeParseResult, type KnowledgeSourceBlockItem,
   type KnowledgeVisibility, type Course,
 } from '@/api/knowledge'
 import { flattenNodes, getCourseTree, listCourses } from '@/api/knowledge'
@@ -48,6 +49,15 @@ const blocks = ref<KnowledgeSourceBlockItem[]>([])
 //   传进机械基础，而且界面看起来一切正常。必须显式选。
 const courses = ref<Course[]>([])
 const courseId = ref<number | null>(null)
+// ── 待匹配知识卡（2026-12-01）──
+const unmatchedCount = ref(0)
+const unmatchedVisible = ref(false)
+const unmatchedLoading = ref(false)
+const unmatchedRows = ref<KnowledgeEntry[]>([])
+const autoMatching = ref(false)
+const matchTarget = ref<KnowledgeEntry | null>(null)
+const matchNodeIds = ref<number[]>([])
+const matchVisible = ref(false)
 /** 存量未归类资料的份数（>0 时才在下拉里出现「未归类」桶）。 */
 const unassignedCount = ref(0)
 const UNASSIGNED = -1
@@ -307,6 +317,7 @@ async function load(): Promise<void> {
       })
     items.value = paged.items
     total.value = paged.total
+    await refreshUnmatchedCount()
   } catch (e) {
     ElMessage.error((e as Error).message || '资料列表加载失败')
     items.value = []
@@ -361,6 +372,110 @@ async function onUpload(): Promise<void> {
     ElMessage.error((e as Error).message || '上传失败')
   } finally {
     uploading.value = false
+  }
+}
+
+async function refreshUnmatchedCount(): Promise<void> {
+  if (courseId.value === null || courseId.value === UNASSIGNED) {
+    unmatchedCount.value = 0
+    return
+  }
+  try {
+    const r = await listUnmatchedEntries({
+      courseId: courseId.value, pageSize: 1,
+    })
+    unmatchedCount.value = r.total || 0
+  } catch {
+    unmatchedCount.value = 0
+  }
+}
+
+async function openUnmatched(): Promise<void> {
+  if (courseId.value === null || courseId.value === UNASSIGNED) {
+    ElMessage.warning('先选择课程：待匹配卡按课程归堆')
+    return
+  }
+  unmatchedVisible.value = true
+  unmatchedLoading.value = true
+  try {
+    const r = await listUnmatchedEntries({
+      courseId: courseId.value, pageSize: 50,
+    })
+    unmatchedRows.value = r.items
+  } catch (e) {
+    unmatchedRows.value = []
+    ElMessage.error((e as Error).message || '待匹配列表加载失败')
+  } finally {
+    unmatchedLoading.value = false
+  }
+}
+
+async function doAutoMatch(): Promise<void> {
+  if (courseId.value === null || courseId.value === UNASSIGNED) return
+  autoMatching.value = true
+  try {
+    const r = await autoMatchEntries({ courseId: courseId.value })
+    if (r.matched_count) {
+      ElMessage.success(
+        `已自动挂接 ${r.matched_count} 条；剩 ${r.skipped_count} 条需要手动选点`,
+      )
+    } else {
+      ElMessage.info(
+        `没有可自动挂接的卡：${r.skipped_count} 条都缺明确匹配，请手动选知识点`,
+      )
+    }
+    await openUnmatched()
+    await refreshUnmatchedCount()
+  } catch (e) {
+    ElMessage.error((e as Error).message || '自动匹配失败')
+  } finally {
+    autoMatching.value = false
+  }
+}
+
+async function openMatch(row: KnowledgeEntry): Promise<void> {
+  matchTarget.value = row
+  matchNodeIds.value = [...row.node_ids]
+  matchVisible.value = true
+  await loadAllNodes(row.course_id)
+}
+
+/** 待匹配列表里点「建议」直接挂：仍需确认，避免误点。 */
+async function quickMatch(row: KnowledgeEntry, nodeId: number): Promise<void> {
+  try {
+    await ElMessageBox.confirm(
+      `把「${row.title || row.content.slice(0, 20)}」挂到这个知识点？`,
+      '挂知识点',
+      { type: 'info', confirmButtonText: '挂上', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await matchEntry(row.id, [nodeId])
+    ElMessage.success('已挂上，待匹配解除')
+    await openUnmatched()
+    await refreshUnmatchedCount()
+  } catch (e) {
+    ElMessage.error((e as Error).message || '挂知识点失败')
+  }
+}
+
+async function saveMatch(): Promise<void> {
+  if (!matchTarget.value) return
+  if (!matchNodeIds.value.length) {
+    ElMessage.warning('至少选一个知识点')
+    return
+  }
+  try {
+    await matchEntry(matchTarget.value.id, matchNodeIds.value)
+    ElMessage.success('已挂上知识点，这张卡解除待匹配')
+    matchVisible.value = false
+    matchTarget.value = null
+    await openUnmatched()
+    await refreshUnmatchedCount()
+  } catch (e) {
+    ElMessage.error((e as Error).message || '挂知识点失败')
   }
 }
 
@@ -678,9 +793,21 @@ async function submitCandidates(): Promise<void> {
     ElMessage.warning('勾选的候选里存在空正文，请补全或取消勾选')
     return
   }
-  if (chosen.some((c) => !c.node_ids.length)) {
-    ElMessage.warning('每条候选至少挂一个知识点；没有建议时请手动选择')
-    return
+  // ★ 2026-12-01：没有知识点的候选**不再拦死**。老师上传资料时课程树里
+  //   可能还没有合适的点；先入库为「待匹配」，等知识点建好再自动/手动挂。
+  const missing = chosen.filter((c) => !c.node_ids.length).length
+  if (missing) {
+    try {
+      await ElMessageBox.confirm(
+        `已选 ${missing} 条没有知识点。\n\n`
+        + '它们会先入库为「待匹配」：正文与原文块都保留，只是暂不参与出题；'
+        + '等知识点建好，可在「待匹配知识卡」里自动或手动挂上。',
+        '有候选尚未挂知识点',
+        { type: 'warning', confirmButtonText: '先存为待匹配', cancelButtonText: '回去补选' },
+      )
+    } catch {
+      return
+    }
   }
   committing.value = true
   try {
@@ -697,15 +824,22 @@ async function submitCandidates(): Promise<void> {
         suggested_node_ids: c.node_ids,
         confidence: c.confidence,
         warnings: c.warnings,
+        // ★ 校准说明随候选回传并落库留痕：老师确认时看到的「这条补过什么」，
+        //   以后也能从 source_ref / 版本里对上。
+        calibration_notes: c.calibration_notes || [],
       })),
       batch_ref: parseResult.value.batch_ref,
     })
-    const message = `入库 ${r.created} 条，跳过 ${r.skipped} 条，失败 ${r.failed} 条；累计 ${r.commit_entry_count} 条已入库`
+    let message = `入库 ${r.created} 条，跳过 ${r.skipped} 条，失败 ${r.failed} 条；累计 ${r.commit_entry_count} 条已入库`
+    if (r.pending_count) {
+      message += `；其中 ${r.pending_count} 条待匹配知识点`
+    }
     if (r.failed) ElMessage.warning(message)
     else ElMessage.success(message)
     parseVisible.value = false
     await openDetail(detail.value.id)
     await load()
+    await refreshUnmatchedCount()
   } catch (e) {
     ElMessage.error((e as Error).message || '确认入库失败')
   } finally {
@@ -821,10 +955,18 @@ async function onDelete(id: number): Promise<void> {
           上传教材资料 → 抽取切块 → AI 拆解候选 → 确认入库 → 题目引文可追溯
         </p>
       </div>
-      <el-button
-        type="primary" :disabled="courseId === null || courseId === UNASSIGNED"
-        @click="uploadVisible = true"
-      >上传资料</el-button>
+      <div class="kb-page__actions">
+        <!-- ★ 待匹配：没挂点的卡不阻塞入库，但必须让老师看得见、接得上 -->
+        <el-button
+          v-if="unmatchedCount"
+          plain type="warning"
+          @click="openUnmatched"
+        >待匹配知识卡 {{ unmatchedCount }}</el-button>
+        <el-button
+          type="primary" :disabled="courseId === null || courseId === UNASSIGNED"
+          @click="uploadVisible = true"
+        >上传资料</el-button>
+      </div>
     </header>
 
     <div class="kb-layout">
@@ -962,6 +1104,64 @@ async function onDelete(id: number): Promise<void> {
         <el-empty v-else description="从左侧选一份资料，查看抽取结果与原文块" />
       </section>
     </div>
+
+    <!-- 待匹配知识卡：先入库、后挂点 -->
+    <el-drawer v-model="unmatchedVisible" title="待匹配知识卡" size="760px">
+      <div class="kb-unmatched">
+        <div class="kb-unmatched__head">
+          <p class="kb-unmatched__hint">
+            这些卡已入库、原文块已绑定；只是还没有知识点，所以不参与出题。
+            挂上知识点后立即可用。
+          </p>
+          <el-button type="primary" :loading="autoMatching" @click="doAutoMatch">
+            一键自动匹配
+          </el-button>
+        </div>
+        <div v-loading="unmatchedLoading">
+          <article v-for="e in unmatchedRows" :key="e.id" class="kb-unmatched__item">
+            <div class="kb-unmatched__title">{{ e.title || '（无标题）' }}</div>
+            <p class="kb-unmatched__text">{{ e.content }}</p>
+            <div class="kb-unmatched__sug">
+              <template v-if="(e.suggestions || []).length">
+                <span class="zf-dim">建议</span>
+                <el-button
+                  v-for="s in e.suggestions" :key="s.node_id"
+                  size="small" text type="primary"
+                  @click="quickMatch(e, s.node_id)"
+                >{{ s.name }}（{{ s.score }}）</el-button>
+              </template>
+              <span v-else class="zf-dim">没有明显匹配，请手动选知识点</span>
+              <el-button size="small" @click="openMatch(e)">选知识点</el-button>
+            </div>
+          </article>
+          <el-empty
+            v-if="!unmatchedRows.length && !unmatchedLoading"
+            description="没有待匹配的卡"
+            :image-size="60"
+          />
+        </div>
+      </div>
+    </el-drawer>
+
+    <!-- 手动挂点 -->
+    <el-dialog v-model="matchVisible" title="给待匹配卡挂知识点" width="560px">
+      <p class="kb-unmatched__hint">
+        {{ matchTarget?.content?.slice(0, 80) }}
+      </p>
+      <el-select
+        v-model="matchNodeIds" multiple filterable style="width: 100%"
+        placeholder="选择本课程的知识点"
+      >
+        <el-option
+          v-for="n in allNodes" :key="n.id"
+          :label="`${n.name}（${n.code}）`" :value="n.id"
+        />
+      </el-select>
+      <template #footer>
+        <el-button @click="matchVisible = false">取消</el-button>
+        <el-button type="primary" @click="saveMatch">挂上</el-button>
+      </template>
+    </el-dialog>
 
     <!-- 上传对话框 -->
     <el-dialog v-model="uploadVisible" title="上传教材资料" width="480px">
@@ -1139,6 +1339,16 @@ async function onDelete(id: number): Promise<void> {
             本次调用 {{ parseResult.ai.calls.length }} 次 ·
             ¥{{ parseResult.ai.cost_yuan_total.toFixed(4) }}
           </span>
+          <!-- ★ 2026-12-01 资料体检：AI 拆解时顺带指出原文的错误/缺失/矛盾。
+               只提示，不自动改原文——原文是引文校验的依据。 -->
+          <el-tag
+            v-if="parseResult.audit_counts && parseResult.audit_counts.HIGH"
+            size="small" type="danger"
+          >{{ parseResult.audit_counts.HIGH }} 处必须改</el-tag>
+          <el-tag
+            v-if="parseResult.no_node_hints"
+            size="small" type="warning"
+          >未挂知识点：已按课程名称匹配</el-tag>
         </div>
         <el-alert
           v-for="e in (parseResult?.errors || [])" :key="`e${e.section_no}`"
@@ -1180,6 +1390,32 @@ async function onDelete(id: number): Promise<void> {
           <el-button link type="primary" size="small" @click="expandAllGroups">展开全部</el-button>
           <el-button link type="primary" size="small" @click="collapseAllGroups">收起</el-button>
         </div>
+        <el-collapse
+          v-if="(parseResult?.material_audit || []).length"
+          class="kb-audit"
+        >
+          <el-collapse-item
+            :title="`资料体检：${parseResult?.material_audit?.length} 处问题（原文不改，仅提示）`"
+            name="audit"
+          >
+            <div
+              v-for="(a, ai) in parseResult?.material_audit || []"
+              :key="`a${ai}`" class="kb-audit__item"
+            >
+              <el-tag
+                size="small" effect="plain"
+                :type="a.severity === 'HIGH' ? 'danger'
+                  : a.severity === 'MEDIUM' ? 'warning' : 'info'"
+              >{{ a.severity === 'HIGH' ? '必改' : a.severity === 'MEDIUM' ? '建议改' : '可优化' }}</el-tag>
+              <span class="kb-audit__kind">块 #{{ a.section_no }}</span>
+              <div class="kb-audit__body">
+                <p class="kb-audit__issue">{{ a.issue }}</p>
+                <p v-if="a.quote" class="kb-audit__quote">原文：{{ a.quote }}</p>
+                <p v-if="a.suggestion" class="kb-audit__fix">建议：{{ a.suggestion }}</p>
+              </div>
+            </div>
+          </el-collapse-item>
+        </el-collapse>
         <div class="kb-parse__groups">
           <section v-for="g in filteredGroups" :key="g.key" class="kb-group">
             <header class="kb-group__head" @click="toggleGroup(g.key)">
@@ -1241,6 +1477,12 @@ async function onDelete(id: number): Promise<void> {
                   v-for="(w, wi) in (c.warnings || [])" :key="`w${wi}`"
                   class="kb-candidate__warn"
                 >{{ w }}</p>
+                <!-- ★ 模型对原文做了补全/改正时逐条写在卡上：老师要能看出
+                     「这句不是原文原样」，而不是入库后才发现。 -->
+                <p
+                  v-for="(n, ni) in (c.calibration_notes || [])" :key="`n${ni}`"
+                  class="kb-candidate__calib"
+                >校准：{{ n }}</p>
               </article>
             </div>
           </section>
@@ -1259,7 +1501,7 @@ async function onDelete(id: number): Promise<void> {
       </div>
       <template #footer>
         <span v-if="selectedMissingNode" class="kb-parse__foot-hint">
-          已选中有 {{ selectedMissingNode }} 条缺知识点，补齐后才能入库
+          已选中有 {{ selectedMissingNode }} 条缺知识点，提交后进入「待匹配」
         </span>
         <el-button @click="parseVisible = false">取消</el-button>
         <el-button
@@ -1281,6 +1523,21 @@ async function onDelete(id: number): Promise<void> {
 .kb-panel { background: var(--el-bg-color); border: 1px solid var(--el-border-color-lighter); border-radius: 8px; padding: 14px; }
 .kb-panel__title { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; font-weight: 600; }
 .kb-panel__filter { display: flex; align-items: center; gap: 8px; }
+.kb-page__actions { display: flex; gap: 8px; align-items: center; }
+.kb-audit { margin: 4px 0 10px; }
+.kb-audit__item { display: flex; gap: 8px; padding: 8px 0; border-bottom: 1px dashed var(--el-border-color-lighter); }
+.kb-audit__kind { font-size: 12px; color: var(--el-text-color-secondary); white-space: nowrap; }
+.kb-audit__body { flex: 1; min-width: 0; }
+.kb-audit__issue { margin: 0; font-size: 13px; line-height: 1.6; }
+.kb-audit__quote { margin: 3px 0 0; font-size: 12px; color: var(--el-text-color-secondary); }
+.kb-audit__fix { margin: 3px 0 0; font-size: 12px; color: var(--status-success, #15803d); }
+.kb-candidate__calib { margin: 2px 0 0; font-size: 12px; color: var(--el-color-warning); }
+.kb-unmatched__head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 12px; }
+.kb-unmatched__hint { margin: 0; font-size: 12px; color: var(--el-text-color-secondary); line-height: 1.7; }
+.kb-unmatched__item { border-bottom: 1px solid var(--el-border-color-lighter); padding: 10px 0; }
+.kb-unmatched__title { font-size: 13px; font-weight: 500; }
+.kb-unmatched__text { margin: 4px 0 6px; font-size: 12px; color: var(--el-text-color-secondary); line-height: 1.6; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.kb-unmatched__sug { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
 .kb-empty { padding: 26px 10px; color: var(--el-text-color-secondary); font-size: 13px; line-height: 1.8; }
 .kb-detail__course { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; }
 .kb-dialog__course { font-size: 13px; color: var(--zf-text-primary); }

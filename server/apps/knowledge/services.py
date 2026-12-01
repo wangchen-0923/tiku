@@ -1275,6 +1275,68 @@ class KnowledgeEntryService:
         return ids
 
     @staticmethod
+    @transaction.atomic
+    def bind_nodes(
+        *, org_id: int, entry: KnowledgeEntry,
+        node_ids: list[int], source: str = "TEACHER",
+    ) -> list[int]:
+        """给条目挂知识点（**待匹配 → 已匹配**的唯一写入口）。
+
+        ★ 2026-12-01 待匹配：与 `update_entry(node_ids=...)` 的区别是
+          **不产版本**。版本记录的是内容，挂点只改关联；
+          已锁版本的老题不受影响（`QuestionEntryRef` 指版本，不指关联）。
+        ★ 同课程：待匹配卡有归属课程，挂的点必须属于同一门课，
+          否则组卷覆盖与 AI 候选池会各说各话（与资料挂点同一条判据）。
+        """
+        ids = list(dict.fromkeys(int(i) for i in node_ids if i))
+        if not ids:
+            raise ValidationFailed(detail="至少关联一个知识点")
+        nodes = list(
+            KnowledgeNode.objects.for_org(org_id).filter(
+                pk__in=ids, deleted_at__isnull=True,
+            ).select_related("task__chapter")
+        )
+        if len(nodes) != len(ids):
+            missing = sorted(set(ids) - {n.pk for n in nodes})
+            raise ValidationFailed(
+                detail="存在无效的知识点 ID：" + "、".join(str(i) for i in missing)
+            )
+        if entry.course_id:
+            off = sorted({
+                n.course_id for n in nodes if n.course_id != entry.course_id
+            } - {None})
+            if off:
+                raise ValidationFailed(
+                    detail=(
+                        "这些知识点不属于条目所属课程（课程 id："
+                        + "、".join(str(c) for c in off)
+                        + "）。待匹配卡只能挂本课程的点。"
+                    ),
+                    extra={"conflict_course_ids": off},
+                )
+
+        KnowledgeEntryNode.objects.for_org(org_id).filter(
+            entry_id=entry.id,
+        ).delete()
+        for nid in ids:
+            KnowledgeEntryNode.objects.create(
+                org_id=org_id, entry=entry, node_id=nid,
+                weight=1.0, source=source,
+            )
+        # ★ 无课程的历史条目：挂上点后把归属补齐（课程/章由第一个点反推）。
+        if not entry.course_id:
+            first = next(n for n in nodes if n.pk == ids[0])
+            entry.course_id = first.course_id
+            entry.chapter_id = (
+                first.task.chapter_id if first.task and first.task.chapter_id else None
+            )
+            entry.save(update_fields=["course", "chapter", "updated_at"])
+        from apps.knowledge.library_service import recompute_entry_visibility
+
+        recompute_entry_visibility(entry)
+        return ids
+
+    @staticmethod
     def question_dependency(
         *, org_id: int, node_ids: list[int]
     ) -> list[dict[str, Any]]:
@@ -1490,10 +1552,20 @@ class KnowledgeEntryService:
         origin_candidate_seq: int | None = None,
         document_id: int | None = None,
         block_ids: list[int] | None = None,
+        allow_unmatched: bool = False,
+        course: Any = None,
     ) -> KnowledgeEntry:
         """录入一条知识库条目并挂到知识点。
 
-        ★ 至少挂一个知识点——不挂的条目**检索不到**，等于没录。
+        ★ 默认仍要求至少一个知识点（老调用方不受影响）。
+
+        ★★ 2026-12-01「待匹配」：`allow_unmatched=True` 时允许**暂时不挂点**，
+          条件是无点的条目必须带 `course`（否则它不属于任何课程，
+          在按课程过滤的列表里永远看不到，等于丢数据）。
+          这样老师不会因为「课程树里还没有合适的点」而无法入库；
+          条目先以待匹配状态存着，等知识点建好再自动/手动挂上。
+
+        ★ 无点条目**永远不会**被 `by_node()` 取到，所以不会污染 AI 生题的检索。
 
         ★★ `node_ids` 是**列表**（一条条目可挂多个知识点）：
           `KnowledgeEntry` 没有 `knowledge_node` 外键，关联走中间表
@@ -1515,10 +1587,17 @@ class KnowledgeEntryService:
         # ★ 显式去重（保序）：不要依赖 `filter(id__in=...)` 的返回行数，
         #   那只是 SQL 语义的副作用，读代码的人看不出去重是**承诺**。
         node_ids = list(dict.fromkeys(int(i) for i in node_ids if i))
-        if not node_ids:
+        if not node_ids and not allow_unmatched:
             raise ValidationFailed(detail="必须至少关联一个知识点")
         if not (content or "").strip():
             raise ValidationFailed(detail="条目内容不能为空")
+        if not node_ids:
+            # ★ 无点条目必须有课程：课程是它在列表/统计里的唯一归属。
+            if course is None or course.org_id != org_id:
+                raise ValidationFailed(
+                    detail="待匹配条目必须指定所属课程（course_id 缺失或跨机构）",
+                    extra={"allow_unmatched": True},
+                )
 
         nodes = list(KnowledgeNode.objects.for_org(org_id).filter(id__in=node_ids))
         if len(nodes) != len(node_ids):
@@ -1538,11 +1617,12 @@ class KnowledgeEntryService:
         by_id = {n.id: n for n in nodes}
         nodes = [by_id[i] for i in node_ids]
 
-        first = nodes[0]
+        # ★ 无点条目没有「第一个知识点」可反推：课程由调用方显式给。
+        first = nodes[0] if nodes else None
         entry = KnowledgeEntry.objects.create(
             org_id=org_id,
-            course=first.course,
-            chapter=first.task.chapter if first.task else None,
+            course=first.course if first else course,
+            chapter=(first.task.chapter if first and first.task else None),
             title=title or content[:40],
             content=content,
             entry_type=entry_type,

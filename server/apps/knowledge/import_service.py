@@ -226,11 +226,71 @@ OUTPUT_SCHEMA: dict[str, Any] = {
                         "type": "array",
                         "items": {"type": "string"},
                     },
+                    # ★ 2026-12-01 校准：对原文的补全/改正，逐条说明依据。
+                    "calibration_notes": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                },
+            },
+        },
+        # ★ 2026-12-01 资料体检：原文的错误/缺失/矛盾（与 entries 同级）。
+        #   ★ 别写进 entries.items：模型会把 audit 塞进每条候选里，
+        #     而服务端在块级别读 restored["audit"]，必然读不到（静默空）。
+        "audit": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["kind", "severity", "issue"],
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["ERROR", "MISSING", "INCONSISTENT", "OUTDATED"],
+                    },
+                    "severity": {
+                        "type": "string",
+                        "enum": ["HIGH", "MEDIUM", "LOW"],
+                    },
+                    "quote": {"type": "string"},
+                    "issue": {"type": "string"},
+                    "suggestion": {"type": "string"},
                 },
             },
         },
     },
 }
+
+
+#: 体检结论的严重度排序（前端按这个顺序展示，HIGH 先看）。
+_AUDIT_SEVERITY_ORDER = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
+
+
+def _dedupe_audit(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """跨块去重 + 按严重度排序。
+
+    ★ 同一段正文被相邻块重复切到时，模型会给出同一条问题；
+      不去重会让老师看到「同一个错报了两遍」，很快就不看了。
+    """
+    seen: set[tuple[int, str, str]] = set()
+    out: list[dict[str, Any]] = []
+    for it in items:
+        key = (it["section_no"], it["quote"], it["issue"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(it)
+    out.sort(key=lambda x: (
+        _AUDIT_SEVERITY_ORDER.get(x["severity"], 1), x["section_no"],
+    ))
+    return out[:50]
+
+
+def _audit_counts(items: list[dict[str, Any]]) -> dict[str, int]:
+    counts = {"HIGH": 0, "MEDIUM": 0, "LOW": 0}
+    for it in items:
+        sev = it.get("severity") or "MEDIUM"
+        counts[sev] = counts.get(sev, 0) + 1
+    return counts
 
 
 # ══════════════════════════════════════════════════════════════
@@ -646,6 +706,12 @@ def _normalize_candidate(
         str(w).strip() for w in (raw.get("warnings") or [])
         if isinstance(w, (str, int, float)) and str(w).strip()
     ][:10]
+    # ★ 校准说明：模型对原文做了补全/改正时逐条记下来，老师确认时能看到
+    #   「这条不是原文原样」。不做静默处理是这条链路的底线。
+    calibration_notes: list[str] = [
+        str(n).strip() for n in (raw.get("calibration_notes") or [])
+        if isinstance(n, (str, int, float)) and str(n).strip()
+    ][:3]
 
     # ── entry_type：非法值**回落 CONCEPT 并留痕**（不丢内容）──
     raw_type = str(raw.get("entry_type") or "").strip().upper()
@@ -714,6 +780,7 @@ def _normalize_candidate(
         "node_match_source": match_source,
         "confidence": confidence,
         "warnings": warnings,
+        "calibration_notes": calibration_notes,
         "section_no": section.index,
         "heading_path": section.heading_path,
     }, ""
@@ -839,6 +906,8 @@ def parse_document(
     fallback_node_ids = {h["node_id"] for h in hints}
 
     candidates: list[dict[str, Any]] = []
+    #: ★ 资料体检结论（跨块汇总）：只读、不回写原文，供老师核对时参考。
+    audit_items: list[dict[str, Any]] = []
     dropped: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     calls: list[dict[str, Any]] = []
@@ -955,6 +1024,22 @@ def parse_document(
 
         # ── 还原 token → 明文（★ 只在服务端、只用于展示与落库前）──
         restored = result.restored_data(mapping) or {}
+        # ★ 体检结论先收：即使本块一条候选都没拆出来，问题也该让老师看到。
+        for raw_issue in (restored.get("audit") or [])[:10]:
+            if not isinstance(raw_issue, dict):
+                continue
+            issue_text = str(raw_issue.get("issue") or "").strip()
+            if not issue_text:
+                continue
+            audit_items.append({
+                "section_no": section.index,
+                "heading_path": section.heading_path,
+                "kind": str(raw_issue.get("kind") or "MISSING").upper(),
+                "severity": str(raw_issue.get("severity") or "MEDIUM").upper(),
+                "quote": str(raw_issue.get("quote") or "").strip()[:120],
+                "issue": issue_text[:300],
+                "suggestion": str(raw_issue.get("suggestion") or "").strip()[:300],
+            })
         entries = restored.get("entries")
         if not isinstance(entries, list):
             errors.append({
@@ -1032,6 +1117,10 @@ def parse_document(
             "over_cap": meta["over_cap"],
         },
         "candidates": candidates,
+        # ★ 2026-12-01：资料体检（原文错误/缺失/矛盾）。老师确认候选时可先看它，
+        #   再决定是否接受带 `calibration_notes` 的补全内容。
+        "material_audit": _dedupe_audit(audit_items),
+        "audit_counts": _audit_counts(audit_items),
         "dropped": dropped,
         "errors": errors,
         "ai": {
@@ -1093,6 +1182,10 @@ def _upsert_entry(
         )
 
     # 关联：以本次 node_ids 为准（幂等修正必须能让"只改知识点"生效）。
+    # ★ 例外：本次没有知识点（待匹配）时**不动**已有挂点 —— 否则「AI 重跑一次
+    #   没给出点」会把老师手工挂好的点清掉，而且是静默的。
+    if not node_ids:
+        return entry
     current_ids = set(
         KnowledgeEntryNode.objects.filter(entry=entry).values_list("node_id", flat=True)
     )
@@ -1180,6 +1273,7 @@ def commit_candidates(
     batch_ref: str,
     operator_id: int | None = None,
     document_id: int | None = None,
+    allow_unmatched: bool = False,
 ) -> dict[str, Any]:
     """把老师确认过的候选条目逐条入库。
 
@@ -1215,6 +1309,15 @@ def commit_candidates(
     """
     if not (batch_ref or "").strip():
         raise ValidationFailed(detail="batch_ref 不能为空（用于审计与对账）")
+
+    # ★ 2026-12-01 待匹配：没有知识点的候选也要能入库。
+    #   它们的归属课程只能来自资料本身（资料上传时已强制选课程）。
+    doc_course = None
+    if document_id is not None:
+        doc_course = KnowledgeDocument.objects.filter(
+            pk=document_id, org_id=org_id, deleted_at__isnull=True,
+        ).select_related("course").first()
+        doc_course = doc_course.course if doc_course else None
 
     items = list(candidates or [])
     if not items:
@@ -1269,9 +1372,16 @@ def commit_candidates(
                            "detail": "content 不能为空"})
             continue
         if not node_ids:
-            failed.append({**row, "code": ErrorCode.COMMON_VALIDATION_ERROR,
-                           "detail": "必须至少关联一个知识点（suggested_node_ids）"})
-            continue
+            if not allow_unmatched:
+                failed.append({**row, "code": ErrorCode.COMMON_VALIDATION_ERROR,
+                               "detail": "必须至少关联一个知识点（suggested_node_ids）"})
+                continue
+            # ★ 待匹配：无点可以入库，但它必须有所属课程，否则在按课程
+            #   过滤的列表里永远看不到（这份资料没课程时无法兜底，只能失败）。
+            if doc_course is None:
+                failed.append({**row, "code": ErrorCode.COMMON_VALIDATION_ERROR,
+                               "detail": "待匹配条目需要资料已归属课程（course_id）"})
+                continue
         if entry_type not in VALID_ENTRY_TYPES:
             failed.append({
                 **row, "code": ErrorCode.COMMON_VALIDATION_ERROR,
@@ -1373,6 +1483,9 @@ def commit_candidates(
                             int(candidate_seq) if candidate_seq.isdigit() else None
                         ),
                         document_id=document_id,
+                        # ★ 仅当本候选确实没有知识点时才放开；有点的走原判据。
+                        allow_unmatched=allow_unmatched and not node_ids,
+                        course=doc_course if not node_ids else None,
                     )
 
                 # ── P2-A：绑来源原文块 + 重算可见性（两分支都要）──
@@ -1443,6 +1556,8 @@ def commit_candidates(
             "entry_id": entry.id,
             "node_ids": snapshot["node_ids"],
             "status": entry.status,
+            # ★ 待匹配：入库成功但没有知识点。前端把它单独提示，不算失败。
+            "needs_match": not snapshot["node_ids"],
         })
 
     # ── R59：更新文档提交进度（与 parse_status 正交）──
@@ -1464,6 +1579,9 @@ def commit_candidates(
         "created_items": created,
         "skipped_items": skipped,
         "failed_items": failed,
+        #: ★ 待匹配：已入库但没有任何知识点（老师可稍后自动/手动挂点）。
+        "pending": [c for c in created if c.get("needs_match")],
+        "pending_count": sum(1 for c in created if c.get("needs_match")),
         # ★ 精确 id 列表：调用方（含回归脚本）按它清理，**不需要**按标题前缀猜
         "created_entry_ids": [c["entry_id"] for c in created],
     }
