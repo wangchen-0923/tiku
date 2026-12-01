@@ -347,6 +347,7 @@ class QuestionListCreateView(APIView):
             task_id=v.get("task_id"),
             options=v.get("options") or [],
             node_ids=v.get("node_ids") or [],
+            primary_node_id=v.get("primary_node_id"),
             explanation=v.get("explanation", ""),
             difficulty=v.get("difficulty"),
             # ★ 视图**逐字段列举**，漏一个就是「序列化器收了、服务层支持、
@@ -420,6 +421,7 @@ class QuestionDetailView(APIView):
             cognitive_level=v.get("cognitive_level"),
             task_id=v.get("task_id"),
             node_ids=v.get("node_ids"),
+            primary_node_id=v.get("primary_node_id"),
             operator_id=request.user.id,
         )
         q = QuestionSelector.get(org_id, pk)
@@ -1491,6 +1493,82 @@ class QuestionSetKnowledgeView(APIView):
         res["gap"] = QuestionSelector.kp_gap(
             org_id, scope_user=request.user, course_id=course_id)
         return ok(res, message=f"已改标为「{res.get('primary_node_name') or res.get('primary_node_code')}」")
+
+
+class QuestionNodeOptionsView(APIView):
+    """`GET /questions/{id}/node-options/` 编辑这道题时可挂的知识点。
+
+    ★★ 为什么要有这个端点：题目编辑抽屉原来把「知识点」下拉的选项
+      直接取自 `detail.knowledge_links` —— 也就是**只有已经挂上的点**。
+      于是老师既加不了新点（下拉里没有），删了也加不回来。
+      看起来是个多选框，实际只能空转。
+
+    ★ 判据由后端给，前端不自己推：
+      · `primary_options`：本题所在任务的点 —— 只有这些能当**主**
+        （主点决定这道题归哪一章）
+      · `secondary_options`：同课程其它点 —— 可以挂成**次要**，
+        典型场景是「选项 C 考的是下一章的概念」
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        from apps.knowledge.models import KnowledgeNode
+
+        org_id = _org_id(request)
+        q = QuestionSelector.get(org_id, pk)
+        if q is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="题目不存在")
+
+        current = [
+            {
+                "node_id": link.knowledge_node_id,
+                "code": getattr(link.knowledge_node, "code", ""),
+                "name": getattr(link.knowledge_node, "name", ""),
+                "is_primary": link.is_primary,
+                "weight": str(link.weight),
+                "source": link.source,
+            }
+            for link in q.knowledge_links.select_related("knowledge_node")
+        ]
+
+        nodes = list(
+            KnowledgeNode.objects.for_org(org_id)
+            .filter(
+                course_id=q.course_id, status="ACTIVE",
+                deleted_at__isnull=True,
+            )
+            .select_related("task")
+            .order_by("task_id", "seq_in_task", "id")
+        )
+
+        def row(n) -> dict:
+            return {
+                "id": n.id, "code": n.code, "name": n.name,
+                "task_id": n.task_id,
+                "task_name": getattr(n.task, "name", "") or "",
+                "in_question_task": bool(
+                    q.task_id and n.task_id == q.task_id),
+            }
+
+        primary_options = [
+            row(n) for n in nodes if q.task_id and n.task_id == q.task_id
+        ]
+        secondary_options = [
+            row(n) for n in nodes
+            if not (q.task_id and n.task_id == q.task_id)
+        ]
+        return ok({
+            "current": current,
+            "primary_options": primary_options,
+            "secondary_options": secondary_options,
+            "task_id": q.task_id,
+            "course_id": q.course_id,
+            "note": (
+                "主知识点只能选本题所在任务下的点（它决定这道题归哪一章）；"
+                "次要知识点可以选同课程其它章节的点，用于「顺带考到」的概念。"
+            ),
+        })
 
 
 class QuestionGenerateExplanationView(APIView):

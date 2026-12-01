@@ -515,7 +515,8 @@ async function remove(row: KnowledgeEntry): Promise<void> {
                 <el-form-item label="关联知识点" required>
                   <el-select
                     v-model="form.node_ids" multiple filterable
-                    style="width: 100%" placeholder="至少一个"
+                    style="width: 100%"
+                    placeholder="至少一个；一张卡涉及多个考点时都选上"
                   >
                     <el-option
                       v-for="n in nodeOptions" :key="n.id"

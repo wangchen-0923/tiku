@@ -403,7 +403,10 @@ export interface CreateQuestionBody {
   /** 整题的小问（仅分析/计算/识图题）。父题答案由它们派生出来 */
   sub_questions?: SubQuestionInput[]
   options?: OptionInput[]
+  /** ★ 这道题涉及的**全部**知识点（主 1 + 次 N）。 */
   node_ids?: number[]
+  /** 主知识点（决定归哪一章）；不传取 `node_ids[0]`。 */
+  primary_node_id?: number | null
   task_id?: number | null
   explanation?: string
   difficulty?: number | null
@@ -443,7 +446,42 @@ export interface UpdateQuestionBody {
   /** ★ 传 `''` = 清空为未标注；不传 = 不改 */
   cognitive_level?: string | null
   task_id?: number | null
+  /** ★ 全量替换：不在列表里的旧关联会被删除。 */
   node_ids?: number[]
+  /** ★ 主知识点；不传 = 保留原主（不会被列表顺序悄悄改掉）。 */
+  primary_node_id?: number | null
+}
+
+/** 编辑某题时可挂的知识点（主 / 次分开给，判据在后端）。 */
+export interface QuestionNodeOption {
+  id: number
+  code: string
+  name: string
+  task_id: number | null
+  task_name: string
+  in_question_task: boolean
+}
+
+export interface QuestionNodeOptions {
+  current: Array<{
+    node_id: number
+    code: string
+    name: string
+    is_primary: boolean
+    weight: string
+    source: string
+  }>
+  primary_options: QuestionNodeOption[]
+  secondary_options: QuestionNodeOption[]
+  task_id: number | null
+  course_id: number | null
+  note: string
+}
+
+export async function getQuestionNodeOptions(
+  id: number,
+): Promise<QuestionNodeOptions> {
+  return http.get<QuestionNodeOptions>(`/api/v1/questions/${id}/node-options/`)
 }
 
 export async function updateQuestion(

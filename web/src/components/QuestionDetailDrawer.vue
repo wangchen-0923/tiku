@@ -342,6 +342,10 @@ async function batchConfirmAll(): Promise<void> {
   }
 }
 
+/** 编辑时可挂的知识点（主 / 次分开，判据由后端给） */
+const nodeOptions = ref<Q.QuestionNodeOptions | null>(null)
+const nodeOptionsLoading = ref(false)
+
 /** AI 生成解析的状态与结果提示 */
 const aiLoading = ref(false)
 const aiMeta = ref('')
@@ -355,7 +359,11 @@ const form = reactive({
   /** ★ `''` = 未标注。编辑时清空它会显式写回 NULL（见 submit） */
   cognitive_level: '',
   task_id: null as number | null,
+  // ★★ 2026-12-01 一题多知识点：`node_ids` 是这道题涉及的**全部**点，
+  //   `primary_node_id` 只决定归哪一章。四个选项分别考四个点时，
+  //   四个都要进 node_ids —— 否则另外三个考点在学情里永远「0 题」。
   node_ids: [] as number[],
+  primary_node_id: null as number | null,
   /** 选择题/判断题的选项 */
   options: [] as Array<OptionInput & { is_correct: boolean }>,
   /** 选择题答案（单选一个字母 / 多选多个） */
@@ -365,6 +373,42 @@ const form = reactive({
   /** 判断题答案 A(正确) / B(错误) */
   tfAnswer: '' as '' | 'A' | 'B',
 })
+
+/** 可挂知识点：主（本题任务内）/ 次（同课程其它）。拿不到候选时退回已有关联。 */
+const nodeChoices = computed(() => {
+  const opt = nodeOptions.value
+  if (opt) {
+    return { primary: opt.primary_options, secondary: opt.secondary_options }
+  }
+  const rows = (detail.value?.knowledge_links ?? []).map((k) => ({
+    id: k.knowledge_node_id,
+    code: k.node_code,
+    name: k.node_name,
+    task_id: null as number | null,
+    task_name: '',
+    in_question_task: k.is_primary,
+  }))
+  return { primary: rows, secondary: [] }
+})
+
+const nodeLabelById = computed(() => {
+  const map = new Map<number, string>()
+  for (const group of [nodeChoices.value.primary, nodeChoices.value.secondary]) {
+    for (const n of group) map.set(n.id, `${n.code} ${n.name}`)
+  }
+  return map
+})
+
+/** 主知识点必须在已选集合里：取消勾选后自动改选第一个。 */
+function onNodesChange(v: number[]): void {
+  if (!v.length) {
+    form.primary_node_id = null
+    return
+  }
+  if (!form.primary_node_id || !v.includes(form.primary_node_id)) {
+    form.primary_node_id = v[0]
+  }
+}
 
 const isChoice = computed(
   () =>
@@ -488,6 +532,8 @@ function loadIntoForm(d: QuestionDetail): void {
   form.cognitive_level = d.cognitive_level ?? ''
   form.task_id = d.task_id
   form.node_ids = (d.knowledge_links ?? []).map((k) => k.knowledge_node_id)
+  form.primary_node_id = (d.knowledge_links ?? [])
+    .find((k) => k.is_primary)?.knowledge_node_id ?? form.node_ids[0] ?? null
   form.options = (d.options ?? []).map((o) => ({
     label: o.label,
     content_text: o.content_text,
@@ -550,9 +596,25 @@ watch(
   { immediate: true },
 )
 
-function startEdit(): void {
+async function startEdit(): Promise<void> {
   if (detail.value) loadIntoForm(detail.value)
   mode.value = 'edit'
+  await loadNodeOptions()
+}
+
+async function loadNodeOptions(): Promise<void> {
+  if (!detail.value) return
+  nodeOptionsLoading.value = true
+  try {
+    nodeOptions.value = await Q.getQuestionNodeOptions(detail.value.id)
+  } catch {
+    // ★ 拿不到候选时**不静默**：让老师知道「加不了新点」，
+    //   而不是对着只有已有点的下拉反复找。
+    nodeOptions.value = null
+    ElMessage.warning('知识点候选加载失败：只能增删已有关联，刷新页面再试')
+  } finally {
+    nodeOptionsLoading.value = false
+  }
 }
 
 function cancelEdit(): void {
@@ -637,6 +699,7 @@ async function save(): Promise<void> {
     cognitive_level: form.cognitive_level || '',
     task_id: form.task_id,
     node_ids: form.node_ids,
+    primary_node_id: form.primary_node_id,
   }
   // ★★ 整题不传 `answer`：父题答案由小问派生。
   //   前端这里没有小问编辑器，`formToAnswer()` 会按题型拼出一个
@@ -1017,7 +1080,15 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
 
         <!-- ── 知识点 ── -->
         <section class="qd__sec">
-          <h4 class="qd__h">知识点关联</h4>
+          <h4 class="qd__h">
+            知识点关联
+            <!-- ★ 一题多知识点：主点 1 个 + 相关点 N 个。把「几个点」
+                 说出来，老师才知道这道题会同时影响几个考点的学情。 -->
+            <span v-if="detail.knowledge_links.length > 1" class="zf-dim">
+              {{ detail.knowledge_links.length }} 个（主 1 · 相关
+              {{ detail.knowledge_links.length - 1 }}）
+            </span>
+          </h4>
           <div v-if="detail.knowledge_links.length" class="qd__links">
             <el-tag
               v-for="k in detail.knowledge_links"
@@ -1027,6 +1098,7 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
             >
               {{ k.node_code }} {{ k.node_name }}
               <span v-if="k.is_primary">· 主</span>
+              <span v-else>· 相关</span>
             </el-tag>
           </div>
           <div v-else class="zf-dim">
@@ -1389,24 +1461,66 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
             </div>
           </el-form-item>
 
+          <!-- ★★ 一题多知识点（2026-12-01）：一道选择题的四个选项可能
+               分别考四个点，只挂一个会让另外三个考点永远「0 题」。
+               主知识点决定这道题归哪一章，只能选本题任务内的点；
+               次要知识点可以跨章节（「选项 C 考的是下一章的概念」）。 -->
           <el-form-item label="知识点">
             <el-select
               v-model="form.node_ids"
               multiple
               filterable
-              placeholder="选择知识点（组卷按知识点抽题时必需）"
+              :loading="nodeOptionsLoading"
+              placeholder="选这道题涉及的全部知识点（可多选）"
+              style="width: 100%"
+              @change="onNodesChange"
+            >
+              <el-option-group
+                v-if="nodeChoices.primary.length"
+                label="本题所在任务（可作主知识点）"
+              >
+                <el-option
+                  v-for="n in nodeChoices.primary"
+                  :key="`p${n.id}`"
+                  :label="`${n.code} ${n.name}`"
+                  :value="n.id"
+                />
+              </el-option-group>
+              <el-option-group
+                v-if="nodeChoices.secondary.length"
+                label="同课程其它章节（只能作次要）"
+              >
+                <el-option
+                  v-for="n in nodeChoices.secondary"
+                  :key="`s${n.id}`"
+                  :label="`${n.code} ${n.name}`"
+                  :value="n.id"
+                />
+              </el-option-group>
+            </el-select>
+            <span class="zf-dim qd__hint">
+              挂了几个点，这道题的得分就按权重摊给它们（主 1.0 / 次 0.3）；
+              只挂一个时与以前完全一致。
+            </span>
+          </el-form-item>
+
+          <el-form-item v-if="form.node_ids.length" label="主知识点">
+            <el-select
+              v-model="form.primary_node_id"
+              filterable
+              placeholder="决定这道题归哪一章"
               style="width: 100%"
             >
               <el-option
-                v-for="k in detail.knowledge_links"
-                :key="k.knowledge_node_id"
-                :label="`${k.node_code} ${k.node_name}`"
-                :value="k.knowledge_node_id"
+                v-for="nid in form.node_ids"
+                :key="`m${nid}`"
+                :label="nodeLabelById.get(nid) ?? `#${nid}`"
+                :value="nid"
               />
             </el-select>
             <span class="zf-dim qd__hint">
-              ★ 这里只能增删**已有**关联（后端 PATCH 收 `node_ids` 全量替换）。
-              完整知识点选择器在「知识体系」页
+              主知识点必须在本题所在任务内 —— 它决定组卷时这道题出现在哪一章。
+              其余点按次要处理，不改变章节归属。
             </span>
           </el-form-item>
         </el-form>

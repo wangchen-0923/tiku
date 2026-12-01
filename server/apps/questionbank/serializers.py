@@ -332,8 +332,14 @@ class QuestionCreateSerializer(serializers.Serializer):
     sub_questions = serializers.ListField(
         child=serializers.DictField(), required=False, default=list,
         help_text="整题的小问；给了它就不要传 answer（父题答案由小问派生）")
+    #: ★ 2026-12-01 一题多知识点：`node_ids` 是这道题涉及的**全部**知识点
+    #: （主 1 个 + 次 N 个）。四个选项分别考四个点时，四个都要挂上，
+    #: 否则另外三个考点在学情里永远「0 题」。
     node_ids = serializers.ListField(
         child=serializers.IntegerField(), required=False, default=list)
+    #: 主知识点（决定这道题归哪一章）。不传取 `node_ids[0]`。
+    primary_node_id = serializers.IntegerField(
+        required=False, allow_null=True, min_value=1)
     explanation = serializers.CharField(
         allow_blank=True, required=False, default="")
     difficulty = serializers.FloatField(
@@ -376,8 +382,12 @@ class QuestionUpdateSerializer(serializers.Serializer):
     cognitive_level = serializers.CharField(
         required=False, allow_null=True, allow_blank=True, max_length=20)
     task_id = serializers.IntegerField(required=False, allow_null=True)
+    #: ★ 全量替换：不在列表里的旧关联会被删除（取消勾选才真的生效）。
     node_ids = serializers.ListField(
         child=serializers.IntegerField(), required=False)
+    #: 主知识点；不传「保留原主」（不会被列表顺序悄悄改掉）。
+    primary_node_id = serializers.IntegerField(
+        required=False, allow_null=True, min_value=1)
 
 
 class QuestionApproveSerializer(serializers.Serializer):

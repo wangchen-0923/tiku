@@ -174,24 +174,35 @@ def _knowledge_check(org_id: int, paper, items: list[Any]) -> dict[str, Any]:
         .filter(question_id__in=qids, review_state="CONFIRMED")
         .select_related("knowledge_node")
     )
-    #: `{question_id: [node_id, ...]}`
-    by_q: dict[int, list[int]] = {}
+    #: `{question_id: [(node_id, weight), ...]}`
+    #:
+    # ★★ 2026-12-01 一题多知识点：分值必须**按权重分摊**，不能每个点
+    #   都加整题分。否则一道 5 分题挂了 4 个点 → 4 个点的 `score` 各 +5，
+    #   `share` 之和变成 400%，「覆盖率」这张表自己就不守恒了。
+    #   分摊后单点题与以前完全一致（归一化权重 = 1.0），多点题也满足
+    #   Σshare ≤ 1。口径与掌握度的 `build_allocation` 一致。
+    by_q: dict[int, list[tuple[int, float]]] = {}
     node_names: dict[int, str] = {}
     for link in links:
-        by_q.setdefault(link.question_id, []).append(link.knowledge_node_id)
+        by_q.setdefault(link.question_id, []).append(
+            (link.knowledge_node_id, float(link.weight or 0)))
         node_names[link.knowledge_node_id] = link.knowledge_node.name
 
     counts: dict[int, int] = {}
     scores: dict[int, float] = {}
     untagged: list[int] = []
     for it in items:
-        nids = by_q.get(it.question_id) or []
-        if not nids:
+        pairs = by_q.get(it.question_id) or []
+        if not pairs:
             untagged.append(it.seq)
             continue
-        for nid in nids:
+        #: `Σweight` 为 0（历史脏数据：全被写成 0）时退回等分，
+        #  不静默把这一题的覆盖算成 0。
+        wsum = sum(w for _, w in pairs) or float(len(pairs))
+        for nid, w in pairs:
             counts[nid] = counts.get(nid, 0) + 1
-            scores[nid] = scores.get(nid, 0.0) + float(it.score or 0)
+            share = (w / wsum) if wsum else 1.0 / len(pairs)
+            scores[nid] = scores.get(nid, 0.0) + float(it.score or 0) * share
 
     total_score = sum(float(i.score or 0) for i in items) or 1.0
     nodes = [

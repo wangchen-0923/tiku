@@ -35,6 +35,7 @@ from apps.questionbank.views import (
     QuestionMarkQueueView,
     QuestionGenerateExplanationView,
     QuestionSetKnowledgeBatchView,
+    QuestionNodeOptionsView,
     QuestionSetKnowledgeView,
     QuestionSimilarView,
     QuestionSourceStatusView,
@@ -115,6 +116,10 @@ urlpatterns: list = [
     path("<int:pk>/set-knowledge/",
          QuestionSetKnowledgeView.as_view(),
          name="set-knowledge"),
+    # ★ 2026-12-01 一题多知识点：编辑抽屉的知识点候选（主/次分开给）
+    path("<int:pk>/node-options/",
+         QuestionNodeOptionsView.as_view(),
+         name="node-options"),
     # ★ 副本来源与漂移（U15）
     path("<int:pk>/source-status/",
          QuestionSourceStatusView.as_view(), name="source-status"),

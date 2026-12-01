@@ -1244,6 +1244,8 @@ class QuestionService:
         task_id: int | None = None,
         options: list[dict] | None = None,
         node_ids: list[int] | None = None,
+        #: ★ 2026-12-01 一题多知识点：显式主知识点；不传取 `node_ids[0]`。
+        primary_node_id: int | None = None,
         explanation: str = "",
         difficulty: float | None = None,
         difficulty_source: str | None = None,
@@ -1469,11 +1471,12 @@ class QuestionService:
                 src_path=FigureSrcPath.MANUAL,
             )
 
-        # 知识点关联
+        # 知识点关联（一题可挂多个：主 1 个 + 次 N 个）
         if node_ids:
             QuestionService.link_knowledge(
                 org_id=org_id, question_id=q.id, node_ids=node_ids,
                 source=KnowledgeLinkSource.TEACHER,
+                primary_node_id=primary_node_id,
             )
 
         q.sync_difficulty_band(save=True)
@@ -1794,6 +1797,67 @@ class QuestionService:
         return c.grade_band
 
     # ── 知识点关联 ──
+    #
+    #  ★★ 2026-12-01「一题多知识点」：一道选择题的四个选项可能分别考四个
+    #     知识点，题只挂一个点会让另外三个考点永远「0 题」——按那些点做
+    #     学情与个性化练习永远是空，而且不会报错。
+    #
+    #     模型层早就支持（`QuestionKnowledge` 一行一个点 + `weight` +
+    #     `is_primary`），缺的是写入端：原来 `weight` 恒写 1.0、
+    #     不删被取消的旧关联、不校验同课程。
+    #
+    #     规则（全项目只有这一份）：
+    #       · **主知识点有且仅有 1 个**（库层条件唯一索引兜底）
+    #       · 主知识点必须属于**本题所在任务** —— 组卷按「任务 + 知识点」
+    #         抽题，主点决定章节归属；主点跨任务会让题出现在别的章里
+    #       · **次要知识点可以多个、可以跨任务**，但必须同课程
+    #       · 权重：主 1.0、次 0.3。`analytics.mastery.build_allocation`
+    #         按权重归一化分摊，所以 1 主 + 2 次时掌握度按
+    #         0.625 / 0.1875 / 0.1875 记 —— 一份得分率不会因为多标点而翻倍
+    PRIMARY_WEIGHT = Decimal("1.00")
+    SECONDARY_WEIGHT = Decimal("0.30")
+
+    @staticmethod
+    def _assert_nodes_bindable(
+        *, question: Question, nodes: list, primary_id: int,
+    ) -> None:
+        """多知识点挂载的判据（唯一一处，`link_knowledge` 与
+        `set_primary_knowledge` 共用）。
+
+        ★ 两个入口各写一套的后果：补标页允许的挂法，编辑页拒绝；
+          老师在哪个页面操作，结论不一样，而这类分叉**不会报错**。
+        """
+        primary_node = next((n for n in nodes if n.pk == primary_id), None)
+        if primary_node is None:
+            raise ValidationFailed(detail="主知识点不在关联列表内")
+
+        if question.course_id:
+            off_course = sorted({
+                n.course_id for n in nodes if n.course_id != question.course_id
+            } - {None})
+            if off_course:
+                raise ValidationFailed(
+                    detail=(
+                        "这些知识点不属于本题所在课程（课程 id："
+                        + "、".join(str(c) for c in off_course)
+                        + "）。一道题只能挂本课程的知识点。"
+                    ),
+                    extra={"conflict_course_ids": off_course},
+                )
+
+        # ★ 只约束**主**知识点同任务：次要知识点常常正是「别的章节里
+        #   被这道题顺带考到的概念」，一律要求同任务就又把多挂堵死了。
+        if question.task_id and primary_node.task_id != question.task_id:
+            raise ValidationFailed(
+                detail=(
+                    f"主知识点属于任务「{getattr(primary_node.task, 'name', '?')}」，"
+                    f"而本题属于任务「{getattr(question.task, 'name', '?')}」。"
+                    "主知识点决定这道题归哪一章，必须和题目同任务；"
+                    "如果只是想「顺带考到」它，请把它设为次要知识点。"
+                ),
+                extra={"primary_must_share_task": question.task_id},
+            )
+
     @staticmethod
     @transaction.atomic
     def link_knowledge(
@@ -1803,53 +1867,173 @@ class QuestionService:
         node_ids: list[int],
         source: str = KnowledgeLinkSource.TEACHER,
         primary_node_id: int | None = None,
+        weights: dict[int, float] | None = None,
+        operator_id: int | None = None,
     ) -> int:
-        """给题目挂知识点。
+        """把题目的知识点关联**整体设为** `node_ids`（全量替换）。
 
         契约：
-          - 一个题**只能有一个** `is_primary=True`（库层唯一约束）
-          - `primary_node_id` 不传时取 `node_ids` 第一个为主知识点
-          - 重复挂同一知识点时更新而非报错（幂等）
+          - `node_ids` 是「这道题涉及的全部知识点」，**不在列表里的旧关联会被删除**
+            （原来只 update_or_create，于是编辑页取消勾选后刷新又出现，
+            老师以为没保存成功，反复点）
+          - `primary_node_id` 不传时：保留原主（若仍在列表内）→ 否则取第一个
+          - 权重：主 1.0、次 0.3；`weights` 可按点覆盖（导入/AI 用）
+          - 幂等：集合、主次、权重都没变 → 不写库、不记审计
 
-        返回新增/更新的关联条数。
+        返回关联条数。空列表是「清空关联」，不是「不变」。
         """
-        if not node_ids:
-            return 0
-
         from apps.knowledge.models import KnowledgeNode
 
-        valid = set(
+        q = QuestionService._must_get(org_id, question_id)
+
+        if not node_ids:
+            # ★ 显式空列表 = **清空关联**，不是「不变」。
+            #   调用方都有 `if node_ids is not None` 守卫（不传 ≠ 传空），
+            #   所以这里把「传了空」当清空不会误伤。
+            #   ★ 原来这里直接 `return 0` —— 于是编辑页把知识点全删掉、
+            #     保存、刷新，关联原样还在，老师以为没保存成功。
+            old_links = list(
+                QuestionKnowledge.objects.for_org(org_id)
+                .filter(question=q).select_related("knowledge_node")
+            )
+            if not old_links:
+                return 0
+            QuestionKnowledge.objects.for_org(org_id).filter(
+                question=q).delete()
+            if operator_id is not None:
+                audit_log.record_strict(
+                    A_QUESTION_KNOWLEDGE, q, operator_id, org_id=org_id,
+                    before={"links": [
+                        {
+                            "node_id": x.knowledge_node_id,
+                            "node_code": getattr(x.knowledge_node, "code", ""),
+                            "is_primary": x.is_primary,
+                            "weight": str(x.weight),
+                        }
+                        for x in old_links
+                    ]},
+                    after={"links": []},
+                    reason="清空题目知识点关联",
+                )
+            return 0
+        ids = list(dict.fromkeys(int(i) for i in node_ids if i))
+        nodes = list(
             KnowledgeNode.objects.for_org(org_id)
-            .filter(id__in=node_ids)
-            .values_list("id", flat=True)
+            .filter(pk__in=ids, deleted_at__isnull=True)
+            .select_related("task")
         )
-        bad = set(node_ids) - valid
-        if bad:
-            raise ValidationFailed(detail=f"知识点不存在：{sorted(bad)}")
+        if len(nodes) != len(ids):
+            bad = sorted(set(ids) - {n.pk for n in nodes})
+            raise ValidationFailed(detail=f"知识点不存在：{bad}")
 
-        primary = primary_node_id or node_ids[0]
-        if primary not in valid:
-            raise ValidationFailed(detail="主知识点不在关联列表内")
+        existing = list(
+            QuestionKnowledge.objects.for_org(org_id)
+            .filter(question=q)
+            .select_related("knowledge_node")
+        )
+        old_primary = next((x for x in existing if x.is_primary), None)
+        if primary_node_id:
+            primary = int(primary_node_id)
+        elif old_primary and old_primary.knowledge_node_id in ids:
+            # ★ 老师只加/删次要知识点时，**不要顺手改主**：
+            #   主知识点决定这道题归哪一章，被一次无关的编辑挪走，
+            #   组卷与学情都会跟着漂，而界面上看不出发生过什么。
+            primary = old_primary.knowledge_node_id
+        else:
+            primary = ids[0]
 
-        # 先撤销旧的主归属，避免撞唯一约束
+        QuestionService._assert_nodes_bindable(
+            question=q, nodes=nodes, primary_id=primary,
+        )
+
+        before = [
+            {
+                "node_id": x.knowledge_node_id,
+                "node_code": getattr(x.knowledge_node, "code", ""),
+                "is_primary": x.is_primary,
+                "weight": str(x.weight),
+            }
+            for x in existing
+        ]
+        # ★★ 权重不能一律按档位重写。
+        #
+        #   真库里已有 1034 道题挂了多个知识点，权重是 0.70/0.30、0.80/0.20
+        #   这类**精细比例**（导入时按选项考查比重给的）。而编辑抽屉会
+        #   把 `node_ids` 全量回传 —— 只要老师改了一个错别字，就会把所有
+        #   权重冲成默认档，掌握度分摊比例随之改变，**而界面上看不出发生过什么**。
+        #
+        #   规则：
+        #     · 主次**没变** → 保留原权重（幂等：只改题干不碰归因）
+        #     · 新成为主 → 1.0；新成为次 → 0.3
+        #     · 显式 `weights` → 覆盖（导入/AI 用）
+        want: dict[int, tuple[bool, Decimal]] = {}
+        old_by_node = {x.knowledge_node_id: x for x in existing}
+        for nid in ids:
+            is_primary = nid == primary
+            old = old_by_node.get(nid)
+            if old is not None and old.is_primary == is_primary:
+                weight = Decimal(str(old.weight))
+            elif is_primary:
+                weight = QuestionService.PRIMARY_WEIGHT
+            else:
+                weight = QuestionService.SECONDARY_WEIGHT
+            override = (weights or {}).get(nid)
+            if override is not None:
+                weight = Decimal(str(override))
+            want[nid] = (is_primary, weight)
+
+        # 幂等判据：集合 + 主次 + 权重逐项比对（不按「有没有传参数」）
+        now_state = {
+            x.knowledge_node_id: (x.is_primary, Decimal(str(x.weight)))
+            for x in existing
+        }
+        if now_state == want:
+            return len(ids)
+
+        # ① 先撤销旧的主归属，避免撞 `uq_question_primary_node`
         QuestionKnowledge.objects.for_org(org_id).filter(
-            question_id=question_id, is_primary=True
+            question=q, is_primary=True,
         ).update(is_primary=False)
 
-        n = 0
-        for nid in node_ids:
+        # ② 删除被取消的知识点（全量替换的关键一步）
+        dropped = sorted(set(now_state) - set(want))
+        if dropped:
+            QuestionKnowledge.objects.for_org(org_id).filter(
+                question=q, knowledge_node_id__in=dropped,
+            ).delete()
+
+        # ③ 写入/更新
+        for nid, (is_primary, weight) in want.items():
             QuestionKnowledge.objects.update_or_create(
-                question_id=question_id,
+                question=q,
                 knowledge_node_id=nid,
                 defaults={
                     "org_id": org_id,
-                    "is_primary": nid == primary,
+                    "is_primary": is_primary,
                     "source": source,
-                    "weight": 1.0,
+                    "weight": weight,
                 },
             )
-            n += 1
-        return n
+
+        if operator_id is not None:
+            audit_log.record_strict(
+                A_QUESTION_KNOWLEDGE, q, operator_id, org_id=org_id,
+                before={"links": before},
+                after={
+                    "links": [
+                        {
+                            "node_id": nid,
+                            "is_primary": is_primary,
+                            "weight": str(weight),
+                        }
+                        for nid, (is_primary, weight) in want.items()
+                    ],
+                    "primary_node_id": primary,
+                    "source": source,
+                },
+                reason="题目知识点关联整体更新（一题多知识点）",
+            )
+        return len(ids)
 
     # ── 状态流转 ──
     @staticmethod
@@ -2629,16 +2813,12 @@ class QuestionEditService:
         if node is None:
             raise ValidationFailed(detail="知识点不存在")
 
-        # ★ 校验「该知识点属于该题的任务」（15 文档的 AI 提示词里
-        #   「只能从下列选择」就是这个约束）。
-        #   ★ 不校验的话老师会跨任务挂点，而组卷按任务+知识点取数，
-        #     跨任务的挂点会让「按知识点抽题」抽出不属于该章的题。
-        if q.task_id and node.task_id != q.task_id:
-            raise ValidationFailed(
-                detail=(f"该知识点属于任务「{getattr(node.task, 'name', '?')}」，"
-                        f"而本题属于任务「{getattr(q.task, 'name', '?')}」——"
-                        f"只能挂本题所在任务下的知识点"),
-            )
+        # ★ 校验与 `link_knowledge` **同一处**（`_assert_nodes_bindable`）：
+        #   补标页与编辑页曾经各写一套，补标允许的挂法编辑页拒绝，
+        #   老师在哪个页面操作结论都不一样，而这类分叉不会报错。
+        QuestionService._assert_nodes_bindable(
+            question=q, nodes=[node], primary_id=node.id,
+        )
 
         links = list(QuestionKnowledge.objects.for_org(org_id).filter(
             question=q))
@@ -2669,9 +2849,9 @@ class QuestionEditService:
         # ① 先降旧的（保留关联，只改标记与权重）
         if old_primary is not None and old_primary.knowledge_node_id != node.id:
             old_primary.is_primary = False
-            # ★ 权重降到次要档（0.3）而不是 0：
+            # ★ 权重降到次要档而不是 0：
             #   0 会让它等同「无关」，而它其实是「也可能是这个点」。
-            old_primary.weight = Decimal("0.30")
+            old_primary.weight = QuestionService.SECONDARY_WEIGHT
             old_primary.save(update_fields=["is_primary", "weight"])
 
         # ② 再升新的（已存在则升，不存在则建）
@@ -2929,6 +3109,7 @@ class QuestionEditService:
         cognitive_level: str | None = None,
         task_id: int | None = None,
         node_ids: list[int] | None = None,
+        primary_node_id: int | None = None,
         operator_id: int | None = None,
     ) -> Question:
         """编辑题目。只改传入的字段。
@@ -3133,9 +3314,14 @@ class QuestionEditService:
             q.save(update_fields=list(dict.fromkeys(changed)))
 
         if node_ids is not None:
+            # ★ 传 `primary_node_id=None` 时 link_knowledge 会**保留原主**
+            #   （只要它还在列表里），不再无条件把第一个点设成主——
+            #   否则老师只是加一个次要知识点，题的章节归属就被挪走了。
             QuestionService.link_knowledge(
                 org_id=org_id, question_id=question_id,
-                node_ids=list(node_ids), primary_node_id=None,
+                node_ids=list(node_ids),
+                primary_node_id=primary_node_id,
+                operator_id=operator_id,
             )
 
         if before:
