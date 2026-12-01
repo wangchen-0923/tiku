@@ -550,8 +550,7 @@ export interface KnowledgeEntry {
   editable: boolean
   /** 不能改的原因（有题的知识点）。空数组 = 没被 Q7 拦住 */
   blocking_nodes: EntryBlockingNode[]
-  /** 六段结构（存量保留；P3 编辑器以单段 content 为准） */
-  structure?: EntryStructure
+  /** ★ 2026-12-01：`structure` 已删，正文只看 `content`（单段） */
   current_version_no?: number
   /** ★ P3 多块对照：知识卡绑定的原文块（含页码、正文、标记态） */
   block_refs?: Array<{
@@ -574,25 +573,15 @@ export interface KnowledgeEntry {
   }>
 }
 
-/** 条目六段结构。每段独立、可空；细节要点是列表。 */
-export interface EntryStructure {
-  definition: string
-  classification: string
-  principle: string
-  explanation: string
-  application: string
-  key_points: string[]
-}
-
-export const EMPTY_STRUCTURE: EntryStructure = {
-  definition: '', classification: '', principle: '',
-  explanation: '', application: '', key_points: [],
-}
-
-/** 六段的展示名与后端 `EntryRefSection` 对应。 */
-export const STRUCTURE_LABEL: Record<string, string> = {
-  definition: '定义', classification: '分类', principle: '原理',
-  explanation: '解释', application: '应用', key_points: '细节要点',
+/** 题目引用落在条目的哪一段（`QuestionEntryRef.section`）。
+ *
+ * ★ 单段化后条目本身没有段了，这个字段只剩**历史意义**：
+ *   老题可能记的是 DEFINITION 等；新题一律 EXPLANATION。
+ *   保留映射是为了如实显示旧引用，而不是把它们都说成「解释」。
+ */
+export const ENTRY_REF_SECTION_LABEL: Record<string, string> = {
+  DEFINITION: '定义', CLASSIFICATION: '分类', PRINCIPLE: '原理',
+  EXPLANATION: '解释', APPLICATION: '应用', KEY_POINTS: '细节要点',
 }
 
 /** 写条目的白名单。
@@ -608,8 +597,6 @@ export interface EntryWriteBody {
   source_ref?: string
   /** 传了就**整体替换**关联；替换后为空会被后端拒绝 */
   node_ids?: number[]
-  /** 六段结构（存量兼容；P3 编辑器只传 content，不再六段） */
-  structure?: EntryStructure
   /** ★ P3 多块对照：整体替换绑定块；`[]` = 清空 */
   block_ids?: number[]
   /** 本次改了什么（必填，版本留痕） */
@@ -621,7 +608,8 @@ export interface EntryVersion {
   id: number
   version_no: number
   title: string
-  structure: EntryStructure
+  /** 该版本的正文快照（不可变；`structure` 已删，版本内容只看这里） */
+  content: string
   change_note: string
   created_at: string | null
   created_by: string | null
@@ -677,9 +665,8 @@ export async function getEntry(id: number): Promise<KnowledgeEntry> {
 }
 
 export async function createEntry(
-  // ★ `content` 与 `structure` 二选一：结构化录入只传 structure，
-  //   后端 `create_entry` 会把六段结构归一化并生成纯文本快照。
-  body: EntryWriteBody & { title: string; node_ids: number[]; content?: string },
+  // ★ 单段正文：`content` 必填，后端 `create_entry` 直接生成 v1 快照。
+  body: EntryWriteBody & { title: string; node_ids: number[]; content: string },
 ): Promise<KnowledgeEntry> {
   return http.post<KnowledgeEntry>('/api/v1/knowledge/entries/', body)
 }

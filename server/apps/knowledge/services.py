@@ -1222,7 +1222,7 @@ class KnowledgeEntryService:
     #:   并列出这些字段名，而不是静默忽略。
     EDITABLE_FIELDS: frozenset[str] = frozenset({
         "title", "content", "entry_type", "source_type",
-        "source_ref", "status", "node_ids", "structure",
+        "source_ref", "status", "node_ids",
         "change_note", "block_ids",
     })
 
@@ -1245,6 +1245,14 @@ class KnowledgeEntryService:
         if block_ids is None:
             return []
         from apps.knowledge.models import KnowledgeEntryBlockRef, KnowledgeSourceBlock
+
+        # ★ 条目与块必须同机构：本函数只按 `org_id` 过滤块，不校验条目归属。
+        #   视图层取条目时已 `for_org(org_id)`，正常链路走不到这里；
+        #   但脚本/管理命令可以直接调，跨机构绑定不会报错、只会静默写进去。
+        if entry.org_id != org_id:
+            raise ValidationFailed(
+                detail="条目与原文块不属于同一机构，不能绑定",
+            )
 
         ids = list(dict.fromkeys(int(i) for i in block_ids if i))
         blocks = list(KnowledgeSourceBlock.objects.filter(
@@ -1420,13 +1428,12 @@ class KnowledgeEntryService:
     def entry_snapshot(entry: KnowledgeEntry) -> dict[str, Any]:
         """条目的审计快照（`before` / `after` 用）。
 
-        ★ 补上 `structure` / `current_version_no`：升级后条目真相在六段结构，
-          审计只记 `content` 会漏掉老师实际改的定义/应用等段。
+        ★ 2026-12-01 起知识卡是**单段正文**（`structure` 已删），
+          审计只记 `content` + 版本号；不再有第二份内容副本。
         """
         return {
             "title": entry.title,
             "content": entry.content,
-            "structure": getattr(entry, "structure", None) or {},
             "current_version_no": getattr(entry, "current_version_no", 0),
             "entry_type": entry.entry_type,
             "source_type": entry.source_type,
@@ -1437,46 +1444,6 @@ class KnowledgeEntryService:
             ),
         }
 
-    #: 六段结构的标准键与「细节要点」的列表键名。
-    STRUCTURE_KEYS = ("definition", "classification", "principle",
-                      "explanation", "application", "key_points")
-    LIST_KEYS = frozenset({"key_points"})
-
-    @staticmethod
-    def normalize_structure(
-        structure: dict[str, Any] | None, *, content: str = "",
-    ) -> dict[str, Any]:
-        """把传入的六段结构补齐为完整形态，缺的段留空、不编造。
-
-        ★ 对存量条目的双读：调用方没传 `structure` 但传了 `content` 时，
-          把 content 归入「解释」段（与迁移回填口径一致），其余段留空。
-          这样老条目编辑一次就自然过渡到结构化，不会把原文丢掉。
-        """
-        src = structure if isinstance(structure, dict) else {}
-        out: dict[str, Any] = {}
-        for k in KnowledgeEntryService.STRUCTURE_KEYS:
-            v = src.get(k)
-            if k in KnowledgeEntryService.LIST_KEYS:
-                out[k] = list(v) if isinstance(v, (list, tuple)) else []
-            else:
-                out[k] = str(v) if v is not None else ""
-        if not any(out[k] for k in out) and content:
-            out["explanation"] = content
-        return out
-
-    @staticmethod
-    def structure_to_text(structure: dict[str, Any]) -> str:
-        """六段结构 → 纯文本快照（供向量化与全文检索，不改写 content）。"""
-        parts = []
-        for k in KnowledgeEntryService.STRUCTURE_KEYS:
-            v = structure.get(k)
-            if k in KnowledgeEntryService.LIST_KEYS:
-                if v:
-                    parts.append("细节要点：" + "；".join(str(x) for x in v))
-            elif v:
-                parts.append(f"{k}: {v}")
-        return "\n".join(parts)
-
     @staticmethod
     def snapshot_version(
         entry: KnowledgeEntry, *, change_note: str,
@@ -1486,26 +1453,24 @@ class KnowledgeEntryService:
 
         ★★ 快照一旦写下不再修改：题目经 `QuestionEntryRef` 指向具体版本，
           改版只生成新版本，老题依据不漂移。
+        ★ 2026-12-01 起 `content_snapshot` 直接取**单段正文**（`structure`
+          已删）。此前是 `structure_to_text()` 拼的六段文本，而真库里每条
+          六段只有 explanation = content —— 两种口径逐字相同，存量快照无需迁移。
         ★ 必须在 `transaction.atomic` 内调用（由 update/create 保证）。
         """
         from apps.knowledge.models import KnowledgeEntryVersion
 
-        structure = KnowledgeEntryService.normalize_structure(
-            getattr(entry, "structure", None) or {}, content=entry.content or "",
-        )
         next_no = int(getattr(entry, "current_version_no", 0) or 0) + 1
         version = KnowledgeEntryVersion.objects.create(
             entry=entry,
             version_no=next_no,
             title=entry.title,
-            structure=structure,
-            content_snapshot=KnowledgeEntryService.structure_to_text(structure),
+            content_snapshot=entry.content or "",
             change_note=(change_note or "")[:300],
             created_by_id=operator_id,
         )
         entry.current_version_no = next_no
-        entry.structure = structure
-        entry.save(update_fields=["current_version_no", "structure", "updated_at"])
+        entry.save(update_fields=["current_version_no", "updated_at"])
         return version
 
     @staticmethod
@@ -1520,7 +1485,6 @@ class KnowledgeEntryService:
         source_type: str = "TEACHER_INPUT",
         source_ref: str = "",
         created_by_id: int | None = None,
-        structure: dict[str, Any] | None = None,
         change_note: str = "",
         origin_batch_ref: str = "",
         origin_candidate_seq: int | None = None,
@@ -1553,13 +1517,7 @@ class KnowledgeEntryService:
         node_ids = list(dict.fromkeys(int(i) for i in node_ids if i))
         if not node_ids:
             raise ValidationFailed(detail="必须至少关联一个知识点")
-        # ★ 六段结构化：content 与 structure 至少一个有实际内容。
-        #   只传 structure 时 content 可为空（由 normalize_structure 兜底）。
-        has_structure = any(
-            (structure or {}).get(k)
-            for k in KnowledgeEntryService.STRUCTURE_KEYS
-        )
-        if not (content or "").strip() and not has_structure:
+        if not (content or "").strip():
             raise ValidationFailed(detail="条目内容不能为空")
 
         nodes = list(KnowledgeNode.objects.for_org(org_id).filter(id__in=node_ids))
@@ -1602,12 +1560,8 @@ class KnowledgeEntryService:
             KnowledgeEntryNode.objects.create(
                 org_id=org_id, entry=entry, node=n, weight=1.0, source="TEACHER"
             )
-        # ★ 新建即建 v1 不可变快照（决策 D3）；六段结构没传时由 content 归入解释段。
-        initial = KnowledgeEntryService.normalize_structure(
-            structure, content=content,
-        )
-        entry.structure = initial
-        entry.save(update_fields=["structure"])
+        # ★ 新建即建 v1 不可变快照（决策 D3）：正文原样进 `content_snapshot`，
+        #   不再有「六段结构」这一层中间表示。
         KnowledgeEntryService.snapshot_version(
             entry, change_note=change_note or "初始创建",
             operator_id=created_by_id,
@@ -1731,6 +1685,18 @@ class KnowledgeEntryService:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="条目不存在")
 
         # ① 只接受可编辑字段（显式拒绝，不静默忽略）
+        #
+        # ★ `structure` 单列一条提示：六段结构已下线，它不是「只读字段」而是
+        #   「已经不存在的概念」。若混进通用的「外键归属不可改」里，调用方会
+        #   以为换个字段名还能写，而真相是**整条路都没了**，内容必须进 `content`。
+        if "structure" in payload:
+            raise ValidationFailed(
+                detail=(
+                    "六段结构（structure）已下线：知识卡改为单段正文，"
+                    "内容请放在 content 字段。"
+                ),
+                extra={"removed_fields": ["structure"]},
+            )
         unknown = sorted(set(payload) - KnowledgeEntryService.EDITABLE_FIELDS)
         if unknown:
             raise ValidationFailed(
@@ -1803,16 +1769,6 @@ class KnowledgeEntryService:
         ]
         for field in scalar_fields:
             setattr(entry, field, payload[field])
-        # ★ `structure` 归一化：传了六段结构就补齐；只传 content 没传 structure
-        #   时，把 content 归入「解释」段，保证结构不残缺（不静默丢原文）。
-        if "structure" in payload or "content" in payload:
-            structure = KnowledgeEntryService.normalize_structure(
-                payload.get("structure"),
-                content=str(payload.get("content", entry.content) or ""),
-            )
-            entry.structure = structure
-            if "structure" not in scalar_fields:
-                scalar_fields.append("structure")
         if scalar_fields:
             entry.save(update_fields=[*scalar_fields, "updated_at"])
 

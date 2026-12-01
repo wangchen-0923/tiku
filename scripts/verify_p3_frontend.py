@@ -316,7 +316,9 @@ def main() -> None:
             web = Path("D:/tiku/web/src")
             kb_view = (web / "views/KnowledgeBaseView.vue").read_text(encoding="utf-8")
             drawer = (web / "components/QuestionDetailDrawer.vue").read_text(encoding="utf-8")
-            editor = (web / "components/StructuredEntryEditor.vue").read_text(encoding="utf-8")
+            # ★ 2026-12-01：两套编辑器（六段 / 旧单段）合并为
+            #   `KnowledgeEntryEditor.vue`，读它才是当前实现。
+            editor = (web / "components/KnowledgeEntryEditor.vue").read_text(encoding="utf-8")
             api = (web / "api/knowledge.ts").read_text(encoding="utf-8")
             check(
                 all(s in kb_view for s in [
@@ -337,6 +339,16 @@ def main() -> None:
                     "block_ids", "listNodeDocuments", "单段正文", "多块对照",
                 ]),
                 "知识卡编辑器改为单段 + 多块对照（不传 structure）",
+            )
+            # ★ 不能只查 `"structure" not in text`：两个文件里都有
+            #   「structure 已删」这类**注释**，那样会永远红。
+            #   判据落在**代码形态**上：类型声明与读字段。
+            check(
+                "EntryStructure" not in api
+                and "structure?:" not in api
+                and "entry.structure" not in editor
+                and "structureToContent" not in editor,
+                "编辑器与 API 类型里不再有六段 structure（已物理删列）",
             )
             check(
                 all(s in api for s in [

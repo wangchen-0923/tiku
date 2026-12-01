@@ -612,10 +612,12 @@ class KnowledgeEntry(SoftDeleteModel):
     )
 
     title = models.CharField(_("标题"), max_length=300, blank=True, default="")
+    #: ★★ 2026-12-01 P3 收口：**单段正文是唯一事实源**。
+    #:   原 `structure`（六段 JSON）物理删除。删前已核过真库：
+    #:   3128 条条目的 `structure` 只有 `explanation` 且与 `content` 逐字相同
+    #:   （非 explanation 段全为空），删除**零信息损失**；
+    #:   版本快照 `KnowledgeEntryVersion.content_snapshot` 同样已存全文。
     content = models.TextField(_("内容"))
-    #: 六段结构（定义/分类/原理/解释/应用/细节要点[]）。存量条目从 content 回落，
-    #: 读取一律以 structure 为准、为空再读 content（双读期）。
-    structure = models.JSONField(_("六段结构"), default=dict)
     #: 当前不可变版本号。v1 由迁移回填，之后每次编辑生成 v2+。
     current_version_no = models.IntegerField(_("当前版本号"), default=0, db_default=0)
     entry_type = models.CharField(
@@ -1308,7 +1310,8 @@ class KnowledgeEntryVersion(models.Model):
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     version_no = models.IntegerField(_("版本号"))
     title = models.CharField(_("条目标题"), max_length=300)
-    structure = models.JSONField(_("六段结构"), default=dict)
+    #: ★ 2026-12-01：`structure` 已删（单段正文）。版本正文看 `content_snapshot`，
+    #:   这才是不可变快照的**唯一**事实源；`structure` 当年只是它的结构化重复。
     content_snapshot = models.TextField(_("纯文本快照"), blank=True)
     embedding = models.JSONField(_("版本向量"), null=True, blank=True)
     change_note = models.CharField(_("变更说明"), max_length=300, blank=True)
@@ -1440,8 +1443,12 @@ class QuestionEntryRef(models.Model):
 #    → KnowledgeEntry（知识卡，多块 M2M）→ QuestionEntryRef（引用版本）
 #      → QuestionEvidenceRef（逐条引文证据）
 #
-#  ★ 本期只做加法：不删 KnowledgeEntry.structure / QuestionEntryRef.section，
-#    那些是 P0 的破坏性变更（牵动 13 处在用代码 + 1998 条存量数据）。
+#  ★ 2026-12-01 已做一半 P0：`KnowledgeEntry.structure` 与
+#    `KnowledgeEntryVersion.structure` 物理删除（单段正文；删前核过真库，
+#    六段只有 explanation = content，零信息损失）。
+#    `QuestionEntryRef.section` / `section_index` **暂留**：单段后恒为
+#    EXPLANATION / 0，但它在 AI 生成链路里被写入（generation / explain_service），
+#    下线要连 quote 契约一起改，单独一轮做（跟踪表 P1-32）。
 # ══════════════════════════════════════════════════════════════
 
 

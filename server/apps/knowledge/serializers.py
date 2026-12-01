@@ -261,8 +261,8 @@ class KnowledgeEntrySerializer(serializers.ModelSerializer):
             "id", "title", "content", "entry_type", "source_type",
             "source_ref", "course_id", "chapter_id",
             "node_ids", "status", "cited_count", "adopted_count",
-            # ★ 六段结构 + 版本（2026-11-24）：前端结构化编辑器读这两个字段。
-            "structure", "current_version_no",
+            # ★ 单段正文 + 版本（2026-12-01：`structure` 已删，正文只看 content）
+            "current_version_no",
             "created_at", "updated_at",
             "owner", "editable", "blocking_nodes", "block_refs",
         ]
@@ -583,10 +583,11 @@ class EntryCreateSerializer(serializers.Serializer):
         help_text="★ 不接受：章节归属由知识点反推",
     )
     title = serializers.CharField(max_length=200)
-    # ★ 2026-11-24 六段结构化：`content` 可空，改由 `structure` 承载内容。
-    #   两者都空会被 service 层拒绝（不静默建空条目）。
+    # ★ 2026-12-01 起知识卡是**单段正文**：`content` 必填（服务层再兜一次空值）。
     content = serializers.CharField(required=False, allow_blank=True, default="")
-    structure = serializers.JSONField(required=False, default=dict)
+    #: ★ 六段结构已下线。**保留声明只为报错** —— 不声明的话 DRF 会把这个键
+    #:   静默丢掉，调用方会以为六段写进去了（201 但内容消失，最坏的一种）。
+    structure = serializers.JSONField(required=False)
     entry_type = serializers.CharField(
         required=False, allow_blank=True, default="CONCEPT", max_length=30)
     source_type = serializers.CharField(
@@ -607,6 +608,20 @@ class EntryCreateSerializer(serializers.Serializer):
         child=serializers.IntegerField(), required=False, allow_empty=True,
         default=list,
     )
+
+    def validate_structure(self, value):
+        """★ 六段结构已下线：显式报错，不静默忽略。
+
+        ★ 这里是**字段级**校验，`ValidationError` 必须传**字符串**：
+          DRF 会自己套成 `{structure: [说明]}`。传 dict 会被再包一层，
+          变成 `{"structure": {"structure": [...]}}` —— 接口 message 就成了
+          一坨 repr，老师看不懂（实测过一次）。
+          （`validate()` 那种**对象级**校验才必须传 dict，两者规则相反。）
+        """
+        raise serializers.ValidationError(
+            "六段结构（structure）已下线：知识卡改为单段正文。"
+            "请把内容放进 content 字段。",
+        )
 
     def validate(self, attrs: dict) -> dict:
         """归一化成**去重后的 `node_ids`**，并拒绝上面那两种写法。
@@ -722,6 +737,16 @@ class EntryUpdateSerializer(serializers.Serializer):
     #: ★ P3 多块对照：整体替换来源块绑定；`[]` = 清空（不是「不变」）。
     block_ids = serializers.ListField(
         child=serializers.IntegerField(), required=False, allow_empty=True)
+
+    def validate_structure(self, value):
+        """★ 六段结构已下线：显式报错（与创建接口同一口径）。
+
+        ★ 字段级校验传字符串（见创建序列化器同名方法的说明）。
+        """
+        raise serializers.ValidationError(
+            "六段结构（structure）已下线：知识卡改为单段正文。"
+            "请把内容放进 content 字段。",
+        )
 
     def to_internal_value(self, data):
         """★ 未声明字段**报错**，不静默丢弃。

@@ -175,7 +175,7 @@ def main() -> int:
             from apps.knowledge.models import KnowledgeEntryVersion
             version = KnowledgeEntryVersion.objects.create(
                 entry=entry, version_no=1, title=entry.title,
-                structure={}, content_snapshot=entry.content)
+                content_snapshot=entry.content)
             add = EntryVersionService.add_reference(
                 org_id=ORG_ID, question_id=question.pk,
                 entry_version_id=version.pk,

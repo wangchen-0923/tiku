@@ -36,10 +36,9 @@ import type {
 import { ApiError } from '@/api/http'
 import { LEVEL } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
-import KnowledgeEntryPanel from '@/components/KnowledgeEntryPanel.vue'
+import KnowledgeEntryEditor from '@/components/KnowledgeEntryEditor.vue'
 import NodeTagPanel from '@/components/NodeTagPanel.vue'
 import NodeOpsPanel from '@/components/NodeOpsPanel.vue'
-import StructuredEntryEditor from '@/components/StructuredEntryEditor.vue'
 
 // ══════════════════════════════════════════════════
 //  基础状态
@@ -496,7 +495,6 @@ async function saveTask(): Promise<void> {
 // ══════════════════════════════════════════════════
 
 /** 知识库条目的两种编辑形态：legacy（单段内容）/ structured（六段+版本）。 */
-const entryMode = ref<'legacy' | 'structured'>('structured')
 
 const nodeDlg = ref(false)
 const nodeMode = ref<'create' | 'edit'>('create')
@@ -1234,24 +1232,13 @@ const REVIEW_LABEL: Record<string, string> = {
         </div>
       </section>
 
-      <!-- ★ 知识点下的知识库条目（2026-10-23：条目归属老师个人，
-           在与「结构」同一页里就能管，不必再猜去哪儿改）
-           ★ 2026-11-24 升级：新增六段结构化编辑 + 版本留痕，默认用它。 -->
+      <!-- ★ 知识点下的知识卡（2026-12-01 收口为一套编辑器）
+           ★★ 曾经并列两套（六段结构化 / 旧版单段），判据各写一遍：
+             旧版允许改「有题」知识点下的卡、结构化版不允许；旧版没有依据块。
+             老师在哪一页点，规则就不一样，而这类分叉不会报错。
+             现在只有 `KnowledgeEntryEditor`：单段正文 + 多块对照。 -->
       <template v-if="selected?.type === 'NODE'">
-        <div class="km__entry-mode">
-          <el-radio-group v-model="entryMode" size="small">
-            <el-radio-button value="structured">结构化条目（推荐）</el-radio-button>
-            <el-radio-button value="legacy">旧版单段</el-radio-button>
-          </el-radio-group>
-        </div>
-        <StructuredEntryEditor
-          v-if="entryMode === 'structured'"
-          :node-id="selected.id"
-          :nodes="allNodes"
-          @changed="reloadAfterEntryChange"
-        />
-        <KnowledgeEntryPanel
-          v-else
+        <KnowledgeEntryEditor
           :node-id="selected.id"
           :nodes="allNodes"
           @changed="reloadAfterEntryChange"
@@ -1606,7 +1593,6 @@ const REVIEW_LABEL: Record<string, string> = {
 </template>
 
 <style scoped>
-.km__entry-mode { display: flex; justify-content: flex-end; margin: 8px 0; }
 .km__head {
   display: flex;
   align-items: flex-start;

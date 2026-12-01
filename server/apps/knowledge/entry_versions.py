@@ -57,7 +57,9 @@ class EntryVersionService:
                 "id": v.pk,
                 "version_no": v.version_no,
                 "title": v.title,
-                "structure": v.structure or {},
+                # ★ 2026-12-01：`structure` 已删。版本正文看 `content_snapshot`
+                #   （不可变快照的唯一事实源），列表里直接给出，前端不必再拼。
+                "content": v.content_snapshot,
                 "change_note": v.change_note,
                 "created_at": v.created_at.isoformat() if v.created_at else None,
                 "created_by": (
@@ -69,21 +71,19 @@ class EntryVersionService:
 
     @staticmethod
     def read_current(org_id: int, entry_id: int) -> dict[str, Any]:
-        """读条目当前内容（六段优先、content 回落的双读）。"""
-        from apps.knowledge.services import KnowledgeEntryService
+        """读条目当前内容。
 
+        ★ 2026-12-01 起只有**单段正文**一条口径（`structure` 已删）：
+          返回 `content` 与版本号，不再有 `structure` 字段。
+        """
         entry = KnowledgeEntry.objects.filter(
             pk=entry_id, org_id=org_id, deleted_at__isnull=True,
         ).first()
         if entry is None:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="条目不存在")
-        structure = KnowledgeEntryService.normalize_structure(
-            getattr(entry, "structure", None) or {}, content=entry.content or "",
-        )
         return {
             "id": entry.pk,
             "title": entry.title,
-            "structure": structure,
             "current_version_no": getattr(entry, "current_version_no", 0),
             "content": entry.content,
         }

@@ -103,8 +103,9 @@ def run() -> None:
     )
     v1 = KnowledgeEntryVersion.objects.filter(entry=entry).order_by("version_no").first()
     check("创建即建 v1", v1 is not None and v1.version_no == 1)
-    check("v1 结构归入解释段", v1.structure.get("explanation") == "原始解释内容",
-          str(v1.structure))
+    # ★ 2026-12-01：六段已删，版本正文只看 content_snapshot。
+    check("v1 正文快照 == 原始内容", v1.content_snapshot == "原始解释内容",
+          str(v1.content_snapshot))
     KnowledgeEntryService.update_entry(
         org_id=org.pk, entry_id=entry.pk,
         payload={"content": "改后的内容", "change_note": "测试改版"},
@@ -113,8 +114,10 @@ def run() -> None:
     v2 = KnowledgeEntryVersion.objects.filter(entry=entry).order_by("-version_no").first()
     v1.refresh_from_db()
     check("编辑生成 v2", v2.version_no == 2, f"got {v2.version_no}")
-    check("v1 不被改写", v1.structure.get("explanation") == "原始解释内容")
-    check("v2 是新内容", v2.structure.get("explanation") == "改后的内容")
+    check("v1 不被改写", v1.content_snapshot == "原始解释内容",
+          str(v1.content_snapshot))
+    check("v2 是新内容", v2.content_snapshot == "改后的内容",
+          str(v2.content_snapshot))
 
     print("\n[2] 只读闸①：考纲标签在知识点页改/删")
     preset_tag = KnowledgeTag.objects.create(

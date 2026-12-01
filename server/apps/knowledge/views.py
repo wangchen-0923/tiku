@@ -899,14 +899,10 @@ class EntryListCreateView(APIView):
             title=v["title"], content=v["content"],
             entry_type=v.get("entry_type", "CONCEPT"),
             source_type=v.get("source_type", "TEACHER_INPUT"),
-            # ★ `source_ref` 至今**没被 `EntryCreateSerializer` 声明**：
-            #   DRF 会静默丢掉调用方传的值，于是这里永远是 `""`
-            #   （实测：传 `source_ref="AI 拆条 批次#12"` → 201 但库里为空）。
-            #   与本次修的 `node_ids` 是同一个坑，本次未改，只记录。
+            # ★ `source_ref` 已在 `EntryCreateSerializer` 显式声明（2026-10-17 修），
+            #   这里能取到调用方传的值；此前未声明时 DRF 静默丢弃、库里永远空串。
             source_ref=v.get("source_ref", ""),
             created_by_id=request.user.id,
-            # ★ 六段结构录入（2026-11-24）：`content` 可空，结构由 normalize 兜底。
-            structure=v.get("structure"),
             change_note=str(request.data.get("change_note") or ""),
             block_ids=v.get("block_ids"),
         )

@@ -814,3 +814,85 @@ knowledge_import_parse D7 / p1_regression 连带）。另外 3 条
 **有效结果 196/200**，剩 4 条为既定基线（a1_a42 / ai_practice / crop_vision 演示数据 /
 p1_regression 连带）。所有知识库脚本全绿：p1 38、p2 27、p3 26、p4 44、p4.5 31、
 p4.6 28、p5 9、切块 18、import_parse **107/0**、task_runs 46、契约 22、repo_hygiene OK。
+
+---
+
+## 十五、P3 收口 · 单段知识卡 + 多块对照（2026-12-01）
+
+### 15.1 为什么做
+
+P3 阶段曾并列**两套**知识卡编辑器：
+
+| 编辑器 | 有依据块 | 能归档/删除 | 判据 |
+|---|---|---|---|
+| `StructuredEntryEditor.vue`（六段表单） | 有 | 无 | 卡片「有题」也可改 |
+| `KnowledgeEntryPanel.vue`（旧版单段） | 无 | 有 | 只按归属判 |
+
+同一张表、两处入口，规则却不一样 —— 老师在哪个页面点，得到的结论不同，
+而这类分叉**不会报错**。同时 `KnowledgeEntry.structure` 与
+`KnowledgeEntryVersion.structure` 是同一份内容的第二、第三份副本。
+
+### 15.2 删列前先证明零损失（不是「应该没事」）
+
+真库（本地 15433）逐条核对，**不是抽样**：
+
+| 对象 | 行数 | 结论 |
+|---|---|---|
+| `knowledge_entry.structure` | 3255（含软删） | 只有 `explanation`，且与 `content` **逐字相同**；`definition / classification / principle / application / key_points` 全空 → **0 行有额外信息** |
+| `knowledge_entry_version.structure` | 3255 | `content_snapshot` 已存全文（老版本就是纯文本），版本内容不依赖 structure |
+
+两条硬证据：`verify_entry_single_segment.py` 里断言「在用条目 content 全非空」
+「版本 content_snapshot 全非空」；删列前把两列 JSON 全量备份到
+`artifacts/knowledge_structure_backup_20261201.json`（1.6 MB）。
+
+### 15.3 改动
+
+| 层 | 改动 |
+|---|---|
+| 模型 | 删 `KnowledgeEntry.structure`、`KnowledgeEntryVersion.structure`（迁移 `knowledge/0014`，已应用） |
+| 服务 | `create_entry` / `update_entry` 不再读写 structure；`snapshot_version` 直接 `content_snapshot = entry.content`；删掉 `normalize_structure` / `structure_to_text` / `STRUCTURE_KEYS`（单一事实源） |
+| 入口 | `PATCH`/`POST` 传 `structure` → **400 + `removed_fields:["structure"]`**（字段声明保留只为报错；不声明会被 DRF **静默丢弃**，201 但内容消失） |
+| 读接口 | 条目序列化 / 版本列表 / `read_current` / 审计快照都只给 `content`；版本列表新增 `content`（快照正文），不再有 `structure` |
+| 防跨机构 | `set_entry_blocks` 增断言：`entry.org_id != org_id` → 400（此前只按 org 过滤块，脚本直调可跨机构写进去） |
+| 前端 | 两套编辑器合并为 `KnowledgeEntryEditor.vue`：单段正文 + 右侧依据原文逐块对照 + 选块弹层 + 版本历史/引用追溯 + 归档/删除 + 不可改原因；`KnowledgeManageView` 去掉「结构化/旧版」切换；`KnowledgeView` 同步换成同一组件 |
+| API 类型 | 删 `EntryStructure / EMPTY_STRUCTURE / STRUCTURE_LABEL`，`EntryVersion.structure` → `content`；`EntryWriteBody` 去掉 structure |
+
+### 15.4 截图抓到的真缺陷（已修）
+
+打开知识点后编辑器**整个不渲染**，但 `vue-tsc`、接口、构建全绿：
+
+```
+ReferenceError: Cannot access 'dlg' before initialization
+  at closeEditor (KnowledgeEntryEditor.vue)  ← watch(..., {immediate:true}) 在 setup 里立刻执行
+```
+
+`watch(() => props.nodeId, () => { load(); closeEditor() }, { immediate: true })`
+写在 `const dlg = ref(false)` **之前**，回调先跑 → TDZ。Vue 只留一条
+`Unhandled error during execution of watcher callback`，页面表现就是「编辑器没出来」。
+修法：切换知识点时只 `load()`；`closeEditor` 的 watch 放到所有状态声明之后。
+
+### 15.5 有意保留的一项
+
+`QuestionEntryRef.section / section_index` 单段后恒为 `EXPLANATION / 0`，
+但它在 AI 生成链路被写入（`generation.py`、`explain_service.py`、
+`entry_versions.add_reference`），下线要连「引文 → 段落」契约一起改。
+本轮只登记（跟踪表 **P1-32**），不做半截删除。
+
+### 15.6 验证
+
+- `scripts/verify_entry_single_segment.py` **28/28**（必定回滚事务里自建机构/课程/任务/知识点/资产/资料/块）：
+  列已删（`information_schema` + `_meta` 双查）、存量正文不空、建卡 v1 快照 == 正文、
+  改正文 v2 且 v1 不变、服务层与两个序列化器都拒 structure（且被拒的创建**不落库**）、
+  读接口四处都只有 content、多块对照按 `block_refs` 取到原文、跨机构绑定 400。
+- 受影响回归：P4 44/44、知识服务 30/30、契约 22/22、task_runs 46/46、
+  考纲 P0 21/21、P1 HTTP 38/38、P3 前端 27/27、import_parse 107/0（D7 已闭）、
+  P4.5 异步 31/31。
+- 真机 6 张截图：`artifacts/p3_single_segment/`，画廊 + 长图在 `artifacts/p3_album/`。
+  全程**未保存**（勾选 2 块只看对照，关掉即丢弃），库未产生新版本。
+- `vue-tsc` 0、`vite build` 通过、`django check` 0、`makemigrations --check` 无漂移。
+
+**全量验收**（`artifacts/verify-all-p3-20261201.md`）：**197/201 跑通、43.7 分钟、0 个新故障**。
+4 条「如实判红」与上一轮基线**完全一致**（`acceptance_a1_a42` / `ai_practice_api` /
+`crop_vision_input` 演示数据 / `p1_regression` 连带），本轮未引入新红。
+知识库全链在新代码下全绿：p1 38、p2 27、p3 27、p4 44、p4.5 31、p4.6 28、p5 9、
+单段 28、切块 18、import_parse 107、extract_api 103、task_runs 46、契约 22、repo_hygiene 23。

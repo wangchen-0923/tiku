@@ -26,7 +26,7 @@ import { useRoute } from 'vue-router'
 
 import * as K from '@/api/knowledge'
 import MathText from '@/components/MathText.vue'
-import KnowledgeEntryPanel from '@/components/KnowledgeEntryPanel.vue'
+import KnowledgeEntryEditor from '@/components/KnowledgeEntryEditor.vue'
 import QuestionDetailDrawer from '@/components/QuestionDetailDrawer.vue'
 import type { Course, CourseTree, KnowledgeNodeRow } from '@/api/knowledge'
 import { useAuthStore } from '@/stores/auth'
@@ -244,7 +244,7 @@ async function selectNode(id: number): Promise<void> {
   nodeId.value = id
   detailLoading.value = true
   try {
-    // 条目由 `KnowledgeEntryPanel` 自己加载 —— 它要能在增删改后
+    // 条目由 `KnowledgeEntryEditor` 自己加载 —— 它要能在增删改后
     // **独立刷新**，页面再存一份就会两份数据不一致。
     detail.value = await K.getNode(id)
   } catch {
@@ -727,7 +727,7 @@ function metricTag(n: KnowledgeNodeRow): {
           <!-- ── 知识库条目（可新建 / 编辑 / 归档 / 删除）──
                ★ 2026-10-23：条目归属老师个人，编辑器放在这里，
                  老师看到「某知识点条目写得不准」时当场就能改。 -->
-          <KnowledgeEntryPanel
+          <KnowledgeEntryEditor
             :node-id="nodeId"
             :nodes="nodes"
             @changed="loadCourse"
