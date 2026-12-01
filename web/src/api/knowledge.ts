@@ -573,17 +573,6 @@ export interface KnowledgeEntry {
   }>
 }
 
-/** 题目引用落在条目的哪一段（`QuestionEntryRef.section`）。
- *
- * ★ 单段化后条目本身没有段了，这个字段只剩**历史意义**：
- *   老题可能记的是 DEFINITION 等；新题一律 EXPLANATION。
- *   保留映射是为了如实显示旧引用，而不是把它们都说成「解释」。
- */
-export const ENTRY_REF_SECTION_LABEL: Record<string, string> = {
-  DEFINITION: '定义', CLASSIFICATION: '分类', PRINCIPLE: '原理',
-  EXPLANATION: '解释', APPLICATION: '应用', KEY_POINTS: '细节要点',
-}
-
 /** 写条目的白名单。
  *
  * ★ 与后端 `EntryUpdateSerializer` 逐字对应：**没有** `course_id` /
@@ -621,8 +610,7 @@ export interface EntryReference {
   question_id: number
   question_title: string
   version_no: number
-  section: string
-  section_index: number
+  /** ★ 2026-12-01：引用只锁版本，`section/section_index` 已从后端删除。 */
   source: string
 }
 
@@ -1294,8 +1282,6 @@ export interface QuestionEvidenceItem extends KnowledgeSourceBlockItem {
   entry_title: string
   entry_version_no: number | null
   is_current: boolean
-  section: string
-  section_index: number
   node_id: number | null
   evidence_quote: string
   verify_state: 'QUOTE_FOUND' | 'QUOTE_NOT_FOUND' | 'UNVERIFIED'

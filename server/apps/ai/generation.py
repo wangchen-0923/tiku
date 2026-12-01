@@ -2141,7 +2141,7 @@ def generate_questions(
                     EntryVersionService.add_reference(
                         org_id=org_id, question_id=q.id,
                         entry_version_id=version.pk,
-                        section="EXPLANATION", source="AI",
+                        source="AI",
                         evidences=evidences,
                     )
                 # ★ P2 观测：多块引用占比（不作门槛，只记日志）。

@@ -959,3 +959,51 @@ ReferenceError: Cannot access 'dlg' before initialization
 4 条如实判红与基线完全一致（`acceptance_a1_a42` / `ai_practice_api` / `crop_vision_input`
 演示数据 / `p1_regression` 连带）。本轮新增的 `verify_document_course_scope` 在全量里 21/21；
 知识库全链仍全绿：p1 38、p4 44、p4.5 31、p4.6 28、p5 9、单段 28、import_parse 107、task_runs 46。
+
+---
+
+## 十七、P2 引用契约收口 · 去掉 section（2026-12-01 傍晚）
+
+### 17.1 为什么
+
+跟踪表 **P1-32**：知识卡在 0014 收口为单段正文后，`QuestionEntryRef.section`
+恒为 `EXPLANATION`、`section_index` 恒为 0 —— 一个永远不变、却要在每个写入点
+记得传、每个读接口记得回、前端还要一张映射表翻译的字段。引用真正需要锁的是
+**哪一版**，不是「哪一段」（条目已经没有段了）。
+
+删前核对真库：`question_entry_ref` 只有 **1 行**（id=4 / question 22018 /
+version 1），按 `(question, entry_version)` **无重复** → 新唯一键不撞。
+
+### 17.2 改动
+
+| 层 | 改动 |
+|---|---|
+| 模型 | 删 `EntryRefSection`、`QuestionEntryRef.section` / `section_index`；唯一键 `uq_q_entry_ref` 从 4 字段收成 `(question, entry_version)`；`__str__` 改 `Q{题}·v{版本}` |
+| 迁移 | `knowledge/0015`：RemoveConstraint → RemoveField ×2 → AddConstraint；可回滚到 0014（两列按默认值补回） |
+| 服务 | `add_reference()` 去掉两参数与段校验，幂等键改 `(question, entry_version)`；`reference_trace()` 不再返回段 |
+| 生成链路 | `generation.py` / `explain_service.py` 两处 `section="EXPLANATION"` 调用同步删除（否则调用即 TypeError） |
+| 读接口 | `question_evidences()` 每条证据不再带 `section / section_index` |
+| 前端 | `EntryReference` / `QuestionEvidenceItem` 去两字段；删 `ENTRY_REF_SECTION_LABEL`；知识卡「版本与引用」显示 `引用 v{n}` |
+
+★ 保留一个明确失败：`add_reference(section=...)` 现在直接 **TypeError**
+（参数已不存在），不是静默忽略——旧调用会在第一次跑就红，而不是悄悄写错。
+
+### 17.3 验证
+
+- 新增 `scripts/verify_citation_no_section.py` **13/13**（必定回滚事务）：
+  两列在 `information_schema` 与 `_meta` 双查都没了；唯一约束字段正确；
+  不传 section 可建引用、重复调用同 id / `created=False`；传 `section=` 抛 TypeError；
+  `reference_trace` 与题目依据区都不含 section 键；依据项仍带引文原文。
+- 受影响回归：P1 切片 ALL GREEN、P2 证据 27/27、P1 HTTP 38/38、P3 前端 27/27、
+  契约 22/22、AI 生成 56/56、考纲 P0 21/21。
+- 真机 2 张截图 `artifacts/citation_no_section/`：
+  题目 #22018 依据区（2 条逐字校验，无段标签）、知识卡「版本与引用」
+  （`题 #22018 · 引用 v1`，无段标签）。截图用了一条**临时**引用（ref#136），
+  拍完即删，`question_entry_ref` 回到 1 行、证据 2 条未变。
+
+**全量验收**（`artifacts/verify-all-citation-20261201.md`）：203 个脚本、**197/203 跑通、76.7 分钟**。
+1 条「真故障」（`verify_ingest_fixes` 的「PowerShell 转换失败」）与 1 条并发验收判红
+（`acceptance_student_concurrency` 5/1）**单跑均全绿**（36/0、6/0）——
+本轮全量全程与前端 dev server / 无头浏览器同机跑，Word 转换与并发周转被拖慢，
+属环境噪音。**有效结果 199/203，0 个真故障**；4 条既定基线不变。
+新增 `verify_citation_no_section` 在全量里 **13/13**；知识库全链仍全绿。

@@ -197,11 +197,12 @@ def run() -> None:
     from apps.knowledge.entry_versions import EntryVersionService
     ref = EntryVersionService.add_reference(
         org_id=org.pk, question_id=1, entry_version_id=v1.pk,
-        section="DEFINITION", section_index=0,
     )
     check("引用建在 v1 上", ref["version_no"] == 1)
     trace = EntryVersionService.reference_trace(org.pk, entry.pk)
-    check("追溯能查到段落", any(r["section"] == "DEFINITION" for r in trace))
+    # ★ 2026-12-01：引用只锁版本，`section` 已删；追溯按 version_no 认。
+    check("追溯能查到版本", any(r["version_no"] == 1 for r in trace),
+          str(trace))
     # question_id=1 可能是别人的题，这里只验证引用行的写入/读取，不强求跨机构归属
 
     # ★ 必定回滚：所有构造数据不留痕

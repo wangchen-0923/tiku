@@ -627,9 +627,7 @@ async function remove(row: KnowledgeEntry): Promise<void> {
             <div v-for="r in references" :key="r.id" class="ke__vrow">
               <span>题 #{{ r.question_id }}</span>
               <span class="zf-dim">{{ r.question_title }}</span>
-              <span>引用 v{{ r.version_no }} · {{
-                K.ENTRY_REF_SECTION_LABEL[r.section] ?? r.section
-              }}</span>
+              <span>引用 v{{ r.version_no }}</span>
             </div>
           </div>
         </el-tab-pane>

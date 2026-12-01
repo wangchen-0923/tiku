@@ -1346,29 +1346,17 @@ class KnowledgeEntryVersion(models.Model):
 # ══════════════════════════════════════════════════════════════
 
 
-class EntryRefSection(models.TextChoices):
-    DEFINITION = "DEFINITION", "定义"
-    CLASSIFICATION = "CLASSIFICATION", "分类"
-    PRINCIPLE = "PRINCIPLE", "原理"
-    EXPLANATION = "EXPLANATION", "解释"
-    APPLICATION = "APPLICATION", "应用"
-    KEY_POINTS = "KEY_POINTS", "细节要点"
-
-
 class QuestionEntryRef(models.Model):
-    """一道题引用某个条目版本的某一段（细节要点用 section_index 定位到具体项）。
+    """一道题引用某个**条目版本**（版本即快照，不再细分到段）。
 
+    ★ 2026-12-01：`section` / `section_index` 已删。知识卡在 P3 收口为
+      **单段正文**（`KnowledgeEntry.structure` 六段同步下线），引用定位到
+      「哪一版」就够——再分段只会在单段卡上恒为 EXPLANATION/0，
+      是个永远不变、却要每个写入点都记得传的字段。
     ★ on_delete=PROTECT：版本被题目引用时不可删除，保证历史题目依据可追溯。
     """
 
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
-    section = models.CharField(
-        _("引用段落"), max_length=20,
-        choices=EntryRefSection.choices,
-        default=EntryRefSection.EXPLANATION,
-        db_default=EntryRefSection.EXPLANATION.value,
-    )
-    section_index = models.IntegerField(_("段内下标"), default=0, db_default=0)
     weight = models.DecimalField(
         _("相关性权重"), max_digits=3, decimal_places=2,
         default=Decimal("1.0"), db_default=Decimal("1.0"),
@@ -1405,8 +1393,10 @@ class QuestionEntryRef(models.Model):
         verbose_name_plural = _("题目条目引用")
         ordering = ["question", "id"]
         constraints = [
+            # ★ 单段后同一题对同一版本只应有 1 条引用（原 4 字段键的最后
+            #   两段恒为 EXPLANATION/0，等价于这两字段）。
             models.UniqueConstraint(
-                fields=("question", "entry_version", "section", "section_index"),
+                fields=("question", "entry_version"),
                 name="uq_q_entry_ref",
             ),
             # R56：数据库兜底"同一 (question, entry) 最多一条 is_current=True"。
@@ -1421,7 +1411,7 @@ class QuestionEntryRef(models.Model):
         ]
 
     def __str__(self) -> str:
-        return f"Q{self.question_id}·{self.section}[{self.section_index}]"
+        return f"Q{self.question_id}·v{self.entry_version.version_no}"
 
     def save(self, *args: Any, **kwargs: Any) -> None:
         """R69：entry 必须等于 entry_version.entry，且创建后不可单独改。"""
@@ -1443,12 +1433,11 @@ class QuestionEntryRef(models.Model):
 #    → KnowledgeEntry（知识卡，多块 M2M）→ QuestionEntryRef（引用版本）
 #      → QuestionEvidenceRef（逐条引文证据）
 #
-#  ★ 2026-12-01 已做一半 P0：`KnowledgeEntry.structure` 与
-#    `KnowledgeEntryVersion.structure` 物理删除（单段正文；删前核过真库，
-#    六段只有 explanation = content，零信息损失）。
-#    `QuestionEntryRef.section` / `section_index` **暂留**：单段后恒为
-#    EXPLANATION / 0，但它在 AI 生成链路里被写入（generation / explain_service），
-#    下线要连 quote 契约一起改，单独一轮做（跟踪表 P1-32）。
+#  ★ 2026-12-01 P0 收口完成：`KnowledgeEntry.structure` /
+#    `KnowledgeEntryVersion.structure` / `QuestionEntryRef.section` /
+#    `section_index` 全部物理删除（单段正文 + 引用只锁版本）。
+#    删前核过真库：六段只有 explanation = content（零信息损失）；
+#    引用段恒为 EXPLANATION/0，去掉后定位精度不变。
 # ══════════════════════════════════════════════════════════════
 
 

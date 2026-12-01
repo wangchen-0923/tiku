@@ -30,7 +30,6 @@ from django.utils import timezone
 from apps.common.exceptions import ErrorCode, ValidationFailed, ZfError
 
 from apps.knowledge.models import (
-    EntryRefSection,
     KnowledgeEntry,
     KnowledgeEntryVersion,
     QuestionEntryRef,
@@ -109,8 +108,6 @@ class EntryVersionService:
                 "question_id": r.question_id,
                 "question_title": getattr(r.question, "stem_text", "")[:60],
                 "version_no": r.entry_version.version_no,
-                "section": r.section,
-                "section_index": r.section_index,
                 "source": r.source,
             }
             for r in refs
@@ -120,15 +117,15 @@ class EntryVersionService:
     @transaction.atomic
     def add_reference(
         *, org_id: int, question_id: int, entry_version_id: int,
-        section: str = EntryRefSection.EXPLANATION.value,
-        section_index: int = 0, node_id: int | None = None,
+        node_id: int | None = None,
         weight: Decimal | float = Decimal("1.0"), source: str = "AI",
         evidences: list[dict[str, Any]] | None = None,
         mark_current: bool = True,
     ) -> dict[str, Any]:
-        """为一道题登记条目级引用（锁定版本 + 定位到段）。
+        """为一道题登记条目级引用（锁定版本）。
 
-        ★ 幂等：同一 (question, version, section, index) 重复登记返回已有记录，
+        ★ 2026-12-01：`section` / `section_index` 参数已删（单段知识卡）。
+        ★ 幂等：同一 (question, version) 重复登记返回已有记录，
           不新建、不报错（AI 重试场景常见）。
         ★ 校验版本属于本机构，防止跨机构引用。
 
@@ -140,11 +137,6 @@ class EntryVersionService:
             由调用方给出 `{block_id, evidence_quote, verify_state, ...}`。
           - `entry` 冗余字段由 `QuestionEntryRef.save()` 从版本派生（R69）。
         """
-        valid_sections = {c.value for c in EntryRefSection}
-        if section not in valid_sections:
-            raise ValidationFailed(
-                detail=f"section 必须是 {sorted(valid_sections)} 之一"
-            )
         version = KnowledgeEntryVersion.objects.filter(
             pk=entry_version_id, entry__org_id=org_id,
         ).first()
@@ -160,8 +152,6 @@ class EntryVersionService:
             obj, created = QuestionEntryRef.objects.get_or_create(
                 question_id=question_id,
                 entry_version_id=entry_version_id,
-                section=section,
-                section_index=int(section_index or 0),
                 defaults={
                     "node_id": node_id,
                     "weight": Decimal(str(weight)),
@@ -208,7 +198,6 @@ class EntryVersionService:
             "question_id": question_id,
             "entry_version_id": entry_version_id,
             "version_no": version.version_no,
-            "section": section, "section_index": int(section_index or 0),
             "is_current": bool(obj.is_current),
             "evidence_ids": evidence_ids,
         }

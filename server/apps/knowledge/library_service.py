@@ -1001,8 +1001,6 @@ def question_evidences(*, org_id: int, question: Any) -> dict[str, Any]:
                 ref.entry_version.version_no if ref.entry_version_id else None
             ),
             "is_current": ref.is_current,
-            "section": ref.section,
-            "section_index": ref.section_index,
             "node_id": ref.node_id,
             "evidence_quote": ev.evidence_quote,
             "verify_state": ev.verify_state,

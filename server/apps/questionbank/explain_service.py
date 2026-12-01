@@ -540,7 +540,7 @@ def generate_explanation(
                 EntryVersionService.add_reference(
                     org_id=org_id, question_id=q.id,
                     entry_version_id=version.pk,
-                    section="EXPLANATION", source="AI",
+                    source="AI",
                     evidences=evidences,
                 )
         except Exception:  # noqa: BLE001
