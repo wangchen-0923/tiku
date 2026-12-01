@@ -48,6 +48,17 @@ from apps.knowledge.services import EvidenceService  # noqa: E402
 PASS = 0
 FAIL = 0
 ORG_ID = 1
+
+#: ★ 2026-12-01 起上传资料必须带 course_id（知识库按课程隔离）。
+#: 取本机构任意一门在用课程即可：本脚本验的是资料链路，不验课程归属。
+def _course_for_doc():
+    from apps.knowledge.models import Course
+    c = Course.objects.filter(
+        org_id=ORG_ID, deleted_at__isnull=True).order_by("id").first()
+    assert c is not None, "本机构没有课程，无法上传资料"
+    return c
+
+
 TAG = "P1HTTP"
 
 
@@ -106,6 +117,7 @@ def main() -> int:
             f"{TAG}_demo.txt", txt, content_type="text/plain")
         r = tc.post("/api/v1/knowledge/documents/", {
             "file": upload, "title": f"{TAG}演示资料", "visibility": "ORG",
+            "course_id": _course_for_doc().pk,
         }, format="multipart")
         d = data_of(r)
         check("H1 上传返回 201", r.status_code == 201, f"status={r.status_code}")
@@ -220,6 +232,7 @@ def main() -> int:
                 f"{TAG}_re.txt", b"# \xe7\xac\xac\xe4\xba\x8c\xe7\xab\xa0\n\xe5\x86\x85\xe5\xae\xb9A\xe3\x80\x82\n",
                 content_type="text/plain"),
             "title": f"{TAG}重建资料",
+            "course_id": _course_for_doc().pk,
         }, format="multipart")
         re_id = data_of(r).get("id")
         new_text = "# 第二章 重建\n内容已变更，这是一段全新的正文。\n"
@@ -316,6 +329,7 @@ def main() -> int:
                 f"{TAG}_org.txt", "# 第三章 机械元件\n元件按用途分类。\n".encode("utf-8"),
                 content_type="text/plain"),
             "title": f"{TAG}租户隔离资料",
+            "course_id": _course_for_doc().pk,
         }, format="multipart")
         org_doc_id = data_of(r).get("id")
         org_block = KnowledgeSourceBlock.objects.filter(

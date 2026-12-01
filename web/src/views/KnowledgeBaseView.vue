@@ -22,12 +22,12 @@ import {
   commitKnowledgeDocument, deleteKnowledgeDocument, getKnowledgeBlock,
   getKnowledgeDocument, listBlockQuestions, listKnowledgeDocuments,
   markSegmentError, parseKnowledgeDocumentAsync, getKnowledgeParseJob,
-  reextractDocument, setDocumentNodes, setDocumentVisibility,
+  reextractDocument, setDocumentCourse, setDocumentNodes, setDocumentVisibility,
   uploadKnowledgeDocument,
   type KnowledgeBlockFlagItem, type KnowledgeCandidate,
   type KnowledgeDocumentItem, type KnowledgeParseJob,
   type KnowledgeParseResult, type KnowledgeSourceBlockItem,
-  type KnowledgeVisibility,
+  type KnowledgeVisibility, type Course,
 } from '@/api/knowledge'
 import { flattenNodes, getCourseTree, listCourses } from '@/api/knowledge'
 
@@ -37,6 +37,20 @@ const total = ref(0)
 const selectedId = ref<number | null>(null)
 const detail = ref<KnowledgeDocumentItem | null>(null)
 const blocks = ref<KnowledgeSourceBlockItem[]>([])
+
+// ── 课程隔离（2026-12-01）──
+//
+// ★★ 之前上传不写课程、列表不按课程过滤：全库资料 course_id 全为 null，
+//   页面只能把机械基础/零件测量混在一起看，AI 拆解也只能靠「老师挂了哪个点」
+//   反推课程。现在课程是资料的必填归属，页面也以课程为第一层筛选。
+//
+// ★ 刻意**不默认选第一门**：静默选中「机械基础」会让老师把零件测量的资料
+//   传进机械基础，而且界面看起来一切正常。必须显式选。
+const courses = ref<Course[]>([])
+const courseId = ref<number | null>(null)
+/** 存量未归类资料的份数（>0 时才在下拉里出现「未归类」桶）。 */
+const unassignedCount = ref(0)
+const UNASSIGNED = -1
 
 const uploadVisible = ref(false)
 const uploading = ref(false)
@@ -247,7 +261,10 @@ function statusType(d: KnowledgeDocumentItem): string {
   return 'info'
 }
 
-onMounted(async () => { await load() })
+onMounted(async () => {
+  await loadCourses()
+  await load()
+})
 
 // ★ 离开页面必须停轮询：否则定时器会一直在后台打接口，
 //   而老师已经走了（vite 热更新时尤其明显，一个页面能挂十几个定时器）。
@@ -256,10 +273,38 @@ onBeforeUnmount(() => {
   parseDocId = null
 })
 
+async function loadCourses(): Promise<void> {
+  try {
+    const paged = await listCourses()
+    courses.value = paged.items || []
+    // ★ 未归类桶随时更新：归位一份就少一份，下拉里的数字要跟着变。
+    const un = await listKnowledgeDocuments({ unassigned: 1, page_size: 1 })
+    unassignedCount.value = un.total || 0
+    // 当前选中的课程被删/归档后，回到「未选择」而不是硬留在空课程上。
+    if (courseId.value && courseId.value !== UNASSIGNED
+      && !courses.value.some((c) => c.id === courseId.value)) {
+      courseId.value = null
+    }
+  } catch {
+    courses.value = []
+  }
+}
+
 async function load(): Promise<void> {
+  // ★ 没选课程就不发请求：否则会把别的课的资料也拿回来，
+  //   老师以为「知识库只有这些」。
+  if (courseId.value === null) {
+    items.value = []
+    total.value = 0
+    return
+  }
   loading.value = true
   try {
-    const paged = await listKnowledgeDocuments({ page_size: 50 })
+    const paged = courseId.value === UNASSIGNED
+      ? await listKnowledgeDocuments({ unassigned: 1, page_size: 50 })
+      : await listKnowledgeDocuments({
+        course_id: courseId.value, page_size: 50,
+      })
     items.value = paged.items
     total.value = paged.total
   } catch (e) {
@@ -268,6 +313,14 @@ async function load(): Promise<void> {
   } finally {
     loading.value = false
   }
+}
+
+async function onPickCourse(v: number | null): Promise<void> {
+  courseId.value = v
+  selectedId.value = null
+  detail.value = null
+  blocks.value = []
+  await load()
 }
 
 async function openDetail(id: number): Promise<void> {
@@ -287,10 +340,14 @@ async function onUpload(): Promise<void> {
     ElMessage.warning('请先选择文件')
     return
   }
+  if (courseId.value === null || courseId.value === UNASSIGNED) {
+    ElMessage.warning('请先在左侧选择课程：资料要归属到具体课程，不能传进「未归类」')
+    return
+  }
   uploading.value = true
   try {
     const created = await uploadKnowledgeDocument(
-      upFile.value, upTitle.value, upVisibility.value,
+      upFile.value, upTitle.value, upVisibility.value, courseId.value,
     )
     ElMessage.success(
       `资料已上传，抽取 ${created.char_count} 字符，切成 ${created.extract?.block_count ?? 0} 块`,
@@ -304,6 +361,31 @@ async function onUpload(): Promise<void> {
     ElMessage.error((e as Error).message || '上传失败')
   } finally {
     uploading.value = false
+  }
+}
+
+async function onChangeCourse(v: number): Promise<void> {
+  if (!detail.value) return
+  const target = courses.value.find((c) => c.id === v)
+  try {
+    await ElMessageBox.confirm(
+      `把「${detail.value.title}」改到课程「${target?.name ?? v}」？\n\n`
+      + '改完后它只会出现在这门课程的资料列表里；已挂的知识点必须都属于目标课程。',
+      '改所属课程',
+      { type: 'warning', confirmButtonText: '改课程', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await setDocumentCourse(detail.value.id, v)
+    ElMessage.success('所属课程已更新')
+    // 节点缓存按课程分，改课程后本课缓存仍可用，但当前文档的候选点要按新课程来
+    await openDetail(detail.value.id)
+    await load()
+    await loadCourses()
+  } catch (e) {
+    ElMessage.error((e as Error).message || '改课程失败')
   }
 }
 
@@ -321,21 +403,30 @@ async function onChangeVisibility(v: KnowledgeVisibility): Promise<void> {
   }
 }
 
-async function loadAllNodes(): Promise<void> {
-  if (allNodes.value.length) return
+// 每个课程的节点表只拉一次：课程隔离后，这里只放**本资料所属课程**的点，
+// 不允许跨课程挂——跨课程挂点会让 AI 拆解的候选池与资料对不上。
+const nodeCache = new Map<number | 'all', Array<{ id: number; name: string; code: string }>>()
+
+async function loadAllNodes(course?: number | null): Promise<void> {
+  const key = course ?? 'all'
+  const cached = nodeCache.get(key)
+  if (cached) {
+    allNodes.value = cached
+    return
+  }
   nodeLoading.value = true
   try {
-    const paged = await listCourses()
-    const trees = await Promise.all(
-      (paged.items || []).map((c) => getCourseTree(c.id)),
-    )
     // ★ 用现成 flattenNodes（parts→chapters→children→children，且只取 NODE），
     //   不要手写层级——字段名猜错会静默得到空列表（本项目反复踩的坑）。
-    allNodes.value = trees.flatMap((t) =>
+    const ids = course ? [course] : (courses.value || []).map((c) => c.id)
+    const trees = await Promise.all(ids.map((id) => getCourseTree(id)))
+    const nodes = trees.flatMap((t) =>
       flattenNodes(t).map((n) => ({
         id: n.id, name: n.name, code: String(n.code || ''),
       })),
     )
+    nodeCache.set(key, nodes)
+    allNodes.value = nodes
   } catch (e) {
     ElMessage.error((e as Error).message || '知识点列表加载失败')
   } finally {
@@ -344,7 +435,14 @@ async function loadAllNodes(): Promise<void> {
 }
 
 async function openNodeDialog(): Promise<void> {
-  await loadAllNodes()
+  const cid = detail.value?.course_id ?? null
+  if (!cid) {
+    ElMessage.warning(
+      '这份资料还没有归属课程：先在详情里选「所属课程」，再挂知识点（避免挂到别的课）。',
+    )
+    return
+  }
+  await loadAllNodes(cid)
   selectedNodeIds.value = nodes.value.map((n) => n.id)
   nodeDialogVisible.value = true
 }
@@ -506,7 +604,7 @@ async function openParseDialog(force = false): Promise<void> {
     await openNodeDialog()
     return
   }
-  await loadAllNodes()
+  await loadAllNodes(detail.value.course_id)
   const docId = detail.value.id
   stopParsePolling()
   parseDocId = docId
@@ -723,7 +821,10 @@ async function onDelete(id: number): Promise<void> {
           上传教材资料 → 抽取切块 → AI 拆解候选 → 确认入库 → 题目引文可追溯
         </p>
       </div>
-      <el-button type="primary" @click="uploadVisible = true">上传资料</el-button>
+      <el-button
+        type="primary" :disabled="courseId === null || courseId === UNASSIGNED"
+        @click="uploadVisible = true"
+      >上传资料</el-button>
     </header>
 
     <div class="kb-layout">
@@ -731,7 +832,23 @@ async function onDelete(id: number): Promise<void> {
       <section class="kb-panel kb-panel--list">
         <div class="kb-panel__title">
           <span>我的资料</span>
-          <el-tag size="small" type="info">共 {{ total }} 份</el-tag>
+          <div class="kb-panel__filter">
+            <!-- ★ 课程是第一层筛选：不默认选第一门，必须老师显式选 -->
+            <el-select
+              :model-value="courseId" placeholder="选择课程" size="small"
+              style="width: 150px" @change="onPickCourse"
+            >
+              <el-option
+                v-for="c in courses" :key="c.id"
+                :label="c.name" :value="c.id"
+              />
+              <el-option
+                v-if="unassignedCount"
+                :label="`未归类（${unassignedCount}）`" :value="UNASSIGNED"
+              />
+            </el-select>
+            <el-tag size="small" type="info">共 {{ total }} 份</el-tag>
+          </div>
         </div>
         <el-table
           v-loading="loading" :data="items" height="440" size="small"
@@ -751,6 +868,16 @@ async function onDelete(id: number): Promise<void> {
               </el-tag>
             </template>
           </el-table-column>
+          <template #empty>
+            <div class="kb-empty">
+              <template v-if="courseId === null">
+                先在上方选择课程：知识库按课程隔离，资料只出现在所属课程下。
+              </template>
+              <template v-else>
+                这门课程还没有资料。点右上角「上传资料」，上传时写入本课程。
+              </template>
+            </div>
+          </template>
         </el-table>
       </section>
 
@@ -764,6 +891,19 @@ async function onDelete(id: number): Promise<void> {
                 {{ detail.source_filename }} · {{ detail.char_count }} 字 ·
                 {{ detail.page_count }} 页 · 第 {{ detail.current_revision }} 版
               </p>
+              <div class="kb-detail__course">
+                <span class="zf-dim">所属课程</span>
+                <el-select
+                  :model-value="detail.course_id ?? undefined" size="small"
+                  placeholder="未归类" style="width: 160px"
+                  @change="onChangeCourse"
+                >
+                  <el-option
+                    v-for="c in courses" :key="c.id"
+                    :label="c.name" :value="c.id"
+                  />
+                </el-select>
+              </div>
             </div>
             <div class="kb-detail__actions">
               <el-select
@@ -839,6 +979,12 @@ async function onDelete(id: number): Promise<void> {
           <div class="kb-dialog__tip">{{ upFile ? upFile.name : '未选择文件' }}</div>
         </template>
       </el-upload>
+      <div class="kb-dialog__row">
+        <label>所属课程</label>
+        <span class="kb-dialog__course">
+          {{ courses.find((c) => c.id === courseId)?.name || '未选择' }}
+        </span>
+      </div>
       <div class="kb-dialog__row">
         <label>资料标题</label>
         <el-input v-model="upTitle" placeholder="留空则用文件名" clearable />
@@ -1133,7 +1279,11 @@ async function onDelete(id: number): Promise<void> {
 .kb-page__sub { margin: 6px 0 0; color: var(--el-text-color-secondary); font-size: 13px; }
 .kb-layout { display: grid; grid-template-columns: minmax(380px, 5fr) minmax(420px, 7fr); gap: 16px; }
 .kb-panel { background: var(--el-bg-color); border: 1px solid var(--el-border-color-lighter); border-radius: 8px; padding: 14px; }
-.kb-panel__title { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; font-weight: 600; }
+.kb-panel__title { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; font-weight: 600; }
+.kb-panel__filter { display: flex; align-items: center; gap: 8px; }
+.kb-empty { padding: 26px 10px; color: var(--el-text-color-secondary); font-size: 13px; line-height: 1.8; }
+.kb-detail__course { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; }
+.kb-dialog__course { font-size: 13px; color: var(--zf-text-primary); }
 .kb-detail__head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
 .kb-detail__head h2 { margin: 0; font-size: 17px; }
 .kb-detail__meta { margin: 5px 0 0; color: var(--el-text-color-secondary); font-size: 12px; }

@@ -48,6 +48,7 @@ from apps.knowledge.models import (
 )
 from apps.knowledge.serializers import (
     KnowledgeDocumentCommitSerializer,
+    KnowledgeDocumentCourseSerializer,
     KnowledgeDocumentCreateSerializer,
     KnowledgeDocumentExtractSerializer,
     KnowledgeDocumentNodesSerializer,
@@ -105,9 +106,26 @@ class KnowledgeDocumentListCreateView(APIView):
         org_id = _org_id(request)
         owner_id = request.query_params.get("owner_id") or None
         qs: QuerySet[KnowledgeDocument] = scope_assets(
-            KnowledgeDocument.objects.filter(org_id=org_id),
+            KnowledgeDocument.objects.filter(org_id=org_id).select_related("course"),
             request.user, owner_id=owner_id,
         )
+        # ★★ 2026-12-01 课程隔离：列表必须能按课程收窄。
+        #   `course_id` 传了就校验可读（否则 404，而不是静默空列表——
+        #   静默空会让人以为「这门课没资料」，实际是 id 打错或越权）。
+        course_id = request.query_params.get("course_id")
+        if course_id:
+            from apps.knowledge.views import _must_course
+
+            try:
+                cid = int(course_id)
+            except (TypeError, ValueError):
+                raise ValidationFailed(detail="course_id 必须是整数")
+            _must_course(org_id, cid, request.user)
+            qs = qs.filter(course_id=cid)
+        elif str(request.query_params.get("unassigned") or "") in ("1", "true"):
+            # ★ 显式「未归类」桶：存量资料 course 为空时仍可见、可归位。
+            #   不做 `course_id=0` 这种魔法值（0 不是合法课程 id）。
+            qs = qs.filter(course__isnull=True)
         status = request.query_params.get("parse_status")
         if status:
             qs = qs.filter(parse_status=status)
@@ -120,6 +138,7 @@ class KnowledgeDocumentListCreateView(APIView):
 
     def post(self, request: Request) -> Response:
         from apps.knowledge.extract import extract_document
+        from apps.knowledge.views import _must_course
         from apps.media.services import MediaService
 
         org_id = _org_id(request)
@@ -150,6 +169,13 @@ class KnowledgeDocumentListCreateView(APIView):
             title=v.get("title") or (upload.name or "未命名资料"),
             source_filename=upload.name or "",
             created_by_id=request.user.id, visibility=visibility,
+            # ★ 课程必填（序列化器已拦）：上传就把归属定死，不留给
+            #   「以后按挂的点反推」——反推只用于存量回填。
+            # ★ 只要求**可读**：资料所有权仍归上传者（列表走 scope_assets），
+            #   课程在这里是分类维度；「课程不可写」拦的是改课程结构，
+            #   不是不能把自己的资料归到这门课下。要求 write=True 会让老师
+            #   无法往公共课程（只读模板）放资料，只能先挂载副本——过度限制。
+            course=_must_course(org_id, v["course_id"], request.user),
         )
         # ★ 上传即抽取+切块（R60：首次 extract 的 EXTRACTED 时写 full_text_sha256）。
         result = KnowledgeLibraryService.extract_and_chunk(
@@ -214,6 +240,28 @@ class KnowledgeDocumentDetailView(APIView):
             for n in nodes
         ]
         return ok(data)
+
+    def patch(self, request: Request, pk: int) -> Response:
+        """改资料所属课程（存量资料归位 / 传错课修正）。
+
+        ★ 只改课程，不动标题与共享范围：标题在导入链路里已定，
+          共享范围有专属端点（会级联重算知识卡可见性），
+          混进这条 PATCH 会让人以为改课程顺带改了可见性。
+        """
+        from apps.knowledge.views import _must_course
+
+        org_id = _org_id(request)
+        doc = _get_document(org_id, pk)
+        _assert_writable(request, doc)
+        s = KnowledgeDocumentCourseSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        course = _must_course(
+            org_id, s.validated_data["course_id"], request.user,
+        )
+        doc = KnowledgeLibraryService.set_document_course(
+            org_id=org_id, document_id=pk, course=course,
+        )
+        return ok(document_dict(doc), message="所属课程已更新")
 
     def delete(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)

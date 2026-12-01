@@ -107,6 +107,10 @@ def document_dict(doc: KnowledgeDocument, *, with_counts: bool = True) -> dict[s
     data: dict[str, Any] = {
         "id": doc.pk,
         "title": doc.title,
+        # ★ 2026-12-01 课程隔离：列表/详情都带上课程，前端据此分组与筛选。
+        #   `course_name` 为空 = 存量未归类（可 PATCH 归位）。
+        "course_id": doc.course_id,
+        "course_name": doc.course.name if doc.course_id else "",
         "source_filename": doc.source_filename,
         "parse_status": doc.parse_status,
         "needs_ocr": bool(doc.needs_ocr),
@@ -202,10 +206,21 @@ class KnowledgeLibraryService:
     def create_document(
         *, org_id: int, asset, title: str, source_filename: str,
         created_by_id: int | None, visibility: str = "ORG",
+        course=None,
     ) -> KnowledgeDocument:
-        """从已落库的 Asset 建一条资料（初始 PENDING，抽取另调 extract）。"""
+        """从已落库的 Asset 建一条资料（初始 PENDING，抽取另调 extract）。
+
+        ★ 2026-12-01：`course` 必传（API 层已把 `course_id` 设为必填）。
+          资料的课程归属是**知识库隔离的唯一依据**，不靠「第一篇资料猜的」
+          或「老师挂了什么点」反推——反推只在存量回填时用一次。
+        """
+        if course is None:
+            # 显式失败：服务层允许脚本不传是为了单测造数方便，但静默建
+            # 一份无课程资料会让它在任何按课程过滤的列表里消失。
+            raise ValidationFailed(detail="资料必须归属一门课程")
         return KnowledgeDocument.objects.create(
             org_id=org_id,
+            course=course,
             asset=asset,
             title=title or source_filename or "未命名资料",
             source_filename=source_filename,
@@ -213,6 +228,43 @@ class KnowledgeLibraryService:
             parse_status=DocumentParseStatus.PENDING.value,
             created_by_id=created_by_id,
         )
+
+    @staticmethod
+    @transaction.atomic
+    def set_document_course(
+        *, org_id: int, document_id: int, course,
+    ) -> KnowledgeDocument:
+        """改资料所属课程（存量归位 / 传错课修正）。
+
+        ★ 已挂知识点必须都属于目标课程：否则会出现「资料在课程 A，
+          挂的点在课程 B」，而 AI 拆解的候选池按点的课程走 —— 两边
+          各说各话且都不报错。有冲突就 400 并列出课程 id，让老师先摘点。
+        """
+        from apps.knowledge.models import KnowledgeDocumentNode
+
+        doc = KnowledgeDocument.objects.filter(
+            pk=document_id, org_id=org_id, deleted_at__isnull=True,
+        ).first()
+        if doc is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资料不存在")
+        bad = sorted({
+            cid for cid in KnowledgeDocumentNode.objects.filter(
+                document=doc,
+            ).values_list("node__course_id", flat=True)
+            if cid and cid != course.pk
+        })
+        if bad:
+            raise ValidationFailed(
+                detail=(
+                    "这份资料已挂的知识点不属于目标课程（课程 id："
+                    + "、".join(str(c) for c in bad)
+                    + "）。请先在「挂知识点」里摘掉它们，再改课程。"
+                ),
+                extra={"conflict_course_ids": bad},
+            )
+        doc.course = course
+        doc.save(update_fields=["course", "updated_at"])
+        return doc
 
     @staticmethod
     @transaction.atomic
@@ -664,6 +716,25 @@ class KnowledgeLibraryService:
             raise ValidationFailed(
                 detail="存在无效的知识点 ID：" + "、".join(str(i) for i in invalid)
             )
+        # ★★ 课程隔离（2026-12-01）：资料只能挂**本课程**的知识点。
+        #   跨课程挂点不会报错，但会让 AI 拆解的候选池按点的课程走、
+        #   资料列表按资料的课程走，两边各说各话——这是最难查的一类错。
+        if doc.course_id and node_ids:
+            off = sorted({
+                cid for cid in KnowledgeNode.objects.filter(
+                    pk__in=valid,
+                ).values_list("course_id", flat=True)
+                if cid and cid != doc.course_id
+            })
+            if off:
+                raise ValidationFailed(
+                    detail=(
+                        "这些知识点不属于资料所属课程（课程 id："
+                        + "、".join(str(c) for c in off)
+                        + "）。资料按课程隔离，只能挂本课程的点。"
+                    ),
+                    extra={"conflict_course_ids": off},
+                )
         KnowledgeDocumentNode.objects.filter(document=doc).exclude(
             node_id__in=valid,
         ).delete()

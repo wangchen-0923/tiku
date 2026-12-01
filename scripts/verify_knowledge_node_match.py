@@ -225,7 +225,7 @@ def integration_tests() -> int:
     with transaction.atomic():
         r = cli.post("/api/v1/knowledge/documents/", {
             "file": upload, "title": f"{TAG} 标题匹配验收资料",
-            "visibility": "ORG",
+            "visibility": "ORG", "course_id": node.course_id,
         }, format="multipart")
         doc_id = (r.json().get("data") or {}).get("id")
         check("M9 上传成功", r.status_code == 201 and bool(doc_id),

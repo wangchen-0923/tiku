@@ -1152,6 +1152,10 @@ export type DocumentParseStatus =
 export interface KnowledgeDocumentItem {
   id: number
   title: string
+  /** ★ 2026-12-01 课程隔离：资料必须归属一门课程；null = 存量未归类。 */
+  course_id: number | null
+  /** 课程名（未归类时为空串，界面显示「未归类」）。 */
+  course_name: string
   source_filename: string
   parse_status: DocumentParseStatus
   visibility: KnowledgeVisibility
@@ -1313,6 +1317,10 @@ export interface QuestionEvidencesResult {
 export async function listKnowledgeDocuments(params?: {
   parse_status?: string
   owner_id?: number
+  /** 按课程收窄（知识库按课程隔离）；与 `unassigned` 互斥。 */
+  course_id?: number
+  /** 只看存量未归类资料（`course_id` 为空）。 */
+  unassigned?: 1
   page?: number
   page_size?: number
 }): Promise<Paged<KnowledgeDocumentItem>> {
@@ -1322,7 +1330,7 @@ export async function listKnowledgeDocuments(params?: {
 
 /** 上传资料：multipart，上传即抽取切块。 */
 export async function uploadKnowledgeDocument(
-  file: File, title: string, visibility: KnowledgeVisibility,
+  file: File, title: string, visibility: KnowledgeVisibility, courseId: number,
 ): Promise<KnowledgeDocumentItem & {
   warnings: string[]
   extract: { document_id: number; block_count: number; created_blocks: number; full_text_sha256: string; parse_status: string }
@@ -1331,6 +1339,8 @@ export async function uploadKnowledgeDocument(
   fd.append('file', file)
   if (title) fd.append('title', title)
   fd.append('visibility', visibility)
+  // ★ 课程必填（后端缺了直接 400）：不给「默认第一门课」的静默兜底
+  fd.append('course_id', String(courseId))
   return http.upload('/api/v1/knowledge/documents/', fd)
 }
 
@@ -1339,6 +1349,14 @@ export async function getKnowledgeDocument(
   id: number,
 ): Promise<KnowledgeDocumentItem & { blocks: KnowledgeSourceBlockItem[]; nodes: Array<{ id: number; name: string; source: string }> }> {
   return http.get(`/api/v1/knowledge/documents/${id}/`)
+}
+
+/** 改资料所属课程（存量未归类资料归位；已挂点必须都属于目标课程）。 */
+export async function setDocumentCourse(
+  id: number, courseId: number,
+): Promise<KnowledgeDocumentItem> {
+  return http.patch<KnowledgeDocumentItem>(
+    `/api/v1/knowledge/documents/${id}/`, { course_id: courseId })
 }
 
 /** 软删资料（历史引用仍可追溯）。 */

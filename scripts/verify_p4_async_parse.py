@@ -226,7 +226,7 @@ def main() -> int:
             f"{TAG}_demo.txt", text.encode("utf-8"), content_type="text/plain")
         r = tc.post("/api/v1/knowledge/documents/", {
             "file": upload, "title": f"{TAG} 异步验收资料",
-            "visibility": "ORG",
+            "visibility": "ORG", "course_id": node.course_id,
         }, format="multipart")
         d = data_of(r)
         doc_id = d.get("id")
@@ -341,7 +341,7 @@ def main() -> int:
             f"{TAG}_demo2.txt", text.encode("utf-8"), content_type="text/plain")
         r = tc.post("/api/v1/knowledge/documents/", {
             "file": upload2, "title": f"{TAG} 无任务资料",
-            "visibility": "ORG",
+            "visibility": "ORG", "course_id": node.course_id,
         }, format="multipart")
         doc2_id = data_of(r).get("id")
         if doc2_id:

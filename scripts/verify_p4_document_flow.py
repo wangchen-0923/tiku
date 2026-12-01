@@ -163,6 +163,8 @@ def main() -> int:
         )
         r = tc.post("/api/v1/knowledge/documents/", {
             "file": upload, "title": f"{TAG}演示资料", "visibility": "ORG",
+            # ★ 2026-12-01 上传必填课程（知识库按课程隔离）
+            "course_id": node.course_id,
         }, format="multipart")
         d = data_of(r)
         doc_id = d.get("id")
@@ -332,6 +334,7 @@ def main() -> int:
         )
         r = tc.post("/api/v1/knowledge/documents/", {
             "file": upload2, "title": f"{TAG}多块资料", "visibility": "ORG",
+            "course_id": node.course_id,
         }, format="multipart")
         d2 = data_of(r)
         doc2_id = d2.get("id")

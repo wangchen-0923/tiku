@@ -896,3 +896,66 @@ ReferenceError: Cannot access 'dlg' before initialization
 `crop_vision_input` 演示数据 / `p1_regression` 连带），本轮未引入新红。
 知识库全链在新代码下全绿：p1 38、p2 27、p3 27、p4 44、p4.5 31、p4.6 28、p5 9、
 单段 28、切块 18、import_parse 107、extract_api 103、task_runs 46、契约 22、repo_hygiene 23。
+
+---
+
+## 十六、知识库按课程隔离（2026-12-01 下午）
+
+### 16.1 现象与根因
+
+老师反馈：「知识库没有选择课程，默认只能选择到机械基础，上传资料应该按课程隔离。」
+
+三处都缺，缺一处都做不成隔离：
+
+| 位置 | 之前 | 后果 |
+|---|---|---|
+| `POST /documents/` | 不接收 `course_id` | 全库 4 份资料 `course_id` 全为 null；AI 拆解只能靠老师挂的那个点**反推**课程 |
+| `GET /documents/` | 无课程过滤 | 机械基础、零件测量的资料混在一张表里，「共 N 份」也是全库合计 |
+| 页面 | 没有课程选择器 | 唯一能看到的课程是列表/表单里第一门（机械基础），老师以为「只有它」 |
+| 详情 | 不能改课程 | 存量资料即使想归位也无入口 |
+
+### 16.2 改法
+
+| 层 | 改动 |
+|---|---|
+| 上传 | `KnowledgeDocumentCreateSerializer.course_id` **必填**（缺了 400，不建资料）；服务层 `create_document(course=...)` 拒空（不静默建无课程资料） |
+| 列表 | `?course_id=` 收窄：先 `_must_course` 校验可读，非法/越权 **404**（不是空列表）；`?unassigned=1` 是显式的「未归类」桶，不用魔法值 `0` |
+| 详情 | `PATCH /documents/{id}/` 只收 `course_id`；已挂知识点必须都属于目标课程，否则 400 + `conflict_course_ids` |
+| 挂点 | `set_nodes` 增校验：资料只能挂**本课程**的点，否则 400 + 冲突课程 id |
+| 响应 | `document_dict` 增 `course_id` / `course_name`（空串 = 未归类） |
+| 前端 | 列表头加课程下拉（**不默认选第一门**）；未选课程时列表空态说明原因、上传按钮禁用；「未归类（N）」随归位实时减少；详情显示并可改「所属课程」；上传弹层显示归属课程；挂知识点只加载本课程知识树（按课程缓存） |
+
+**权限口径（有意如此）**：上传/改课程只要求课程**可读**，不要求可写。
+资料所有权仍归上传者（列表走 `scope_assets`），课程在这里是分类维度；
+`can_write_course` 管的是「改课程结构」，要求它会让老师无法把资料归到
+公共课程（只读模板）下，只能先挂载副本 —— 过度限制。但**挂点**必须同课程，
+因为那会直接决定 AI 拆解的候选池。
+
+### 16.3 存量回填
+
+`scripts/backfill_document_course.py`（默认 dry-run，`--apply` 落库）：
+
+| 结论 | 份数 | 说明 |
+|---|---|---|
+| 按挂点回填 | 2 | doc 8 → 机械基础；doc 63 → 零件测量 |
+| 无来源 | 2 | doc 26 / 153（同名的测试上传，0 块 0 条目）→ 留在「未归类」桶，可手工归位或删除 |
+
+回填只认资料自己的证据（挂的点 → 由它入库的知识卡），**各自唯一才写**；
+多候选记 `AMBIGUOUS` 不猜。
+
+### 16.4 验证
+
+- 新增 `scripts/verify_document_course_scope.py` **21/21**（必定回滚事务自建两门课 + 两个教师）：
+  缺课程 400 且不落库、他校课程 404、带课程上传回传 `course_id/course_name`、
+  列表 A 有 B 无、未归类桶可见且不混入课程列表、已挂 A 点改到 B 400 并点名、
+  跨课程挂点 400、摘点后改课 200、跨机构改课 404、非创建者 403、详情带课程名。
+- 受影响回归：P1 HTTP 38/38、P4 44/44、P4.5 31/31、P4.6 28/28、import_parse 107/0；
+  三个上传类脚本补 `course_id` 后全绿。
+- 真机 6 张截图 `artifacts/doc_course_scope/`，画廊 `artifacts/doc_course_album/`：
+  未选课程 → 零件测量 1 份 → 未归类 2 份 → 详情「所属课程」→ 上传归属 →
+  挂点候选 200 个**全部 LJCL、0 个 JXJC**。全程只读，未改库。
+
+**全量验收**（`artifacts/verify-all-course-20261201.md`）：**198/202 跑通、46.9 分钟、0 个新故障**。
+4 条如实判红与基线完全一致（`acceptance_a1_a42` / `ai_practice_api` / `crop_vision_input`
+演示数据 / `p1_regression` 连带）。本轮新增的 `verify_document_course_scope` 在全量里 21/21；
+知识库全链仍全绿：p1 38、p4 44、p4.5 31、p4.6 28、p5 9、单段 28、import_parse 107、task_runs 46。

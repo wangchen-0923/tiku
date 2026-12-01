@@ -969,6 +969,11 @@ class KnowledgeDocumentCreateSerializer(serializers.Serializer):
 
     ★ 与 `KnowledgeImportExtractSerializer` 同源：文件后缀/魔数/大小的
       判定留在抽取层（唯一真源），这里只管字段在不在、visibility 取值。
+
+    ★★ `course_id` **必填**（2026-12-01）：知识库按课程隔离。此前不落课程，
+      全库 4 份资料 `course_id` 全是 null —— 页面只能把所有课混在一起看，
+      AI 拆解的候选池也只能靠老师手工挂的那个点反推课程。
+      缺它直接 400，不给「默认第一门课」这种静默兜底（会写错归属且不报错）。
     """
 
     file = serializers.FileField(
@@ -978,12 +983,33 @@ class KnowledgeDocumentCreateSerializer(serializers.Serializer):
             "invalid": "file 字段不是一个文件",
         },
     )
+    course_id = serializers.IntegerField(
+        error_messages={
+            "required": "缺少 course_id：资料必须归属一门课程（知识库按课程隔离）",
+            "invalid": "course_id 必须是整数",
+        },
+    )
     title = serializers.CharField(
         required=False, allow_blank=True, default="", max_length=200,
     )
     visibility = serializers.ChoiceField(
         choices=["ORG", "PERSONAL"], required=False, default="ORG",
         error_messages={"invalid_choice": "visibility 只能是 ORG 或 PERSONAL"},
+    )
+
+
+class KnowledgeDocumentCourseSerializer(serializers.Serializer):
+    """`PATCH /documents/{id}/` 改所属课程（存量资料归位用）。
+
+    ★ 只收 `course_id`：标题/共享范围各有专属端点（`visibility/`），
+      混进来会让「改课程」这条路径悄悄带上别的副作用。
+    """
+
+    course_id = serializers.IntegerField(
+        error_messages={
+            "required": "缺少 course_id",
+            "invalid": "course_id 必须是整数",
+        },
     )
 
 
