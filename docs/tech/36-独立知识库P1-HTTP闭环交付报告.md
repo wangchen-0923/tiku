@@ -1180,3 +1180,55 @@ version 1），按 `(question, entry_version)` **无重复** → 新唯一键不
 演示数据 / `p1_regression` 连带）。本轮新增的 `verify_question_multi_node` 在全量里 **34/34**；
 题目与组卷全链仍全绿：题库 API 79、题库服务 74、知识补标 50、组卷 API 70、组卷器 79、
 组卷 7、测评分摊 63、学情掌握度 87、练习生成 108。
+
+---
+
+## 二十、云端同步（2026-12-02 凌晨）
+
+### 20.1 同步前的差距
+
+云端 `/opt/zhifou` **不是 git 仓库**（`update.sh` 只 build，不拉代码），所以走「本机打包 → scp → 解包 → 重建镜像」。
+同步前云端代码停在 11-23，比本机落后 9 天的改动。
+
+| 项 | 同步前 | 同步后 |
+|---|---|---|
+| `knowledge` 迁移 | 0010 | **0015**（0011 建 6 表 + 回填 v1 快照 / 0012 预设考纲 / 0013 资料-原文块 / 0014 删 structure / 0015 删 section） |
+| `audit` / `common` | 0017 / 0006 | 0018 / 0007 |
+| 待应用迁移 | 7 | **0** |
+| `parse_kb_document` 提示词 | v1 | **v2**（资料体检 + 校准说明） |
+
+### 20.2 步骤与实测
+
+1. 本机 `vite build`（`--emptyOutDir false`：沙箱垫片会拦清空 dist）+ 打包 `server/`（**排除 `server/.zf-storage`、`media`、sqlite 副本**，否则包 896M → 20M）
+2. 云端先 `bash scripts/backup.sh`：db 40M + media 779M + static 1M
+3. 备份 `server/`、`dist/` 后解包（`--strip-components=1` 把 `web/dist/*` 展成 `/www/wwwroot/zhifou/dist/*`）
+4. `docker compose build web`（1m49s）→ `run --rm migrate`（7 个全 OK）→ `collectstatic` → `up -d --remove-orphans`
+5. `seed_prompt_templates --bump`：`parse_kb_document` 与 `judge_error_tag` 各升 v2
+
+### 20.3 数据核对（迁移后立即查，不是「应该没事」）
+
+| 项 | 值 | 判断 |
+|---|---|---|
+| `knowledge_entry` | 1999 | 迁移前后一致 |
+| `knowledge_entry_version` | 1999 | 0011 回填成功（每条一版） |
+| `knowledge_document` / `knowledge_source_block` | 0 / 0 | 云端还没上传资料，符合预期 |
+| `knowledge_entry.structure` 列 | 0（不存在） | 0014 已生效 |
+| `question_entry_ref.section` 列 | 0（不存在） | 0015 已生效 |
+
+### 20.4 同步中发现并修掉的缺陷
+
+云端有 **43 道题 `task_id` 为空**（未归任务，且都没有关联知识点）。`node-options` 原来无条件按
+「本题任务」分组，这些题的点全落进「同课程其它章节（**只能作次要**）」——而实际上
+`_assert_nodes_bindable` 在 `question.task_id` 为空时**不限制主知识点**。文案与判据互相矛盾。
+
+修法：`task_id` 为空时全部点进 `primary_options`，`note` 改成「本题未归任务，主知识点可从本课程任选，
+建议先挂到某个任务下」。验收补 `M6b`：未归任务时跨任务点可作主。
+实测 #19564（未归任务）→ primary 262 / secondary 0；#1（任务 1）→ primary 9 / secondary 253。
+
+### 20.5 收尾状态
+
+- 容器：`db / redis / web / beat / worker_calc / worker_io` 六只，`web` healthy；旧 `zhifou_worker`
+  孤儿容器（跑的是 11-23 的旧代码、还监听着 p0/p1/p2 队列）已用 `--remove-orphans` 清掉
+- `/health/` 200，`db`/`redis` ok，`code_stamp 1796138210`（与本机同一份代码）
+- 首页 200；登录、`/questions/{id}/node-options/`、`/knowledge/entries/` 均 200
+- 前端新 chunk（`QuestionDetailDrawer-D5oMBV1d.js`）已含新文案，`index.html` 指向新入口

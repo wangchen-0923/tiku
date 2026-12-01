@@ -1477,7 +1477,9 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
             >
               <el-option-group
                 v-if="nodeChoices.primary.length"
-                label="本题所在任务（可作主知识点）"
+                :label="nodeOptions?.task_id
+                  ? '本题所在任务（可作主知识点）'
+                  : '本课程知识点（本题未归任务，可任选作主）'"
               >
                 <el-option
                   v-for="n in nodeChoices.primary"

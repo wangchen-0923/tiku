@@ -1551,13 +1551,19 @@ class QuestionNodeOptionsView(APIView):
                     q.task_id and n.task_id == q.task_id),
             }
 
-        primary_options = [
-            row(n) for n in nodes if q.task_id and n.task_id == q.task_id
-        ]
-        secondary_options = [
-            row(n) for n in nodes
-            if not (q.task_id and n.task_id == q.task_id)
-        ]
+        if q.task_id:
+            primary_options = [row(n) for n in nodes if n.task_id == q.task_id]
+            secondary_options = [
+                row(n) for n in nodes if n.task_id != q.task_id
+            ]
+        else:
+            # ★ 未归任务的题（云端 43 道历史题就是这种）：它**没有章节归属**，
+            #   所以主知识点不受任务限制 —— 全部点都能当主。
+            #   若照上面的写法，这些点会全落进「同课程其它章节（只能作次要）」，
+            #   老师会以为只能挂次要点，而其实完全可以设主（后端也只校验
+            #   `question.task_id` 非空时的同任务）。
+            primary_options = [row(n) for n in nodes]
+            secondary_options = []
         return ok({
             "current": current,
             "primary_options": primary_options,
@@ -1567,6 +1573,9 @@ class QuestionNodeOptionsView(APIView):
             "note": (
                 "主知识点只能选本题所在任务下的点（它决定这道题归哪一章）；"
                 "次要知识点可以选同课程其它章节的点，用于「顺带考到」的概念。"
+                if q.task_id else
+                "本题还没有归属任务（未归章节），所以主知识点可从本课程任选；"
+                "建议先把它挂到某个任务下，组卷时才知道该出在哪一章。"
             ),
         })
 

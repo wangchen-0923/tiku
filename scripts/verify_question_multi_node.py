@@ -242,6 +242,32 @@ def main() -> None:
               _nodes_of(q).get(k3.pk, (None, None))[0] is False,
               str(_nodes_of(q)))
 
+        # ══════════════ M6b · 未归任务的题：主点不受任务限制 ══════════════
+        print("\n【M6b · 题目未归任务时，任意同课程点都能作主】")
+        # ★ 云端有 43 道历史题 task_id 为空。这类题没有章节归属，
+        #   主知识点自然不能按任务卡 —— 否则老师会看到「本任务 0 个候选」，
+        #   只能把主点挂成次要。
+        Question.objects.for_org(org.pk).filter(pk=q.pk).update(task_id=None)
+        try:
+            QuestionEditService.update_question(
+                org_id=org.pk, question_id=q.pk,
+                node_ids=[k3.pk], primary_node_id=k3.pk, operator_id=user.pk)
+            allowed = True
+        except ZfError:
+            allowed = False
+        check("M6b 未归任务时跨任务点可作主", allowed)
+        q.refresh_from_db()
+        check("M6b 主点已更新", _nodes_of(q).get(k3.pk, (None, None))[0] is True,
+              str(_nodes_of(q)))
+
+        # 恢复：把题归回任务一，主点回 K2（后续 M7 依赖 1 主 + 2 次）
+        Question.objects.for_org(org.pk).filter(pk=q.pk).update(task_id=task1.pk)
+        QuestionEditService.update_question(
+            org_id=org.pk, question_id=q.pk,
+            node_ids=[k1.pk, k2.pk, k3.pk], primary_node_id=k2.pk,
+            operator_id=user.pk)
+        q.refresh_from_db()
+
         # ══════════════ M7 · 覆盖率按权重分摊 ══════════════
         print("\n【M7 · 覆盖率：一题多点后 share 之和仍为 1】")
         # 当前：主 K2=1.0，次 K1=0.3、K3=0.3 → 归一化 0.625/0.1875/0.1875
