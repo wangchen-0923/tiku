@@ -445,22 +445,31 @@ def _degrade_ladder(lo: float, hi: float) -> list[tuple[float, float, int]]:
     return uniq
 
 
-def parse_spread(config: Any) -> int:
-    """读取 `compose_config.kp_spread`（0–4）。缺省 = `DEFAULT_KP_SPREAD`。
+def parse_kp_limit(config: Any) -> tuple[int, int]:
+    """读 `compose_config.kp_max` → `(spread, max_per_node)`。
 
-    ★ 缺省**不是 0**：0 是改之前的行为（纯洗牌、同知识点可能连着出 5 道），
-      那正是要修的问题。但 0 仍然保留 —— 它也是「回归基线」：
-      `kp_spread=0` 时抽出的题必须与改之前逐题一致，用例锁死这一点。
+    ★★ 对外**只有一个数**：「同一知识点最多出几道」（0 = 不限制）。
+
+      内部却需要两个参数（扣分强度 + 硬上限）。但把两个旋钮都摆给老师是
+      设计上的偷懒 —— 他不知道该调哪个，也不知道两者冲突时听谁的。
+      所以由这一个数同时决定：
+        `kp_max=0`  →  不限制（spread=0，走原路径，与旧版逐题一致）
+        `kp_max=N`  →  硬上限 N，扣分强度取默认 2
+
+    ★ 缺省（老卷没有这个键）= 4 道，不是 0：0 是改之前的行为，
+      同知识点连着出 5 道正是要修的问题。0 保留为「回归基线」。
     """
     if not isinstance(config, dict):
-        return DEFAULT_KP_SPREAD
-    raw = config.get("kp_spread")
+        return DEFAULT_KP_SPREAD, DEFAULT_KP_MAX_PER_NODE
+    raw = config.get("kp_max")
     if raw is None:
-        return DEFAULT_KP_SPREAD
-    v = _as_int(raw, field_name="kp_spread")
-    if v < 0 or v > 4:
-        raise ComposeConfigError(f"kp_spread 只能是 0–4，收到 {v}")
-    return v
+        return DEFAULT_KP_SPREAD, DEFAULT_KP_MAX_PER_NODE
+    v = _as_int(raw, field_name="kp_max")
+    if v < 0 or v > 10:
+        raise ComposeConfigError(f"kp_max 只能是 0–10，收到 {v}")
+    if v == 0:
+        return 0, 0
+    return DEFAULT_KP_SPREAD, v
 
 
 def _pick_spread(
@@ -534,6 +543,7 @@ def compose(
     exclude_ids: set[int] | None = None,
     allow_partial: bool = False,
     spread: int = DEFAULT_KP_SPREAD,
+    max_per_node: int = DEFAULT_KP_MAX_PER_NODE,
 ) -> ComposePlan:
     """按规则从候选池组卷。
 
@@ -592,6 +602,7 @@ def compose(
             need = plan.need - plan.got
             picked_here = _pick_spread(
                 pool, need, spread=spread, rng=rng, seen=node_seen,
+                max_per_node=max_per_node,
             )
 
             # ★★ 只在**真的从这里选了题**时才更新「实际生效区间」。

@@ -64,17 +64,16 @@ def _node_spread(plan: Any, config: Any) -> dict[str, Any]:
             for n in set(cand.node_ids):
                 cnt[n] += 1
 
-    spread = C.parse_spread(config)
+    spread, limit = C.parse_kp_limit(config)
     if not cnt:
         return {"spread": spread, "nodes": 0, "max_count": 0,
-                "over_limit": 0, "limit": C.DEFAULT_KP_MAX_PER_NODE}
+                "over_limit": 0, "limit": limit}
     return {
         "spread": spread,
         "nodes": len(cnt),
         "max_count": max(cnt.values()),
-        "over_limit": sum(
-            1 for k in cnt.values() if k > C.DEFAULT_KP_MAX_PER_NODE),
-        "limit": C.DEFAULT_KP_MAX_PER_NODE,
+        "over_limit": sum(1 for k in cnt.values() if k > limit) if limit else 0,
+        "limit": limit,
     }
 
 
@@ -288,14 +287,17 @@ class PaperService:
             paper_id=paper.id,
             explicit=paper.random_seed,
         )
+        _spread_cfg = C.parse_kp_limit(config)
         plan = C.compose(
             config=config,
             candidates=candidates,
             seed=seed,
             required_nodes=required_nodes,
             allow_partial=allow_partial,
-            # ★ 知识点分散强度：配置里没写就用默认（2），0 = 保持改之前的行为
-            spread=C.parse_spread(config),
+            # ★ 知识点分散：一个数（同一知识点最多几道）拆成两个内部参数，
+            #   0 = 保持改之前的行为（见 `parse_kp_limit`）
+            spread=_spread_cfg[0],
+            max_per_node=_spread_cfg[1],
         )
 
         # ── 4. 落库 ──

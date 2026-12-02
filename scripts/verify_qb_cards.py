@@ -63,7 +63,7 @@ def check(label: str, cond: bool, detail: str = "") -> None:
 def main() -> int:
     from apps.analytics.exams import _watch
     from apps.paper.composer import (
-        Candidate, DEFAULT_KP_SPREAD, _pick_spread, compose, parse_spread,
+        Candidate, DEFAULT_KP_SPREAD, _pick_spread, compose, parse_kp_limit,
     )
     from apps.questionbank.models import mentions_figure
 
@@ -88,10 +88,13 @@ def main() -> int:
     #  2. 组卷知识点分散
     # ══════════════════════════════════════════════════════════
     print("\n── B1 组卷知识点分散 ──")
-    check("parse_spread 缺省 = 2", parse_spread({}) == DEFAULT_KP_SPREAD,
-          f"{parse_spread({})}")
-    check("parse_spread 显式 0 保留", parse_spread({"kp_spread": 0}) == 0)
-    check("parse_spread 越界抛错", _raises(lambda: parse_spread({"kp_spread": 9})))
+    check("parse_kp_limit 缺省 = (2, 4)",
+          parse_kp_limit({}) == (DEFAULT_KP_SPREAD, 4), f"{parse_kp_limit({})}")
+    check("kp_max=0 → 完全不限制（走原路径）",
+          parse_kp_limit({"kp_max": 0}) == (0, 0))
+    check("kp_max=3 → 上限 3、强度仍为默认",
+          parse_kp_limit({"kp_max": 3}) == (DEFAULT_KP_SPREAD, 3))
+    check("kp_max 越界抛错", _raises(lambda: parse_kp_limit({"kp_max": 99})))
 
     pool = []
     qid = 1

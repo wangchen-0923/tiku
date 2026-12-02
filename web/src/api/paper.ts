@@ -106,6 +106,14 @@ export interface ComposeConfig {
   knowledge_nodes?: number[]
   weak_quota?: number
   exclude_recent_days?: number
+  /**
+   * 同一知识点最多出几道（0–10）。
+   *
+   * ★ `0` = 不限制。它**不是**「关闭这个功能」，而是「恢复改之前的行为」：
+   *   同 seed 抽出的题与旧版逐题一致，用于回归对照。
+   * ★ 缺省（不传）= 4。老卷子不改配置也会走分散逻辑。
+   */
+  kp_max?: number
 }
 
 export interface KnowledgeCoverage {

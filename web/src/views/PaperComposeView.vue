@@ -564,6 +564,35 @@ const typeOptions = computed(() =>
             </div>
           </div>
 
+          <!-- ★ 知识点分布：同一知识点最多出几道。
+               0 = 不限制（恢复改之前的行为，同 seed 逐题一致）。
+               ★ 放在「知识点范围」**之前**：先定题数 → 再定分布 → 最后定范围，
+                 这也是老师组卷时的思考顺序。 -->
+          <div class="sec">
+            <div class="sec-head">
+              <span class="lbl">知识点分布</span>
+              <span class="zf-dim" style="font-size: var(--zf-text-xs)">
+                同一知识点最多
+              </span>
+              <el-input-number
+                v-model="store.config.kp_max"
+                size="small"
+                :min="0"
+                :max="10"
+                :disabled="!store.canEdit"
+                controls-position="right"
+                style="width: 92px"
+                @change="store.markDirty()"
+              />
+              <span class="zf-dim" style="font-size: var(--zf-text-xs)">道</span>
+              <!-- ★ 「0 = 不限制」是**参数语义**，不是提示文字：删了就看不懂 0 是什么。
+                   而「候选不足会自动放宽」属于用一次就知道的行为说明，删掉。 -->
+              <span class="zf-dim" style="font-size: var(--zf-text-xs)">
+                （0 = 不限制）
+              </span>
+            </div>
+          </div>
+
           <!-- 知识点范围 -->
           <div class="sec">
             <div class="sec-head">

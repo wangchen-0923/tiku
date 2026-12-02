@@ -48,7 +48,7 @@ export const usePaperStore = defineStore('paper', () => {
   const error = ref('')
 
   // ── 组卷配置（可编辑副本）──
-  const config = ref<ComposeConfig>({ sections: [emptySection()] })
+  const config = ref<ComposeConfig>({ sections: [emptySection()], kp_max: 4 })
   const selectedNodeIds = ref<number[]>([])
 
   /** 配置是否已被改动但尚未重新组卷 */
@@ -145,6 +145,8 @@ export const usePaperStore = defineStore('paper', () => {
           knowledge_nodes: cfg.knowledge_nodes ?? [],
           weak_quota: cfg.weak_quota,
           exclude_recent_days: cfg.exclude_recent_days,
+          // ★ 老卷没有这个键 → 用默认 4；显式 0 必须保留（它是回归对照）
+          kp_max: cfg.kp_max ?? 4,
         }
         selectedNodeIds.value = [...(cfg.knowledge_nodes ?? [])]
       }
@@ -240,6 +242,7 @@ export const usePaperStore = defineStore('paper', () => {
           ] as [number, number],
         })),
         knowledge_nodes: selectedNodeIds.value,
+        kp_max: Number(config.value.kp_max ?? 4),
       }
       const updated = await api.updatePaper(paper.value.id, {
         compose_config: cfg,
