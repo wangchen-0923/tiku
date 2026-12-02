@@ -53,7 +53,11 @@ from apps.common.constants import (
 )
 from apps.common.exceptions import ErrorCode, ValidationFailed, ZfError
 from apps.common.pagination import StandardPagination
-from apps.common.scoping import assert_classroom_manage, scope_assets
+from apps.common.scoping import (
+    assert_classroom_manage,
+    assert_classroom_scope,
+    scope_assets,
+)
 from apps.common.permissions import IsTeacherAccount
 from apps.common.responses import branch, created, ok
 from apps.questionbank.figures import resolve_option_images, snapshot_images
@@ -431,6 +435,38 @@ class MarkReviewedView(APIView):
             operator_id=request.user.id,
         )
         return ok(res, message="已标记讲评" if reviewed else "已撤销讲评标记")
+
+
+class ClassroomProgressBoardView(APIView):
+    """`GET /api/v1/assignments/progress-board/?classroom_id={id}`
+
+    班级看板：**每份进行中的作业卡在哪一步**，按「卡住多少」降序。
+
+    ★ 与 `progress/` 用同一个 `progress_timeline`，不给第二套口径 ——
+      看板说卡在批改、点进去说批改完成，是最伤信任的一种不一致。
+      代价是每份 74 ms，所以按 `limit` 截断（默认 8）。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request) -> Response:
+        org_id = _org_id(request)
+        raw = request.query_params.get("classroom_id")
+        if not raw:
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR, detail="缺少 classroom_id")
+        try:
+            classroom_id = int(raw)
+        except (TypeError, ValueError):
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR, detail="classroom_id 必须是数字")
+        assert_classroom_scope(request.user, classroom_id)
+        try:
+            limit = min(max(int(request.query_params.get("limit", 8)), 1), 20)
+        except (TypeError, ValueError):
+            limit = 8
+        return ok(AssignmentService.classroom_progress_board(
+            org_id, classroom_id, limit=limit))
 
 
 # ══════════════════════════════════════════════════════════════

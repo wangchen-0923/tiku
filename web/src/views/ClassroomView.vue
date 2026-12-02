@@ -699,6 +699,37 @@ async function loadAssignments(): Promise<void> {
 }
 
 // ══════════════════════════════════════════════════════════════
+//  班级看板（P2 的班级视角）：每份作业卡在哪一步
+// ══════════════════════════════════════════════════════════════
+
+const boardVisible = ref(false)
+const boardLoading = ref(false)
+const board = ref<AS.ProgressBoard | null>(null)
+
+async function openBoard(): Promise<void> {
+  const cid = currentId.value
+  if (cid == null) return
+  boardVisible.value = true
+  boardLoading.value = true
+  try {
+    board.value = await AS.getProgressBoard(cid)
+  } catch {
+    board.value = null
+  } finally {
+    boardLoading.value = false
+  }
+}
+
+/** 看板里点「去处理」：能直接进批改的就进，其余回详情页看时间线。 */
+function boardGo(item: AS.ProgressBoardItem): void {
+  const name = item.next === 'grade'
+    ? 'GradingWorkbench'
+    : item.next === 'analyze' ? 'AssignmentAnalytics'
+    : 'AssignmentDetail'
+  void router.push({ name, params: { id: item.assignment_id } })
+}
+
+// ══════════════════════════════════════════════════════════════
 //  收交登记（P1）：把「本子收到没有」标在座位表上
 // ══════════════════════════════════════════════════════════════
 
@@ -953,12 +984,15 @@ async function onSeatChanged(): Promise<void> {
             </div>
             <div class="zf-count__l">薄弱任务</div>
           </button>
-          <div class="zf-count">
+          <!-- ★ 这个数字原来**没有去处**：显示「8 进行中作业」，
+               点了没反应。改成看板入口 —— 老师看到 8 之后下一句必然是
+               「哪 8 份、哪份该我处理」。 -->
+          <button type="button" class="zf-count cls__count" @click="openBoard">
             <div class="zf-count__n" :class="{ 'zf-count__n--zero': !runningCount }">
               {{ runningCount }}
             </div>
             <div class="zf-count__l">进行中作业</div>
-          </div>
+          </button>
           <button
             type="button" class="zf-count cls__count"
             @click="rosterStatus = 'LEFT'; setMode('roster')"
@@ -1286,6 +1320,40 @@ async function onSeatChanged(): Promise<void> {
     </el-dialog>
 
     <!-- ══════════ 学生档案（座位表与名册共用） ══════════ -->
+    <!-- ══════════ 班级看板：进行中作业卡在哪 ══════════ -->
+    <el-drawer
+      v-model="boardVisible" title="进行中作业"
+      :size="720" :modal="false"
+    >
+      <div v-loading="boardLoading" class="board">
+        <p v-if="board && board.shown < board.total" class="board__more">
+          共 {{ board.total }} 份，按「卡住多少」只列前 {{ board.shown }} 份
+        </p>
+
+        <div
+          v-for="it in board?.items ?? []" :key="it.assignment_id"
+          class="board__row"
+        >
+          <div class="board__main">
+            <div class="board__title">{{ it.title }}</div>
+            <div class="board__hint">{{ it.hint }}</div>
+          </div>
+          <el-tag
+            size="small"
+            :type="it.next === 'collect' || it.next === 'grade' ? 'warning' : 'info'"
+          >
+            {{ it.next_label }}
+          </el-tag>
+          <el-button size="small" @click="boardGo(it)">去处理</el-button>
+        </div>
+
+        <EmptyState
+          v-if="board && !board.items.length"
+          text="这个班没有进行中的作业"
+        />
+      </div>
+    </el-drawer>
+
     <StudentProfileDrawer
       v-model="profileVisible"
       :row="profileRow"
@@ -1420,6 +1488,25 @@ async function onSeatChanged(): Promise<void> {
 }
 
 .cls__collect-warn { color: var(--zf-danger, #d9453d); }
+
+/* ── 班级看板（抽屉内） ── */
+.board { display: flex; flex-direction: column; gap: var(--zf-space-2); }
+.board__more { margin: 0 0 var(--zf-space-2); font-size: var(--zf-text-xs); color: var(--zf-text-tertiary); }
+.board__row {
+  display: flex;
+  align-items: center;
+  gap: var(--zf-space-3);
+  padding: 10px 12px;
+  background: var(--zf-bg-surface);
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-md);
+}
+.board__main { flex: 1; min-width: 0; }
+.board__title {
+  font-size: var(--zf-text-sm);
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.board__hint { font-size: var(--zf-text-xs); color: var(--zf-text-tertiary); margin-top: 2px; }
 
 .cls__toolbar {
   display: flex; align-items: center; justify-content: space-between;

@@ -196,6 +196,28 @@ def main() -> int:
         )
         print(f"  · 已恢复作业 #{aid} 的讲评标记")
 
+    # ── 班级看板（同一份 timeline 的班级视角）─────────────
+    status, data = call(
+        f"/api/v1/assignments/progress-board/?classroom_id={cand.classroom_id}",
+        token=token)
+    bd = data.get("data") or {}
+    check("看板 → 200", status == 200, f"实际 {status}")
+    items = bd.get("items") or []
+    check("看板 shown ≤ total", int(bd.get("shown", 0)) <= int(bd.get("total", 0)),
+          f"shown={bd.get('shown')} total={bd.get('total')}")
+    check("看板每项都有 next 与 hint",
+          all(x.get("next") is not None and (x.get("hint") or "").strip()
+              for x in items) or not items, "")
+    # ★ 排序：收卷/批改在前，且同一步内按卡住人数降序
+    rank = {"collect": 0, "grade": 1}
+    keys = [(rank.get(x.get("next") or "", 9), -int(x.get("blocked") or 0))
+            for x in items]
+    check("看板按「卡在哪一步 → 卡住多少」排序", keys == sorted(keys),
+          f"前 4 项 {keys[:4]}")
+
+    status, data = call("/api/v1/assignments/progress-board/", token=token)
+    check("看板缺 classroom_id → 400", status == 400, f"实际 {status}")
+
     print()
     if SKIP:
         print(f"跳过 {len(SKIP)} 项：{SKIP}")

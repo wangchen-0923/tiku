@@ -538,6 +538,36 @@ export async function markReviewed(
   return http.post(`/api/v1/assignments/${id}/mark-reviewed/`, { reviewed })
 }
 
+
+/** 班级看板的一行：一份作业卡在哪一步。 */
+export interface ProgressBoardItem {
+  assignment_id: number
+  title: string
+  end_at: string | null
+  next: string | null
+  next_label: string
+  /** 下一步的一句话说明（后端给，前端不再拼） */
+  hint: string
+  /** 这一步还卡着多少人 —— 排序与「先看哪个」靠它 */
+  blocked: number
+  counts: Record<string, number | boolean>
+}
+
+export interface ProgressBoard {
+  total: number
+  shown: number
+  items: ProgressBoardItem[]
+}
+
+export async function getProgressBoard(
+  classroomId: number, limit = 8,
+): Promise<ProgressBoard> {
+  return http.get<ProgressBoard>('/api/v1/assignments/progress-board/', {
+    classroom_id: classroomId,
+    limit,
+  })
+}
+
 /** 局域网 IP 形式的建议地址（供老师改用）。 */
 export function suggestedLanUrl(): string {
   const u = new URL(studentBaseUrl())

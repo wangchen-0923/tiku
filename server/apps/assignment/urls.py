@@ -24,6 +24,7 @@ from apps.assignment.views import (
     AssignmentStudentDetailView,
     AssignmentStudentsView,
     AssignmentProgressView,
+    ClassroomProgressBoardView,
     HandInView,
     MarkAbsentView,
     MarkReviewedView,
@@ -49,6 +50,9 @@ urlpatterns: list = [
     path("<int:pk>/mark-absent/", MarkAbsentView.as_view(),
          name="mark-absent"),
     path("<int:pk>/hand-in/", HandInView.as_view(), name="hand-in"),
+    # ★ 放在 `<int:pk>/` 系列之前：它不是数字，但顺序上更安全
+    path("progress-board/", ClassroomProgressBoardView.as_view(),
+         name="assignment-progress-board"),
     path("<int:pk>/progress/", AssignmentProgressView.as_view(),
          name="assignment-progress"),
     path("<int:pk>/mark-reviewed/", MarkReviewedView.as_view(),
