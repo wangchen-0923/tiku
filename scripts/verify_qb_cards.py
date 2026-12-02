@@ -202,6 +202,29 @@ def main() -> int:
     check("只考一次 → 不出结论", hits3 == [], f"{hits3}")
 
     # ══════════════════════════════════════════════════════════
+    #  3b. 导出侧：填空位在折行时不能被切断
+    # ══════════════════════════════════════════════════════════
+    print("\n── 导出卷面的填空位 ──")
+    import re as _re
+
+    from apps.common.mathtext import split_atoms
+    from apps.paper.layout import wrap_text_lines
+
+    t = "掌握齿轮的________与计算方法，以及根据参数进行________等知识"
+    atoms = split_atoms(t)
+    blanks = [a for a in atoms if a[0] and set(a[0]) <= {"_", "＿"}]
+    check("填空位是**单个原子**（不是 8 个字符）",
+          len(blanks) == 2 and all(len(b[0]) >= 3 for b in blanks),
+          f"{blanks}")
+    # ★ 关键：折行后如果被切开，段数会变多
+    lines = wrap_text_lines(t, 40, 10.5)
+    segs = sum(len(_re.findall(r"_{3,}", ln)) for ln in lines)
+    check("窄行宽折行后空位仍是 2 段（没被切成 4 段）", segs == 2,
+          f"{segs} 段 / {len(lines)} 行")
+    check("全角空位同样按整体处理",
+          len([a for a in split_atoms("齿轮的＿＿＿＿与") if set(a[0]) <= {"＿"}]) == 1)
+
+    # ══════════════════════════════════════════════════════════
     #  4. 接口结构性断言（不造业务数据）
     # ══════════════════════════════════════════════════════════
     print("\n── A1/A5 列表接口字段 ──")
@@ -235,6 +258,18 @@ def main() -> int:
                 set(o.keys()) >= {"label", "content_text"} for o in rows[0]["options"]
             )
             check("options 带 label / content_text", opt_ok)
+
+        # ★ 100 条/页也要保持固定查询数（加字段最容易在这里退化成 N+1）
+        from django.db import connection as _conn
+
+        req2 = f.get("/api/v1/questions/", {"page_size": 100})
+        force_authenticate(req2, user=admin)
+        _conn.queries_log.clear()
+        r2 = QuestionListCreateView.as_view()(req2)
+        n2 = len(r2.data["results"] if "results" in r2.data else r2.data["items"])
+        q2 = len(_conn.queries)
+        check("100 条/页仍是固定 7 个查询（无 N+1）", q2 <= 9,
+              f"{n2} 条 / {q2} 次查询")
 
     # ══════════════════════════════════════════════════════════
     print()

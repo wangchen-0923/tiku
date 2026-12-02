@@ -557,11 +557,43 @@ def truncate_keep_math(s: str | None, n: int) -> str:
     return out + ("…" if cut < len(src) else "")
 
 
+#: 填空位：连续 3 个以上半角下划线，或 2 个以上全角下划线。
+#: ★ 与前端 `web/src/utils/math.ts` 的 `BLANK_RE` **必须一致** ——
+#:   否则会出现「屏幕上是一个空位、印出来是两截」。
+BLANK_RUN_RE = re.compile(r"_{3,}|＿{2,}")
+
+
+def _push_plain(atoms: list[tuple[str, float]], text: str) -> None:
+    """把一段**纯文本**按「单字 + 填空位整体」切进 `atoms`。
+
+    ★★ 为什么填空位要整体成一个原子（2026-12-03）：
+
+      `________` 原来被拆成 8 个 `_`，折行时可能正好切在中间 ——
+      卷面上印出「前 5 个下划线 + 换行 + 后 3 个下划线」，
+      看起来像两个空。老师手写时会把答案拆成两半。
+
+      公式早就按这个原则处理（`$…$` 中间不能折），
+      填空位是同一类东西：**它是一个语义单元，不是 8 个字符**。
+    """
+    i = 0
+    n = len(text)
+    while i < n:
+        m = BLANK_RUN_RE.match(text, i)
+        if m:
+            run = m.group(0)
+            atoms.append((run, sum(_char_width_em(c) for c in run)))
+            i = m.end()
+            continue
+        atoms.append((text[i], _char_width_em(text[i])))
+        i += 1
+
+
 def split_atoms(line: str) -> list[tuple[str, float]]:
     """把一行文本切成 `(内容, 宽度em)` 原子序列。
 
     · 普通字符：每字一个原子（可以逐字折）
     · 公式：**整段一个原子**（不能在 `$…$` 中间折行 —— 折了 KaTeX 就认不出）
+    · 填空位（`____` / `＿＿＿＿`）：**整段一个原子**（见 `_push_plain`）
 
     宽度单位是 em，调用方乘 `font_pt` 得到 pt。
     """
@@ -569,13 +601,14 @@ def split_atoms(line: str) -> list[tuple[str, float]]:
         return []
     spans = find_math_spans(line)
     if not spans:
-        return [(ch, _char_width_em(ch)) for ch in line]
+        atoms: list[tuple[str, float]] = []
+        _push_plain(atoms, line)
+        return atoms
 
     atoms: list[tuple[str, float]] = []
     cursor = 0
     for start, end in spans:
-        for ch in line[cursor:start]:
-            atoms.append((ch, _char_width_em(ch)))
+        _push_plain(atoms, line[cursor:start])
         raw = line[start:end]
         body = raw
         for op, cl in (("$$", "$$"), ("\\[", "\\]"), ("\\(", "\\)"), ("$", "$")):
@@ -585,6 +618,5 @@ def split_atoms(line: str) -> list[tuple[str, float]]:
                 break
         atoms.append((raw, tex_width_em(body)))
         cursor = end
-    for ch in line[cursor:]:
-        atoms.append((ch, _char_width_em(ch)))
+    _push_plain(atoms, line[cursor:])
     return atoms
