@@ -45,7 +45,10 @@ from apps.ai.models import (  # noqa: E402
     AIPromptTemplate,
     KBRetrievalLog,
 )
-from apps.ai.services import GenerateAvailabilityService  # noqa: E402
+from apps.ai.services import (  # noqa: E402
+    GenerateAvailabilityService,
+    KnowledgeGateService,
+)
 from apps.assignment.models import Assignment, AssignmentStudent  # noqa: E402
 from apps.assignment.services import AssignmentService  # noqa: E402
 from apps.knowledge.models import (  # noqa: E402
@@ -281,8 +284,8 @@ def _run(org_id: int) -> int:
     check("不传 course_id 也可用（全机构）", r.status_code == 200,
           str(r.status_code))
 
-    # ══════════════ A2 ★★ L1 闸门（业务分支）══════════════
-    print("\n【A2】★★ L1 闸门：HTTP 200 + 业务分支")
+    # ══════════════ A2 ★★ L1 闸门（D7：不按数量拦截）══════════════
+    print("\n【A2】★★ L1 闸门：D7 起不拦截，只给软提示")
     # 造一个没有知识库的知识点
     node = KnowledgeNode.objects.create(
         org_id=org_id, course=course, subject=course.code,
@@ -292,26 +295,51 @@ def _run(org_id: int) -> int:
         level=3, sort_order=99, exam_weight=Decimal("1.0"),
         seq_in_task=99, status="ACTIVE")
 
-    r = c.post(f"{AI}/questions/generate/", data=json.dumps({
-        "knowledge_node_ids": [node.id],
-        "question_type": "SINGLE_CHOICE",
-    }), content_type="application/json")
-    check("★★ 知识库为空 → HTTP 200（不是错误）", r.status_code == 200,
-          f"{r.status_code} —— 若报成错误，老师会以为系统坏了")
-    b = _body(r)
-    check("★★ 业务分支 code 为 AI.KB_EMPTY 或 AI.GENERATE_DISABLED",
-          b.get("code") in ("AI.KB_EMPTY", "AI.GENERATE_DISABLED"),
-          str(b.get("code")))
-    d = b.get("data") or {}
-    check("★ ok=false 明确标出", d.get("ok") is False, str(d.get("ok")))
-    check("★ 文案说清「怎么办」",
-          "知识库" in str(d.get("message")), str(d.get("message"))[:70])
-    check("★ 给 suggestion 引导到补知识库",
-          d.get("suggestion") == "kb_entry", str(d.get("suggestion")))
-    check("★ 返回课程级覆盖率（0–1 小数）",
-          isinstance(d.get("coverage_ratio"), float)
-          and 0.0 <= d["coverage_ratio"] <= 1.0,
-          str(d.get("coverage_ratio")))
+    # ★★ 这一段原来是按「数量门禁」写的：期望 HTTP 200 + `AI.KB_EMPTY` +
+    #    `ok=false` + `suggestion` + `coverage_ratio`，6 条断言。
+    #
+    #    2026-11-24 决策 D7 把数量门禁**取消了**（条目改六段结构后，
+    #    「数量」不再是「质量」的信号：1 条结构完备的条目优于 4 条把同一段
+    #    拆开、标题带序号的条目）。`check()` 从此恒 `passed=True`，
+    #    只给 `warning` 软提示 —— 前端 `AiGenerateDrawer` 的黄条就吃它。
+    #
+    #    于是旧断言全部失效，长期报 6 个红，把真正的红淹掉。
+    #
+    # ★ 为什么不改回「发起 HTTP 请求看响应」：
+    #   放行意味着**真的入队生成**（本脚本 `ZF_TASK_MODE` 未设 → inline，
+    #   同步调模型）。为验证一个断言花一次模型调用、还留一批脏题，不值得。
+    #   契约本身是纯函数，直接测函数更准。
+    gate = KnowledgeGateService.check(
+        org_id=org_id, node_ids=[node.id], node_names=[node.name])
+    check("★★ D7：知识库为空也 passed（不再按数量拦截）",
+          gate["passed"] is True, str(gate["passed"]))
+    check("★★ kb_hit_count=0（这个知识点确实一条依据都没有）",
+          gate["kb_hit_count"] == 0, str(gate["kb_hit_count"]))
+    check("★★ 必须给 warning（前端黄条的唯一数据源）",
+          "知识库参考依据" in str(gate["warning"]), str(gate["warning"])[:70])
+    check("★ warning 时 suggestion 指向补知识库",
+          gate["suggestion"] == "kb_entry", str(gate["suggestion"]))
+    # ★ `min_entries=0`（明确不要求条数）时文案不能说「至少需要 0 条」——
+    #   第一版无条件拼这句，得到「当前 0 条，至少需要 0 条」的自相矛盾。
+    g0 = KnowledgeGateService.check(
+        org_id=org_id, node_ids=[node.id], node_names=[node.name],
+        min_entries=0)
+    check("★ min_entries=0 时仍有 warning（0 条依据本身是风险）",
+          bool(g0["warning"]), str(g0["warning"])[:60])
+    check("★ 但文案不提「至少需要 0 条」",
+          "至少需要" not in str(g0["warning"]), str(g0["warning"])[:60])
+
+    # ── DISABLED 分支**没有**被 D7 取消：课程级覆盖率为 0 时仍禁用 ──
+    #   ★ 用不存在的课程 id 取覆盖率 0，不造课程（造了要清，且污染课程列表）
+    av0 = GenerateAvailabilityService.compute(org_id=org_id, course_id=10 ** 9)
+    check("★★ 课程覆盖率 0 → DISABLED（这条路径仍在）",
+          av0["mode"] == "DISABLED", str(av0["mode"]))
+    check("★ DISABLED 的 reason 说清原因（不是空白）",
+          "知识库" in str(av0.get("reason")), str(av0.get("reason")))
+    check("★ DISABLED 时 kb_coverage 是 0–1 的小数",
+          isinstance(av0.get("kb_coverage"), float)
+          and 0.0 <= av0["kb_coverage"] <= 1.0,
+          str(av0.get("kb_coverage")))
 
     # ══════════════ A3 ★ 补知识库后通过闸门 ══════════════
     print("\n【A3】★ 补知识库后通过闸门（DRAFT 保证）")

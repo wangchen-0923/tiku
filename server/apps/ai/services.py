@@ -154,10 +154,17 @@ class KnowledgeGateService:
         count = int(res["hit_count"])
         warning = ""
         if count <= 0:
-            warning = (
-                f"{names} 暂无知识库参考依据"
-                f"（当前 0 条，至少需要 {need} 条），生题质量可能下降"
-            )
+            # ★ 不能无条件写「至少需要 {need} 条」：调用方传 `min_entries=0`
+            #   （明确不要求条数）时会变成「当前 0 条，至少需要 0 条」——
+            #   一句自相矛盾的话。0 条依据本身仍是风险，文案照给，
+            #   但把「至少需要 N 条」这半句去掉。
+            if need > 0:
+                warning = (
+                    f"{names} 暂无知识库参考依据"
+                    f"（当前 0 条，至少需要 {need} 条），生题质量可能下降"
+                )
+            else:
+                warning = f"{names} 暂无知识库参考依据，生题质量可能下降"
         elif 0 < need and count < need:
             warning = (
                 f"{names} 参考依据较少"
