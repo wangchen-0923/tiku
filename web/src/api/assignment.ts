@@ -501,6 +501,43 @@ export async function setHandIn(
   })
 }
 
+
+/** 进度时间线的一段（P2）。 */
+export interface AssignmentProgressStep {
+  key: 'draft' | 'publish' | 'collect' | 'grade' | 'analyze' | 'review' | 'reflow'
+  label: string
+  done: boolean
+  /** 已满足/当前状态的简短值，如「8/8」「10-16 16:27」 */
+  value: string
+  detail: string
+  /** 点「去处理」时父级要跳哪（不是所有段都能跳） */
+  action: string
+  state: 'done' | 'current' | 'pending'
+}
+
+export interface AssignmentProgress {
+  assignment_id: number
+  title: string
+  status: string
+  steps: AssignmentProgressStep[]
+  /** 第一个未完成的段；`null` = 全流程走完 */
+  next: string | null
+  counts: Record<string, number | boolean>
+}
+
+export async function getAssignmentProgress(
+  id: number,
+): Promise<AssignmentProgress> {
+  return http.get<AssignmentProgress>(`/api/v1/assignments/${id}/progress/`)
+}
+
+export async function markReviewed(
+  id: number,
+  reviewed = true,
+): Promise<{ reviewed_at: string | null }> {
+  return http.post(`/api/v1/assignments/${id}/mark-reviewed/`, { reviewed })
+}
+
 /** 局域网 IP 形式的建议地址（供老师改用）。 */
 export function suggestedLanUrl(): string {
   const u = new URL(studentBaseUrl())

@@ -16,6 +16,8 @@
  *   发布成功了学生也进不来。
  */
 import { ElMessage, ElMessageBox } from 'element-plus'
+import AssignmentProgress from '@/components/AssignmentProgress.vue'
+import type { AssignmentProgress as ProgressData, AssignmentProgressStep } from '@/api/assignment'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -259,6 +261,70 @@ function gradeStudent(row: A.AssignmentStudentRow): void {
   })
 }
 
+// ══════════════════════════════════════════════════════════════
+//  进度时间线（P2）
+// ══════════════════════════════════════════════════════════════
+
+const progress = ref<ProgressData | null>(null)
+const progressBusy = ref(false)
+
+async function loadProgress(): Promise<void> {
+  try {
+    progress.value = await A.getAssignmentProgress(id.value)
+  } catch {
+    // ★ 时间线失败不该让详情页报错：它是「锦上添花」的导航条，
+    //   下面的发布/批改入口仍然可用。
+    progress.value = null
+  }
+}
+
+/**
+ * 「去处理」的落点。
+ *
+ * ★ 只映射**有确定去处**的段；没有去处的段后端也不会是 current
+ *   （草稿→发布按钮就在同一屏，讲评→本页直接标记）。
+ */
+async function onProgressAction(key: AssignmentProgressStep['key']): Promise<void> {
+  if (key === 'grade') {
+    void router.push({ name: 'GradingWorkbench', params: { id: id.value } })
+    return
+  }
+  if (key === 'analyze') {
+    void router.push({ name: 'AssignmentAnalytics', params: { id: id.value } })
+    return
+  }
+  if (key === 'reflow') {
+    void router.push({ name: 'AssignmentPractice', params: { id: id.value } })
+    return
+  }
+  if (key === 'collect') {
+    // 收交登记在班级画布上（那一层要的是空间位置）
+    const cid = store.detail?.classroom_id
+    void router.push({
+      path: '/classrooms',
+      query: cid ? { c: String(cid), mode: 'overview' } : {},
+    })
+    return
+  }
+  if (key === 'review') {
+    progressBusy.value = true
+    try {
+      await A.markReviewed(id.value, true)
+      await loadProgress()
+      ElMessage.success('已标记讲评')
+    } catch (e) {
+      ElMessage.error(e instanceof Error ? e.message : '标记失败')
+    } finally {
+      progressBusy.value = false
+    }
+    return
+  }
+  if (key === 'publish') {
+    if (store.canPublish) void handlePublish()
+    return
+  }
+}
+
 onMounted(async () => {
   store.reset()
   await store.load(id.value)
@@ -268,6 +334,7 @@ onMounted(async () => {
   if (store.detail && store.detail.status !== 'DRAFT') {
     await Promise.all([store.loadStudents(), loadScan(), loadRoster()])
   }
+  await loadProgress()
 })
 
 async function loadRoster(): Promise<void> {
@@ -551,6 +618,16 @@ function formatTime(s: string | null): string {
         </el-button>
       </div>
     </div>
+
+    <!-- ══ 进度时间线（P2）══
+         ★ 放在头部正下方：老师回到系统第一句就是「这套到哪了」，
+           把它塞到页面底部等于没放。 -->
+    <AssignmentProgress
+      v-if="progress"
+      :progress="progress"
+      :busy="progressBusy"
+      @action="onProgressAction"
+    />
 
     <el-alert
       v-if="store.error"

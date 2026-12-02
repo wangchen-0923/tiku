@@ -402,6 +402,37 @@ class HandInView(APIView):
         return ok({**res, "stats": stats}, message=msg)
 
 
+class AssignmentProgressView(APIView):
+    """`GET /api/v1/assignments/{id}/progress/` 一套卷子到哪了（P2）。
+
+    ★ 每段的判据都是已发生的可观测事实（见 `progress_timeline` 的注释）；
+      「讲评」只能手工标记，系统推断不了「老师讲过没有」。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        _must_get(org_id, pk)
+        return ok(AssignmentService.progress_timeline(org_id, pk))
+
+
+class MarkReviewedView(APIView):
+    """`POST /api/v1/assignments/{id}/mark-reviewed/` 标记 / 撤销已讲评。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        _must_get(org_id, pk)
+        reviewed = bool((request.data or {}).get("reviewed", True))
+        res = AssignmentService.mark_reviewed(
+            org_id=org_id, assignment_id=pk, reviewed=reviewed,
+            operator_id=request.user.id,
+        )
+        return ok(res, message="已标记讲评" if reviewed else "已撤销讲评标记")
+
+
 # ══════════════════════════════════════════════════════════════
 #  ★ 学生端（扫码入口，**不用 JWT**）
 # ══════════════════════════════════════════════════════════════

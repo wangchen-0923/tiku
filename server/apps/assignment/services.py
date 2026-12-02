@@ -1199,6 +1199,162 @@ class AssignmentService:
         ]
 
     # ══════════════════════════════════════════════════════════
+    #  一套卷子的进度时间线（P2）
+    # ══════════════════════════════════════════════════════════
+    @staticmethod
+    def progress_timeline(org_id: int, assignment_id: int) -> dict[str, Any]:
+        """「这套卷子到哪了」—— 六段，每段带数量和可去处理的地方。
+
+        ★★ 每一段的判据都必须是**已发生的可观测事实**，不能是推断：
+
+            草稿     `status == DRAFT`
+            已发布   `published_at` 非空
+            收卷     `effective_hand_in() == HANDED` 的人数 / 名单人数
+            批改     `ScoreResult` 里已判定的题数 / 应判题数
+            分析     `ItemStat` 有行（题统计已算过）
+            讲评     `reviewed_at` 非空 —— **只能手工标记**（见模型注释）
+            回流     `PracticeSet.source_assignment` 指向本作业
+
+        ★★ 为什么「下一步」只给一个：
+          给一串待办等于没给。老师回到系统只想知道「现在该干什么」，
+          所以这里返回 `next`（第一个未完成的段），其余段只显示状态。
+
+        ★ `state` 三态：`done` / `current`（第一个未完成）/ `pending`。
+          `next` 与 `state == current` 的那段必须一致 —— 同一事实两个答案
+          是这类看板最常见的错。
+        """
+        from apps.analytics.models import ItemStat
+        from apps.grading.selectors import GradingSelector
+        from apps.practice.models import PracticeSet
+
+        a = Assignment.objects.for_org(org_id).filter(pk=assignment_id).first()
+        if a is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="任务不存在")
+
+        stats = AssignmentService.hand_in_stats(org_id, assignment_id)
+
+        # ★★ 批改必须按**人**算，不能按题：
+        #   实测踩到过 —— 45 人的作业只收了 1 个人的卷，那 1 个人的 14 道
+        #   题都判完了，按题算就是「14/14 全部判完」，界面显示「批改完成」。
+        #   老师会以为全班批完了，实际还有 44 个人没交。
+        #   `GradingSelector.progress()` 的 `done/total` 是**题**口径，
+        #   不能直接拿来当进度条；用 roster 的 counts（人）才与「收卷」同量纲。
+        graded = 0
+        try:
+            counts = (GradingSelector.roster(org_id, assignment_id)
+                      .get("counts") or {})
+            graded = int(counts.get("graded") or 0)
+        except Exception:  # noqa: BLE001 —— 批改统计失败不该让时间线 500
+            graded = 0
+
+        analyzed = (
+            ItemStat.objects.for_org(org_id)
+            .filter(assignment_id=assignment_id)
+            .exists()
+        )
+        reflowed = (
+            PracticeSet.objects.for_org(org_id)
+            .filter(source_assignment_id=assignment_id, deleted_at__isnull=True)
+            .exists()
+        )
+
+        steps: list[dict[str, Any]] = []
+
+        def add(key: str, label: str, done: bool, value: str,
+                detail: str, action: str) -> None:
+            steps.append({
+                "key": key, "label": label,
+                "done": done, "value": value,
+                "detail": detail, "action": action,
+            })
+
+        add("draft", "草稿", a.status != "DRAFT",
+            "" if a.status != "DRAFT" else "待发布",
+            "题目与答题卡都已确定" if a.status != "DRAFT" else "还没发布，学生看不到",
+            "compose")
+        add("publish", "已发布", a.published_at is not None,
+            a.published_at.strftime("%m-%d %H:%M") if a.published_at else "",
+            "任务已下发" if a.published_at else "发布后才开始计时与收卷",
+            "publish")
+        add("collect", "收卷", stats["handed"] >= stats["total"] > 0,
+            f"{stats['handed']}/{stats['total']}",
+            (f"未交 {stats['missing']} 人、未登记 {stats['unknown']} 人"
+             if stats["missing"] or stats["unknown"] else "全部已收"),
+            "collect")
+        handed_n = stats["handed"]
+        add("grade", "批改", handed_n > 0 and graded >= handed_n,
+            f"{graded}/{handed_n} 人",
+            ("已收的全部判完" if graded >= handed_n
+             else f"还有 {handed_n - graded} 人的卷没判"),
+            "grade")
+        add("analyze", "分析", analyzed,
+            "已生成" if analyzed else "",
+            "题统计与学情已算" if analyzed else "批完后才能分析薄弱点",
+            "analyze")
+        add("review", "讲评", a.reviewed_at is not None,
+            a.reviewed_at.strftime("%m-%d") if a.reviewed_at else "",
+            "已标记讲评" if a.reviewed_at else "课上讲完这张卷子后标记",
+            "review")
+        add("reflow", "回流", reflowed,
+            "已出练习" if reflowed else "",
+            "已按薄弱点生成个性化练习" if reflowed else "讲评后按薄弱点出巩固练习",
+            "reflow")
+
+        # 第一个未完成的段 = 下一步；它与 state=current 必须是同一个
+        next_key = next((x["key"] for x in steps if not x["done"]), None)
+        for x in steps:
+            x["state"] = (
+                "done" if x["done"]
+                else ("current" if x["key"] == next_key else "pending")
+            )
+
+        return {
+            "assignment_id": a.id,
+            "title": a.title,
+            "status": a.status,
+            "steps": steps,
+            "next": next_key,
+            "counts": {
+                "handed": stats["handed"],
+                "missing": stats["missing"],
+                "unknown": stats["unknown"],
+                "total": stats["total"],
+                "graded": graded,
+                "grade_total": handed_n,
+                "reflowed": reflowed,
+                "analyzed": analyzed,
+                "reviewed": a.reviewed_at is not None,
+            },
+        }
+
+    @staticmethod
+    @transaction.atomic
+    def mark_reviewed(
+        *, org_id: int, assignment_id: int, reviewed: bool,
+        operator_id: int | None = None,
+    ) -> dict[str, Any]:
+        """标记 / 撤销「已讲评」。
+
+        ★ 幂等：重复标记不刷新时间戳（第一次讲评的时间才是有意义的那个）。
+        """
+        a = Assignment.objects.for_org(org_id).filter(pk=assignment_id).first()
+        if a is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="任务不存在")
+
+        if reviewed and a.reviewed_at is None:
+            a.reviewed_at = timezone.now()
+            a.reviewed_by_id = operator_id
+            a.save(update_fields=["reviewed_at", "reviewed_by", "updated_at"])
+        elif not reviewed and a.reviewed_at is not None:
+            a.reviewed_at = None
+            a.reviewed_by = None
+            a.save(update_fields=["reviewed_at", "reviewed_by", "updated_at"])
+
+        return {
+            "reviewed_at": a.reviewed_at.isoformat() if a.reviewed_at else None,
+        }
+
+    # ══════════════════════════════════════════════════════════
     #  统计
     # ══════════════════════════════════════════════════════════
     @staticmethod

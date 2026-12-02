@@ -23,8 +23,10 @@ from apps.assignment.views import (
     AssignmentScanCardsView,
     AssignmentStudentDetailView,
     AssignmentStudentsView,
+    AssignmentProgressView,
     HandInView,
     MarkAbsentView,
+    MarkReviewedView,
 )
 
 app_name = "assignment"
@@ -47,4 +49,8 @@ urlpatterns: list = [
     path("<int:pk>/mark-absent/", MarkAbsentView.as_view(),
          name="mark-absent"),
     path("<int:pk>/hand-in/", HandInView.as_view(), name="hand-in"),
+    path("<int:pk>/progress/", AssignmentProgressView.as_view(),
+         name="assignment-progress"),
+    path("<int:pk>/mark-reviewed/", MarkReviewedView.as_view(),
+         name="mark-reviewed"),
 ]

@@ -125,6 +125,18 @@ class Assignment(SoftDeleteModel):
         default=AssignmentStatus.DRAFT,
     )
     published_at = models.DateTimeField(_("发布时间"), null=True, blank=True)
+    #: 讲评时间（P2 进度时间线）。
+    #:
+    #: ★★ 为什么必须手工标记、不能推断：
+    #:   「讲过这张卷子」只发生在教室里，系统没有任何可观测信号
+    #:   （批改完不等于讲过，学生看过答案也不等于老师讲过）。
+    #:   没有这个字段，时间线只能停在「已分析」，
+    #:   而老师最关心的下一句正是「我讲完了，该出巩固练习了」。
+    reviewed_at = models.DateTimeField(_("讲评时间"), null=True, blank=True)
+    reviewed_by = models.ForeignKey(
+        "accounts.User", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+", verbose_name=_("讲评登记人"),
+    )
 
     created_by = models.ForeignKey(
         "accounts.User", on_delete=models.SET_NULL, null=True, blank=True,
