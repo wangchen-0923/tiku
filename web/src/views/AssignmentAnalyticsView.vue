@@ -116,6 +116,14 @@ async function loadExams(): Promise<void> {
   }
 }
 
+/**
+ * 考试卡按**最近在前**渲染。
+ *
+ * ★ 接口给的是正序（走势折线要时间轴），这里反转给的是「老师找哪一场」的心智：
+ *   绝大多数时候他要点的是最近那次，正序意味着每次都要往右滚到底。
+ */
+const examCards = computed(() => [...(ex.value?.exams ?? [])].reverse())
+
 /** 点考试卡：当前这场 → 回到单次视图；其他 → 跳到那场 */
 function gotoExam(aid: number): void {
   if (aid === id.value) {
@@ -589,36 +597,40 @@ async function pick(sid: number): Promise<void> {
     <!-- ══════════ ★ 考试条（C1）：这个班历次作业 ══════════
          「换一次看」原来要退回作业列表、找到那一份、再点学情 —— 四步。
          选中态用黑底白字而不是蓝色：强调色只表示「当前」，不表示「重要」。 -->
-    <div v-if="ex && ex.exams.length" class="exstrip">
+    <div v-if="ex && ex.exams.length" class="exbar">
+      <!-- ★「总览」是**模式切换**，不是某一场考试 —— 它固定在左侧，
+           不跟着考试卡一起滚。否则滚到第 8 场就再也找不到「总览」了。 -->
       <button
         type="button"
-        class="excard"
+        class="excard excard--mode"
         :class="{ on: isOverview }"
         @click="gotoOverview"
       >
         <span class="excard__t">总览</span>
         <span class="excard__m">{{ ex.exams.length }} 次 · 放在一起看</span>
       </button>
-      <button
-        v-for="e in ex.exams"
-        :key="e.assignment_id"
-        type="button"
-        class="excard"
-        :class="{ on: e.is_current && !isOverview, nodata: e.mean_rate === null }"
-        :title="e.title"
-        @click="gotoExam(e.assignment_id)"
-      >
-        <span class="excard__t">{{ e.title }}</span>
-        <span class="excard__m">
-          <template v-if="e.mean_rate !== null">
-            {{ e.date }} · 得分率 {{ (e.mean_rate * 100).toFixed(0) }}%
-            <i v-if="e.delta_rate !== null" :class="e.delta_rate >= 0 ? 'up' : 'down'">
-              {{ deltaText(e.delta_rate) }}
-            </i>
-          </template>
-          <template v-else>{{ e.date }} · 未录成绩</template>
-        </span>
-      </button>
+      <div class="exstrip">
+        <button
+          v-for="e in examCards"
+          :key="e.assignment_id"
+          type="button"
+          class="excard"
+          :class="{ on: e.is_current && !isOverview, nodata: e.mean_rate === null }"
+          :title="e.title"
+          @click="gotoExam(e.assignment_id)"
+        >
+          <span class="excard__t">{{ e.title }}</span>
+          <span class="excard__m">
+            <template v-if="e.mean_rate !== null">
+              {{ e.date }} · 得分率 {{ (e.mean_rate * 100).toFixed(0) }}%
+              <i v-if="e.delta_rate !== null" :class="e.delta_rate >= 0 ? 'up' : 'down'">
+                {{ deltaText(e.delta_rate) }}
+              </i>
+            </template>
+            <template v-else>{{ e.date }} · 未录成绩</template>
+          </span>
+        </button>
+      </div>
     </div>
 
     <!-- ══════════ ★ 总览态：跨考试 ══════════ -->
@@ -1779,11 +1791,40 @@ async function pick(sid: number): Promise<void> {
 /* ── 考试条（C1） ──
    ★ 选中态黑底白字而不是蓝色：强调色只表示「当前」，不表示「重要」。
    ★ 未录成绩的卡用虚线框 + 透明底，但**仍可点**（点进去就是录分入口）。 */
+.exbar {
+  display: flex;
+  gap: var(--zf-space-2);
+  align-items: stretch;
+  min-width: 0;
+}
+/* 考试卡横滚；「总览」在它外面，不参与滚动。
+   ★ Windows 上 `overflow-x: auto` 会占一条 15px 高的原生滚动条，
+     压在卡片下沿很难看 —— 收成 6px 细条，并给它留出位置。 */
 .exstrip {
   display: flex;
   gap: var(--zf-space-2);
   overflow-x: auto;
-  padding: 2px 0 6px;
+  padding: 2px 0 4px;
+  flex: 1;
+  min-width: 0;
+  scrollbar-width: thin;
+}
+.exstrip::-webkit-scrollbar {
+  height: 6px;
+}
+.exstrip::-webkit-scrollbar-thumb {
+  background: var(--zf-border);
+  border-radius: 3px;
+}
+.exstrip::-webkit-scrollbar-thumb:hover {
+  background: var(--zf-text-tertiary);
+}
+/* 模式按钮与考试卡视觉上分开一档：它是「切换视图」，不是「一场考试」 */
+.excard--mode {
+  align-self: flex-start;
+  margin: 2px 0 6px;
+  border-right-width: 1px;
+  box-shadow: 2px 0 0 -1px var(--zf-border);
 }
 .excard {
   flex: 0 0 auto;

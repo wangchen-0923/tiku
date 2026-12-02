@@ -526,6 +526,18 @@ interface FilterChip {
  *   老师点「清空」还是 0 条（因为清的只是默认值），只能反复点。
  *   而「题库还是空的 + 三个入口」才是此刻该说的话。
  */
+/**
+ * 当前页有没有任何一道题标了认知层级。
+ *
+ * ★★ 全空时**不渲染「认知」列**（2026-12-03）：一列 82px 全是「—」，
+ *   没有任何信息量，却把题干挤窄、让长题干多折一行。
+ *   实测题库 6 行里 5 行是「—」——不是偶发，是这一维压根没在用。
+ *   将来标了会自动出现（判据是当前页数据，不是配置开关）。
+ */
+const hasCognitive = computed(() =>
+  rows.value.some((r) => !!r.cognitive_level),
+)
+
 const hasManualFilter = computed(
   () =>
     !!(
@@ -611,15 +623,8 @@ const activeChips = computed<FilterChip[]>(() => {
       clear: () => (filters.unused = false),
     })
   }
-  // ★ 公共库不应用这两个筛选（load() 里已置空），chip 也不能显示 ——
-  //   否则会出现「chip 说只看可组卷、列表其实没按它筛」的假状态
-  if (filters.onlyUsable && !isPublic.value) {
-    out.push({
-      key: 'onlyUsable',
-      label: '只看可组卷',
-      clear: () => (filters.onlyUsable = false),
-    })
-  }
+  // ★ `onlyUsable` 不再出 chip：它已经变成筛选条里的 checkbox，
+  //   状态一眼可见。再给一个 chip 只会让默认状态也占掉整行。
   return out
 })
 
@@ -631,7 +636,7 @@ const moreActiveCount = computed(
     // ★ 公共库不应用这两个筛选，别把它们算进徽标
     (isPublic.value
       ? 0
-      : (filters.figurePending ? 1 : 0) + (filters.onlyUsable ? 0 : 1)),
+      : (filters.figurePending ? 1 : 0) + (filters.unused ? 1 : 0)),
 )
 
 function clearAllFilters(): void {
@@ -957,7 +962,9 @@ async function confirmDownload(): Promise<void> {
       >
         <span class="metric__n">{{ fmtCount(draftTotal) }}</span>
         <span class="metric__l">待审核</span>
-        <span class="metric__go">去审核 →</span>
+        <!-- ★ 0 时不渲染入口（2026-12-03）：写「去审核 →」而一条都没有，
+             点进去是空列表 —— 这是在指一条死路 -->
+        <span v-if="draftTotal > 0" class="metric__go">去审核 →</span>
       </button>
       <button
         type="button"
@@ -967,7 +974,7 @@ async function confirmDownload(): Promise<void> {
       >
         <span class="metric__n">{{ fmtCount(figurePendingTotal) }}</span>
         <span class="metric__l">配图待确认</span>
-        <span class="metric__go">去确认 →</span>
+        <span v-if="figurePendingTotal > 0" class="metric__go">去确认 →</span>
       </button>
       <button
         type="button"
@@ -979,7 +986,12 @@ async function confirmDownload(): Promise<void> {
           {{ fmtCount(stats?.difficulty?.unrated ?? -1) }}
         </span>
         <span class="metric__l">难度未标注</span>
-        <span class="metric__go">去打标 →</span>
+        <span
+          v-if="(stats?.difficulty?.unrated ?? 0) > 0"
+          class="metric__go"
+        >
+          去打标 →
+        </span>
       </button>
     </div>
 
@@ -1029,12 +1041,14 @@ async function confirmDownload(): Promise<void> {
           <el-option label="含配图" value="true" />
           <el-option label="不含配图" value="false" />
         </el-select>
-        <!-- ★ 防重复出题。放主筛选区不放「更多」：
-             它是选题时的常用动作，藏起来就没人用 -->
+        <!-- ★★ 主筛选条放「只看可组卷」而不是「没组过卷」（2026-12-03）：
+             前者**默认就开着、影响全部结果**，是高频开关，状态必须一眼可见；
+             后者是选题时偶尔用的低频筛选，移到「更多」。
+             这样默认状态不再额外占一行 chip（46px ≈ 半道题）。 -->
         <el-checkbox
           v-if="!isPublic"
-          v-model="filters.unused"
-          label="没组过卷"
+          v-model="filters.onlyUsable"
+          label="只看可组卷"
         />
         <!-- ★ 知识点筛选（`P1-25b`）：原来只能靠知识体系页带 `?nodeId=` 进来 -->
         <el-select
@@ -1077,11 +1091,12 @@ async function confirmDownload(): Promise<void> {
         <el-checkbox v-if="!isPublic" v-model="filters.figurePending">
           只看配图待确认
         </el-checkbox>
-        <el-checkbox v-if="!isPublic" v-model="filters.onlyUsable">
-          只显示可用于组卷的题
+        <el-checkbox v-if="!isPublic" v-model="filters.unused">
+          只看没组过卷的题
         </el-checkbox>
       </div>
-      <div v-if="activeChips.length" class="zf-card__body chips-bar">
+      <!-- ★ 只在**主动筛选**时出现：默认状态（只看可组卷）不占这一行 -->
+      <div v-if="hasManualFilter" class="zf-card__body chips-bar">
         <span class="chips-label">已选</span>
         <el-tag
           v-for="c in activeChips"
@@ -1233,7 +1248,7 @@ async function confirmDownload(): Promise<void> {
             <span v-else class="zf-dim">—</span>
           </template>
         </el-table-column>
-        <el-table-column label="认知" width="82">
+        <el-table-column v-if="hasCognitive" label="认知" width="82">
           <template #default="{ row }">
             <el-tag v-if="row.cognitive_level" size="small" type="info">
               {{ Q.COGNITIVE_LEVEL_LABEL[row.cognitive_level] ?? row.cognitive_level }}

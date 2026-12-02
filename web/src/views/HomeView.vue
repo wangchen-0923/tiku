@@ -59,6 +59,21 @@ const pendingTotal = computed(() =>
 /** 有几张卡还有东西没处理 */
 const activeCards = computed(() => cards.value.filter((c) => c.count > 0).length)
 
+/**
+ * 有值的待办卡。
+ *
+ * ★★ 0 值的卡**不占格子**（2026-12-03）：原来 7 张卡里 5 张写着「已清空」，
+ *   占 575px、首屏 64%，老师要扫 7 张才找到那 2 项真正要处理的。
+ *   判据：2 项待处理，却要看 7 张卡才能定位 → 效率 2/7。
+ *   现在只渲染有值的，其余收成一行文字（仍然告诉老师「都清空了」）。
+ */
+const activeCardList = computed(() => cards.value.filter((c) => c.count > 0))
+
+/** 已清空的待办名（一行文字，不再是 5 张空卡） */
+const clearedNames = computed(() =>
+  cards.value.filter((c) => c.count === 0).map((c) => c.title),
+)
+
 const TONE_STYLE: Record<string, string> = {
   danger: 'var(--zf-danger, #d9534f)',
   warning: 'var(--zf-warning, #e6a23c)',
@@ -133,10 +148,9 @@ onMounted(load)
     <!-- ══════════ 6 张待办卡片 ══════════ -->
     <div v-loading="loading" class="wb__grid">
       <button
-        v-for="c in cards"
+        v-for="c in activeCardList"
         :key="c.key"
         class="wb__card"
-        :class="{ 'wb__card--empty': c.count === 0 }"
         type="button"
         @click="go(c)"
       >
@@ -149,27 +163,26 @@ onMounted(load)
         </div>
 
         <div class="wb__count">
-          <template v-if="c.count === 0">
-            <span class="wb__clear">已清空</span>
-          </template>
-          <template v-else>
-            <span class="wb__num" :style="{ color: TONE_STYLE[c.tone] }">
-              {{ c.count }}
-            </span>
-            <span class="zf-muted wb__unit">{{ c.unit }}</span>
-          </template>
+          <span class="wb__num" :style="{ color: TONE_STYLE[c.tone] }">
+            {{ c.count }}
+          </span>
+          <span class="zf-muted wb__unit">{{ c.unit }}</span>
         </div>
 
-        <!-- ★ 空卡只留「已清空」：说明与入口在 0 时是死路，
-             点进去也没有可处理的东西。 -->
-        <p v-if="c.count" class="wb__hint">{{ c.hint }}</p>
+        <p class="wb__hint">{{ c.hint }}</p>
 
-        <span v-if="c.count" class="wb__action">
+        <span class="wb__action">
           {{ c.action.label }}
           <span aria-hidden="true">→</span>
         </span>
       </button>
     </div>
+
+    <!-- ★ 已清空的项收成一行：仍然告诉老师「都处理完了」，
+         但不再用 5 张等高的空卡占掉大半屏 -->
+    <p v-if="!loading && clearedNames.length" class="wb__cleared">
+      {{ clearedNames.join('、') }} 都已清空
+    </p>
 
     <EmptyState v-if="!loading && !cards.length && !errorMsg" text="没有需要处理的待办。" />
 
@@ -208,8 +221,17 @@ onMounted(load)
 
 .wb__grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  /* ★ auto-fit 而不是固定 3 列：待办只剩 2 项时，两张卡各占一半，
+     而不是「两张 + 一个空格子」 */
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
   gap: var(--zf-space-4);
+}
+
+/* 已清空的一行文字：比 5 张空卡轻得多，但信息不丢 */
+.wb__cleared {
+  margin: calc(var(--zf-space-2) * -1) 0 0;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-tertiary);
 }
 
 /* ★ 用 <button> 而不是 <div @click>：待办卡是可点击控件，
@@ -231,10 +253,6 @@ onMounted(load)
 .wb__card:hover {
   border-color: var(--zf-color-primary, #409eff);
   box-shadow: 0 2px 10px rgb(0 0 0 / 6%);
-}
-
-.wb__card--empty {
-  opacity: 0.62;
 }
 
 .wb__cardhead {
@@ -272,11 +290,6 @@ onMounted(load)
 
 .wb__unit {
   font-size: var(--zf-text-xs);
-}
-
-.wb__clear {
-  font-size: var(--zf-text-sm);
-  color: var(--zf-text-secondary);
 }
 
 .wb__hint {
