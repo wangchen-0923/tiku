@@ -166,9 +166,24 @@ def cleanup(org_id: int) -> None:
                 "DELETE FROM score_result WHERE assignment_id = %s", [a.id])
             cur.execute("DELETE FROM response WHERE assignment_id = %s", [a.id])
         a.hard_delete()
-    DiagnosisSnapshot._base_manager.filter(org_id=org_id).delete()
-    KnowledgeMastery._base_manager.filter(org_id=org_id).delete()
-    StudentTotalScore._base_manager.filter(org_id=org_id).delete()
+    # ★★ 派生数据只能删**本脚本造的**学生，不能按 org 全删：
+    #   掌握度/总分/快照是活的学情，按 org 删会把演示班、真实班一起清空，
+    #   而重算要人工触发。2026-12-02 实测：跑一次本脚本，45 人班的
+    #   **931 行掌握度全没了**，座位表全灰，而脚本自己是绿的。
+    victim_sids = set(
+        User._base_manager.filter(username__startswith="test_ga_")
+        .values_list("id", flat=True))
+    if _mine:
+        victim_sids |= set(
+            Response._base_manager.filter(assignment_id__in=_mine)
+            .values_list("student_id", flat=True))
+    if victim_sids:
+        DiagnosisSnapshot._base_manager.filter(
+            student_id__in=victim_sids).delete()
+        KnowledgeMastery._base_manager.filter(
+            student_id__in=victim_sids).delete()
+        StudentTotalScore._base_manager.filter(
+            student_id__in=victim_sids).delete()
     # ★★ `error_tag_stat` / `question_error_stat` 必须**显式**清。
     #
     #   · `ErrorTagStat` 只有 `scope_type` + `scope_id` 两个裸字段，

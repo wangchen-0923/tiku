@@ -100,9 +100,21 @@ def cleanup(org_id: int) -> None:
                 "DELETE FROM score_result WHERE assignment_id = %s", [a.id])
             cur.execute("DELETE FROM response WHERE assignment_id = %s", [a.id])
         a.hard_delete()
-    DiagnosisSnapshot._base_manager.filter(org_id=org_id).delete()
-    KnowledgeMastery._base_manager.filter(org_id=org_id).delete()
-    StudentTotalScore._base_manager.filter(org_id=org_id).delete()
+    # ★★ 派生数据也**只能删本脚本造的学生**，不能按 org 全删：
+    #   掌握度/总分/诊断快照虽然是算出来的，但它们是活的学情 ——
+    #   按 org 批量删会把演示班、真实班的学情一起清空，而重算要人工触发。
+    #   2026-12-02 实测事故：跑一次本脚本，45 人班的 **931 行掌握度全没了**，
+    #   座位表全灰、首页「薄弱任务 0」，而脚本自己是绿的 —— 因为它只断言
+    #   自己造的那几个学生。
+    victims = set(_TEMP_USER_IDS)
+    if _UID_FLOOR:
+        victims |= set(
+            User._base_manager.filter(id__gt=_UID_FLOOR)
+            .values_list("id", flat=True))
+    if victims:
+        DiagnosisSnapshot._base_manager.filter(student_id__in=victims).delete()
+        KnowledgeMastery._base_manager.filter(student_id__in=victims).delete()
+        StudentTotalScore._base_manager.filter(student_id__in=victims).delete()
     for p in Paper._base_manager.filter(org_id=org_id):
         if p.title.startswith("TEST") or p.is_personalized:
             PaperItem._base_manager.filter(paper=p).delete()
