@@ -83,6 +83,14 @@ class KnowledgeMastery(models.Model):
         _("等效样本量"), max_digits=6, decimal_places=2, default=0,
         help_text=_("时间衰减后的样本量"),
     )
+    evidence_weight = models.DecimalField(
+        _("证据权重"), max_digits=8, decimal_places=2, default=0,
+        db_default=0,
+        help_text=_(
+            "掌握度的分母 Σ(难度×衰减×题型×分摊)。★ 按任务聚合多个知识点时必须用它加权，"
+            "不能用等效样本量代替（后者不含难度与题型权重，实测偏差可达 0.04）"
+        ),
+    )
     answered_count = models.IntegerField(_("作答次数"), default=0)
     correct_rate = models.DecimalField(
         _("正确率"), max_digits=5, decimal_places=4, null=True, blank=True

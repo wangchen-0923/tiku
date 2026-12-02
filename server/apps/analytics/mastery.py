@@ -85,6 +85,16 @@ class MasteryResult:
     answered_count: int
     correct_rate: Decimal | None
     last_answered_at: datetime | None
+    #: 掌握度的**分母** `Σ(w_diff × w_decay × w_type × alloc × agg)`。
+    #:
+    #: ★ 为什么必须落库：`mastery = num / den`，而 `effective_samples`
+    #:   是 `Σ(w_decay × alloc × agg)` ——**不含难度与题型权重**。
+    #:   要按任务（多个知识点）重算掌握度，只有同时握有 num 与 den 才能精确相加：
+    #:   `mastery_task = Σ(den_i × mastery_i) / Σ(den_i)`。
+    #:   若用 `effective_samples` 代替 den 加权，实测最大偏差 **0.0403**
+    #:   （2026-12-02，班级 257，60 个「学生×任务」组合），足以让某个任务
+    #:   在 0.5 阈值上从「薄弱」翻成「中」。
+    evidence_weight: Decimal = Decimal("0")
 
     @property
     def is_recommendable(self) -> bool:
@@ -332,6 +342,7 @@ def compute_mastery_from_samples(
             _q(correct_n / judged_n, RATE_QUANT) if judged_n else None
         ),
         last_answered_at=max(s.answered_at for s in samples),
+        evidence_weight=_q(den, COUNT_QUANT),
     )
 
 

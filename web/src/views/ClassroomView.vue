@@ -24,6 +24,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import * as A from '@/api/accounts'
 import * as AS from '@/api/assignment'
 import * as AN from '@/api/analytics'
+import TaskProgressBar from '@/components/classroom/TaskProgressBar.vue'
 import * as O from '@/api/org'
 import { BusinessBranch } from '@/api/http'
 import { useAuthStore } from '@/stores/auth'
@@ -90,7 +91,10 @@ async function load() {
         ? want : (cs[0]?.id ?? null)
     }
     if (currentId.value != null) {
-      await Promise.all([loadRoster(), loadStudy(currentId.value), loadAssignments()])
+      await Promise.all([loadRoster(), loadOverview(currentId.value), loadAssignments()])
+      // ★ 直接以 `?mode=study` 打开时**不走 `setMode`**，必须在这里补一次，
+      //   否则学情面板永远空白（它的数据源是矩阵，不是概览）。
+      if (mode.value === 'study') void loadHeatmap(currentId.value)
     }
   } catch (e) {
     error.value = e instanceof Error ? e.message : '加载失败'
@@ -128,7 +132,7 @@ async function selectClass(id: number): Promise<void> {
   if (!(await confirmLeaveSeatmap())) return
   currentId.value = id
   mode.value = 'overview'
-  await Promise.all([loadRoster(), loadStudy(id), loadAssignments()])
+  await Promise.all([loadRoster(), loadOverview(id), loadAssignments()])
   void overviewRef.value?.reload()
 }
 
@@ -137,6 +141,10 @@ async function setMode(next: Mode): Promise<void> {
   if (mode.value === 'overview' && !(await confirmLeaveSeatmap())) return
   mode.value = next
   if (next === 'roster' && !roster.value.length) await loadRoster()
+  // ★ 学情模式要「班级薄弱知识点」清单，那是知识点级数据，按需拉矩阵
+  if (next === 'study' && currentId.value != null) {
+    await loadHeatmap(currentId.value)
+  }
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -520,7 +528,19 @@ function downloadTemplate() {
 // ══════════════════════════════════════════════════════════════
 
 const studyLoading = ref(false)
-/** 账号 id → 平均掌握度；`null` = 数据不足（置信度不达标） */
+const heatmapLoading = ref(false)
+/** 首屏概览（每人一行 + 每任务一行），一次请求取齐 */
+const overview = ref<AN.ClassroomOverview | null>(null)
+/** 知识点矩阵已拉过 → 同一个班不重复拉（切班时重置） */
+const heatmapLoaded = ref(false)
+/**
+ * 账号 id → 掌握度；`null` = 数据不足。
+ *
+ * ★ 2026-12-02 起这是**任务级**均值（来自 `overview.students.avg_mastery`），
+ *   不是知识点均值。原因：知识点级要求单点 confidence ≥ 0.5，而 required
+ *   默认 5 —— 一次考试后每个点只考 1 次（0.2），实测 33 人里只有 2 人过阈，
+ *   座位画布会一片灰；任务级把同一任务的证据合起来，24/33 有值。
+ */
 const masteryByStudent = ref(new Map<number, number | null>())
 /**
  * 账号 id → 原始格子（按知识点，未聚合）。
@@ -529,20 +549,81 @@ const masteryByStudent = ref(new Map<number, number | null>())
  *   学生档案里只能说「掌握度 58%」，说不出哪一块弱。
  */
 const cellsByStudent = ref(new Map<number, MasteryCell[]>())
+/**
+ * 当前按哪个任务看座位（`null` = 全部任务，按人均）。
+ *
+ * ★ 切到某个任务后，没测过该任务的学生显示为「数据不足」（灰），
+ *   不是 0 分 —— 这是「未测评」和「掌握很差」必须分开的同一件事。
+ */
+const activeTaskId = ref<number | null>(null)
+/** 抽屉里的任务级掌握度（懒加载，每次换人重拉） */
+const profileTasks = ref<AN.StudentTaskMastery[]>([])
+
+/**
+ * 薄弱**任务**数（任务级口径，首屏就有）。
+ *
+ * ★ 原来这里是 `weakNodes.length`（知识点级），而知识点矩阵已改为按需加载：
+ *   概览页首屏 `weakNodes` 恒为空 → 计数格永远显示「0 薄弱点」，
+ *   老师会以为这个班没有薄弱环节。这是静默错误，不是显示细节。
+ *   改成任务级后，首屏、座位、进度条、计数格是同一份数据。
+ */
+const weakTaskCount = computed(
+  () => (overview.value?.tasks ?? [])
+    .filter((t) => t.avg_mastery != null && t.avg_mastery < 0.5).length)
+
+/** 座位实际使用的着色值：全部任务用均值，选了任务用该任务的 cell。 */
+const seatMastery = computed(() => {
+  const o = overview.value
+  if (!o || activeTaskId.value === null) return masteryByStudent.value
+  const m = new Map<number, number | null>()
+  for (const st of o.students) m.set(st.student_id, null)
+  for (const c of o.cells) {
+    if (c.task_id === activeTaskId.value) m.set(c.student_id, c.mastery)
+  }
+  return m
+})
 /** node_id → 知识点名（cells 里只有 id） */
 const nodeName = ref(new Map<number, string>())
 const minConfidence = ref(0.5)
 const weakNodes = ref<WeakNode[]>([])
 const runningCount = ref(0)
 
-async function loadStudy(classroomId: number): Promise<void> {
+async function loadOverview(classroomId: number): Promise<void> {
   studyLoading.value = true
+  heatmapLoaded.value = false
+  // ★ 切班必须清掉任务筛选：任务 id 在另一个班里可能对应完全不同的任务
+  activeTaskId.value = null
+  cellsByStudent.value = new Map()
+  weakNodes.value = []
+  try {
+    const o = await AN.getClassroomOverview(classroomId)
+    overview.value = o
+    minConfidence.value = o.min_confidence ?? 0.5
+    const m = new Map<number, number | null>()
+    for (const st of o.students) m.set(st.student_id, st.avg_mastery)
+    masteryByStudent.value = m
+  } catch {
+    // ★ 学情失败不该让整页报错：座位表与名册不依赖它。
+    overview.value = null
+    masteryByStudent.value = new Map()
+  } finally {
+    studyLoading.value = false
+  }
+}
+
+/**
+ * 知识点矩阵 —— **按需**拉，不进首屏。
+ *
+ * ★ 实测（45 人班 / 931 个 cell）单次 88 KB / 150–240 ms，而首屏座位
+ *   只需要「每人一个数字」（4 KB）。触发点只有两个：切到「学情」、
+ *   打开学生档案（抽屉要说「哪一块弱」，那必须有知识点级明细）。
+ */
+async function loadHeatmap(classroomId: number): Promise<void> {
+  if (heatmapLoaded.value) return
+  heatmapLoading.value = true
   try {
     const h = await AN.getHeatmap({ classroomId })
-    minConfidence.value = h.min_confidence ?? 0.5
     nodeName.value = new Map(h.nodes.map((n) => [n.id, n.name]))
-
-    const acc = new Map<number, number[]>()
     const perStudent = new Map<number, MasteryCell[]>()
     for (const c of h.cells) {
       // ★ 明细一律留下（不管置信度）：档案里要说「考了几题、考成什么样」，
@@ -554,19 +635,7 @@ async function loadStudy(classroomId: number): Promise<void> {
         confidence: c.confidence, answered_count: c.answered_count,
       })
       perStudent.set(c.student_id, list)
-
-      if (c.confidence < minConfidence.value) continue
-      const arr = acc.get(c.student_id) ?? []
-      arr.push(c.mastery)
-      acc.set(c.student_id, arr)
     }
-    const m = new Map<number, number | null>()
-    for (const sid of h.students) {
-      const arr = acc.get(sid)
-      m.set(sid, arr && arr.length
-        ? arr.reduce((a, b) => a + b, 0) / arr.length : null)
-    }
-    masteryByStudent.value = m
     cellsByStudent.value = perStudent
     weakNodes.value = h.node_summary
       .filter((n) => n.avg_mastery != null && n.avg_mastery < 0.6)
@@ -574,14 +643,13 @@ async function loadStudy(classroomId: number): Promise<void> {
         name: n.name, code: n.code,
         avg: n.avg_mastery as number, samples: n.sample_students,
       }))
+    heatmapLoaded.value = true
   } catch {
-    // ★ 学情失败不该让整页报错：座位表与名册不依赖它。
-    masteryByStudent.value = new Map()
     cellsByStudent.value = new Map()
     nodeName.value = new Map()
     weakNodes.value = []
   } finally {
-    studyLoading.value = false
+    heatmapLoading.value = false
   }
 }
 
@@ -676,6 +744,23 @@ const profileWeak = computed(() => profileId.value == null
 function openProfile(rosterId: number): void {
   profileId.value = rosterId
   profileVisible.value = true
+  profileTasks.value = []
+  // ★ 抽屉要说「这个学生哪一块弱」，必须有知识点级明细 —— 按需拉，
+  //   但不要 await：抽屉先出来，明细到了再补，比让老师等 200ms 好。
+  if (currentId.value != null) void loadHeatmap(currentId.value)
+
+  const row = roster.value.find((r) => r.id === rosterId)
+  const cid = currentId.value
+  if (cid == null || row?.student_id == null) return
+  // ★ 用 rosterId 校验回来的是不是同一个学生：连点两个人时，
+  //   慢的那个请求后到会把上一个人的任务表盖到当前抽屉上。
+  void AN.getStudentTaskMastery(cid, row.student_id)
+    .then((d) => {
+      if (profileId.value === rosterId) profileTasks.value = d.tasks
+    })
+    .catch(() => {
+      if (profileId.value === rosterId) profileTasks.value = []
+    })
 }
 
 /** 档案里点「编辑名册信息」→ 关抽屉、开编辑弹窗（两个弹层不能叠着）。 */
@@ -758,10 +843,10 @@ async function onSeatChanged(): Promise<void> {
             <div class="zf-count__l">未排座</div>
           </button>
           <button type="button" class="zf-count cls__count" @click="setMode('study')">
-            <div class="zf-count__n" :class="{ 'zf-count__n--zero': !weakNodes.length }">
-              {{ weakNodes.length }}
+            <div class="zf-count__n" :class="{ 'zf-count__n--zero': !weakTaskCount }">
+              {{ weakTaskCount }}
             </div>
-            <div class="zf-count__l">薄弱点</div>
+            <div class="zf-count__l">薄弱任务</div>
           </button>
           <div class="zf-count">
             <div class="zf-count__n" :class="{ 'zf-count__n--zero': !runningCount }">
@@ -794,12 +879,20 @@ async function onSeatChanged(): Promise<void> {
 
         <!-- ══════ 概览 ══════ -->
         <div v-show="mode === 'overview'">
+          <TaskProgressBar
+            v-if="overview && overview.tasks.length"
+            class="cls__progress"
+            :tasks="overview.tasks"
+            :active-task-id="activeTaskId"
+            :loading="studyLoading"
+            @select="activeTaskId = $event"
+          />
           <OverviewPanel
             ref="overviewRef"
             :classroom-id="current.id"
             :classroom-name="current.name"
             :can-manage="canManage"
-            :mastery="masteryByStudent"
+            :mastery="seatMastery"
             :weak-by-roster="weakByRoster"
             :dense="profileVisible"
             @changed="onSeatChanged"
@@ -1049,6 +1142,8 @@ async function onSeatChanged(): Promise<void> {
       :tone="profileTone"
       :weak-nodes="profileWeak"
       :can-manage="canManage"
+      :tasks="profileTasks"
+      :min-confidence="minConfidence"
       @edit="editFromProfile"
     />
 
@@ -1154,6 +1249,8 @@ async function onSeatChanged(): Promise<void> {
 .cls__count:hover { border-color: var(--zf-brand-border); }
 
 .cls__panel { display: flex; flex-direction: column; gap: var(--zf-space-3); }
+/* 学业进度条与座位表之间留一档间距：两者是同一屏的两个区块 */
+.cls__progress { margin-bottom: var(--zf-space-3); }
 
 .cls__toolbar {
   display: flex; align-items: center; justify-content: space-between;

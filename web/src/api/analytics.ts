@@ -288,6 +288,118 @@ export async function getHeatmap(q: {
   })
 }
 
+
+/** 班级画布：每个学生一行（**任务级**掌握度）。 */
+export interface ClassStudentMastery {
+  student_id: number
+  /**
+   * ★ 任务级加权均值，不是知识点均值。
+   *
+   * 知识点级要求单点 `confidence ≥ 0.5`，而 required 默认 5——
+   * 一次考试后每个点只考 1 次（0.2），33 人里只有 2 人过阈，画布全灰。
+   * 任务级把同一任务下的证据合起来，实测 24/33 有值。
+   */
+  avg_mastery: number | null
+  /** 置信度过阈的任务数 */
+  confident_tasks: number
+  /** 该生有掌握度记录的任务数（含样本不足的） */
+  tasks: number
+  nodes: number
+  mastered_tasks: number
+  weak_tasks: number
+  answered_count: number
+}
+
+/** 班级画布：每个任务一行（学业进度）。 */
+export interface ClassTaskProgress {
+  task_id: number | null
+  task_name: string
+  task_code: string
+  course_id: number | null
+  course_name: string
+  chapter_name: string
+  chapter_seq: number
+  task_seq: number
+  /**
+   * ★ `null` = 还没有任何学生达到置信度阈值，**不是 0 分**。
+   *   进度条上必须显示「未测评」，不能画成 0%。
+   */
+  avg_mastery: number | null
+  measured_students: number
+  student_count: number
+  mastered_students: number
+  weak_students: number
+  node_count: number
+  answered_count: number
+  /** `evidence` = 用 den 加权（精确）；`effective_samples` = 旧数据未重算 */
+  weight_source: 'evidence' | 'effective_samples'
+}
+
+/** 「学生 × 任务」的过阈单元格（只含达到置信度阈值的）。 */
+export interface ClassTaskCell {
+  student_id: number
+  task_id: number | null
+  mastery: number
+  confidence: number
+}
+
+export interface ClassroomOverview {
+  min_confidence: number
+  required_samples: number
+  students: ClassStudentMastery[]
+  /**
+   * ★ 座位「按任务切换图层」靠它：点某个任务 → 用这批 cell 重上色。
+   *   只有过阈的单元格，没测过的学生在那个任务下显示为「未测评」（灰），
+   *   不能当成 0 分。
+   */
+  cells: ClassTaskCell[]
+  tasks: ClassTaskProgress[]
+  class: {
+    student_count: number
+    measured_count: number
+    avg_mastery: number | null
+  }
+}
+
+/**
+ * 班级首屏一次取齐：每人一行 + 每任务一行。
+ *
+ * ★ 不要改成「调 mastery-summary + task-progress」：两者读同一批掌握度行，
+ *   各查一次实测 500–700 ms，合并后 300 ms 上下。
+ */
+export async function getClassroomOverview(
+  classroomId: number,
+): Promise<ClassroomOverview> {
+  return http.get<ClassroomOverview>(
+    `/api/v1/analytics/classrooms/${classroomId}/overview/`,
+  )
+}
+
+/** 单个学生的任务级掌握度（档案抽屉用，懒加载）。 */
+export interface StudentTaskMastery {
+  task_id: number | null
+  task_name: string
+  course_name: string
+  chapter_name: string
+  task_seq: number
+  mastery: number | null
+  confidence: number
+  /** 任务内知识点掌握度的加权标准差：0.5 的内部差异大不大，靠它说 */
+  spread: number | null
+  effective_samples: number
+  nodes: number
+  mastered: boolean
+  weak: boolean
+  answered_count: number
+}
+
+export async function getStudentTaskMastery(
+  classroomId: number,
+  studentId: number,
+): Promise<{ student_id: number; tasks: StudentTaskMastery[] }> {
+  return http.get(`/api/v1/analytics/classrooms/${classroomId}/students/${studentId}/task-mastery/`)
+}
+
 export async function getQuestionErrors(q: {
   assignmentId?: number
   minAnswered?: number

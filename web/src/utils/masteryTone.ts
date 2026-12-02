@@ -47,11 +47,23 @@ export function masteryTone(
   confidence: number | null | undefined,
   minConfidence: number,
 ): SeatTone {
-  if (mastery == null || confidence == null) return 'na'
-  if (confidence < minConfidence) return 'na'
-  const v = Math.min(Math.max(mastery, 0), 1)
+  if (confidence == null || confidence < minConfidence) return 'na'
+  return toneByValue(mastery)
+}
+
+/**
+ * 只按值分档，**不看置信度**。
+ *
+ * ★ 用于「后端已经按置信度过滤过」的数据（例如班级概览的
+ *   `tasks[].avg_mastery`、`cells[].mastery`）。前端再判一次置信度没有意义，
+ *   但分档规则必须与座位表共用同一份 —— 否则会出现
+ *   「同一个 0.72，进度条是蓝、座位格是黄」。
+ */
+export function toneByValue(v: number | null | undefined): SeatTone {
+  if (v == null) return 'na'
+  const x = Math.min(Math.max(v, 0), 1)
   for (const t of TONE_THRESHOLDS) {
-    if (v < t.max) return t.tone
+    if (x < t.max) return t.tone
   }
   return 4
 }

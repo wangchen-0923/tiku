@@ -267,6 +267,95 @@ class ClassroomMasterySummaryView(APIView):
         return ok(MasterySelector.classroom_mastery_summary(org_id, sids))
 
 
+class ClassroomOverviewView(APIView):
+    """`GET /api/v1/analytics/classrooms/{pk}/overview/`
+
+    班级画布首屏**一次取齐**：
+      `students` — 每人一行（座位格子着色）
+      `tasks`    — 每任务一行（学业进度条）
+
+    ★ 与另两个端点的关系：`mastery-summary/` 与 `task-progress/` 读的是
+      同一批掌握度行，各查一次共 500–700 ms；本端点只查一次、聚合两次，
+      实测 300 ms 上下。两个老端点保留（单独刷新某一侧时用）。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        assert_classroom_scope(request.user, int(pk))
+        sids = filter_students_in_scope(
+            request.user, _classroom_students(org_id, int(pk))
+        )
+        if not sids:
+            return ok({
+                "min_confidence": 0.5,
+                "required_samples": 5.0,
+                "students": [],
+                "tasks": [],
+                "class": {"student_count": 0, "measured_count": 0,
+                          "avg_mastery": None},
+            }, message="这个班还没有学生")
+        return ok(MasterySelector.classroom_overview(org_id, sids))
+
+
+class ClassroomTaskProgressView(APIView):
+    """`GET /api/v1/analytics/classrooms/{pk}/task-progress/`
+
+    班级**学业进度**：每个任务一行（全班均值 / 已掌握人数 / 薄弱人数）。
+
+    ★ 与 `mastery-summary/` 的分工：
+      `mastery-summary/` 回答「这个班每个学生怎么样」（座位画布上色）；
+      `task-progress/`  回答「这个班学到哪、掌握到哪」（右栏进度条）。
+      前者按**人**聚合，后者按**任务**聚合，两者都从同一批掌握度行算，
+      口径必须同源（见 `MasterySelector.class_task_progress` 的注释）。
+
+    ★ 界面上必须写清这是「考到哪、掌握到哪」，不是「教到哪」——
+      我们**没有教学进度对象**（没有「本章讲到第几节」的录入）。
+      字段名用 `task_progress` 而不是 `syllabus`，就是避免这个词被误读。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        assert_classroom_scope(request.user, int(pk))
+        sids = filter_students_in_scope(
+            request.user, _classroom_students(org_id, int(pk))
+        )
+        if not sids:
+            return ok({
+                "min_confidence": 0.5,
+                "required_samples": 5.0,
+                "tasks": [],
+            }, message="这个班还没有学生")
+        return ok(MasterySelector.class_task_progress(org_id, sids))
+
+
+class StudentTaskMasteryView(APIView):
+    """`GET /api/v1/analytics/classrooms/{pk}/students/{sid}/task-mastery/`
+
+    单个学生的任务级掌握度（座位抽屉里的「学业进度」用）。
+
+    ★ `sid` 必须在该班名册内且在当前用户可见范围内，否则 404 ——
+      不返回 403，避免通过「403 还是 404」探测别班学生是否属于某个班。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int, sid: int) -> Response:
+        org_id = _org_id(request)
+        assert_classroom_scope(request.user, int(pk))
+        sids = filter_students_in_scope(
+            request.user, _classroom_students(org_id, int(pk))
+        )
+        if int(sid) not in sids:
+            # ★ 404 而非 403：403 会让人用「状态码不同」探测
+            #   「某个学生是否属于某个班」。
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="该学生不在此班级")
+        return ok(MasterySelector.student_task_mastery(org_id, int(sid)))
+
+
 # ══════════════════════════════════════════════════════════════
 #  错题与错因
 # ══════════════════════════════════════════════════════════════

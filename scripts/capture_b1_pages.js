@@ -89,7 +89,16 @@ async function main() {
       };
     })()`);
     console.log(tag, JSON.stringify(info), errs.length ? '异常:' + errs.slice(0, 2).join(' | ') : '');
-    if (process.env.SCROLL) { await ev(process.env.SCROLL); await sleep(600); }
+    if (process.env.SCROLL) {
+      const r = await ev(process.env.SCROLL);
+      console.log('  scroll →', JSON.stringify(r));
+      await sleep(700);
+    }
+    if (process.env.AFTER) {
+      const r = await ev(process.env.AFTER);
+      console.log('  after →', JSON.stringify(r));
+      await sleep(350);
+    }
     await shot(`b1-${tag}.png`);
   }
   console.log('DONE');

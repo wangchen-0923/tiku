@@ -12,6 +12,8 @@ from django.urls import path
 from apps.analytics.views import (
     ClassHeatmapView,
     ClassroomMasterySummaryView,
+    ClassroomOverviewView,
+    ClassroomTaskProgressView,
     ClassScoreDistributionView,
     ErrorTagView,
     ItemAnalysisExportView,
@@ -23,6 +25,7 @@ from apps.analytics.views import (
     RecomputeStudentView,
     SnapshotView,
     StudentMasteryView,
+    StudentTaskMasteryView,
     StudentTrendView,
     StudentWeakNodesView,
     StudySummaryView,
@@ -40,6 +43,12 @@ urlpatterns: list = [
     # ── 按班级的汇总（首屏用，每人一行；全矩阵走 heatmap/）──
     path("classrooms/<int:pk>/mastery-summary/",
          ClassroomMasterySummaryView.as_view(), name="classroom-mastery-summary"),
+    path("classrooms/<int:pk>/overview/",
+         ClassroomOverviewView.as_view(), name="classroom-overview"),
+    path("classrooms/<int:pk>/task-progress/",
+         ClassroomTaskProgressView.as_view(), name="classroom-task-progress"),
+    path("classrooms/<int:pk>/students/<int:sid>/task-mastery/",
+         StudentTaskMasteryView.as_view(), name="student-task-mastery"),
     # ── 按任务的统计 ──
     path("assignments/<int:pk>/distribution/",
          ClassScoreDistributionView.as_view(), name="distribution"),

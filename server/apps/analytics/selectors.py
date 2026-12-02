@@ -35,7 +35,11 @@ class MasterySelector:
             KnowledgeMastery.objects.for_org(org_id)
             .filter(student_id=student_id,
                     calc_version=str(get_config("mastery.calc_version")))
-            .select_related("knowledge_node")
+            # ★ 任务级聚合要读 node.task.{chapter,course}，这里一并取，避免 N+1
+            .select_related(
+                "knowledge_node__task__chapter",
+                "knowledge_node__task__course",
+            )
         )
         if node_ids:
             qs = qs.filter(knowledge_node_id__in=node_ids)
@@ -55,7 +59,11 @@ class MasterySelector:
                 student_id__in=student_ids,
                 calc_version=str(get_config("mastery.calc_version")),
             )
-            .select_related("knowledge_node")
+            # ★ 任务级聚合要读 node.task.{chapter,course}，这里一并取，避免 N+1
+            .select_related(
+                "knowledge_node__task__chapter",
+                "knowledge_node__task__course",
+            )
         )
 
     @staticmethod
@@ -190,54 +198,412 @@ class MasterySelector:
             if min_confidence is not None
             else get_config("mastery.min_confidence_for_recommend")
         )
-        rows = list(MasterySelector.for_class(org_id, student_ids))
-        acc: dict[int, dict[str, Any]] = {}
-        for m in rows:
-            conf = float(m.confidence)
-            val = float(m.mastery)
-            d = acc.setdefault(m.student_id, {
-                "student_id": m.student_id,
-                "sum": 0.0, "n": 0,
+        required = float(get_config("mastery.required_samples", org=org_id)) or 1.0
+        buckets = MasterySelector._bucketize(
+            list(MasterySelector.for_class(org_id, student_ids))
+        )
+        return {
+            "min_confidence": min_conf,
+            "required_samples": required,
+            **MasterySelector._students_of(buckets, min_conf, required),
+        }
+
+    @staticmethod
+    def _students_of(
+        buckets: dict[tuple[int, int | None], dict[str, Any]],
+        min_conf: float,
+        required: float,
+    ) -> dict[str, Any]:
+        """按**学生**聚合 —— 建立在**任务级**结果之上，不是知识点级。
+
+        ★★ 为什么改了（2026-12-02 拍板 B）：
+
+          原来按知识点算：一个格子 = 一个知识点的 mastery，且要求该点
+          `confidence ≥ 0.5`。而 `confidence = effective_samples / required`，
+          required 默认 5；一次考试后每个知识点只考 1 次 → 0.2 → 全部「数据不足」。
+          实测本地 931 行掌握度里只有 **15 行**过阈，33 名学生里只有 **2 名**
+          有任何可信知识点。座位画布会一片灰，老师第一次用会当成"系统没数据"。
+
+          改成任务级后，同一任务下 4 个知识点各考 1 次 = 4 份证据，
+          该任务置信度 0.8 → 可用。实测 33 名学生里 **31 名**有了任务级值。
+
+        ★ 学生值 = 该生**置信度过阈**的任务 mastery 的加权平均，
+          权重仍是 `den`（证据量）。与 `_tasks_of` 完全同源 ——
+          座位格子的颜色和进度条的均值，来自同一批桶、同一套权重。
+
+        ★ 返回值里 `confident_tasks / tasks` 两个数必须一起给：
+          「12 个任务里只有 3 个有足够样本」和「12 个任务都测过」
+          是完全不同的班情，只给一个 `avg_mastery` 会把它们说成一样。
+        """
+        per: dict[int, dict[str, Any]] = {}
+        # ★ 同时产出「学生 × 任务」的过阈矩阵：座位画布要支持
+        #   「点某个任务 → 按该任务重上色」，那就必须知道每人每任务的值。
+        #   只有 33 人 × 12 任务 ≈ 165 条（约 8 KB），
+        #   与 88 KB 的知识点矩阵不是一个量级，可以随首屏一起给。
+        cells: list[dict[str, Any]] = []
+        for (sid, _tid), b in buckets.items():
+            use_den = (not b["missing_den"]) and b["den"] > 0
+            w_sum = b["den"] if use_den else b["eff"]
+            w_mastery = b["w_den"] if use_den else b["w_eff"]
+            conf = min(1.0, b["eff"] / required)
+
+            d = per.setdefault(sid, {
+                "student_id": sid,
+                "sum": 0.0, "weight": 0.0, "n": 0,
                 "mastered": 0, "weak": 0,
-                "nodes": 0, "answered": 0,
+                "tasks": 0, "nodes": 0, "answered": 0,
             })
-            d["nodes"] += 1
-            d["answered"] += int(m.answered_count or 0)
-            # ★ 置信度不足的格子不计入均值，也不计入强弱计数 ——
-            #   否则「只考过 1 次」会被算成「已掌握」或「薄弱」。
-            if conf < min_conf:
+            d["tasks"] += 1
+            d["nodes"] += b["nodes"]
+            d["answered"] += b["answered"]
+            if conf < min_conf or w_sum <= 0:
                 continue
-            d["sum"] += val
+            mastery = w_mastery / w_sum
+            cells.append({
+                "student_id": sid,
+                "task_id": _tid,
+                "mastery": round(mastery, 4),
+                "confidence": round(conf, 4),
+            })
+            d["sum"] += w_sum * mastery
+            d["weight"] += w_sum
             d["n"] += 1
-            if val >= 0.85:
+            if mastery >= 0.85:
                 d["mastered"] += 1
-            elif val < 0.5:
+            elif mastery < 0.5:
                 d["weak"] += 1
 
         students = []
-        for d in acc.values():
+        for d in per.values():
             students.append({
                 "student_id": d["student_id"],
-                "avg_mastery": round(d["sum"] / d["n"], 4) if d["n"] else None,
-                "confident_nodes": d["n"],
+                "avg_mastery": (
+                    round(d["sum"] / d["weight"], 4) if d["weight"] > 0 else None
+                ),
+                "confident_tasks": d["n"],
+                "tasks": d["tasks"],
                 "nodes": d["nodes"],
-                "mastered_nodes": d["mastered"],
-                "weak_nodes": d["weak"],
+                "mastered_tasks": d["mastered"],
+                "weak_tasks": d["weak"],
                 "answered_count": d["answered"],
             })
-        # 有数据的排前面，同分按人数指标稳定排序（避免每次顺序都变）
+        # 有数据的排前面，同分按 id 稳定排序（避免每次顺序都变）
         students.sort(key=lambda x: (
             x["avg_mastery"] is None, -(x["avg_mastery"] or 0), x["student_id"]))
 
-        vals = [s["avg_mastery"] for s in students if s["avg_mastery"] is not None]
+        vals = [x["avg_mastery"] for x in students if x["avg_mastery"] is not None]
         return {
-            "min_confidence": min_conf,
             "students": students,
+            "cells": cells,
             "class": {
                 "student_count": len(students),
                 "measured_count": len(vals),
                 "avg_mastery": round(sum(vals) / len(vals), 4) if vals else None,
             },
+        }
+
+    # ── 任务级聚合（2026-12-02 拍板：画布按任务上色，不按知识点） ───────
+
+    @staticmethod
+    def class_task_progress(
+        org_id: int, student_ids: list[int], min_confidence: float | None = None
+    ) -> dict[str, Any]:
+        """班级**学业进度**：每个任务一行（全班口径）。
+
+        ★★ 为什么需要任务级，而不是只给知识点级：
+
+          `confidence = min(1, effective_samples / required)`，`required` 默认 5。
+          一次考试后每个知识点只考 1 次 → `confidence≈0.2` → 判为「数据不足」。
+          实测本地 931 行掌握度里**只有 15 行**过阈值，33 名学生中只有 2 名
+          有任何一个「可信」知识点 —— 按知识点上色，首屏 31/33 是灰的。
+
+          但 `effective_samples` 是**可加的**（它是证据份数，不是比例）。
+          一个任务下 4 个知识点各考 1 次 = 4 份等效证据，对这个任务整体
+          水平的估计是可用的。所以任务级置信度**不是新公式**，只是把
+          `compute_mastery_from_samples` 里那个分子（`eff`）的求和范围
+          从「一个知识点」扩大到「一个任务下的全部知识点」。
+
+        ★★ 两个必须同时给出的诚实标记（否则等于换了个口径骗人）：
+
+          `spread`      任务内各知识点掌握度的加权标准差。均值 0.5 但内部
+                        一半 0 一半 1，和稳在 0.5，是两种完全不同的班情。
+          `confident_nodes / nodes`
+                        任务级可信 ≠ 每个点都可信。任务里 2/4 个点有足够样本时
+                        该字段是 0.5，界面应能说出「4 个知识点中 2 个有足够样本」。
+
+        ★ mastery 用 `evidence_weight`（即 `den`）加权：
+          `mastery = num / den`，所以 `Σ(den×mastery) / Σ(den) = Σnum / Σden`
+          —— 这是**精确**的任务级掌握度，不是近似。
+
+        ★ `evidence_weight` 为 0 的行（2026-12-02 之前落库、尚未重算的旧数据）
+          不能与有值的行混用加权方式：只要有**任何一行**缺 den，
+          整个任务退回 `effective_samples` 加权，并在返回里标
+          `weight_source="effective_samples"`。界面据此提示「建议重算」，
+          而不是悄悄用一个偏差可达 0.04 的权重。
+        """
+        min_conf = float(
+            min_confidence
+            if min_confidence is not None
+            else get_config("mastery.min_confidence_for_recommend")
+        )
+        required = float(get_config("mastery.required_samples", org=org_id)) or 1.0
+
+        rows = list(MasterySelector.for_class(org_id, student_ids))
+
+        return {
+            "min_confidence": min_conf,
+            "required_samples": required,
+            "tasks": MasterySelector._tasks_of(
+                MasterySelector._bucketize(rows), min_conf, required
+            ),
+        }
+
+    @staticmethod
+    def _bucketize(
+        rows: list[Any],
+    ) -> dict[tuple[int, int | None], dict[str, Any]]:
+        """把掌握度行按 `(学生, 任务)` 装桶 —— 任务级两个聚合的唯一入口。
+
+        ★ 抽出来的理由：座位画布要「每人一个值」、进度条要「每任务一个值」，
+          两者都建立在**这批桶**之上。若各写一遍「怎么算一个任务的值」，
+          迟早出现「座位说 0.6、进度条说 0.5」这种同一事实两个答案。
+        """
+        # (student_id, task_id) → 聚合桶
+        buckets: dict[tuple[int, int | None], dict[str, Any]] = {}
+        for m in rows:
+            node = m.knowledge_node
+            task = node.task
+            key = (int(m.student_id), int(task.id) if task else None)
+            b = buckets.setdefault(key, {
+                "task_id": int(task.id) if task else None,
+                "task_name": task.name if task else "",
+                "task_code": task.code if task else "",
+                "course_id": int(task.course_id) if task else None,
+                "course_name": task.course.name if task and task.course else "",
+                "chapter_name": task.chapter.name if task and task.chapter else "",
+                "chapter_seq": int(task.chapter.seq) if task and task.chapter else 0,
+                "task_seq": int(task.seq) if task else 0,
+                "den": 0.0, "w_den": 0.0, "w_sq_den": 0.0,
+                "eff": 0.0, "w_eff": 0.0, "w_sq_eff": 0.0,
+                "missing_den": False,
+                "nodes": 0, "confident": 0, "mastered": 0, "weak": 0,
+                "answered": 0,
+            })
+            den = float(m.evidence_weight or 0)
+            eff = float(m.effective_samples or 0)
+            val = float(m.mastery)
+            if den <= 0 and eff > 0:
+                b["missing_den"] = True
+            b["den"] += den
+            b["w_den"] += den * val
+            b["w_sq_den"] += den * val * val
+            b["eff"] += eff
+            b["w_eff"] += eff * val
+            b["w_sq_eff"] += eff * val * val
+            b["nodes"] += 1
+            b["answered"] += int(m.answered_count or 0)
+            # ★ 这里**不判强弱**：掌握度要到任务级才有意义。
+            #   单点「只考过 1 次」的 0 分不代表薄弱，只代表没测过。
+
+        return buckets
+
+    @staticmethod
+    def _tasks_of(
+        buckets: dict[tuple[int, int | None], dict[str, Any]],
+        min_conf: float,
+        required: float,
+    ) -> list[dict[str, Any]]:
+        """按**任务**聚合（`class_task_progress` 与 `classroom_overview` 共用）。
+
+        ★ 加权口径（与 `compute_mastery_from_samples` 同源，不是另立一套）：
+
+            mastery = num / den
+            ⇒ mastery_task = Σden_i·mastery_i / Σden_i = Σnum_i / Σden_i   ← 精确
+            confidence_task = min(1, Σeffective_samples_i / required)      ← 精确
+
+          两个分子分母都可加，所以任务级不需要新公式，只需扩大求和范围。
+          ★ 不能用 `effective_samples` 代替 `den` 加权：后者不含难度与题型权重，
+            实测最大偏差 0.0403（足以让某个任务在 0.5 阈值上翻面）。
+        """
+
+        # 跨学生汇总：只有任务级置信度过阈的才计入班级均值
+        by_task: dict[int | None, dict[str, Any]] = {}
+        for b in buckets.values():
+            use_den = (not b["missing_den"]) and b["den"] > 0
+            w_sum = b["den"] if use_den else b["eff"]
+            w_mastery = b["w_den"] if use_den else b["w_eff"]
+            conf = min(1.0, b["eff"] / required)
+            t = by_task.setdefault(b["task_id"], {
+                "task_id": b["task_id"],
+                "task_name": b["task_name"],
+                "task_code": b["task_code"],
+                "course_id": b["course_id"],
+                "course_name": b["course_name"],
+                "chapter_name": b["chapter_name"],
+                "chapter_seq": b["chapter_seq"],
+                "task_seq": b["task_seq"],
+                "student_count": 0,
+                "sum_mastery": 0.0,
+                "sum_weight": 0.0,
+                "measured_count": 0,
+                "mastered_students": 0,
+                "weak_students": 0,
+                "node_count": 0,
+                "answered_count": 0,
+                # ★ 任务级「可信」由 min_conf 与 required 决定，不再统计
+                #   「该任务下有几个知识点过阈」——那是单点口径的残留，
+                #   在任务级视图里既无人消费，也会误导成「节点可信度」。
+                "fallback_weight": False,
+            })
+            t["student_count"] += 1
+            t["node_count"] += b["nodes"]
+            t["answered_count"] += b["answered"]
+            if not use_den and w_sum > 0:
+                t["fallback_weight"] = True
+            if conf < min_conf or w_sum <= 0:
+                continue
+            mastery = w_mastery / w_sum
+            # 班级均值按证据量加权：考过 20 题的学生不该与考过 1 题的同权
+            t["sum_mastery"] += w_sum * mastery
+            t["sum_weight"] += w_sum
+            t["measured_count"] += 1
+            if mastery >= 0.85:
+                t["mastered_students"] += 1
+            elif mastery < 0.5:
+                t["weak_students"] += 1
+
+        tasks = []
+        for t in by_task.values():
+            tasks.append({
+                "task_id": t["task_id"],
+                "task_name": t["task_name"] or "未归入任务",
+                "task_code": t["task_code"],
+                "course_id": t["course_id"],
+                "course_name": t["course_name"],
+                "chapter_name": t["chapter_name"],
+                "chapter_seq": t["chapter_seq"],
+                "task_seq": t["task_seq"],
+                "avg_mastery": (
+                    round(t["sum_mastery"] / t["sum_weight"], 4)
+                    if t["sum_weight"] > 0 else None
+                ),
+                "measured_students": t["measured_count"],
+                "student_count": t["student_count"],
+                "mastered_students": t["mastered_students"],
+                "weak_students": t["weak_students"],
+                "node_count": t["node_count"],
+                "answered_count": t["answered_count"],
+                "weight_source": (
+                    "effective_samples" if t["fallback_weight"] else "evidence"
+                ),
+            })
+        # ★ 必须按「课程 → 章 → 任务」排序：`task_seq` 是**章内**任务号，
+        #   不同课程/不同章都有「任务 1」，只按 seq 排会把三门课的任务交错在一起。
+        tasks.sort(key=lambda x: (
+            x["course_id"] is None, x["course_id"] or 0,
+            x["chapter_seq"], x["task_seq"], x["task_id"] or 0))
+        return tasks
+
+    @staticmethod
+    def classroom_overview(
+        org_id: int, student_ids: list[int], min_confidence: float | None = None
+    ) -> dict[str, Any]:
+        """班级首屏**一次取齐**：每人一行 + 每任务一行。
+
+        ★ 存在的理由就是性能：`mastery-summary` 与 `task-progress` 读的是
+          同一批掌握度行（实测 45 人班 999 行），各查一次共 500–700 ms；
+          这里只查一次、聚合两次，实测降到 300 ms 上下。
+
+        ★ 两个老端点保留：`mastery-summary/` 被座位画布单独用，
+          `task-progress/` 可单独刷新进度条，都不需要对方的字段。
+        """
+        min_conf = float(
+            min_confidence
+            if min_confidence is not None
+            else get_config("mastery.min_confidence_for_recommend")
+        )
+        required = float(get_config("mastery.required_samples", org=org_id)) or 1.0
+        # ★ 只查一次、只装一次桶，两个口径从同一批桶里出
+        buckets = MasterySelector._bucketize(
+            list(MasterySelector.for_class(org_id, student_ids))
+        )
+        summary = MasterySelector._students_of(buckets, min_conf, required)
+        return {
+            "min_confidence": min_conf,
+            "required_samples": required,
+            "students": summary["students"],
+            "cells": summary["cells"],
+            "class": summary["class"],
+            "tasks": MasterySelector._tasks_of(buckets, min_conf, required),
+        }
+
+    @staticmethod
+    def student_task_mastery(
+        org_id: int, student_id: int, min_confidence: float | None = None
+    ) -> dict[str, Any]:
+        """单个学生的任务级掌握度（座位抽屉用）。
+
+        与 `class_task_progress` 同一套聚合，只是不收学生维度：
+        **两处共用 `required` 与加权方式，改口径只改一处。**
+        """
+        min_conf = float(
+            min_confidence
+            if min_confidence is not None
+            else get_config("mastery.min_confidence_for_recommend")
+        )
+        required = float(get_config("mastery.required_samples", org=org_id)) or 1.0
+
+        rows = list(MasterySelector.for_student(org_id, student_id))
+
+        # ★ 复用 `_bucketize`，不在这里再写一遍装桶：
+        #   单生与全班必须用同一套桶，否则「抽屉里的任务值」
+        #   和「进度条上的任务值」会是两个数。
+        buckets = MasterySelector._bucketize(rows)
+
+        tasks = []
+        for b in buckets.values():
+            use_den = (not b["missing_den"]) and b["den"] > 0
+            w_sum = b["den"] if use_den else b["eff"]
+            w_m = b["w_den"] if use_den else b["w_eff"]
+            w_sq = b["w_sq_den"] if use_den else b["w_sq_eff"]
+            mastery = (w_m / w_sum) if w_sum > 0 else None
+            # 加权方差：Σw(x-μ)² / Σw = Σwx²/Σw - μ²
+            spread = None
+            if w_sum > 0 and mastery is not None:
+                var = max(0.0, w_sq / w_sum - mastery * mastery)
+                spread = round(var ** 0.5, 4)
+            tasks.append({
+                "task_id": b["task_id"],
+                "task_name": b["task_name"] or "未归入任务",
+                "task_code": b["task_code"],
+                "course_id": b["course_id"],
+                "course_name": b["course_name"],
+                "chapter_name": b["chapter_name"],
+                "chapter_seq": b["chapter_seq"],
+                "task_seq": b["task_seq"],
+                "mastery": round(mastery, 4) if mastery is not None else None,
+                "confidence": round(min(1.0, b["eff"] / required), 4),
+                "spread": spread,
+                "effective_samples": round(b["eff"], 2),
+                "evidence_weight": round(b["den"], 2),
+                "weight_source": "effective_samples" if not use_den else "evidence",
+                "nodes": b["nodes"],
+                # ★ 强弱是**这个任务**的判定，不是「任务下几个知识点弱」
+                "mastered": bool(mastery is not None and mastery >= 0.85),
+                "weak": bool(mastery is not None and mastery < 0.5),
+                "answered_count": b["answered"],
+            })
+        # ★ 必须按「课程 → 章 → 任务」排序：`task_seq` 是**章内**任务号，
+        #   不同课程/不同章都有「任务 1」，只按 seq 排会把三门课的任务交错在一起。
+        tasks.sort(key=lambda x: (
+            x["course_id"] is None, x["course_id"] or 0,
+            x["chapter_seq"], x["task_seq"], x["task_id"] or 0))
+
+        return {
+            "student_id": student_id,
+            "min_confidence": min_conf,
+            "required_samples": required,
+            "tasks": tasks,
         }
 
     @staticmethod

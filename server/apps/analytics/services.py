@@ -581,6 +581,7 @@ def _upsert_mastery(
                 "mastery": r.mastery,
                 "confidence": r.confidence,
                 "effective_samples": r.effective_samples,
+                "evidence_weight": r.evidence_weight,
                 "answered_count": r.answered_count,
                 "correct_rate": r.correct_rate,
                 "last_answered_at": r.last_answered_at,

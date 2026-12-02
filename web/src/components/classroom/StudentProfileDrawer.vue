@@ -24,9 +24,12 @@
 import { computed } from 'vue'
 
 import type { RosterRow } from '@/api/org'
-import { TONE_LABEL, pct, toneColor, toneTint, type SeatTone } from '@/utils/masteryTone'
+import type { StudentTaskMastery } from '@/api/analytics'
+import {
+  TONE_LABEL, pct, toneByValue, toneColor, toneTint, type SeatTone,
+} from '@/utils/masteryTone'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   modelValue: boolean
   row: RosterRow | null
   classroomName: string
@@ -35,7 +38,14 @@ const props = defineProps<{
   tone: SeatTone
   weakNodes: Array<{ name: string; avg: number; samples: number }>
   canManage: boolean
-}>()
+  /**
+   * 各任务的掌握度（懒加载：抽屉打开时另发一次请求）。
+   * 空数组 = 还没到 / 这个学生没有任何作答。
+   */
+  tasks?: StudentTaskMastery[]
+  /** 与后端 `overview.min_confidence` 同源，不要写死 0.5 */
+  minConfidence?: number
+}>(), { tasks: () => [], minConfidence: 0.5 })
 
 const emit = defineEmits<{
   (e: 'update:modelValue', v: boolean): void
@@ -45,6 +55,14 @@ const emit = defineEmits<{
 const open = computed({
   get: () => props.modelValue,
   set: (v: boolean) => emit('update:modelValue', v),
+})
+
+/** 样本足够的任务数 —— 与 `avg_mastery` 同源（都要求任务级置信度过阈） */
+const taskStats = computed(() => {
+  const all = props.tasks
+  const min = props.minConfidence
+  const ok = all.filter((t) => t.mastery != null && t.confidence >= min).length
+  return { total: all.length, ok }
 })
 
 const displayName = computed(
@@ -114,7 +132,7 @@ const toneText = computed(() => TONE_LABEL[String(props.tone)] ?? '')
         <div class="pf__card-head">
           <h3>掌握度</h3>
           <span v-if="mastery != null" class="zf-dim">
-            班级口径均值 · 已过滤低置信度样本
+            任务级均值 · 只计样本足够的任务
           </span>
         </div>
         <div v-if="mastery != null" class="pf__mastery">
@@ -136,6 +154,39 @@ const toneText = computed(() => TONE_LABEL[String(props.tone)] ?? '')
           </div>
         </div>
         <p v-else class="pf__empty">{{ emptyReason }}</p>
+      </section>
+
+      <!-- ★ 任务级视图：一次考试只覆盖 1–2 个任务，按任务的「样本够/不够」
+           比按知识点的置信度更能说明「哪一块还没测过」。 -->
+      <section v-if="tasks.length" class="pf__card">
+        <div class="pf__card-head">
+          <h3>各任务掌握度</h3>
+          <span class="zf-dim">
+            {{ taskStats.ok }}/{{ taskStats.total }} 个任务样本足够
+          </span>
+        </div>
+        <div class="pf__tasks">
+          <div
+            v-for="t in tasks" :key="t.task_id ?? 'none'" class="pf__task-row"
+            :title="`${t.chapter_name} · ${t.task_name}`"
+          >
+            <span class="pf__task-name">
+              <!-- ★ 前缀任务号：本节的任务名普遍以「识别数控加工用工具…」
+                   开头，截断后前几行长得一模一样，不加序号分不出是哪一条 -->
+              <b class="pf__task-seq">{{ t.task_seq }}</b>{{ t.task_name }}
+            </span>
+            <template v-if="t.mastery != null && t.confidence >= minConfidence">
+              <span class="pf__task-bar">
+                <i :style="{
+                  width: pct(t.mastery),
+                  background: toneColor(toneByValue(t.mastery)),
+                }" />
+              </span>
+              <b class="pf__task-pct">{{ pct(t.mastery) }}</b>
+            </template>
+            <span v-else class="pf__task-na">样本不足</span>
+          </div>
+        </div>
       </section>
 
       <!-- ★ 没数据时**不渲染这一块**：上面那段说明已经把「为什么没有」
@@ -309,6 +360,63 @@ const toneText = computed(() => TONE_LABEL[String(props.tone)] ?? '')
 }
 
 .pf__weak { display: flex; flex-direction: column; gap: var(--zf-space-2); }
+
+/* ── 各任务掌握度（任务级） ── */
+.pf__tasks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pf__task-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 72px 48px;
+  align-items: center;
+  gap: var(--zf-space-2);
+  font-size: var(--zf-text-sm);
+}
+
+.pf__task-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--zf-text-secondary);
+}
+
+.pf__task-seq {
+  display: inline-block;
+  min-width: 14px;
+  margin-right: 4px;
+  font-weight: var(--zf-weight-semibold);
+  font-variant-numeric: tabular-nums;
+  color: var(--zf-text-tertiary);
+}
+
+.pf__task-bar {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--zf-bg-page);
+  overflow: hidden;
+}
+
+.pf__task-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+}
+
+.pf__task-pct {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 「样本不足」占两列（条 + 百分比），让右边缘与有数据的行对齐 */
+.pf__task-na {
+  grid-column: 2 / 4;
+  text-align: right;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-tertiary);
+}
 
 .pf__weak-row {
   display: grid;
