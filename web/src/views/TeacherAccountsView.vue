@@ -29,6 +29,7 @@ import * as A from '@/api/accounts'
 import * as B from '@/api/billing'
 import { ApiError } from '@/api/http'
 import PageHeader from '@/components/ui/PageHeader.vue'
+import RowActions, { type RowAction } from '@/components/ui/RowActions.vue'
 
 const users = ref<A.AccountUser[]>([])
 const total = ref(0)
@@ -185,6 +186,23 @@ function openCreate(): void {
     username: '', password: '', real_name: '', phone: '', role: 'TEACHER',
   })
   formVisible.value = true
+}
+
+/** 行操作：主操作常驻（编辑/积分），其余进「更多」；停用是危险操作，永远不常驻 */
+const ROW_ACTIONS: RowAction[] = [
+  { key: 'edit', label: '编辑' },
+  { key: 'quota', label: '积分' },
+  { key: 'reset', label: '重置密码' },
+  { key: 'transfer', label: '移交' },
+  { key: 'disable', label: '停用', danger: true },
+]
+
+function onRowAction(key: string, row: A.AccountUser): void {
+  if (key === 'edit') openEdit(row)
+  else if (key === 'quota') void openQuota(row)
+  else if (key === 'reset') openReset(row)
+  else if (key === 'transfer') openTransfer(row)
+  else if (key === 'disable') void disable(row)
 }
 
 function openEdit(u: A.AccountUser): void {
@@ -465,28 +483,9 @@ onMounted(load)
               <span v-else class="ta__credit-sub">未发放</span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" min-width="320">
+          <el-table-column label="操作" min-width="200" fixed="right">
             <template #default="{ row }">
-              <el-button link type="primary" size="small" @click="openEdit(row)">
-                编辑
-              </el-button>
-              <el-button link type="primary" size="small" @click="openQuota(row)">
-                积分
-              </el-button>
-              <el-button link type="primary" size="small" @click="openReset(row)">
-                重置密码
-              </el-button>
-              <el-button
-                link
-                type="warning"
-                size="small"
-                @click="openTransfer(row)"
-              >
-                移交
-              </el-button>
-              <el-button link type="danger" size="small" @click="disable(row)">
-                停用
-              </el-button>
+              <RowActions :items="ROW_ACTIONS" @action="(k) => onRowAction(k, row)" />
             </template>
           </el-table-column>
         </el-table>

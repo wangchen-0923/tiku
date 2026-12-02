@@ -23,6 +23,7 @@ import type { ComposeMode, PaperBrief, PaperPurpose } from '@/api/paper'
 import { flattenNodes, getCourseTree, listCourses } from '@/api/knowledge'
 import type { Course } from '@/api/knowledge'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import RowActions, { type RowAction } from '@/components/ui/RowActions.vue'
 
 const router = useRouter()
 
@@ -235,6 +236,24 @@ async function handleCreate(): Promise<void> {
   }
 }
 
+/** 行操作：组卷/预览常驻，派生进「更多」，删除（危险）永远不常驻且仅草稿可见 */
+function rowActions(row: PaperBrief): RowAction[] {
+  const acts: RowAction[] = [
+    { key: 'compose', label: '组卷' },
+    { key: 'preview', label: '预览' },
+    { key: 'duplicate', label: '派生' },
+  ]
+  if (row.status === 'DRAFT') acts.push({ key: 'delete', label: '删除', danger: true })
+  return acts
+}
+
+function onRowAction(key: string, row: PaperBrief): void {
+  if (key === 'compose') void router.push({ name: 'PaperCompose', params: { id: row.id } })
+  else if (key === 'preview') void router.push({ name: 'PaperExport', params: { id: row.id } })
+  else if (key === 'duplicate') void handleDuplicate(row)
+  else if (key === 'delete') void handleDelete(row)
+}
+
 async function handleDelete(row: PaperBrief): Promise<void> {
   try {
     await api.deletePaper(row.id)
@@ -364,35 +383,9 @@ function reload(): void {
             {{ Number(row.total_score).toFixed(0) }}
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="210">
+        <el-table-column label="操作" width="170" fixed="right">
           <template #default="{ row }">
-            <el-button
-              size="small"
-              text
-              type="primary"
-              @click.stop="router.push({ name: 'PaperCompose', params: { id: row.id } })"
-            >
-              组卷
-            </el-button>
-            <el-button
-              size="small"
-              text
-              @click.stop="router.push({ name: 'PaperExport', params: { id: row.id } })"
-            >
-              预览
-            </el-button>
-            <el-button size="small" text @click.stop="handleDuplicate(row)">
-              派生
-            </el-button>
-            <el-button
-              v-if="row.status === 'DRAFT'"
-              size="small"
-              text
-              type="danger"
-              @click.stop="handleDelete(row)"
-            >
-              删除
-            </el-button>
+            <RowActions :items="rowActions(row)" @action="(k) => onRowAction(k, row)" />
           </template>
         </el-table-column>
         <template #empty>
