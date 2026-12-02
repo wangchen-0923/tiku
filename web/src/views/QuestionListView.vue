@@ -80,6 +80,8 @@ const filters = reactive({
   /** ★ 只看「配图待确认」的题（首页待办卡带 `?figurePending=1` 跳进来） */
   figurePending: route.query.figurePending === '1',
   onlyUsable: true,
+  /** ★ 只看没组过卷的题：题库 2000 道，人下意识会从眼熟那几道里挑 */
+  unused: false,
 })
 
 /**
@@ -186,6 +188,7 @@ async function load(): Promise<void> {
       // ★ 公共 Tab 下这两个筛选没有意义（公共题不看配图待确认、也不能组卷），
       //   一并置空，避免把私有 Tab 的状态带到公共查询里
       figurePending: isPublic.value ? undefined : filters.figurePending,
+      unused: isPublic.value ? undefined : filters.unused,
       onlyUsable: isPublic.value ? undefined : filters.onlyUsable,
       nodeId: nodeId.value,
       // 「我的共享」不走这个接口（上面已 return），这里只可能是两种
@@ -532,7 +535,8 @@ const hasManualFilter = computed(
       filters.difficultyBand ||
       filters.cognitiveLevel ||
       filters.hasFigure ||
-      filters.figurePending
+      filters.figurePending ||
+      filters.unused
     ),
 )
 
@@ -598,6 +602,13 @@ const activeChips = computed<FilterChip[]>(() => {
       key: 'figPending',
       label: '只看配图待确认',
       clear: () => (filters.figurePending = false),
+    })
+  }
+  if (filters.unused && !isPublic.value) {
+    out.push({
+      key: 'unused',
+      label: '没组过卷',
+      clear: () => (filters.unused = false),
     })
   }
   // ★ 公共库不应用这两个筛选（load() 里已置空），chip 也不能显示 ——
@@ -1018,6 +1029,13 @@ async function confirmDownload(): Promise<void> {
           <el-option label="含配图" value="true" />
           <el-option label="不含配图" value="false" />
         </el-select>
+        <!-- ★ 防重复出题。放主筛选区不放「更多」：
+             它是选题时的常用动作，藏起来就没人用 -->
+        <el-checkbox
+          v-if="!isPublic"
+          v-model="filters.unused"
+          label="没组过卷"
+        />
         <!-- ★ 知识点筛选（`P1-25b`）：原来只能靠知识体系页带 `?nodeId=` 进来 -->
         <el-select
           v-model="nodeId"

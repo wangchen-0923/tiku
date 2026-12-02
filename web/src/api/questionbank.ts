@@ -339,6 +339,8 @@ export interface ListQuestionParams {
    *   两个列表的收窄口径不同，拼成一个 QuerySet 会破坏分页）。
    */
   bank?: 'private' | 'public'
+  /** 只看**没组过卷**的题（防同一份题反复出） */
+  unused?: boolean
 }
 
 export async function listQuestions(
@@ -366,6 +368,9 @@ export async function listQuestions(
       : String(params.hasFigure),
     only_usable: params.onlyUsable ? 'true' : undefined,
     figure_pending: params.figurePending ? 'true' : undefined,
+    // ★ 只看没组过卷的题（A1 配套）。判据在后端走 `PaperItem`，
+    //   与卡片上「组过 N 次」同源 —— 否则会出现「筛了没组过却显示组过 2 次」。
+    unused: params.unused ? 'true' : undefined,
     task_id: params.taskId,
     node_id: params.nodeId,
     bank: params.bank,

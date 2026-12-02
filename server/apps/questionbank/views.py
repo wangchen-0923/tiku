@@ -252,6 +252,7 @@ class QuestionListCreateView(APIView):
           / `keyword`（题干模糊）/ `source_type` / `has_figure`
           / `figure_pending=1`（配上图待确认的题，见下）
           / `bank=private|public`（双轨，默认 private）
+          / `unused=1`（只看**没组过卷**的题）
           `only_usable=true` 只返回**可用于组卷**的题
 
         ★ `only_usable=true` 是关键筛选：它走
@@ -364,6 +365,20 @@ class QuestionListCreateView(APIView):
             #   要看某位教师的题库走「资产管理」页（`?owner_id=<教师>`）：
             #   那是**显式选择**，不是默认混排。
             qs = scope_assets(qs, request.user, owner_id=q.get("owner_id"))
+
+        # ★ 只看没组过卷的题（A1 配套，2026-12-02）。
+        #   防的是「同一份题反复出」：题库 2000 道，老师下意识会从
+        #   眼熟的那几道里挑，越挑越集中。
+        #   ★ 判据用 `PaperItem` 而不是 `usage`：这是**取数**（决定返回哪些行），
+        #     不是**展示**（决定每行显示什么）。两者必须同源，
+        #     否则会出现「筛了『没组过』却显示『组过 2 次』」。
+        if q.get("unused") in ("1", "true", "True"):
+            from apps.paper.models import PaperItem
+
+            qs = qs.exclude(
+                id__in=PaperItem.objects.for_org(org_id)
+                .values("question_id")
+            )
 
         # ★ 待绑定知识点（批次 B · D6）：从公共库下载、还没选自己知识点的题。
         #   这些题**不进组卷池**（见 `usable_for_paper` 条件 4），
