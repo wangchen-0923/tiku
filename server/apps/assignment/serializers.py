@@ -330,6 +330,22 @@ class MarkAbsentSerializer(serializers.Serializer):
         required=False, allow_blank=True, default="", max_length=500)
 
 
+class HandInSerializer(serializers.Serializer):
+    """收交登记输入。
+
+    ★ `student_ids` 必填且非空：与缺考同理，不做「全部标已交」这种批量动作 ——
+      那等于伪造证据（老师没收到本子却记成收到）。
+      座位图层的「一键全标」由前端逐区域选择实现，后端只认明确名单。
+    """
+
+    student_ids = serializers.ListField(
+        child=serializers.IntegerField(), allow_empty=False)
+    status = serializers.ChoiceField(
+        choices=["HANDED", "MISSING", "UNKNOWN"],
+        help_text="HANDED=已交 / MISSING=未交 / UNKNOWN=撤销登记",
+    )
+
+
 # ══════════════════════════════════════════════════════════════
 #  ★ 学生端（扫码入口）
 # ══════════════════════════════════════════════════════════════

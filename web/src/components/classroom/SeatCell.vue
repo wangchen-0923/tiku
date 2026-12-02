@@ -11,6 +11,8 @@
  *
  * ★ 没有名次、没有积分、没有进退箭头：`rank_in_class` 只存不默认展示。
  */
+import { computed } from 'vue'
+
 import type { SeatPerson, SeatSource } from '@/api/org'
 import { pct, toneColor, toneTint, type SeatTone } from '@/utils/masteryTone'
 
@@ -23,7 +25,33 @@ const props = defineProps<{
   source?: SeatSource | null
   /** 讲台两侧的座位更窄，字号要降一档 */
   small?: boolean
+  /**
+   * 收交状态（仅「登记收交」图层会传）。
+   *
+   * ★ 传了它就用**收交配色**盖掉掌握度配色：同一屏不能两套颜色语义，
+   *   否则老师看到绿色会以为是「已掌握」而不是「已交」。
+   *   `UNKNOWN` 不染色（未登记就是未登记，别用灰色暗示「没交」）。
+   */
+  handIn?: 'HANDED' | 'MISSING' | 'UNKNOWN' | 'NOT_IN_LIST' | null
 }>()
+
+const HAND_IN_TEXT: Record<string, string> = {
+  HANDED: '已交',
+  MISSING: '未交',
+  UNKNOWN: '未登记',
+  NOT_IN_LIST: '不在名单',
+}
+
+/** 收交图层的底色：绿=已交、红=未交、未登记/不在名单不染 */
+const handInTint = computed(() => {
+  if (props.handIn === 'HANDED') {
+    return 'color-mix(in srgb, var(--zf-mastery-4) 14%, transparent)'
+  }
+  if (props.handIn === 'MISSING') {
+    return 'color-mix(in srgb, var(--zf-mastery-0) 16%, transparent)'
+  }
+  return undefined
+})
 
 const emit = defineEmits<{
   (e: 'drag-start', person: SeatPerson): void
@@ -80,7 +108,7 @@ function onEnter(ev: MouseEvent): void {
       'seat--small': small,
       'seat--conflict': conflict,
     }"
-    :style="person ? { background: toneTint(tone) } : undefined"
+    :style="person ? { background: handInTint ?? toneTint(tone) } : undefined"
     :draggable="!!person"
     :title="person ? undefined : `空位 ${slotKey} —— 可把未排座的学生拖到这里`"
     :aria-label="person
@@ -96,7 +124,12 @@ function onEnter(ev: MouseEvent): void {
     <template v-if="person">
       <i class="seat__bar" :style="{ background: toneColor(tone) }" aria-hidden="true" />
       <span class="seat__name">{{ person.display_name }}</span>
-      <span v-if="mastery != null" class="seat__pct">{{ pct(mastery) }}</span>
+      <!-- ★ 收交图层不显示百分比：同一个位置两种数字（掌握度 % / 交没交），
+           老师无法区分这是哪一层 -->
+      <span v-if="handIn" class="seat__pct" :class="`seat__pct--${handIn}`">
+        {{ HAND_IN_TEXT[handIn] }}
+      </span>
+      <span v-else-if="mastery != null" class="seat__pct">{{ pct(mastery) }}</span>
       <i v-if="!person.is_bound" class="seat__dot" aria-hidden="true" />
       <em v-if="conflict" class="seat__x">×2</em>
     </template>
@@ -159,6 +192,11 @@ function onEnter(ev: MouseEvent): void {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.seat__pct--HANDED { color: var(--zf-mastery-4); font-weight: var(--zf-weight-semibold); }
+.seat__pct--MISSING { color: var(--zf-mastery-0); font-weight: var(--zf-weight-semibold); }
+.seat__pct--UNKNOWN { color: var(--zf-text-tertiary); }
+.seat__pct--NOT_IN_LIST { color: var(--zf-text-tertiary); font-size: 10px; }
 
 .seat__pct {
   font-size: var(--zf-text-xs);

@@ -445,6 +445,62 @@ export function isLoopbackOrigin(): boolean {
   }
 }
 
+
+// ══════════════════════════════════════════════════════════════
+//  实物收交登记（P1）
+// ══════════════════════════════════════════════════════════════
+
+/** `UNKNOWN` = 老师还没点名，**不等于没交**。 */
+export type HandInState = 'HANDED' | 'MISSING' | 'UNKNOWN'
+
+/**
+ * 座位图层用的四态：后端三态 + **不在本次作业名单**。
+ *
+ * ★ 第四态必须显式存在，不能靠"取不到就显示别的东西"：
+ *   一份只发给 8 人的作业，若其余 37 人回落显示掌握度百分比，
+ *   同一屏就混了两套语义，老师会把「57%」读成「交了 57%」。
+ */
+export type SeatHandInState = HandInState | 'NOT_IN_LIST'
+
+export interface HandInStats {
+  total: number
+  handed: number
+  missing: number
+  /** 未登记 —— 界面要单独显示，不能并进「未交」 */
+  unknown: number
+  /** 名单里没有学生账号、无法登记收交的人数 */
+  unbound: number
+}
+
+export interface HandInPayload {
+  stats: HandInStats
+  /** `student_id → 状态`（key 是字符串，JSON 对象键） */
+  map: Record<string, HandInState>
+  /** 未交名单：**只含明确未交**，不含未登记 */
+  missing: Array<{ student_no: string; student_name: string }>
+}
+
+export async function getHandIn(assignmentId: number): Promise<HandInPayload> {
+  return http.get<HandInPayload>(`/api/v1/assignments/${assignmentId}/hand-in/`)
+}
+
+/**
+ * 批量登记 / 撤销。
+ *
+ * ★ `UNKNOWN` 是「撤销教师登记」，不是「标为未交」；
+ *   系统已收（线上提交 / 已扫描）的人撤不掉，后端会 skip。
+ */
+export async function setHandIn(
+  assignmentId: number,
+  studentIds: number[],
+  status: HandInState,
+): Promise<{ updated: number; skipped: number; unchanged: number; unmatched: number; stats: HandInStats }> {
+  return http.post(`/api/v1/assignments/${assignmentId}/hand-in/`, {
+    student_ids: studentIds,
+    status,
+  })
+}
+
 /** 局域网 IP 形式的建议地址（供老师改用）。 */
 export function suggestedLanUrl(): string {
   const u = new URL(studentBaseUrl())

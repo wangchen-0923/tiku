@@ -23,6 +23,8 @@ from apps.common.constants import (
     AnswerVisibility,
     AssignmentStatus,
     AssignmentStudentStatus,
+    HandInSource,
+    HandInStatus,
     ScoreVisibility,
 )
 from apps.common.managers import OrgScopedManager, SoftDeleteModel
@@ -287,6 +289,31 @@ class AssignmentStudent(models.Model):
         _("进入时间"), null=True, blank=True, help_text=_("扫码进入时间，教师看板用")
     )
     submitted_at = models.DateTimeField(_("提交时间"), null=True, blank=True)
+
+    # ── 实物收交登记（P1，2026-12-02）─────────────────────────
+    #
+    # ★★ 与 `status` 的分工（读之前先看 `HandInStatus` 的 docstring）：
+    #   `status`      作答/扫描进行到哪（系统写：线上提交、扫描入库、缺考结算）
+    #   `hand_in`     本子收到没有（老师写；系统收卷时也会置 HANDED 留痕）
+    #
+    # ★ 存量兼容：老数据 `hand_in` 全为 UNKNOWN，但 `has_submitted` 的行
+    #   在 `effective_hand_in()` 里仍判「已交」—— 界面与改动前一致，
+    #   不需要回填、也不会因为加了这个字段突然冒出一堆「未交」。
+    hand_in = models.CharField(
+        _("收交"), max_length=16, choices=HandInStatus.choices,
+        default=HandInStatus.UNKNOWN, db_default=HandInStatus.UNKNOWN,
+        help_text=_("线下作业的实物收交登记；线上提交/扫描由系统置为已交"),
+    )
+    hand_in_source = models.CharField(
+        _("收交来源"), max_length=16, choices=HandInSource.choices,
+        blank=True, default="", db_default="",
+        help_text=_("SYSTEM=系统判定（不可手工撤销）；TEACHER=教师登记"),
+    )
+    hand_in_at = models.DateTimeField(_("收交登记时间"), null=True, blank=True)
+    hand_in_by = models.ForeignKey(
+        "accounts.User", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+", verbose_name=_("登记人"),
+    )
     #: 冒名检测用
     device_fingerprint = models.CharField(
         _("设备指纹"), max_length=100, blank=True, default=""
@@ -313,6 +340,10 @@ class AssignmentStudent(models.Model):
         indexes = [
             models.Index(
                 fields=["assignment", "status"], name="idx_assignment_student_status"
+            ),
+            # 未交名单与座位收交图层都按 (作业, 收交) 过滤
+            models.Index(
+                fields=["assignment", "hand_in"], name="idx_assignment_student_handin"
             ),
         ]
         ordering = ["assignment", "student"]
@@ -353,3 +384,30 @@ class AssignmentStudent(models.Model):
             AssignmentStudentStatus.SUBMITTED,
             AssignmentStudentStatus.SCANNED,
         )
+
+    def effective_hand_in(self) -> str:
+        """**交没交 —— 全站唯一的读法**（禁止别处自行拿 `status` 或 `hand_in` 拼）。
+
+        优先级（正向证据赢，且不可回退）：
+
+            1. 系统已收（线上提交 / 答题卡扫描）  → HANDED
+            2. 教师登记已交                       → HANDED
+            3. 教师登记未交                       → MISSING
+            4. 都没有                            → UNKNOWN（未登记）
+
+        ★★ `UNKNOWN` 与 `MISSING` 必须分开：
+          「老师还没点名收」不等于「这个学生没交」。合并成 MISSING 的话，
+          一个没登记的班会在界面上显示「45 人未交」，老师会真的去追。
+
+        ★ 为什么系统证据排在教师登记之前：学生线上交了卷，而老师先前
+          点了「未交」，事实是交了 —— 正向证据必须能纠正手工判断。
+          反过来（老师点「已交」但系统没有）保持 HANDED，
+          因为纸质本子确实在讲台上，扫描只是还没做。
+        """
+        if self.has_submitted:
+            return HandInStatus.HANDED
+        if self.hand_in == HandInStatus.HANDED:
+            return HandInStatus.HANDED
+        if self.hand_in == HandInStatus.MISSING:
+            return HandInStatus.MISSING
+        return HandInStatus.UNKNOWN

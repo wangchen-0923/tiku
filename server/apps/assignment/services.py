@@ -973,6 +973,232 @@ class AssignmentService:
         return n
 
     # ══════════════════════════════════════════════════════════
+    #  实物收交登记（P1，线下「本子收到没有」）
+    # ══════════════════════════════════════════════════════════
+    @staticmethod
+    @transaction.atomic
+    def set_hand_in(
+        *,
+        org_id: int,
+        assignment_id: int,
+        student_ids: list[int],
+        status: str,
+        operator_id: int | None = None,
+        source: str = "TEACHER",
+    ) -> dict[str, int]:
+        """登记 / 撤销收交。
+
+        ★★ 三条硬规则（缺一条就会诬告学生或伪造证据）：
+
+          1. **不碰 `status`**。作答与扫描进度由系统写；
+             把老师的「已交」写进 `status=SUBMITTED` 会连带影响
+             `submission_stats`、缺考结算、批改筛选 —— 那是污染。
+          2. **单调**：`MISSING` 不能覆盖已交。学生线上交了卷，
+             老师先前点的「未交」必须被纠正，不能反过来把已交改判未交。
+             要撤销请用 `UNKNOWN`（只撤教师登记）。
+          3. **未登记 ≠ 未交**。`UNKNOWN` 是默认值，界面不得把它
+             渲染成「未交」，否则一个没点过的班显示全班未交。
+
+        ★ 幂等：同一状态重复设置不写库、不产生审计噪声，`updated` 计 0。
+        """
+        from apps.common.constants import HandInSource, HandInStatus
+
+        if status not in HandInStatus.values:
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail=f"未知的收交状态：{status}",
+            )
+
+        a = Assignment.objects.for_org(org_id).filter(pk=assignment_id).first()
+        if a is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="任务不存在")
+
+        rows = list(
+            AssignmentStudent.objects.for_org(org_id)
+            .filter(assignment=a, student_id__in=student_ids)
+        )
+        # ★ 名单里 student_id 为空的行（未建身份行 / 历史数据）匹配不到，
+        #   必须**报出来**而不是悄悄漏掉：老师点了 10 个人只变了 8 个，
+        #   如果界面不解释，他会以为是自己没点中。
+        matched = {r.student_id for r in rows}
+        unmatched = len([s for s in student_ids if s not in matched])
+        now = timezone.now()
+        updated = skipped = unchanged = 0
+        touched: list[AssignmentStudent] = []
+
+        for r in rows:
+            # ★★ 判据是**证据来源**，不是当前状态：
+            #   系统已收（线上提交 / 已扫描）不可改判 —— 那是既成事实；
+            #   教师自己点的「已交」必须能改回「未交」—— 标错了要能改，
+            #   否则这个功能第一次误点就废了（实测就是在这里翻车的：
+            #   界面做成三态循环，后端却把教师的 HANDED 也当成不可改判，
+            #   于是点第二下毫无反应）。
+            if r.has_submitted and status != HandInStatus.HANDED:
+                skipped += 1
+                continue
+
+            if status == HandInStatus.UNKNOWN:
+                # 只撤销教师登记；系统判定（线上提交/已扫描）不可撤
+                if r.hand_in_source != HandInSource.TEACHER:
+                    skipped += 1
+                    continue
+                if r.hand_in == HandInStatus.UNKNOWN:
+                    unchanged += 1
+                    continue
+                r.hand_in = HandInStatus.UNKNOWN
+                r.hand_in_source = ""
+                r.hand_in_at = None
+                r.hand_in_by = None
+                touched.append(r)
+                updated += 1
+                continue
+
+            if r.hand_in == status and r.hand_in_source == source:
+                unchanged += 1
+                continue
+
+            r.hand_in = status
+            r.hand_in_source = source
+            r.hand_in_at = now
+            r.hand_in_by_id = operator_id
+            touched.append(r)
+            updated += 1
+
+        if touched:
+            AssignmentStudent.objects.bulk_update(
+                touched,
+                ["hand_in", "hand_in_source", "hand_in_at", "hand_in_by"],
+            )
+            audit_log.record_strict(
+                A_ASSIGNMENT_CLOSE, a, operator_id,
+                after={
+                    "hand_in": status,
+                    "count": updated,
+                    "student_ids": [r.student_id for r in touched],
+                },
+                reason="收交登记",
+            )
+
+        return {
+            "updated": updated,
+            "skipped": skipped,
+            "unchanged": unchanged,
+            "unmatched": unmatched,
+        }
+
+    # ★★ 为什么没有「系统置已交」的方法：
+    #
+    #   线上提交 / 答题卡扫描的证据已经落在 `status` 上，而
+    #   `effective_hand_in()` 把它排在第一位。再往 `hand_in` 写一遍，
+    #   就有了**两个写入方**：扫描流程漏调一次，两份数据就开始分叉，
+    #   而这种分叉只在"某次扫描失败"时才显现，极难排查。
+    #
+    #   所以：`status` 是系统证据的唯一源，`hand_in` 只存教师登记，
+    #   `effective_hand_in()` 是唯一读法。
+
+    @staticmethod
+    def hand_in_stats(org_id: int, assignment_id: int) -> dict[str, int]:
+        """收交统计（教师看板 / 座位图层图例用）。
+
+        ★ 三个数必须一起给：已交 / 未交 / **未登记**。
+          只给「已交 N / 总 M」会把未登记的人算成未交，
+          而「还没点名」和「学生没交」是两件事。
+        """
+        from apps.common.constants import HandInStatus
+
+        rows = (
+            AssignmentStudent.objects.for_org(org_id)
+            .filter(assignment_id=assignment_id)
+            .values("status", "hand_in")
+        )
+        handed = missing = unknown = 0
+        for r in rows:
+            if r["status"] in (
+                AssignmentStudentStatus.SUBMITTED,
+                AssignmentStudentStatus.SCANNED,
+            ):
+                handed += 1
+            elif r["hand_in"] == HandInStatus.HANDED:
+                handed += 1
+            elif r["hand_in"] == HandInStatus.MISSING:
+                missing += 1
+            else:
+                unknown += 1
+        # 未绑定账号 = 名单里有这一行但没有学生 id（发布时没建身份行）。
+        # 这些人**无法登记收交**，界面要能说出来，否则老师会一直点不动。
+        unbound = (
+            AssignmentStudent.objects.for_org(org_id)
+            .filter(assignment_id=assignment_id, student_id__isnull=True)
+            .count()
+        )
+        return {
+            "total": handed + missing + unknown,
+            "handed": handed,
+            "missing": missing,
+            "unknown": unknown,
+            "unbound": unbound,
+        }
+
+    @staticmethod
+    def hand_in_map(org_id: int, assignment_id: int) -> dict[int, str]:
+        """`{student_id: 已交/未交/未登记}` —— 座位收交图层上色用。
+
+        ★ 一次查询算出全部，不在前端逐人拼 `status` 与 `hand_in`：
+          拼接规则只允许存在 `effective_hand_in()` 一处。
+        """
+        from apps.common.constants import HandInStatus
+
+        out: dict[int, str] = {}
+        for r in (
+            AssignmentStudent.objects.for_org(org_id)
+            .filter(assignment_id=assignment_id)
+            .values("student_id", "status", "hand_in")
+        ):
+            sid = r["student_id"]
+            if sid is None:
+                continue
+            if r["status"] in (
+                AssignmentStudentStatus.SUBMITTED,
+                AssignmentStudentStatus.SCANNED,
+            ) or r["hand_in"] == HandInStatus.HANDED:
+                out[sid] = HandInStatus.HANDED
+            elif r["hand_in"] == HandInStatus.MISSING:
+                out[sid] = HandInStatus.MISSING
+            else:
+                out[sid] = HandInStatus.UNKNOWN
+        return out
+
+    @staticmethod
+    def missing_list(org_id: int, assignment_id: int) -> list[dict[str, str]]:
+        """未交名单（学号 + 姓名），供「复制发给课代表」。
+
+        ★★ 只含**明确未交**（`MISSING`）的人。
+          「未登记」不进名单 —— 老师没点名就不能把学生列进通报。
+          如果全班都还没登记，这个列表是空的，界面要说「还没登记收交」，
+          而不是显示「全部未交」。
+
+        ★ 用**发布时的身份快照**（`student_no/student_name`），不是名册现值：
+          名单会被复制出去发给课代表，必须是「这次作业的那个人」。
+        """
+        from apps.common.constants import HandInStatus
+
+        rows = (
+            AssignmentStudent.objects.for_org(org_id)
+            .filter(assignment_id=assignment_id)
+            .exclude(
+                status__in=[AssignmentStudentStatus.SUBMITTED,
+                            AssignmentStudentStatus.SCANNED]
+            )
+            .filter(hand_in=HandInStatus.MISSING)
+            .values("student_no", "student_name")
+            .order_by("student_no")
+        )
+        return [
+            {"student_no": r["student_no"] or "", "student_name": r["student_name"] or ""}
+            for r in rows
+        ]
+
+    # ══════════════════════════════════════════════════════════
     #  统计
     # ══════════════════════════════════════════════════════════
     @staticmethod

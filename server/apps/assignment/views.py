@@ -33,6 +33,7 @@ from rest_framework.views import APIView
 
 from apps.assignment.models import Assignment, AssignmentStudent
 from apps.assignment.serializers import (
+    HandInSerializer,
     AssignmentCloseSerializer,
     AssignmentCreateSerializer,
     AssignmentDetailSerializer,
@@ -349,6 +350,56 @@ class MarkAbsentView(APIView):
             reason=s.validated_data.get("reason", ""),
         )
         return ok({"marked": n}, message=f"已标记 {n} 人为缺考")
+
+
+class HandInView(APIView):
+    """`/api/v1/assignments/{id}/hand-in/` 实物收交登记（P1）。
+
+    - `GET`：一次给全 `stats` / `map` / `missing`
+      · `map` 给座位收交图层上色（`{student_id: HANDED|MISSING|UNKNOWN}`）
+      · `missing` 给「复制未交名单」，**只含明确未交**，不含未登记
+    - `POST`：`{student_ids, status}` 批量登记 / 撤销
+
+    ★ 一次给全的理由：座位图层和未交名单是同一屏的两个出口，
+      分两个接口会让「图层说 3 人未交、名单只有 2 条」这种不一致
+      有机会发生（中间隔了一次登记）。同一次响应必须自洽。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        _must_get(org_id, pk)
+        return ok({
+            "stats": AssignmentService.hand_in_stats(org_id, pk),
+            "map": {
+                str(k): v
+                for k, v in AssignmentService.hand_in_map(org_id, pk).items()
+            },
+            "missing": AssignmentService.missing_list(org_id, pk),
+        })
+
+    def post(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        _must_get(org_id, pk)
+        s = HandInSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        res = AssignmentService.set_hand_in(
+            org_id=org_id,
+            assignment_id=pk,
+            student_ids=s.validated_data["student_ids"],
+            status=s.validated_data["status"],
+            operator_id=request.user.id,
+        )
+        stats = AssignmentService.hand_in_stats(org_id, pk)
+        msg = f"已更新 {res['updated']} 人"
+        if res["skipped"]:
+            # ★ 跳过的原因必须说出来：老师点了 10 个人只变了 8 个，
+            #   不解释的话他会以为界面卡了
+            msg += f"，{res['skipped']} 人已有「已交」记录未改动"
+        if res["unmatched"]:
+            msg += f"，{res['unmatched']} 人未绑定账号、无法登记"
+        return ok({**res, "stats": stats}, message=msg)
 
 
 # ══════════════════════════════════════════════════════════════

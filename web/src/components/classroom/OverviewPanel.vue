@@ -36,6 +36,15 @@ const props = defineProps<{
   weakByRoster?: Map<number, Array<{ name: string; avg: number; samples: number }>>
   /** 档案抽屉开着 → 座位表改用窄一档的最小宽度，别让右侧两列被裁成半格 */
   dense?: boolean
+  /**
+   * 收交图层：点座位 = 切换「已交/未交」，而不是打开档案。
+   *
+   * ★ 为什么用开关而不是新页面：这一层要的正是**空间位置**（谁坐哪、
+   *   谁的本子没交），离开座位表就没意义。切页面等于把图扔掉。
+   */
+  collectMode?: boolean
+  /** `student_id → 收交状态`（收交图层上色用；未传则不上色） */
+  handIn?: Map<number, 'HANDED' | 'MISSING' | 'UNKNOWN' | 'NOT_IN_LIST'>
 }>()
 
 const emit = defineEmits<{
@@ -43,6 +52,8 @@ const emit = defineEmits<{
   (e: 'open-roster'): void
   /** 点座位 = 看这个人的档案（父级统一渲染抽屉：名册也要能开同一个） */
   (e: 'open-profile', rosterId: number): void
+  /** 收交图层：点座位 → 父级切换该生状态（三态循环） */
+  (e: 'toggle-hand-in', rosterId: number): void
   /** 座位表摘要回传给页头计数格 —— 避免同一次数据在页头再取一遍 */
   (e: 'summary', s: { unplaced: number; seated: number; capacity: number } | null): void
 }>()
@@ -194,6 +205,12 @@ function onClickCell(slotKey: string): void {
   const here = sm.occupant.value.get(slotKey)
   if (!here) return
   onHoverLeave()
+  // ★ 收交图层里点座位 = 登记，不是看档案。同一个手势两种含义，
+  //   由当前图层决定，而不是再加一个按钮。
+  if (props.collectMode) {
+    emit('toggle-hand-in', here.roster_id)
+    return
+  }
   emit('open-profile', here.roster_id)
 }
 
@@ -423,6 +440,7 @@ const gap = computed(() => sm.capacityGap.value)
         :sources="sources"
         :seat-min="dense ? 64 : undefined"
         @drop-on="onDrop"
+        :hand-in="collectMode ? handIn : undefined"
         @click-cell="onClickCell"
         @hover-enter="onHoverEnter"
         @hover-leave="onHoverLeave"

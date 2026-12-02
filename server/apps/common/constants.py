@@ -382,6 +382,37 @@ class AssignmentStudentStatus(models.TextChoices):
     PARTIAL = "PARTIAL", "部分完成"
 
 
+class HandInStatus(models.TextChoices):
+    """`assignment_student.hand_in` —— 实物收交登记（线下作业）。
+
+    ★★ 为什么不复用 `AssignmentStudentStatus`：
+
+      `status` 表达的是「作答 / 扫描进行到哪」，由系统写
+      （线上提交、扫描入库、关闭作业时结算缺考）。
+      「老师把本子收上来了、但还没扫描」这个状态它表达不了 ——
+      `NOT_STARTED` 看起来像「学生没来」，而实际上本子就在讲台上。
+
+      若让老师的「已交」直接写成 `SUBMITTED`，会连带影响
+      `submission_stats`、缺考结算、批改筛选 —— 那是污染，不是复用。
+
+    ★ 默认 `UNKNOWN`（未登记）而不是 `MISSING`：
+      老师没点过，不等于学生没交。把「没登记」当成「没交」，
+      界面就会诬告全班。
+    """
+
+    UNKNOWN = "UNKNOWN", "未登记"
+    HANDED = "HANDED", "已交"
+    MISSING = "MISSING", "未交"
+
+
+class HandInSource(models.TextChoices):
+    """收交登记的**来源**，决定能不能被撤销。"""
+
+    SYSTEM = "SYSTEM", "系统判定"
+    #: 线上提交或答题卡扫描完成 —— 正向证据，不允许手工撤销
+    TEACHER = "TEACHER", "教师登记"
+
+
 # ══════════════════════════════════════════════════════════════
 #  5.11 / 5.15 组卷与试卷
 # ══════════════════════════════════════════════════════════════

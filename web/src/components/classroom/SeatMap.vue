@@ -29,6 +29,12 @@ const props = defineProps<{
   conflicts: Set<string>
   sources: Map<number, SeatSource>
   /**
+   * `student_id → 收交状态`。收交图层才传；不传则格子不显示收交信息。
+   * ★ 靠 `student_id`（账号）而不是 `roster_id`：收交数据是**作业名单**的，
+   *   按人算；名册行 id 与作业名单行 id 是两套主键。
+   */
+  handIn?: Map<number, 'HANDED' | 'MISSING' | 'UNKNOWN' | 'NOT_IN_LIST'>
+  /**
    * 每个座位的最小宽度（px），缺省 88。
    *
    * ★ 档案抽屉打开时 `.cls__main` 会留出 436px（V-133 的修法），9 列的班就放不下了 ——
@@ -37,6 +43,12 @@ const props = defineProps<{
    */
   seatMin?: number
 }>()
+
+/** 该座位对应学生的收交状态；非收交图层或缺账号时返回 null。 */
+function handInOf(p: SeatPerson | undefined) {
+  if (!props.handIn || !p || p.student_id == null) return null
+  return props.handIn.get(p.student_id) ?? null
+}
 
 const emit = defineEmits<{
   (e: 'drop-on', slotKey: string): void
@@ -80,6 +92,7 @@ const sideSlots = (side: 'L' | 'R') =>
           :person="occupant.get(s.key) ?? null"
           :tone="occupant.get(s.key) ? (tones.get(occupant.get(s.key)!.roster_id) ?? 'na') : 'na'"
           :mastery="occupant.get(s.key) ? (mastery.get(occupant.get(s.key)!.roster_id) ?? null) : null"
+          :hand-in="handInOf(occupant.get(s.key))"
           :source="occupant.get(s.key) ? sources.get(occupant.get(s.key)!.roster_id) : null"
           :conflict="conflicts.has(s.key) && !!occupant.get(s.key)"
           small
@@ -100,6 +113,7 @@ const sideSlots = (side: 'L' | 'R') =>
           :person="occupant.get(s.key) ?? null"
           :tone="occupant.get(s.key) ? (tones.get(occupant.get(s.key)!.roster_id) ?? 'na') : 'na'"
           :mastery="occupant.get(s.key) ? (mastery.get(occupant.get(s.key)!.roster_id) ?? null) : null"
+          :hand-in="handInOf(occupant.get(s.key))"
           :source="occupant.get(s.key) ? sources.get(occupant.get(s.key)!.roster_id) : null"
           :conflict="conflicts.has(s.key) && !!occupant.get(s.key)"
           small
@@ -132,6 +146,7 @@ const sideSlots = (side: 'L' | 'R') =>
                 ? (tones.get(occupant.get(keyOf(row, g - 1, i - 1))!.roster_id) ?? 'na') : 'na'"
               :mastery="occupant.get(keyOf(row, g - 1, i - 1))
                 ? (mastery.get(occupant.get(keyOf(row, g - 1, i - 1))!.roster_id) ?? null) : null"
+              :hand-in="handInOf(occupant.get(keyOf(row, g - 1, i - 1)))"
               :source="occupant.get(keyOf(row, g - 1, i - 1))
                 ? sources.get(occupant.get(keyOf(row, g - 1, i - 1))!.roster_id) : null"
               :conflict="conflicts.has(keyOf(row, g - 1, i - 1))

@@ -678,16 +678,121 @@ const weakByRoster = computed(() => {
   return out
 })
 
+/** 本班进行中的作业（收交登记要选一份） */
+const assignments = ref<AS.AssignmentBrief[]>([])
+
 async function loadAssignments(): Promise<void> {
   const c = current.value
   if (!c) return
   try {
-    const r = await AS.listAssignments({ classroomId: c.id, status: 'PUBLISHED', pageSize: 1 })
+    // ★ 同时要列表和总数：列表给收交选择器，总数给计数格。
+    //   原来只取 pageSize=1 的 total，选择器就得再发一次请求。
+    const r = await AS.listAssignments({
+      classroomId: c.id, status: 'PUBLISHED', pageSize: 50,
+    })
+    assignments.value = r.items ?? []
     runningCount.value = r.total ?? 0
   } catch {
+    assignments.value = []
     runningCount.value = 0
   }
 }
+
+// ══════════════════════════════════════════════════════════════
+//  收交登记（P1）：把「本子收到没有」标在座位表上
+// ══════════════════════════════════════════════════════════════
+
+const collectOpen = ref(false)
+const collectId = ref<number | null>(null)
+const collectData = ref<AS.HandInPayload | null>(null)
+const collectBusy = ref(false)
+
+/** `student_id → 收交状态`（座位表按它上色） */
+const handInMap = computed(() => {
+  const m = new Map<number, AS.SeatHandInState>()
+  const raw = collectData.value?.map ?? {}
+  for (const [k, v] of Object.entries(raw)) m.set(Number(k), v)
+  // ★ 不在本次作业名单里的学生必须**显式标出来**，不能让他取不到值：
+  //   取不到就会回落显示掌握度百分比，同一屏混两套语义，
+  //   老师会把「57%」读成「交了 57%」。
+  for (const r of roster.value) {
+    if (r.student_id == null) continue
+    if (!(String(r.student_id) in raw)) m.set(r.student_id, 'NOT_IN_LIST')
+  }
+  return m
+})
+
+async function reloadCollect(): Promise<void> {
+  const aid = collectId.value
+  if (aid == null) {
+    collectData.value = null
+    return
+  }
+  try {
+    collectData.value = await AS.getHandIn(aid)
+  } catch {
+    collectData.value = null
+  }
+}
+
+/**
+ * 点座位切换收交状态：未登记 → 已交 → 未交 → 未登记（三态循环）。
+ *
+ * ★ 三态而不是两态：标错了必须能改回来。两态（交/未交）一旦点错，
+ *   就只能去别处撤销，而这里没有别处。
+ * ★ 循环顺序把「已交」放第一档：老师最常见的动作是「收到本子点一下」，
+ *   默认落在已交，而不是让他在两个动作之间选。
+ */
+async function toggleHandIn(rosterId: number): Promise<void> {
+  const row = roster.value.find((r) => r.id === rosterId)
+  const aid = collectId.value
+  if (aid == null || collectBusy.value) return
+  if (row?.student_id == null) {
+    ElMessage.warning('这名学生没有绑定账号，无法登记收交')
+    return
+  }
+  const cur = handInMap.value.get(row.student_id) ?? 'UNKNOWN'
+  const next = cur === 'UNKNOWN' ? 'HANDED'
+    : cur === 'HANDED' ? 'MISSING' : 'UNKNOWN'
+  collectBusy.value = true
+  try {
+    const r = await AS.setHandIn(aid, [row.student_id], next)
+    collectData.value = await AS.getHandIn(aid)
+    if (r.skipped) ElMessage.info('这名学生已有「已交」记录（线上提交或已扫描），不能改判为未交')
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '登记失败')
+  } finally {
+    collectBusy.value = false
+  }
+}
+
+/** 复制未交名单（学号 + 姓名，制表符分隔，粘进 Excel/微信都整齐） */
+async function copyMissing(): Promise<void> {
+  const list = collectData.value?.missing ?? []
+  if (!list.length) {
+    ElMessage.info('没有明确标记为未交的学生')
+    return
+  }
+  const text = list.map((m) => `${m.student_no}\t${m.student_name}`).join('\n')
+  try {
+    await navigator.clipboard.writeText(text)
+    ElMessage.success(`已复制 ${list.length} 人未交名单`)
+  } catch {
+    ElMessage.error('浏览器不允许写剪贴板，请手动选择复制')
+  }
+}
+
+watch(collectOpen, async (open) => {
+  if (!open) return
+  if (collectId.value == null && assignments.value.length) {
+    collectId.value = assignments.value[0].id
+  }
+  await reloadCollect()
+})
+
+watch(collectId, async (id) => {
+  if (collectOpen.value && id != null) await reloadCollect()
+})
 
 const studyRows = computed<StudyRow[]>(() =>
   roster.value
@@ -879,6 +984,50 @@ async function onSeatChanged(): Promise<void> {
 
         <!-- ══════ 概览 ══════ -->
         <div v-show="mode === 'overview'">
+          <!-- ══════ 收交登记（P1）：把「本子收到没有」标在座位表上 ══════
+               ★ 不新建页面：这一层要的正是空间位置（谁坐哪、谁没交），
+                 离开座位表就没意义。 -->
+          <div class="cls__collect">
+            <el-button
+              size="small"
+              :type="collectOpen ? 'primary' : 'default'"
+              @click="collectOpen = !collectOpen"
+            >
+              {{ collectOpen ? '退出收交' : '登记收交' }}
+            </el-button>
+
+            <template v-if="collectOpen">
+              <el-select
+                v-model="collectId" size="small" placeholder="选择作业"
+                style="width: 220px"
+              >
+                <el-option
+                  v-for="a in assignments" :key="a.id"
+                  :label="a.title" :value="a.id"
+                />
+              </el-select>
+
+              <template v-if="collectData">
+                <span class="cls__collect-stat">
+                  已交 <b>{{ collectData.stats.handed }}</b>
+                  · 未交
+                  <b :class="{ 'cls__collect-warn': collectData.stats.missing }">
+                    {{ collectData.stats.missing }}
+                  </b>
+                  · 未登记 {{ collectData.stats.unknown }}
+                </span>
+                <el-button
+                  size="small" :disabled="!collectData.stats.missing"
+                  @click="copyMissing"
+                >
+                  复制未交名单
+                </el-button>
+                <span class="zf-dim">点座位切换：未登记 → 已交 → 未交</span>
+              </template>
+              <span v-else class="zf-dim">这个班还没有进行中的作业</span>
+            </template>
+          </div>
+
           <TaskProgressBar
             v-if="overview && overview.tasks.length"
             class="cls__progress"
@@ -895,6 +1044,9 @@ async function onSeatChanged(): Promise<void> {
             :mastery="seatMastery"
             :weak-by-roster="weakByRoster"
             :dense="profileVisible"
+            :collect-mode="collectOpen"
+            :hand-in="handInMap"
+            @toggle-hand-in="toggleHandIn"
             @changed="onSeatChanged"
             @open-roster="setMode('roster')"
             @open-profile="openProfile"
@@ -1251,6 +1403,23 @@ async function onSeatChanged(): Promise<void> {
 .cls__panel { display: flex; flex-direction: column; gap: var(--zf-space-3); }
 /* 学业进度条与座位表之间留一档间距：两者是同一屏的两个区块 */
 .cls__progress { margin-bottom: var(--zf-space-3); }
+
+/* 收交工具条：紧邻座位表，因为它改的是座位的含义 */
+.cls__collect {
+  display: flex;
+  align-items: center;
+  gap: var(--zf-space-2);
+  margin-bottom: var(--zf-space-2);
+  flex-wrap: wrap;
+}
+
+.cls__collect-stat {
+  font-size: var(--zf-text-sm);
+  color: var(--zf-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.cls__collect-warn { color: var(--zf-danger, #d9453d); }
 
 .cls__toolbar {
   display: flex; align-items: center; justify-content: space-between;
