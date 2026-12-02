@@ -207,11 +207,30 @@ export async function request<T = unknown>(
   }
 
   if (payload === null) {
-    // 200 但没有 JSON 信封：不是本项目的接口
+    // 200 但没有 JSON 信封：不是本项目的接口。
+    //
+    // ★★ 2026-12-02 线上实证：老师看到的是这句话，但服务端日志里
+    //    该接口全是 200 + 正常 JSON（`/api/v1/workbench/` 1094 字节），
+    //    而且当次请求**根本没到服务器** —— 说明响应在链路中间被替换了。
+    //    最常见的是校园网 / 上网行为管理的**认证页**：未认证时它对
+    //    所有 HTTP 请求回一个 200 的 HTML 登录页。
+    //
+    //    判据只看「服务端到底给了什么」：`content-type` 是 HTML，
+    //    或 body 以 `<!doctype` / `<html` 开头。满足才说「被拦截」，
+    //    否则仍按「不是本项目接口」报 —— 不猜、不误伤。
+    const contentType = (res.headers.get('content-type') || '').toLowerCase()
+    const bodyHead = text.trimStart().slice(0, 40).toLowerCase()
+    const looksHtml = contentType.includes('text/html')
+      || bodyHead.startsWith('<!doctype')
+      || bodyHead.startsWith('<html')
     throw new ApiError(
       res.status,
       'RESPONSE.NOT_ENVELOPE',
-      '后端返回的不是本项目约定的 JSON 信封',
+      looksHtml
+        ? '请求被网络拦截：接口返回的是 HTML 页面（通常是校园网/上网行为管理的'
+          + '登录认证页），不是本系统的数据。请先完成网络认证，或换一个网络'
+          + '（如手机热点）后重试。'
+        : '后端返回的不是本项目约定的 JSON 信封',
     )
   }
 
