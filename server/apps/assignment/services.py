@@ -1329,65 +1329,140 @@ class AssignmentService:
 
     @staticmethod
     def classroom_progress_board(
-        org_id: int, classroom_id: int, *, limit: int = 8
+        org_id: int, classroom_id: int, *, limit: int = 8,
+        visible_qs: Any = None,
     ) -> dict[str, Any]:
-        """班级看板：**每份进行中的作业卡在哪一步**。
+        """班级看板：转调 `teacher_progress_board`（单班）。
 
-        ★★ 为什么直接复用 `progress_timeline`，而不是另写一套批量口径：
+        ★ 为什么不再自己实现一遍：两份实现意味着两套短路规则，
+          迟早出现「班级看板 679 ms、跨班 194 ms」这种同一件事两种速度 ——
+          更糟的是两边对「收齐」的判定漂移后，同一份作业在两个入口
+          显示不同的下一步。实现只留 `teacher_progress_board` 一处。
 
-          实测单份 74 ms（12 份 890 ms）。另写一套"只看有没有待判题"的
-          轻量判据能把耗时压到几十毫秒，但代价是**两个口径**：
-          看板说"卡在批改"、点进详情说"批改完成"—— 这种矛盾一旦出现，
-          老师不会再相信任何一个。
-
-          所以这里按 `limit` 截断（默认 8 份，约 600 ms），
-          保证看板与详情页的数字来自同一个函数。
-
-        ★ 排序：卡在「收卷/批改」的排前面 —— 那两步是老师**现在**要动的；
-          分析/讲评/回流排在后面，它们是"接着要做"而不是"卡住"。
+        ★ 返回值多了 `classroom_id/classroom_name`（单班时是冗余字段），
+          前端忽略即可 —— 为了一个字段分叉两个返回结构不值得。
         """
-        qs = (
+        return AssignmentService.teacher_progress_board(
+            org_id, [classroom_id], limit=limit, visible_qs=visible_qs)
+
+    @staticmethod
+    def teacher_progress_board(
+        org_id: int, classroom_ids: Iterable[int], *, limit: int = 12,
+        visible_qs: Any = None,
+    ) -> dict[str, Any]:
+        """跨班看板：**我教的班里，哪份卷子该我处理**。
+
+        ★★ 为什么不能直接循环 `classroom_progress_board`：
+          单份 `progress_timeline` 59 ms，其中 `roster` 占 43.5 ms（74%）。
+          6 个班 70 多份作业全算要 4 秒 —— 老师不会等。
+
+        ★★ 短路是安全的，不是第二套口径：
+          `progress_timeline` 里「收卷」段的完成条件是
+          `handed >= total > 0`，**与 roster 无关**。
+          收卷没齐时 `next` 必然是 collect，
+          所以先用一次批量统计把它们判掉，完全不碰 roster。
+          只有**收齐了**的作业才需要判「批改」，那才调 timeline。
+
+        ★ 收齐的作业也设上限（`limit * 2`）：某校 6 个班都收齐时，
+          逐个算仍是 O(n) 次 roster。超出部分不计入看板 —— 它们本来就排在
+          collect/grade 之后，进不了前 `limit`。
+        """
+        from django.db.models import Count
+
+        ids = [int(x) for x in classroom_ids]
+        empty = {"total": 0, "shown": 0, "items": []}
+        if not ids:
+            return empty
+
+        # ★★ 归属过滤**必须由调用方用 `scope_assets` 做完再传进来**。
+        #   这里原来自己拼 `created_by_id=owner_id`，实测踩到：
+        #   看板按「我教的班」取、列表按 `scope_assets` 取 ——
+        #   同一屏出现「看板 12 份进行中、列表共 10 次」，
+        #   而多出来的两份点进去是 403。
+        #   角色判断（L2 看本校全部、教师看自己）只允许存在于
+        #   `scope_assets` 一处，这里再判一次必然分叉。
+        base = visible_qs if visible_qs is not None else \
             Assignment.objects.for_org(org_id)
-            .filter(classroom_id=classroom_id, status="PUBLISHED")
+        qs = (
+            base.filter(classroom_id__in=ids, status="PUBLISHED")
+            .select_related("classroom")
             .order_by("-published_at", "-id")
         )
         total = qs.count()
+        if not total:
+            return empty
+
+        # ── 一次批量算收交（避免每份一次 11.7 ms 的来回）──
+        stat: dict[int, dict[str, int]] = {}
+        for r in (
+            AssignmentStudent.objects.for_org(org_id)
+            .filter(assignment__in=qs)
+            .values("assignment_id", "status", "hand_in")
+            .annotate(n=Count("id"))
+        ):
+            d = stat.setdefault(
+                r["assignment_id"],
+                {"handed": 0, "missing": 0, "unknown": 0, "total": 0},
+            )
+            n = int(r["n"])
+            d["total"] += n
+            if r["status"] in ("SUBMITTED", "SCANNED") or r["hand_in"] == "HANDED":
+                d["handed"] += n
+            elif r["hand_in"] == "MISSING":
+                d["missing"] += n
+            else:
+                d["unknown"] += n
+
         rows: list[dict[str, Any]] = []
-        for a in qs[:limit]:
+        graded_budget = max(limit * 2, 4)
+        for a in qs:
+            d = stat.get(a.id) or {
+                "handed": 0, "missing": 0, "unknown": 0, "total": 0}
+            base = {
+                "assignment_id": a.id,
+                "title": a.title,
+                "classroom_id": a.classroom_id,
+                "classroom_name": a.classroom.name if a.classroom else "",
+                "end_at": a.end_at,
+            }
+            if d["total"] == 0 or d["handed"] < d["total"]:
+                # 短路：还没收齐，下一步一定是收卷
+                rows.append({
+                    **base,
+                    "next": "collect",
+                    "next_label": "收卷",
+                    "hint": f"未交 {d['missing']} 人 · 未登记 {d['unknown']} 人",
+                    "blocked": d["missing"] + d["unknown"],
+                })
+                continue
+            if graded_budget <= 0:
+                continue
+            graded_budget -= 1
             tl = AssignmentService.progress_timeline(org_id, a.id)
             c = tl["counts"]
-            # 下一步的一句话，界面直接用（不要在前端再拼一遍）
             hint = {
-                "collect": f"未交 {c['missing']} 人 · 未登记 {c['unknown']} 人",
                 "grade": f"{c['graded']}/{c['grade_total']} 人已批",
                 "analyze": "批完可看学情",
                 "review": "讲评后标记",
                 "reflow": "按薄弱点出练习",
                 "publish": "还没发布",
-                "draft": "还是草稿",
+                "collect": f"未交 {c['missing']} 人 · 未登记 {c['unknown']} 人",
             }.get(tl["next"] or "", "全流程已完成")
-            # 这一步还卡着多少人/多少卷 —— 排序与「值不值得先看」都靠它
             blocked = (
-                c["missing"] + c["unknown"] if tl["next"] == "collect"
-                else (c["grade_total"] - c["graded"] if tl["next"] == "grade"
-                      else 0)
+                c["grade_total"] - c["graded"] if tl["next"] == "grade"
+                else (c["missing"] + c["unknown"] if tl["next"] == "collect" else 0)
             )
             rows.append({
-                "assignment_id": a.id,
-                "title": a.title,
-                "end_at": a.end_at,
+                **base,
                 "next": tl["next"],
                 "next_label": next(
                     (x["label"] for x in tl["steps"] if x["key"] == tl["next"]),
                     ""),
                 "hint": hint,
                 "blocked": blocked,
-                "counts": c,
             })
 
-        # ★★ 排序 = 先按「卡在哪一步」（收卷/批改是老师现在要动的），
-        #   再按**卡住多少**降序：实测踩到「1 人未登记」排在「21 人未登记」前面，
-        #   因为两者都卡在收卷，只按步排序就退化成按作业 id。
+        # 与班级看板同一套排序：先按卡在哪一步，再按卡住多少
         urgent = {"collect": 0, "grade": 1}
         rows.sort(key=lambda r: (
             urgent.get(r["next"] or "", 9), -int(r["blocked"]),
@@ -1395,8 +1470,8 @@ class AssignmentService:
 
         return {
             "total": total,
-            "shown": len(rows),
-            "items": rows,
+            "shown": min(len(rows), limit),
+            "items": rows[:limit],
         }
 
     @staticmethod

@@ -543,6 +543,9 @@ export async function markReviewed(
 export interface ProgressBoardItem {
   assignment_id: number
   title: string
+  /** 跨班看板才有意义；单班时是冗余字段（后端同一份实现返回） */
+  classroom_id?: number
+  classroom_name?: string
   end_at: string | null
   next: string | null
   next_label: string
@@ -559,8 +562,13 @@ export interface ProgressBoard {
   items: ProgressBoardItem[]
 }
 
+/**
+ * 进度看板。
+ *
+ * @param classroomId 传了 = 这个班；**不传 = 我教的班（跨班）**
+ */
 export async function getProgressBoard(
-  classroomId: number, limit = 8,
+  classroomId?: number, limit = 8,
 ): Promise<ProgressBoard> {
   return http.get<ProgressBoard>('/api/v1/assignments/progress-board/', {
     classroom_id: classroomId,

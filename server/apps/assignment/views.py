@@ -437,6 +437,18 @@ class MarkReviewedView(APIView):
         return ok(res, message="已标记讲评" if reviewed else "已撤销讲评标记")
 
 
+def _board_qs(request, org_id: int):
+    """看板可见的作业范围 —— **直接复用列表那个函数**。
+
+    ★★ 为什么不再自己判角色：实测踩到「看板 12 份、列表 10 次」，
+      根因就是这里按 `Scope.ORG_ALL` 判断、列表按 `scope_assets` 判断，
+      两个函数对 L2 学校账户的处理不同。
+      归属口径只允许存在于 `scope_assets` 一处。
+    """
+    return scope_assets(
+        Assignment.objects.for_org(org_id), request.user, owner_id=None)
+
+
 class ClassroomProgressBoardView(APIView):
     """`GET /api/v1/assignments/progress-board/?classroom_id={id}`
 
@@ -450,23 +462,50 @@ class ClassroomProgressBoardView(APIView):
     permission_classes = [IsAuthenticated, IsTeacherAccount]
 
     def get(self, request: Request) -> Response:
+        """`classroom_id` 可选：
+
+        - **传了** → 这个班看板（`classroom_progress_board`）
+        - **没传** → **我教的班**跨班看板（`teacher_progress_board`）
+
+        ★ 跨班是「教 6 个班」的实际场景：老师不该为了知道哪份卷子该批
+          而点开 6 次。判据是 `teacher_classroom_ids`（owner ∪ head_teacher），
+          **不是**「布置过作业的班」—— 后者是推断，2026-10-21 已明确退场。
+
+        ★ L2 学校平台账户没有「任课班级」，不传 classroom_id 时按本校全部班取。
+          否则管理员打开看板永远是空的，会以为功能坏了。
+        """
+        from apps.common.scoping import Scope, scope_of, teacher_classroom_ids
+
         org_id = _org_id(request)
-        raw = request.query_params.get("classroom_id")
-        if not raw:
-            raise ZfError(
-                ErrorCode.COMMON_VALIDATION_ERROR, detail="缺少 classroom_id")
-        try:
-            classroom_id = int(raw)
-        except (TypeError, ValueError):
-            raise ZfError(
-                ErrorCode.COMMON_VALIDATION_ERROR, detail="classroom_id 必须是数字")
-        assert_classroom_scope(request.user, classroom_id)
         try:
             limit = min(max(int(request.query_params.get("limit", 8)), 1), 20)
         except (TypeError, ValueError):
             limit = 8
-        return ok(AssignmentService.classroom_progress_board(
-            org_id, classroom_id, limit=limit))
+
+        raw = request.query_params.get("classroom_id")
+        if raw:
+            try:
+                classroom_id = int(raw)
+            except (TypeError, ValueError):
+                raise ZfError(
+                    ErrorCode.COMMON_VALIDATION_ERROR,
+                    detail="classroom_id 必须是数字")
+            assert_classroom_scope(request.user, classroom_id)
+            return ok(AssignmentService.classroom_progress_board(
+                org_id, classroom_id, limit=limit,
+                visible_qs=_board_qs(request, org_id)))
+
+        if scope_of(request.user) == Scope.ORG_ALL:
+            from apps.org.models import Classroom
+
+            ids = list(
+                Classroom.objects.filter(org_id=org_id, deleted_at__isnull=True)
+                .values_list("id", flat=True)
+            )
+        else:
+            ids = list(teacher_classroom_ids(request.user))
+        return ok(AssignmentService.teacher_progress_board(
+            org_id, ids, limit=limit, visible_qs=_board_qs(request, org_id)))
 
 
 # ══════════════════════════════════════════════════════════════

@@ -212,6 +212,35 @@ function sheetText(row: A.AssignmentBrief): string {
   const ver = row.sheet_template_version ? ` v${row.sheet_template_version}` : ''
   return `${name}${ver}`
 }
+
+// ══════════════════════════════════════════════════════════════
+//  「卡住的作业」看板（跨班）
+// ══════════════════════════════════════════════════════════════
+
+const boardVisible = ref(false)
+const boardLoading = ref(false)
+const board = ref<A.ProgressBoard | null>(null)
+
+/** 不传 classroom_id → 后端按「我教的班」跨班取。 */
+async function openBoard(): Promise<void> {
+  boardVisible.value = true
+  boardLoading.value = true
+  try {
+    board.value = await A.getProgressBoard(undefined, 12)
+  } catch {
+    board.value = null
+  } finally {
+    boardLoading.value = false
+  }
+}
+
+function boardGo(item: A.ProgressBoardItem): void {
+  const name = item.next === 'grade'
+    ? 'GradingWorkbench'
+    : item.next === 'analyze' ? 'AssignmentAnalytics'
+    : 'AssignmentDetail'
+  void router.push({ name, params: { id: item.assignment_id } })
+}
 </script>
 
 <template>
@@ -219,6 +248,7 @@ function sheetText(row: A.AssignmentBrief): string {
     <div class="zf-row al-head">
       <h1 class="zf-page-title">作业</h1>
       <div class="sp"></div>
+      <el-button @click="openBoard">卡住的作业</el-button>
       <el-button type="primary" @click="openCreate">新建任务</el-button>
     </div>
 
@@ -484,6 +514,37 @@ function sheetText(row: A.AssignmentBrief): string {
       </template>
     </el-dialog>
   </div>
+
+  <!-- ══════════ 卡住的作业（跨班） ══════════ -->
+  <el-drawer v-model="boardVisible" title="卡住的作业" :size="720" :modal="false">
+    <div v-loading="boardLoading" class="board">
+      <p v-if="board && board.shown < board.total" class="board__more">
+        共 {{ board.total }} 份进行中，按「卡住多少」只列前 {{ board.shown }} 份
+      </p>
+
+      <div
+        v-for="it in board?.items ?? []" :key="it.assignment_id"
+        class="board__row"
+      >
+        <div class="board__main">
+          <div class="board__title">{{ it.title }}</div>
+          <div class="board__hint">{{ it.hint }}</div>
+        </div>
+        <el-tag size="small">{{ it.classroom_name }}</el-tag>
+        <el-tag
+          size="small"
+          :type="it.next === 'collect' || it.next === 'grade' ? 'warning' : 'info'"
+        >
+          {{ it.next_label }}
+        </el-tag>
+        <el-button size="small" @click="boardGo(it)">去处理</el-button>
+      </div>
+
+      <p v-if="board && !board.items.length" class="board__more">
+        没有卡住的作业。
+      </p>
+    </div>
+  </el-drawer>
 </template>
 
 <style scoped>
@@ -503,6 +564,25 @@ function sheetText(row: A.AssignmentBrief): string {
   padding: 10px var(--zf-space-5);
   border-bottom: 1px solid var(--zf-border-subtle);
 }
+/* ── 卡住的作业（抽屉内） ── */
+.board { display: flex; flex-direction: column; gap: var(--zf-space-2); }
+.board__more { margin: 0; font-size: var(--zf-text-xs); color: var(--zf-text-tertiary); }
+.board__row {
+  display: flex;
+  align-items: center;
+  gap: var(--zf-space-2);
+  padding: 10px 12px;
+  background: var(--zf-bg-surface);
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-md);
+}
+.board__main { flex: 1; min-width: 0; }
+.board__title {
+  font-size: var(--zf-text-sm);
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.board__hint { font-size: var(--zf-text-xs); color: var(--zf-text-tertiary); margin-top: 2px; }
+
 .list-head__t {
   font-size: var(--zf-text-sm);
   font-weight: var(--zf-weight-semibold);

@@ -215,8 +215,20 @@ def main() -> int:
     check("看板按「卡在哪一步 → 卡住多少」排序", keys == sorted(keys),
           f"前 4 项 {keys[:4]}")
 
-    status, data = call("/api/v1/assignments/progress-board/", token=token)
-    check("看板缺 classroom_id → 400", status == 400, f"实际 {status}")
+    # ★★ 看板与列表必须同一归属口径。
+    #   实测踩到：看板按「我教的班」取、列表按 scope_assets 取，
+    #   同一屏出现「看板 12 份进行中、列表共 10 次」，多出来的点进去 403。
+    status, data = call("/api/v1/assignments/?page_size=200", token=token)
+    list_total = int(((data.get("data") or {}).get("total")) or 0)
+    status2, data2 = call("/api/v1/assignments/progress-board/?limit=20", token=token)
+    board_total = int(((data2.get("data") or {}).get("total")) or 0)
+    check("跨班看板 total ≤ 作业列表 total（同一归属口径）",
+          status2 == 200 and board_total <= list_total,
+          f"看板 {board_total} vs 列表 {list_total}")
+
+    status, data = call("/api/v1/assignments/progress-board/?classroom_id=abc",
+                        token=token)
+    check("classroom_id 非数字 → 400", status == 400, f"实际 {status}")
 
     print()
     if SKIP:
