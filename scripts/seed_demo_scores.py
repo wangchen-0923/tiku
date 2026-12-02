@@ -136,7 +136,7 @@ def seed(classroom_id: int, dry: bool) -> None:
     print(f"掌握度行数：{n}")
 
 
-def cleanup(classroom_id: int) -> None:
+def cleanup(classroom_id: int, force_classroom_clean: bool = False) -> None:
     if MANIFEST.exists():
         keys = json.loads(MANIFEST.read_text(encoding="utf-8"))
         q = None
@@ -148,10 +148,25 @@ def cleanup(classroom_id: int) -> None:
         n = ScoreResult.objects.filter(q).delete()[0] if q is not None else 0
         print(f"按清单删除评分：{n} 行")
         MANIFEST.unlink()
-    else:
-        a_ids = list(Assignment.objects.filter(classroom_id=classroom_id).values_list("id", flat=True))
+    elif force_classroom_clean:
+        a_ids = list(
+            Assignment.objects.filter(classroom_id=classroom_id)
+            .values_list("id", flat=True)
+        )
         n = ScoreResult.objects.filter(assignment_id__in=a_ids).delete()[0]
-        print(f"无清单，按班级删除评分：{n} 行")
+        print(f"无清单 + --force-classroom-clean，按班级删除评分：{n} 行")
+    else:
+        # ★★ 这里是「找不到清单就删光一个班」——**静默的破坏性默认值**。
+        #   2026-12-03 实测踩到：某次验证跑完，班级 257 的 1679 条评分
+        #   全空了（`PaperItem` 被删后 `ScoreResult` 级联清空），
+        #   而我根本没有调用过本脚本的 `--cleanup`。
+        #   真正凶手没锁死，但「无清单就整批删」这种默认值必须堵掉：
+        #   清单是唯一的删除依据，没有清单就不删。
+        raise SystemExit(
+            "没有清理清单（tmp/seed_demo_scores_manifest.json），拒绝按班级整批删除评分。\n"
+            "这只会在清单被误删时发生。确实要清整个班的成绩，加 "
+            "--force-classroom-clean。"
+        )
 
     sids = list(
         Response.objects.filter(assignment__classroom_id=classroom_id)
@@ -171,13 +186,17 @@ def main() -> None:
     ap.add_argument("--cleanup", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--yes", action="store_true", help="确认写库/删库")
+    ap.add_argument(
+        "--force-classroom-clean", action="store_true",
+        help="★ 没有清理清单时，仍按班级整批删除评分（危险，需显式指定）",
+    )
     a = ap.parse_args()
 
     if not a.yes and not a.dry_run:
         sys.exit("拒绝执行：请加 --yes 确认（或 --dry-run 只看计划）")
 
     if a.cleanup:
-        cleanup(a.classroom)
+        cleanup(a.classroom, a.force_classroom_clean)
     else:
         seed(a.classroom, a.dry_run)
 
