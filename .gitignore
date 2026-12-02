@@ -119,6 +119,10 @@ server/db.sqlite3.dev-only.bak-*
 # 前端构建产物备份（每次 30MB+，不入库；正式产物走 web/dist/ 且也已忽略）
 web/dist.bak.*/
 
+# 验证用临时构建输出（`vite build --outDir .verify-dist`：沙箱里 `dist/` 清不掉时用它）
+# ★ 新一次验证请改用 `--outDir ../tmp/verify-dist`，tmp/ 已忽略，不必再落在这里
+web/.verify-dist/
+
 # 本地一次性调试探针（只对本机/当次排查有意义，不入库）
 scripts/_probe_*.py
 scripts/_probe_*.js
