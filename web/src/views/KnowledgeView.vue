@@ -30,6 +30,7 @@ import KnowledgeEntryEditor from '@/components/KnowledgeEntryEditor.vue'
 import QuestionDetailDrawer from '@/components/QuestionDetailDrawer.vue'
 import type { Course, CourseTree, KnowledgeNodeRow } from '@/api/knowledge'
 import { useAuthStore } from '@/stores/auth'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 /** 只用来控制「知识体系管理」入口的可见性（与顶栏菜单同一判据）。 */
 const auth = useAuthStore()
@@ -573,9 +574,7 @@ function metricTag(n: KnowledgeNodeRow): {
           </p>
         </div>
       </div>
-      <div v-else-if="!tagLoading" class="zf-empty">
-        还没有标注数据
-      </div>
+      <EmptyState v-else-if="!tagLoading" text="还没有标注数据" />
     </section>
 
     <!-- ══════════ 主体：左树 + 右详情 ══════════ -->
@@ -644,7 +643,7 @@ function metricTag(n: KnowledgeNodeRow): {
               </span>
             </template>
           </el-tree>
-          <div v-else class="zf-empty">没有课程树</div>
+          <EmptyState v-else text="没有课程树" />
         </div>
       </section>
 
@@ -652,7 +651,7 @@ function metricTag(n: KnowledgeNodeRow): {
       <section class="kb__detail">
         <div v-if="!nodeId" class="zf-card">
           <div class="zf-card__body">
-            <div class="zf-empty">从左侧点一个**知识点**查看详情</div>
+            <EmptyState text="从左侧点一个**知识点**查看详情" />
           </div>
         </div>
 

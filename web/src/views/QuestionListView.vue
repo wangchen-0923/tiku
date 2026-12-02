@@ -34,6 +34,7 @@ import * as K from '@/api/knowledge'
 import { flattenNodes, getCourseTree } from '@/api/knowledge'
 import type { TreeNode } from '@/api/knowledge'
 import { useAuthStore } from '@/stores/auth'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -774,7 +775,7 @@ async function confirmDownload(): Promise<void> {
 <template>
   <div class="zf-stack">
     <div class="zf-row qb-head">
-      <h1 class="page-title">题库</h1>
+      <h1 class="zf-page-title">题库</h1>
       <div v-if="!isPublic && !isShared" class="zf-row qb-head__acts">
         <el-button @click="router.push({ name: 'ImportPaper' })">
           导入题目
@@ -1110,16 +1111,12 @@ async function confirmDownload(): Promise<void> {
           </template>
         </el-table-column>
         <template #empty>
-          <div class="qb-empty">
-            <span>{{ loading ? '读取中…' : '没有符合条件的题目' }}</span>
-            <el-button
-              v-if="!loading && activeChips.length"
-              size="small"
-              @click="clearAllFilters"
-            >
-              清空筛选
-            </el-button>
-          </div>
+          <EmptyState
+            :tone="!loading && activeChips.length ? 'guide' : 'plain'"
+            :text="loading ? '读取中…' : '没有符合条件的题目'"
+            :action-text="!loading && activeChips.length ? '清空筛选' : ''"
+            @action="clearAllFilters"
+          />
         </template>
       </el-table>
 
@@ -1191,16 +1188,14 @@ async function confirmDownload(): Promise<void> {
             </el-button>
           </div>
         </article>
-        <div v-if="!rows.length && !loading" class="qb-empty qb-empty--card">
-          <span>没有符合条件的题目</span>
-          <el-button
-            v-if="activeChips.length"
-            size="small"
-            @click="clearAllFilters"
-          >
-            清空筛选
-          </el-button>
-        </div>
+        <EmptyState
+          v-if="!rows.length && !loading"
+          class="qb-empty--card"
+          :tone="activeChips.length ? 'guide' : 'plain'"
+          text="没有符合条件的题目"
+          :action-text="activeChips.length ? '清空筛选' : ''"
+          @action="clearAllFilters"
+        />
       </div>
 
       <div class="pager">
@@ -1334,12 +1329,6 @@ async function confirmDownload(): Promise<void> {
 </template>
 
 <style scoped>
-.page-title {
-  margin: 0;
-  font-size: var(--zf-text-2xl);
-  font-weight: var(--zf-weight-semibold);
-  color: var(--zf-text-primary);
-}
 .dl-tip--tight {
   margin: 4px 0 8px;
 }
@@ -1637,18 +1626,9 @@ async function confirmDownload(): Promise<void> {
 }
 
 /* ════ 空态 ════ */
-.qb-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--zf-space-2);
-  padding: 40px 0;
-  font-size: var(--zf-text-sm);
-  color: var(--zf-text-tertiary);
-}
+/* 只剩网格定位：空状态本身的排版归 EmptyState 组件 */
 .qb-empty--card {
   grid-column: 1 / -1;
-  padding: 60px 0;
 }
 
 .pager {

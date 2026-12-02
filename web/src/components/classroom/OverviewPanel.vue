@@ -24,6 +24,7 @@ import SeatMap from './SeatMap.vue'
 import SeatHoverCard from './SeatHoverCard.vue'
 import LayoutDialog from './LayoutDialog.vue'
 import ExportSeatmapDialog from './ExportSeatmapDialog.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const props = defineProps<{
   classroomId: number
@@ -437,9 +438,7 @@ const gap = computed(() => sm.capacityGap.value)
         :weak-nodes="weakOf(hover.person.roster_id)"
       />
     </div>
-    <div v-else-if="!sm.loading.value" class="zf-empty">
-      这个班还没有座位表 —— 先添加学生，再点「桌椅排列」设定教室。
-    </div>
+    <EmptyState v-else-if="!sm.loading.value" text="这个班还没有座位表 —— 先添加学生，再点「桌椅排列」设定教室。" />
 
     <!-- ══════ 未排座 ══════ -->
     <div

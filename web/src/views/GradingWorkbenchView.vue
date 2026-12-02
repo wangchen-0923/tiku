@@ -29,6 +29,7 @@ import * as O from '@/api/omr'
 import { getAssetBlob } from '@/api/paper'
 import ScanImageViewer from '@/components/ScanImageViewer.vue'
 import { useAssignmentStore } from '@/stores/assignment'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -698,7 +699,7 @@ const studentName = (sid: number): string =>
   <div v-loading="loading" class="zf-stack">
     <div class="head">
       <div>
-        <h1 class="page-title">批改 · {{ store.detail?.title ?? '' }}</h1>
+        <h1 class="zf-page-title">批改 · {{ store.detail?.title ?? '' }}</h1>
         <p class="zf-muted page-sub">
           {{ store.detail?.classroom_name }} ·
           {{ store.detail?.paper_title }}
@@ -955,9 +956,7 @@ const studentName = (sid: number): string =>
             </template>
           </el-table-column>
           <template #empty>
-            <div class="zf-empty">
-              {{ rosterLoading ? '读取中…' : '名单里还没有学生' }}
-            </div>
+            <EmptyState :text="rosterLoading ? '读取中…' : '名单里还没有学生'" />
           </template>
         </el-table>
         <div class="roster-pager">
@@ -1062,7 +1061,7 @@ const studentName = (sid: number): string =>
             </template>
           </el-table-column>
         </el-table>
-        <div v-else class="zf-empty">没有需要人工确认的评分</div>
+        <EmptyState v-else text="没有需要人工确认的评分" />
       </div>
     </section>
 
@@ -1176,9 +1175,7 @@ const studentName = (sid: number): string =>
             </template>
           </el-table-column>
           <template #empty>
-            <div class="zf-empty">
-              {{ loading ? '读取中…' : '还没有评分记录。先点「批改全班」。' }}
-            </div>
+            <EmptyState :text="loading ? '读取中…' : '还没有评分记录。先点「批改全班」。'" />
           </template>
         </el-table>
       </div>
@@ -1329,9 +1326,7 @@ const studentName = (sid: number): string =>
               </template>
             </el-table-column>
             <template #empty>
-              <div class="zf-empty">
-                {{ detailLoading ? '读取中…' : '这名学生还没有可显示的题目' }}
-              </div>
+              <EmptyState :text="detailLoading ? '读取中…' : '这名学生还没有可显示的题目'" />
             </template>
           </el-table>
         </section>
@@ -1420,12 +1415,6 @@ const studentName = (sid: number): string =>
   justify-content: space-between;
   gap: var(--zf-space-4);
   flex-wrap: wrap;
-}
-.page-title {
-  margin: 0;
-  font-size: var(--zf-text-2xl);
-  font-weight: var(--zf-weight-semibold);
-  color: var(--zf-text-primary);
 }
 .page-sub {
   margin: var(--zf-space-1) 0 0;

@@ -17,6 +17,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { LayoutBlock, PaperLayoutResult } from '@/api/paper'
 import MathText from '@/components/MathText.vue'
 import PaperFigure from './PaperFigure.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const props = defineProps<{
   layout: PaperLayoutResult | null
@@ -338,11 +339,7 @@ watch(scale, async () => {
         </div>
       </div>
     </div>
-    <el-empty
-      v-else-if="!loading"
-      description="尚未生成预览"
-      :image-size="80"
-    />
+    <EmptyState v-else-if="!loading" text="尚未生成预览" />
   </div>
 </template>
 

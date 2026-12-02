@@ -33,6 +33,8 @@ import OverviewPanel from '@/components/classroom/OverviewPanel.vue'
 import StudyPanel from '@/components/classroom/StudyPanel.vue'
 import StudentProfileDrawer from '@/components/classroom/StudentProfileDrawer.vue'
 import { masteryTone } from '@/utils/masteryTone'
+import EmptyState from '@/components/ui/EmptyState.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 type Mode = 'overview' | 'roster' | 'study'
 interface StudyRow { roster_id: number; name: string; mastery: number | null }
@@ -706,28 +708,23 @@ async function onSeatChanged(): Promise<void> {
       />
 
       <div v-if="!current" class="zf-card">
-        <div class="zf-empty">
-          还没有班级 —— 点左下角「新建班级」开始。建完班要先导入名册，
-          发布作业与答题卡认人都靠它。
-        </div>
+        <EmptyState text="还没有班级 —— 点左下角「新建班级」开始。建完班要先导入名册， 发布作业与答题卡认人都靠它。" />
       </div>
 
       <template v-else>
         <!-- ══════ 页头 ══════ -->
-        <header class="zf-page-head">
-          <div>
-            <h1 class="zf-page-title">{{ current.name }}</h1>
-            <!-- ★ 这里不再写「在册 N 人」：正下方 20px 的计数格第一格就是它，
-                 同一个数在同一屏出现三次（页头 / 计数格 / 名册统计条）时，
-                 老师会以为它们是三个不同的指标。 -->
-            <p class="zf-page-desc">
-              {{ current.grade }} · {{ current.academic_year }}
-              <span v-if="current.major_name || majorName.get(current.major_id ?? -1)">
-                · {{ current.major_name || majorName.get(current.major_id ?? -1) }}
-              </span>
-            </p>
-          </div>
-          <div class="cls__acts">
+        <PageHeader>
+          <template #title>{{ current.name }}</template>
+          <!-- ★ 这里不再写「在册 N 人」：正下方 20px 的计数格第一格就是它，
+               同一个数在同一屏出现三次（页头 / 计数格 / 名册统计条）时，
+               老师会以为它们是三个不同的指标。 -->
+          <template #desc>
+            {{ current.grade }} · {{ current.academic_year }}
+            <span v-if="current.major_name || majorName.get(current.major_id ?? -1)">
+              · {{ current.major_name || majorName.get(current.major_id ?? -1) }}
+            </span>
+          </template>
+          <template #actions>
             <el-button v-if="canManage" size="small" @click="openEdit(current)">
               编辑班级
             </el-button>
@@ -739,8 +736,8 @@ async function onSeatChanged(): Promise<void> {
             >
               导入名册
             </el-button>
-          </div>
-        </header>
+          </template>
+        </PageHeader>
 
         <!-- ══════ 六个计数格（可下钻）══════ -->
         <div class="zf-counts cls__counts">
@@ -1146,7 +1143,6 @@ async function onSeatChanged(): Promise<void> {
   .cls__main--drawer { padding-right: 0; }
 }
 
-.cls__acts { display: flex; gap: var(--zf-space-2); }
 
 /* 计数格可下钻：用真实按钮，键盘也能 Tab 到 */
 .cls__count {

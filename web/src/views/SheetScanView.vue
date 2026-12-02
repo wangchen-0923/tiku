@@ -17,6 +17,7 @@ import { createCollectSession, type CollectSession } from '@/api/collect'
 import * as G from '@/api/grading'
 import * as O from '@/api/omr'
 import { getAssetBlob } from '@/api/paper'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -523,7 +524,7 @@ const LOCATE_HINTS = [
 <template>
   <div class="zf-stack">
     <div class="head">
-      <h1 class="page-title">扫描识别</h1>
+      <h1 class="zf-page-title">扫描识别</h1>
       <el-button @click="goBack">
         返回
       </el-button>
@@ -672,11 +673,7 @@ const LOCATE_HINTS = [
         </div>
       </div>
       <div class="zf-card__body">
-        <el-empty
-          v-if="!cards.length"
-          description="没有待处理的扫描页"
-          :image-size="60"
-        />
+        <EmptyState v-if="!cards.length" text="没有待处理的扫描页" />
         <div v-for="c in cards" :key="c.id" class="card-row">
           <div class="thumb" @click="openCard(c)">
             <img
@@ -857,7 +854,6 @@ const LOCATE_HINTS = [
   display: flex; align-items: flex-start; justify-content: space-between;
   gap: var(--zf-space-4); flex-wrap: wrap;
 }
-.page-title { margin: 0; font-size: var(--zf-text-2xl); font-weight: 600; }
 .page-sub { margin: var(--zf-space-1) 0 0; font-size: var(--zf-text-sm); }
 .upload-hint { padding: 22px; color: var(--zf-text-secondary); }
 .statgrid {

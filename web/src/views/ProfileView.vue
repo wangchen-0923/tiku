@@ -29,6 +29,7 @@ import {
 } from '@/api/profile'
 import { ApiError } from '@/api/http'
 import { useAuthStore } from '@/stores/auth'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 const auth = useAuthStore()
 const router = useRouter()
@@ -184,14 +185,11 @@ onMounted(load)
 
 <template>
   <div class="pf">
-    <header class="zf-page-head">
-      <div>
-        <h1 class="zf-page-title">个人中心</h1>
-      </div>
-      <div class="pf__acts">
+    <PageHeader title="个人中心">
+      <template #actions>
         <el-button :loading="loading" @click="load">刷新</el-button>
-      </div>
-    </header>
+      </template>
+    </PageHeader>
 
     <el-alert
       v-if="error"
@@ -455,10 +453,6 @@ onMounted(load)
   display: flex;
   flex-direction: column;
   gap: 12px;
-}
-.pf__acts {
-  display: flex;
-  gap: 8px;
 }
 
 /* ── 身份条 ── */

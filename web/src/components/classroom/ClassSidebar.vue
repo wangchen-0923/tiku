@@ -10,6 +10,7 @@
  */
 import { computed, ref } from 'vue'
 import type { Classroom } from '@/api/org'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const props = defineProps<{
   classrooms: Classroom[]
@@ -72,9 +73,7 @@ const filtered = computed(() => {
         </span>
       </button>
 
-      <div v-if="!filtered.length && !loading" class="zf-empty">
-        {{ classrooms.length ? '没有匹配的班级' : '还没有班级' }}
-      </div>
+      <EmptyState v-if="!filtered.length && !loading" :text="classrooms.length ? '没有匹配的班级' : '还没有班级'" />
     </div>
 
     <div class="csd__foot">

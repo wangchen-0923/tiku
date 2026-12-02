@@ -55,6 +55,7 @@ import MathPad from '@/components/ingest/MathPad.vue'
 import { figureAttachLabel } from '@/utils/figureLabel'
 import { joinAccepted, splitAccepted } from '@/utils/fillBlank'
 import { subAnswerText } from '@/utils/subAnswer'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const file = ref<File | null>(null)
 /**
@@ -4302,8 +4303,7 @@ onBeforeUnmount(() => {
               </span>
             </div>
 
-            <el-empty v-if="!visibleItems.length" :image-size="72"
-              description="当前筛选没有题目" />
+            <EmptyState v-if="!visibleItems.length" text="当前筛选没有题目" />
           </div>
 
           <!-- ★ 卷面预览（需求 6）：与列表共用 `visibleItems`，所以筛选照旧生效。

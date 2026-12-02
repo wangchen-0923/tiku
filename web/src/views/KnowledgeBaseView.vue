@@ -31,6 +31,7 @@ import {
   type KnowledgeVisibility, type Course,
 } from '@/api/knowledge'
 import { flattenNodes, getCourseTree, listCourses } from '@/api/knowledge'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const loading = ref(false)
 const items = ref<KnowledgeDocumentItem[]>([])
@@ -1011,14 +1012,14 @@ async function onDelete(id: number): Promise<void> {
             </template>
           </el-table-column>
           <template #empty>
-            <div class="kb-empty">
+            <EmptyState>
               <template v-if="courseId === null">
                 先在上方选择课程：知识库按课程隔离，资料只出现在所属课程下。
               </template>
               <template v-else>
                 这门课程还没有资料。点右上角「上传资料」，上传时写入本课程。
               </template>
-            </div>
+            </EmptyState>
           </template>
         </el-table>
       </section>
@@ -1098,10 +1099,10 @@ async function onDelete(id: number): Promise<void> {
                 class="kb-block__err"
               >{{ flagText(f) }}</p>
             </article>
-            <el-empty v-if="!blocks.length" description="暂无原文块" :image-size="60" />
+            <EmptyState v-if="!blocks.length" text="暂无原文块" />
           </div>
         </template>
-        <el-empty v-else description="从左侧选一份资料，查看抽取结果与原文块" />
+        <EmptyState v-else text="从左侧选一份资料，查看抽取结果与原文块" />
       </section>
     </div>
 
@@ -1134,11 +1135,7 @@ async function onDelete(id: number): Promise<void> {
               <el-button size="small" @click="openMatch(e)">选知识点</el-button>
             </div>
           </article>
-          <el-empty
-            v-if="!unmatchedRows.length && !unmatchedLoading"
-            description="没有待匹配的卡"
-            :image-size="60"
-          />
+          <EmptyState v-if="!unmatchedRows.length && !unmatchedLoading" text="没有待匹配的卡" />
         </div>
       </div>
     </el-drawer>
@@ -1255,7 +1252,7 @@ async function onDelete(id: number): Promise<void> {
         <p v-for="q in blockQuestions" :key="q.id" class="kb-detail-q">
           #{{ q.id }} · {{ q.verify_state }} · {{ q.stem_text }}
         </p>
-        <el-empty v-if="!blockQuestions.length" description="暂无题目引用此块" :image-size="50" />
+        <EmptyState v-if="!blockQuestions.length" text="暂无题目引用此块" />
       </template>
       <template #footer>
         <el-button @click="blockDetailVisible = false">关闭</el-button>
@@ -1486,17 +1483,9 @@ async function onDelete(id: number): Promise<void> {
               </article>
             </div>
           </section>
-          <el-empty
-            v-if="!filteredGroups.length"
-            description="当前筛选下没有候选，切回「全部」看看"
-            :image-size="56"
-          />
+          <EmptyState v-if="!filteredGroups.length" text="当前筛选下没有候选，切回「全部」看看" />
         </div>
-        <el-empty
-          v-if="!candidateRows.length && !parseFailed"
-          description="没有候选：看上方错误明细，或关闭后重新拆解"
-          :image-size="60"
-        />
+        <EmptyState v-if="!candidateRows.length && !parseFailed" text="没有候选：看上方错误明细，或关闭后重新拆解" />
         </template>
       </div>
       <template #footer>
@@ -1538,7 +1527,6 @@ async function onDelete(id: number): Promise<void> {
 .kb-unmatched__title { font-size: 13px; font-weight: 500; }
 .kb-unmatched__text { margin: 4px 0 6px; font-size: 12px; color: var(--el-text-color-secondary); line-height: 1.6; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .kb-unmatched__sug { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
-.kb-empty { padding: 26px 10px; color: var(--el-text-color-secondary); font-size: 13px; line-height: 1.8; }
 .kb-detail__course { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; }
 .kb-dialog__course { font-size: 13px; color: var(--zf-text-primary); }
 .kb-detail__head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }

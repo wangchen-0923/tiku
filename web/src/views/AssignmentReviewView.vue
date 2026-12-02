@@ -45,6 +45,7 @@ import MathText from '@/components/MathText.vue'
 import ScanImageViewer from '@/components/ScanImageViewer.vue'
 import { joinAccepted, splitAccepted } from '@/utils/fillBlank'
 import { useAssignmentStore } from '@/stores/assignment'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -2291,7 +2292,7 @@ onBeforeUnmount(() => {
     <!-- ═════════ 顶栏 ═════════ -->
     <header class="review__head">
       <div class="review__title">
-        <h1 class="page-title">主观题阅卷</h1>
+        <h1 class="zf-page-title">主观题阅卷</h1>
         <p class="zf-muted review__sub">
           {{ store.detail?.title ?? '' }}
           <span v-if="store.detail?.classroom_name">
@@ -2335,9 +2336,7 @@ onBeforeUnmount(() => {
           <span>主观题（{{ items.length }}）</span>
           <span class="zf-dim">已批 / 应批 · 待复核单列</span>
         </div>
-        <div v-if="!items.length && !itemsLoading" class="zf-empty">
-          这份卷没有主观题，全部由机器批改
-        </div>
+        <EmptyState v-if="!items.length && !itemsLoading" text="这份卷没有主观题，全部由机器批改" />
         <ul class="item-list">
           <li
             v-for="it in items"
@@ -2539,9 +2538,9 @@ onBeforeUnmount(() => {
             <div v-if="row?.student_answer" class="online-answer__body">
               {{ row.student_answer }}
             </div>
-            <div v-else class="zf-empty">这名学生没有填写作答内容（空白）</div>
+            <EmptyState v-else text="这名学生没有填写作答内容（空白）" />
           </div>
-          <div v-else class="zf-empty">正在取图…</div>
+          <EmptyState v-else text="正在取图…" />
         </div>
 
         <!-- ═════════ AI 区（**停靠在预览下方**，不是弹窗） ═════════
@@ -3201,9 +3200,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </template>
-        <div v-else-if="!clusterLoading" class="zf-empty">
-          这道题还没有可聚类的作答
-        </div>
+        <EmptyState v-else-if="!clusterLoading" text="这道题还没有可聚类的作答" />
       </div>
     </el-drawer>
 

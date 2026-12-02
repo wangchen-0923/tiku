@@ -23,6 +23,7 @@ import { ElMessage } from 'element-plus'
 
 import * as M from '@/api/questionMark'
 import MathText from '@/components/MathText.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -350,10 +351,7 @@ function typeLabel(t: string): string {
         </div>
       </template>
 
-      <el-empty
-        v-else-if="!loading"
-        :description="emptyHint"
-      />
+      <EmptyState v-else-if="!loading" :text="emptyHint" />
     </div>
   </div>
 </template>

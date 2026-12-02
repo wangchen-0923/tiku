@@ -356,11 +356,32 @@
   gap: var(--zf-space-4);
   flex-wrap: wrap;
 }
+/* 标题 + 说明的左侧列。min-width:0 让长标题能换行而不是把右侧动作挤出容器 */
+.zf-page-head__main {
+  min-width: 0;
+}
+/* 右侧动作区：间距统一在这里，各页不再各写 .xx__acts { display:flex; gap } */
+.zf-page-head__acts {
+  display: flex;
+  align-items: center;
+  gap: var(--zf-space-2);
+  flex-wrap: wrap;
+}
 .zf-page-title {
   margin: 0;
   font-size: var(--zf-text-2xl);
   font-weight: var(--zf-weight-semibold);
   color: var(--zf-text-primary);
+  /* ★ 全站唯一页标题定义（2026-12-02 收口）。
+     原先 13 个视图各写一份 <style scoped>，演化出 6 种写法：有的漏 color、
+     有的漏 margin（浏览器默认外边距回来了）、有的硬编码 600 绕过令牌；
+     另有 3 个页面（阅卷 / 试卷导出 / 设置）根本没写，一直用浏览器默认 h1 ——
+     比别的页面大一圈，却谁也没发现。现在只此一处。
+     display:flex 是为了标题内嵌状态标签（如作业状态 el-tag）时同行居中。 */
+  display: flex;
+  align-items: center;
+  gap: var(--zf-space-2);
+  flex-wrap: wrap;
 }
 .zf-page-desc {
   margin: var(--zf-space-1) 0 0;

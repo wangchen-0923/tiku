@@ -29,6 +29,7 @@ import { QUESTION_TYPE_OPTIONS } from '@/api/questionbank'
 import MathText from '@/components/MathText.vue'
 import { truncateMath } from '@/utils/math'
 import type { Course, KnowledgeNodeRow } from '@/api/knowledge'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const loadingNodes = ref(false)
 const loadingCand = ref(false)
@@ -325,18 +326,19 @@ onMounted(async () => {
       shadow="never"
       class="kp__empty"
     >
-      <el-empty description="你还没有自己的课程树" :image-size="90">
+      <EmptyState tone="guide" text="你还没有自己的课程树">
         <p class="kp__sub">
-          知识点补标只能挂到<b>自己</b>课程里的知识点上。可以先新建一门课程，
-          或从公共课程库挂载一门到自己的名下。
+          知识点补标只能挂到<b>自己</b>课程里的知识点上。可以先新建一门课程，或从公共课程库挂载一门到自己的名下。
         </p>
-        <el-button
-          type="primary"
-          @click="$router.push('/knowledge/manage')"
-        >
-          去知识体系管理
-        </el-button>
-      </el-empty>
+        <template #action>
+          <el-button
+            type="primary"
+            @click="$router.push('/knowledge/manage')"
+          >
+            去知识体系管理
+          </el-button>
+        </template>
+      </EmptyState>
     </el-card>
 
     <div v-else class="kp__body">
@@ -382,11 +384,7 @@ onMounted(async () => {
               <span>· {{ n.task_name }}</span>
             </div>
           </div>
-          <el-empty
-            v-if="!loadingNodes && !filteredNodes.length"
-            description="没有匹配的知识点"
-            :image-size="60"
-          />
+          <EmptyState v-if="!loadingNodes && !filteredNodes.length" text="没有匹配的知识点" />
         </div>
       </el-card>
 
@@ -528,7 +526,7 @@ onMounted(async () => {
 }
 .kp__course-label { color: var(--zf-text-secondary); }
 .kp__course-select { width: 240px; }
-.kp__empty .kp__sub { margin: 0 0 12px; max-width: 520px; }
+.kp__empty .kp__sub { margin: 0 0 12px; }
 .kp__stats { display: flex; gap: 18px; }
 .kp__stat { text-align: right; min-width: 108px; }
 .kp__stat-n { font-size: 22px; font-weight: 600; color: var(--zf-text-primary); }

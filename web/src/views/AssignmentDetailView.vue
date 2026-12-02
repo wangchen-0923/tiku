@@ -30,6 +30,7 @@ import * as S from '@/api/sheet'
 import { getAssetBlob } from '@/api/paper'
 import ScanImageViewer from '@/components/ScanImageViewer.vue'
 import { useAssignmentStore } from '@/stores/assignment'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -479,7 +480,7 @@ function formatTime(s: string | null): string {
     <!-- ── 头部 ── -->
     <div class="head">
       <div>
-        <h1 class="page-title">
+        <h1 class="zf-page-title">
           {{ store.detail?.title ?? '作业' }}
           <el-tag
             v-if="store.detail"
@@ -951,9 +952,7 @@ function formatTime(s: string | null): string {
             </template>
           </el-table-column>
           <template #empty>
-            <div class="zf-empty">
-              {{ store.studentsLoading ? '读取中…' : '没有符合条件的学生' }}
-            </div>
+            <EmptyState :text="store.studentsLoading ? '读取中…' : '没有符合条件的学生'" />
           </template>
         </el-table>
         <div class="list-pager">
@@ -1152,15 +1151,6 @@ function formatTime(s: string | null): string {
   justify-content: space-between;
   gap: var(--zf-space-4);
   flex-wrap: wrap;
-}
-.page-title {
-  margin: 0;
-  font-size: var(--zf-text-2xl);
-  font-weight: var(--zf-weight-semibold);
-  color: var(--zf-text-primary);
-  display: flex;
-  align-items: center;
-  gap: var(--zf-space-2);
 }
 .page-sub {
   margin: var(--zf-space-1) 0 0;

@@ -26,6 +26,7 @@ import {
   type AiRecordRow,
   taskStatusLabel,
 } from '@/api/scanFillBlank'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const props = defineProps<{
   state: AiGradeRunState
@@ -443,11 +444,7 @@ onBeforeUnmount(() => {
               <span v-if="r.reason" class="arow__why">{{ r.reason }}</span>
             </span>
           </div>
-          <el-empty
-            v-if="!records.length && !recordsLoading"
-            description="这一题还没有已落库的批改结果（批完会自动出现在这里）"
-            :image-size="54"
-          />
+          <EmptyState v-if="!records.length && !recordsLoading" text="这一题还没有已落库的批改结果（批完会自动出现在这里）" />
         </div>
       </div>
 
@@ -658,11 +655,7 @@ onBeforeUnmount(() => {
                  ② 真的没有可批的（全定稿 / 全没切图）→ 说清为什么。
                  以前两种情况共用一句「这道题没有可批改的学生」，
                  而开始按钮上明明写着「18 份」，自相矛盾。 -->
-          <el-empty
-            v-if="!state.rows.length"
-            :description="emptyText"
-            :image-size="54"
-          />
+          <EmptyState v-if="!state.rows.length" :text="emptyText" />
         </div>
 
         <div class="dock__foot">

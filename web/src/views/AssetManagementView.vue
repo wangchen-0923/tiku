@@ -37,6 +37,8 @@ import { computed, onMounted, ref } from 'vue'
 
 import * as AS from '@/api/assets'
 import { ApiError } from '@/api/http'
+import EmptyState from '@/components/ui/EmptyState.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 // ── 左栏：教师列表 ──
 const teachers = ref<AS.AssetTeacher[]>([])
@@ -286,18 +288,15 @@ onMounted(loadTeachers)
 
 <template>
   <div class="am">
-    <header class="zf-page-head">
-      <div>
-        <h1 class="zf-page-title">资产管理</h1>
-        <p class="zf-page-desc">
-          选一位教师，查看他名下的<b>题目、试卷、课程、班级</b>。
-          本页<b>只读</b> —— 要改内容请去对应模块。
-        </p>
-      </div>
-      <div class="am__acts">
+    <PageHeader title="资产管理">
+      <template #desc>
+        选一位教师，查看他名下的<b>题目、试卷、课程、班级</b>。
+        本页<b>只读</b> —— 要改内容请去对应模块。
+      </template>
+      <template #actions>
         <el-button @click="refreshAll">刷新</el-button>
-      </div>
-    </header>
+      </template>
+    </PageHeader>
 
     <el-alert
       v-if="error"
@@ -347,9 +346,7 @@ onMounted(loadTeachers)
               </span>
             </button>
 
-            <div v-if="!loadingTeachers && teachers.length === 0" class="zf-empty">
-              这所学校还没有教师账号 —— 先到「设置 › 教师账号」授权
-            </div>
+            <EmptyState v-if="!loadingTeachers && teachers.length === 0" text="这所学校还没有教师账号 —— 先到「设置 › 教师账号」授权" />
           </div>
 
           <el-pagination
@@ -366,9 +363,7 @@ onMounted(loadTeachers)
 
       <!-- ══════════ 右：该教师的资产 ─═════════ -->
       <section class="zf-card am__main">
-        <div v-if="!selected" class="zf-empty" style="padding: 64px 16px">
-          在左侧选一位教师，这里显示他名下的资产。
-        </div>
+        <EmptyState v-if="!selected" style="padding: 64px 16px" text="在左侧选一位教师，这里显示他名下的资产。" />
 
         <template v-else>
           <div class="zf-card__head">
@@ -579,10 +574,6 @@ onMounted(loadTeachers)
   gap: var(--zf-space-4);
 }
 
-.am__acts {
-  display: flex;
-  gap: var(--zf-space-2);
-}
 
 .am__grid {
   display: grid;

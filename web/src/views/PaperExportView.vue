@@ -326,7 +326,7 @@ function backToCompose(): void {
     <!-- ── 页头 ── -->
     <div class="pex__head">
       <div class="pex__title-wrap">
-        <h1 class="page-title">
+        <h1 class="zf-page-title">
           {{ paper?.title ?? '试卷导出' }}
           <el-tag
             v-if="paper" size="small"

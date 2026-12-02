@@ -22,6 +22,7 @@ import { useRouter } from 'vue-router'
 
 import { http } from '@/api/http'
 import { countQuestions } from '@/api/questionbank'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 interface WorkbenchCard {
   key: string
@@ -100,7 +101,7 @@ onMounted(load)
 <template>
   <div class="zf-stack">
     <div class="wb__head">
-      <h1 class="page-title">待办</h1>
+      <h1 class="zf-page-title">待办</h1>
       <div class="wb__summary">
         <span v-if="loading" class="zf-dim">统计中…</span>
         <template v-else-if="cards.length">
@@ -170,9 +171,7 @@ onMounted(load)
       </button>
     </div>
 
-    <div v-if="!loading && !cards.length && !errorMsg" class="zf-empty">
-      没有需要处理的待办。
-    </div>
+    <EmptyState v-if="!loading && !cards.length && !errorMsg" text="没有需要处理的待办。" />
 
     <!-- ══════════ 页脚：题库规模（次要信息） ══════════ -->
     <section class="zf-card wb__foot">
@@ -196,12 +195,6 @@ onMounted(load)
   flex-wrap: wrap;
 }
 
-.page-title {
-  margin: 0;
-  font-size: var(--zf-text-2xl);
-  font-weight: var(--zf-weight-semibold);
-  color: var(--zf-text-primary);
-}
 
 .page-sub {
   margin: var(--zf-space-1) 0 0;

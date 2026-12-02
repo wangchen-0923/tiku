@@ -32,6 +32,7 @@ import * as B from '@/api/billing'
 import { ApiError } from '@/api/http'
 import type { CreditSnapshot } from '@/api/profile'
 import { useAuthStore } from '@/stores/auth'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 const auth = useAuthStore()
 
@@ -541,19 +542,16 @@ onMounted(async () => {
 
 <template>
   <div class="bl">
-    <header class="zf-page-head">
-      <div>
-        <h1 class="zf-page-title">积分与凭证</h1>
-      </div>
-      <div class="bl__acts">
+    <PageHeader title="积分与凭证">
+      <template #actions>
         <el-button
           :loading="loadingSnap || loadingRows"
           @click="loadSnapshot(); loadLedger()"
         >
           刷新
         </el-button>
-      </div>
-    </header>
+      </template>
+    </PageHeader>
 
     <el-tabs v-model="tab">
       <!-- ════════════════ 我的积分 ════════════════ -->
@@ -837,7 +835,7 @@ onMounted(async () => {
         <section class="zf-card" style="margin-bottom: 12px">
           <div class="zf-card__head">
             <h2 class="zf-card__title">发放与对账</h2>
-            <div class="bl__acts">
+            <div class="zf-row">
               <el-button size="small" :loading="granting" @click="doGrant">
                 发放本月积分
               </el-button>
@@ -1081,10 +1079,6 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   gap: 12px;
-}
-.bl__acts {
-  display: flex;
-  gap: 8px;
 }
 
 .bl__stats {

@@ -21,6 +21,7 @@ import * as A from '@/api/assignment'
 import type { CreateAssignmentBody } from '@/api/assignment'
 import { listPapers } from '@/api/paper'
 import type { PaperBrief } from '@/api/paper'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const router = useRouter()
 
@@ -216,7 +217,7 @@ function sheetText(row: A.AssignmentBrief): string {
 <template>
   <div class="zf-stack">
     <div class="zf-row al-head">
-      <h1 class="page-title">作业</h1>
+      <h1 class="zf-page-title">作业</h1>
       <div class="sp"></div>
       <el-button type="primary" @click="openCreate">新建任务</el-button>
     </div>
@@ -359,9 +360,7 @@ function sheetText(row: A.AssignmentBrief): string {
           </template>
         </el-table-column>
         <template #empty>
-          <div class="zf-empty">
-            {{ loading ? '读取中…' : '还没有作业。点右上角「新建任务」开始。' }}
-          </div>
+          <EmptyState :text="loading ? '读取中…' : '还没有作业。点右上角「新建任务」开始。'" />
         </template>
       </el-table>
 
@@ -507,12 +506,6 @@ function sheetText(row: A.AssignmentBrief): string {
 .list-head__t {
   font-size: var(--zf-text-sm);
   font-weight: var(--zf-weight-semibold);
-}
-.page-title {
-  margin: 0;
-  font-size: var(--zf-text-2xl);
-  font-weight: var(--zf-weight-semibold);
-  color: var(--zf-text-primary);
 }
 .pager {
   display: flex;

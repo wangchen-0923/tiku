@@ -22,6 +22,7 @@ import * as api from '@/api/paper'
 import type { ComposeMode, PaperBrief, PaperPurpose } from '@/api/paper'
 import { flattenNodes, getCourseTree, listCourses } from '@/api/knowledge'
 import type { Course } from '@/api/knowledge'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const router = useRouter()
 
@@ -268,7 +269,7 @@ function reload(): void {
 <template>
   <div class="zf-stack">
     <div class="zf-row pp-head">
-      <h1 class="page-title">试卷</h1>
+      <h1 class="zf-page-title">试卷</h1>
       <div class="sp"></div>
       <el-button type="primary" @click="openCreate">新建试卷</el-button>
     </div>
@@ -395,9 +396,7 @@ function reload(): void {
           </template>
         </el-table-column>
         <template #empty>
-          <div class="zf-empty">
-            {{ loading ? '读取中…' : '还没有试卷。点右上角「新建试卷」开始。' }}
-          </div>
+          <EmptyState :text="loading ? '读取中…' : '还没有试卷。点右上角「新建试卷」开始。'" />
         </template>
       </el-table>
 
@@ -609,12 +608,6 @@ function reload(): void {
 }
 .pp-table :deep(.el-table__row) {
   cursor: pointer;
-}
-.page-title {
-  margin: 0;
-  font-size: var(--zf-text-2xl);
-  font-weight: var(--zf-weight-semibold);
-  color: var(--zf-text-primary);
 }
 .pager {
   display: flex;

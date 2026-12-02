@@ -28,6 +28,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import * as A from '@/api/accounts'
 import * as B from '@/api/billing'
 import { ApiError } from '@/api/http'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 const users = ref<A.AccountUser[]>([])
 const total = ref(0)
@@ -371,18 +372,15 @@ onMounted(load)
 
 <template>
   <div class="ta">
-    <header class="zf-page-head">
-      <div>
-        <h1 class="zf-page-title">教师账号</h1>
-        <p class="zf-page-desc">
-          学校只负责<b>授权账号</b>；离职时<b>先移交、再停用</b>。
-        </p>
-      </div>
-      <div class="ta__acts">
+    <PageHeader title="教师账号">
+      <template #desc>
+        学校只负责<b>授权账号</b>；离职时<b>先移交、再停用</b>。
+      </template>
+      <template #actions>
         <el-button @click="load">刷新</el-button>
         <el-button type="primary" @click="openCreate">新建教师账号</el-button>
-      </div>
-    </header>
+      </template>
+    </PageHeader>
 
     <el-alert
       v-if="error"
@@ -655,10 +653,6 @@ onMounted(load)
 </template>
 
 <style scoped>
-.ta__acts {
-  display: flex;
-  gap: 8px;
-}
 
 .ta__filters {
   display: flex;

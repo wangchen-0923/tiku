@@ -8,6 +8,7 @@
 import { computed } from 'vue'
 
 import type { LayoutJson } from '@/api/sheet'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const props = defineProps<{
   layout: LayoutJson | null
@@ -114,9 +115,7 @@ function essayCells(e: {
 </script>
 
 <template>
-  <div v-if="!layout || !page" class="zf-empty" style="padding: 24px">
-    暂无预览
-  </div>
+  <EmptyState v-if="!layout || !page" style="padding: 24px" text="暂无预览" />
   <div
     v-else
     class="sheet"

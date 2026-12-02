@@ -22,6 +22,7 @@ import MathText from '@/components/MathText.vue'
 import { LEVEL } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import type { PublicReviewItem, PublicReviewQueue, QuestionDetail } from '@/api/questionbank'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const auth = useAuthStore()
 
@@ -269,7 +270,7 @@ onMounted(() => void load())
 <template>
   <div class="zf-stack">
     <div class="zf-row" style="justify-content: space-between">
-      <h1 class="page-title">公共题审核</h1>
+      <h1 class="zf-page-title">公共题审核</h1>
       <el-button @click="load">刷新</el-button>
     </div>
 
@@ -434,9 +435,7 @@ onMounted(() => void load())
           </template>
         </el-table-column>
         <template #empty>
-          <div class="zf-empty">
-            {{ loading ? '读取中…' : '没有符合条件的题目' }}
-          </div>
+          <EmptyState :text="loading ? '读取中…' : '没有符合条件的题目'" />
         </template>
       </el-table>
     </section>
@@ -502,12 +501,6 @@ onMounted(() => void load())
 </template>
 
 <style scoped>
-.page-title {
-  margin: 0;
-  font-size: var(--zf-text-2xl);
-  font-weight: var(--zf-weight-semibold);
-  color: var(--zf-text-primary);
-}
 .page-sub {
   margin: var(--zf-space-1) 0 0;
   font-size: var(--zf-text-sm);

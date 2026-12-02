@@ -278,7 +278,7 @@ onMounted(load)
   <div class="practice-page">
     <div class="head">
       <div>
-        <h1 class="page-title">精准练习 · 一生一卷</h1>
+        <h1 class="zf-page-title">精准练习 · 一生一卷</h1>
         <p class="page-sub">
           来源作业：{{ assignmentTitle || '—' }} — 按学情为每个学生生成专属练习
         </p>
@@ -501,7 +501,6 @@ onMounted(load)
 <style scoped>
 .practice-page { padding: var(--zf-space-4); }
 .head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--zf-space-4); flex-wrap: wrap; }
-.page-title { margin: 0; font-size: var(--zf-text-2xl); font-weight: var(--zf-weight-semibold); color: var(--zf-text-primary); }
 .page-sub { margin: var(--zf-space-1) 0 0; font-size: var(--zf-text-sm); color: var(--zf-text-secondary); }
 .head-actions { display: flex; gap: var(--zf-space-2); }
 .entry-code { margin: var(--zf-space-3) 0; }

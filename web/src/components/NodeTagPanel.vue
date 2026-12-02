@@ -19,6 +19,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, ref, watch } from 'vue'
 
 import * as K from '@/api/knowledge'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const props = defineProps<{ nodeId: number; nodeName?: string }>()
 const emit = defineEmits<{ changed: [tags: K.KnowledgeTag[]] }>()
@@ -192,9 +193,7 @@ watch(() => props.nodeId, () => {
             </el-button>
           </div>
         </el-checkbox-group>
-        <div v-else class="zf-empty">
-          你还没有标签。在下面新建第一个（例如「重点」「易错」「实训必考」）。
-        </div>
+        <EmptyState v-else text="你还没有标签。在下面新建第一个（例如「重点」「易错」「实训必考」）。" />
 
         <div class="tp__create">
           <el-input

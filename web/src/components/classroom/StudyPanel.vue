@@ -10,6 +10,7 @@
  */
 import { computed } from 'vue'
 import { TONE_LABEL, masteryTone, pct, toneColor } from '@/utils/masteryTone'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 interface StudyRow {
   roster_id: number
@@ -61,9 +62,7 @@ const weakCount = computed(() => props.rows.filter(
             <span class="zf-dim">{{ n.samples }} 人</span>
           </div>
         </div>
-        <div v-else class="zf-empty">
-          还没有可用于判断的作答数据 —— 发布一次作业并批改后，这里会出现薄弱点。
-        </div>
+        <EmptyState v-else text="还没有可用于判断的作答数据 —— 发布一次作业并批改后，这里会出现薄弱点。" />
       </div>
     </section>
 
@@ -89,7 +88,7 @@ const weakCount = computed(() => props.rows.filter(
             </span>
           </div>
         </div>
-        <div v-else class="zf-empty">这个班还没有学生</div>
+        <EmptyState v-else text="这个班还没有学生" />
       </div>
     </section>
   </div>

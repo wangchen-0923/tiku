@@ -145,7 +145,7 @@ function open(name: string): void {
   <div class="zf-stack">
     <div class="zf-row" style="justify-content: space-between">
       <div>
-        <h1 class="page-title">设置</h1>
+        <h1 class="zf-page-title">设置</h1>
       </div>
     </div>
 

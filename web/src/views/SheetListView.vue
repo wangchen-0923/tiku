@@ -10,6 +10,7 @@ import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 
 import * as S from '@/api/sheet'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const router = useRouter()
 const rows = ref<S.SheetTemplateBrief[]>([])
@@ -92,7 +93,7 @@ function scan(): void {
 <template>
   <div class="zf-stack">
     <div class="head">
-      <h1 class="page-title">答题卡</h1>
+      <h1 class="zf-page-title">答题卡</h1>
       <div class="zf-row">
         <el-button @click="scan">扫描识别</el-button>
         <el-button type="primary" @click="createNew">新建答题卡</el-button>
@@ -184,9 +185,7 @@ function scan(): void {
             </template>
           </el-table-column>
           <template #empty>
-            <div class="zf-empty">
-              {{ loading ? '读取中…' : '还没有答题卡，点右上角「新建答题卡」' }}
-            </div>
+            <EmptyState :text="loading ? '读取中…' : '还没有答题卡，点右上角「新建答题卡」'" />
           </template>
         </el-table>
       </div>
@@ -201,15 +200,6 @@ function scan(): void {
   justify-content: space-between;
   gap: var(--zf-space-4);
   flex-wrap: wrap;
-}
-.page-title {
-  margin: 0;
-  font-size: var(--zf-text-2xl);
-  font-weight: var(--zf-weight-semibold);
-}
-.page-title {
-  font-size: var(--zf-text-2xl);
-  font-weight: var(--zf-weight-semibold);
 }
 .count {
   font-size: var(--zf-text-xs);

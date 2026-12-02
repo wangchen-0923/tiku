@@ -30,6 +30,7 @@ import * as ET from '@/api/errorTags'
 import * as G from '@/api/grading'
 import { downloadBlob } from '@/api/sheet'
 import { useAssignmentStore } from '@/stores/assignment'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -420,7 +421,7 @@ async function pick(sid: number): Promise<void> {
   <div v-loading="loading" class="zf-stack">
     <div class="head">
       <div>
-        <h1 class="page-title">学情 · {{ store.detail?.title ?? '' }}</h1>
+        <h1 class="zf-page-title">学情 · {{ store.detail?.title ?? '' }}</h1>
         <p class="zf-muted page-sub">
           {{ store.detail?.classroom_name }} ·
           {{ store.detail?.paper_title }}
@@ -618,9 +619,7 @@ async function pick(sid: number): Promise<void> {
             <div class="hist__label">{{ b.label }}</div>
           </div>
         </div>
-        <div v-else class="zf-empty">
-          还没有成绩。先去批改页执行自动批改。
-        </div>
+        <EmptyState v-else text="还没有成绩。先去批改页执行自动批改。" />
       </div>
     </section>
 
@@ -689,9 +688,7 @@ async function pick(sid: number): Promise<void> {
             </tbody>
           </table>
         </div>
-        <div v-else class="zf-empty">
-          还没有掌握度数据。掌握度在批改后自动重算；若刚批改完，点「刷新」。
-        </div>
+        <EmptyState v-else text="还没有掌握度数据。掌握度在批改后自动重算；若刚批改完，点「刷新」。" />
         <p
           v-if="heat?.cells.length"
           class="zf-dim"
@@ -755,7 +752,7 @@ async function pick(sid: number): Promise<void> {
             两者处置方式不同，不要混。
           </p>
         </div>
-        <div v-else class="zf-empty">该生暂无薄弱知识点（或还没有掌握度数据）</div>
+        <EmptyState v-else text="该生暂无薄弱知识点（或还没有掌握度数据）" />
       </div>
     </section>
 
@@ -808,12 +805,10 @@ async function pick(sid: number): Promise<void> {
             </template>
           </el-table-column>
           <template #empty>
-            <div class="zf-empty">没有达到「最少作答人数」的题目</div>
+            <EmptyState text="没有达到「最少作答人数」的题目" />
           </template>
         </el-table>
-        <div v-else class="zf-empty">
-          还没有错题统计。它随批改自动重算；若刚批改完，点「刷新」。
-        </div>
+        <EmptyState v-else text="还没有错题统计。它随批改自动重算；若刚批改完，点「刷新」。" />
         <p class="zf-dim" style="margin: 10px 0 0; font-size: var(--zf-text-xs)">
           ★ 干扰项比正确率有用：「80% 的人选了 B」说明这是**普遍误解**，
           而不是随机猜错。
@@ -854,7 +849,7 @@ async function pick(sid: number): Promise<void> {
             <template #default="{ row }">{{ G.pct(row.ratio, 1) }}</template>
           </el-table-column>
         </el-table>
-        <div v-else class="zf-empty">还没有已确认的错因</div>
+        <EmptyState v-else text="还没有已确认的错因" />
         <!-- ★ 口径必须写在表上。这句话半年前是「只统计空白未答」，
              现在后端已经能算六类 —— 留着旧说明，老师会以为
              系统能力只有那么大。 -->
@@ -944,10 +939,10 @@ async function pick(sid: number): Promise<void> {
             </template>
           </el-table-column>
         </el-table>
-        <div v-else class="zf-empty">
+        <EmptyState v-else>
           没有待核实的线索。
           <span v-if="judging">AI 正在判定…</span>
-        </div>
+        </EmptyState>
         <p class="zf-dim" style="margin: 10px 0 0; font-size: var(--zf-text-xs)">
           ★ 这些是系统判断的<b>线索</b>，没有计入任何正式统计。
           点「确认」才进上表；「改判」会记下 AI 原判（用来算 AI 准确率）；
@@ -1259,9 +1254,7 @@ async function pick(sid: number): Promise<void> {
             </template>
           </el-table-column>
         </el-table>
-        <div v-else-if="!itemLoading" class="zf-empty">
-          还没有逐题数据（先批改出成绩）
-        </div>
+        <EmptyState v-else-if="!itemLoading" text="还没有逐题数据（先批改出成绩）" />
       </div>
     </section>
   </div>
@@ -1274,12 +1267,6 @@ async function pick(sid: number): Promise<void> {
   justify-content: space-between;
   gap: var(--zf-space-4);
   flex-wrap: wrap;
-}
-.page-title {
-  margin: 0;
-  font-size: var(--zf-text-2xl);
-  font-weight: var(--zf-weight-semibold);
-  color: var(--zf-text-primary);
 }
 .page-sub {
   margin: var(--zf-space-1) 0 0;

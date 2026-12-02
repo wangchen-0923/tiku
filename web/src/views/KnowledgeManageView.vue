@@ -39,6 +39,7 @@ import { useAuthStore } from '@/stores/auth'
 import KnowledgeEntryEditor from '@/components/KnowledgeEntryEditor.vue'
 import NodeTagPanel from '@/components/NodeTagPanel.vue'
 import NodeOpsPanel from '@/components/NodeOpsPanel.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 // ══════════════════════════════════════════════════
 //  基础状态
@@ -1064,9 +1065,7 @@ const REVIEW_LABEL: Record<string, string> = {
               </span>
             </template>
           </el-tree>
-          <div v-else-if="!loading" class="zf-empty">
-            这门课还没有章。点「新建章」开始。
-          </div>
+          <EmptyState v-else-if="!loading" text="这门课还没有章。点「新建章」开始。" />
         </div>
       </section>
 
@@ -1113,9 +1112,7 @@ const REVIEW_LABEL: Record<string, string> = {
         </div>
 
         <div class="zf-card__body">
-          <div v-if="!selected" class="zf-empty">
-            在左侧选一个章 / 任务 / 知识点
-          </div>
+          <EmptyState v-if="!selected" text="在左侧选一个章 / 任务 / 知识点" />
 
           <template v-else>
             <div class="zf-kv">
@@ -1266,10 +1263,7 @@ const REVIEW_LABEL: Record<string, string> = {
       </div>
 
       <el-skeleton v-if="publicLoading" :rows="4" animated />
-      <el-empty
-        v-else-if="!publicCourses.length"
-        description="公共课程库还是空的：平台管理员审核通过的课程会出现在这里"
-      />
+      <EmptyState v-else-if="!publicCourses.length" text="公共课程库还是空的：平台管理员审核通过的课程会出现在这里" />
       <div v-else class="km__plist">
         <div v-for="c in publicCourses" :key="c.id" class="km__prow">
           <div class="km__pmain">
@@ -1304,10 +1298,7 @@ const REVIEW_LABEL: Record<string, string> = {
       </div>
 
       <el-skeleton v-if="reviewLoading" :rows="3" animated />
-      <el-empty
-        v-else-if="!reviewQueue.length"
-        description="没有待审核的课程"
-      />
+      <EmptyState v-else-if="!reviewQueue.length" text="没有待审核的课程" />
       <div v-else class="km__plist">
         <div v-for="c in reviewQueue" :key="c.id" class="km__prow">
           <div class="km__pmain">

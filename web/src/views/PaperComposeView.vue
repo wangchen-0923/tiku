@@ -34,6 +34,7 @@ import MathInput from '@/components/MathInput.vue'
 //   实测就是这一列：19850 等 6 行全空，老师只会以为题没导进去。
 import MathText from '@/components/MathText.vue'
 import { usePaperStore } from '@/stores/paper'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -288,7 +289,7 @@ const typeOptions = computed(() =>
     <!-- ── 头部 ── -->
     <div class="head">
       <div>
-        <h1 class="page-title">
+        <h1 class="zf-page-title">
           {{ store.paper?.title ?? '组卷' }}
           <el-tag
             v-if="store.paper"
@@ -638,10 +639,7 @@ const typeOptions = computed(() =>
               </template>
             </el-table-column>
             <template #empty>
-              <div class="zf-empty">
-                卷面还没有题。点上面的「按规则组卷」自动抽，
-                或从下方候选池手动加入。
-              </div>
+              <EmptyState text="卷面还没有题。点上面的「按规则组卷」自动抽， 或从下方候选池手动加入。" />
             </template>
           </el-table>
         </div>
@@ -827,9 +825,7 @@ const typeOptions = computed(() =>
             </template>
           </el-table-column>
           <template #empty>
-            <div class="zf-empty">
-              {{ store.candidateLoading ? '读取中…' : '没有符合条件的候选题' }}
-            </div>
+            <EmptyState :text="store.candidateLoading ? '读取中…' : '没有符合条件的候选题'" />
           </template>
         </el-table>
 
@@ -1020,7 +1016,7 @@ const typeOptions = computed(() =>
                   </template>
                 </el-table-column>
               </el-table>
-              <div v-else class="zf-empty">还没有挂知识点的题</div>
+              <EmptyState v-else text="还没有挂知识点的题" />
             </div>
 
             <!-- 难度分布 -->
@@ -1088,9 +1084,7 @@ const typeOptions = computed(() =>
             </el-table>
           </div>
         </template>
-        <div v-else-if="!coverageLoading" class="zf-empty">
-          还没有体检数据（先给卷面加题）
-        </div>
+        <EmptyState v-else-if="!coverageLoading" text="还没有体检数据（先给卷面加题）" />
       </div>
     </section>
 
@@ -1127,15 +1121,6 @@ const typeOptions = computed(() =>
   justify-content: space-between;
   gap: var(--zf-space-4);
   flex-wrap: wrap;
-}
-.page-title {
-  margin: 0;
-  font-size: var(--zf-text-2xl);
-  font-weight: var(--zf-weight-semibold);
-  color: var(--zf-text-primary);
-  display: flex;
-  align-items: center;
-  gap: var(--zf-space-2);
 }
 .page-sub {
   margin: var(--zf-space-1) 0 0;

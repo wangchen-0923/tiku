@@ -13,6 +13,7 @@ import { useRoute, useRouter } from 'vue-router'
 import SheetPreview from '@/components/SheetPreview.vue'
 import { ApiError } from '@/api/http'
 import * as S from '@/api/sheet'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 interface DesignerStyle {
   name: string
@@ -550,7 +551,7 @@ function removeHandwrite(i: number): void {
   <div v-loading="loading" class="designer">
     <div class="head">
       <div>
-        <h1 class="page-title">
+        <h1 class="zf-page-title">
           {{ templateId ? '编辑答题卡' : '新建答题卡' }}
           <el-tag size="small" :type="S.TEMPLATE_STATUS_TONE[status]">
             {{ S.TEMPLATE_STATUS_LABEL[status] }}
@@ -805,10 +806,7 @@ function removeHandwrite(i: number): void {
                 </el-button>
               </div>
 
-              <el-empty
-                v-if="!sections.length"
-                description="还没有题目区域"
-              />
+              <EmptyState v-if="!sections.length" text="还没有题目区域" />
 
               <div
                 v-for="(sec, i) in sections"
@@ -1096,11 +1094,7 @@ function removeHandwrite(i: number): void {
 
               <div style="margin-top: 12px">
                 <b>校验结果</b>
-                <el-empty
-                  v-if="!issues.length"
-                  description="没有发现问题"
-                  :image-size="60"
-                />
+                <EmptyState v-if="!issues.length" text="没有发现问题" />
                 <div
                   v-for="(it, i) in issues"
                   :key="`iss-${i}`"
@@ -1148,11 +1142,6 @@ function removeHandwrite(i: number): void {
 .head {
   display: flex; align-items: flex-start; justify-content: space-between;
   gap: var(--zf-space-4); flex-wrap: wrap;
-}
-.page-title {
-  margin: 0; font-size: var(--zf-text-2xl);
-  font-weight: var(--zf-weight-semibold);
-  display: flex; align-items: center; gap: var(--zf-space-2);
 }
 .workspace {
   display: grid; grid-template-columns: minmax(420px, 1fr) auto;
