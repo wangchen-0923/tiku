@@ -906,14 +906,16 @@ def recalc_students(
       不该让整批 5000 人回滚。
     """
     ok = failed = 0
+    written = 0
     failures: list[dict[str, Any]] = []
     for sid in student_ids:
         try:
             with transaction.atomic():
-                recalc_student_node_mastery(
+                res = recalc_student_node_mastery(
                     org_id=org_id, student_id=sid, now=now
                 )
             ok += 1
+            written += int(res.get("updated", 0))
         except Exception as exc:      # noqa: BLE001
             failed += 1
             failures.append({"student_id": sid, "error": str(exc)[:200]})
@@ -922,6 +924,11 @@ def recalc_students(
         "total": len(student_ids),
         "ok": ok,
         "failed": failed,
+        # ★ `ok` 只说明「没抛异常」，不代表算出了东西。
+        #   全库没有评分时，每个学生都会 ok=1 而写入 0 行；
+        #   界面若只报「已重算 N 名学生」，老师会以为算完了、
+        #   再去看热力图却是空的（2026-12-02 实测就是如此）。
+        "updated": written,
         "failures": failures[:20],
     }
 

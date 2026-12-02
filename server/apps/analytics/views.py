@@ -239,6 +239,34 @@ def _classroom_students(org_id: int, classroom_id: int) -> list[int]:
     ]
 
 
+class ClassroomMasterySummaryView(APIView):
+    """`GET /api/v1/analytics/classrooms/{pk}/mastery-summary/`
+
+    班级画布首屏用：**每个学生一行**（均值 / 已掌握点数 / 薄弱点数 / 作答数）。
+
+    ★ 与 `heatmap/` 的分工：热力图给"知识点 × 学生"全矩阵，用于右侧热力图面板；
+      首屏座位画布只需要每人一个均值。实测 45 人班 931 个非空 cell 的矩阵是 88 KB、
+      150–240 ms，而汇总只有 30 多行 —— 首屏没有理由拉全矩阵。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        assert_classroom_scope(request.user, int(pk))
+        sids = filter_students_in_scope(
+            request.user, _classroom_students(org_id, int(pk))
+        )
+        if not sids:
+            return ok({
+                "min_confidence": 0.5,
+                "students": [],
+                "class": {"student_count": 0, "measured_count": 0,
+                          "avg_mastery": None},
+            }, message="这个班还没有学生")
+        return ok(MasterySelector.classroom_mastery_summary(org_id, sids))
+
+
 # ══════════════════════════════════════════════════════════════
 #  错题与错因
 # ══════════════════════════════════════════════════════════════
@@ -371,10 +399,14 @@ class RecomputeMasteryView(APIView):
             return ok({"total": 0, "ok": 0, "failed": 0, "failures": []},
                       message="该机构暂无作答数据可重算")
         res = recalc_students(org_id=org_id, student_ids=list(sids))
-        return ok(res, message=(
-            f"已重算 {res['ok']} 名学生"
-            + (f"，{res['failed']} 名失败" if res["failed"] else "")
-        ))
+        msg = f"已重算 {res['ok']} 名学生，写入 {res['updated']} 条掌握度"
+        if res["failed"]:
+            msg += f"，{res['failed']} 名失败"
+        if not res["updated"]:
+            # ★ 不能只说「已重算 N 名学生」：没有评分时每人都会 ok，
+            #   写入却是 0 行。老师会以为算完了，回头看到热力图空白。
+            msg += "。这些学生的作答还没有评分，因此没有可计算的掌握度"
+        return ok(res, message=msg)
 
 
 def _students_with_evidence(org_id: int) -> list[int]:

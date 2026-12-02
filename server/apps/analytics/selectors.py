@@ -171,6 +171,76 @@ class MasterySelector:
         }
 
     @staticmethod
+    def classroom_mastery_summary(
+        org_id: int, student_ids: list[int], min_confidence: float | None = None
+    ) -> dict[str, Any]:
+        """班级画布首屏用的**每人一行**汇总（不是知识点矩阵）。
+
+        ★★ 为什么需要它：`class_heatmap` 返回的是 students × nodes 全矩阵。
+          实测（2026-12-02，45 人班 / 931 个非空 cell）单次 **88 KB、150–240 ms**；
+          按 cell 结构线性外推，200 个知识点的班会到 **~1 MB、1.5–2 s**。
+          而首屏座位画布只需要「每个学生一个均值」——为 45 个数字拉全矩阵不划算。
+
+        ★ 分档阈值与前端 `utils/masteryTone.ts` 的 `TONE_THRESHOLDS` 对齐
+          （0.3 / 0.5 / 0.7 / 0.85，见 tokens.css `--zf-mastery-*`）。
+          这里只用其中两条：**已掌握 ≥0.85**、**薄弱 <0.5**。
+        """
+        min_conf = float(
+            min_confidence
+            if min_confidence is not None
+            else get_config("mastery.min_confidence_for_recommend")
+        )
+        rows = list(MasterySelector.for_class(org_id, student_ids))
+        acc: dict[int, dict[str, Any]] = {}
+        for m in rows:
+            conf = float(m.confidence)
+            val = float(m.mastery)
+            d = acc.setdefault(m.student_id, {
+                "student_id": m.student_id,
+                "sum": 0.0, "n": 0,
+                "mastered": 0, "weak": 0,
+                "nodes": 0, "answered": 0,
+            })
+            d["nodes"] += 1
+            d["answered"] += int(m.answered_count or 0)
+            # ★ 置信度不足的格子不计入均值，也不计入强弱计数 ——
+            #   否则「只考过 1 次」会被算成「已掌握」或「薄弱」。
+            if conf < min_conf:
+                continue
+            d["sum"] += val
+            d["n"] += 1
+            if val >= 0.85:
+                d["mastered"] += 1
+            elif val < 0.5:
+                d["weak"] += 1
+
+        students = []
+        for d in acc.values():
+            students.append({
+                "student_id": d["student_id"],
+                "avg_mastery": round(d["sum"] / d["n"], 4) if d["n"] else None,
+                "confident_nodes": d["n"],
+                "nodes": d["nodes"],
+                "mastered_nodes": d["mastered"],
+                "weak_nodes": d["weak"],
+                "answered_count": d["answered"],
+            })
+        # 有数据的排前面，同分按人数指标稳定排序（避免每次顺序都变）
+        students.sort(key=lambda x: (
+            x["avg_mastery"] is None, -(x["avg_mastery"] or 0), x["student_id"]))
+
+        vals = [s["avg_mastery"] for s in students if s["avg_mastery"] is not None]
+        return {
+            "min_confidence": min_conf,
+            "students": students,
+            "class": {
+                "student_count": len(students),
+                "measured_count": len(vals),
+                "avg_mastery": round(sum(vals) / len(vals), 4) if vals else None,
+            },
+        }
+
+    @staticmethod
     def _student_list(org_id: int, student_ids: list[int]) -> list[dict[str, Any]]:
         """`[{student_id, student_no, student_name}]`（顺序与入参一致）。
 
