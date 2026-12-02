@@ -52,7 +52,19 @@ const emit = defineEmits<{
       <slot />
     </div>
 
-    <div v-if="$slots.action || (tone === 'guide' && actionText)" class="zf-empty__act">
+    <!-- 多个并列动作（题库空态的「粘贴导入 / AI 出题 / 手动新建」）。
+         ★ 与下面单动作的 `#action` 互斥：同时给时以 `#actions` 为准 ——
+           一个空态里既摆三张卡又摆一个按钮，老师不知道点哪个。
+         ★ 三张卡由调用方自己排（这里只管居中与间距），因为「入口长什么样」
+           属于业务，不属于空状态组件。 -->
+    <div v-if="$slots.actions" class="zf-empty__acts">
+      <slot name="actions" />
+    </div>
+
+    <div
+      v-else-if="$slots.action || (tone === 'guide' && actionText)"
+      class="zf-empty__act"
+    >
       <slot name="action">
         <el-button :type="actionType" @click="emit('action')">
           {{ actionText }}
@@ -95,6 +107,15 @@ const emit = defineEmits<{
   display: flex;
   justify-content: center;
   gap: var(--zf-space-2);
+  margin-top: var(--zf-space-4);
+}
+
+/* 多动作区：本身只管宽度与居中，卡片样式由调用方给 */
+.zf-empty__acts {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: var(--zf-space-3);
   margin-top: var(--zf-space-4);
 }
 </style>

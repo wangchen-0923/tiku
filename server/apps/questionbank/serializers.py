@@ -121,6 +121,19 @@ class QuestionListSerializer(ContentPermissionMixin, serializers.ModelSerializer
     """
 
     stem_preview = serializers.SerializerMethodField()
+    #: ★ 完整题干。列表页要给**卡片视图**用（一道题在列表里就该是它考试时的样子）。
+    #: 与 `stem_preview`（80 字摘要）并存不是重复：列表视图读 preview，
+    #: 卡片视图读 stem，各有明确消费方。实测 20 条最长 142 字 ≈ 8.5 KB。
+    stem = serializers.CharField(source="stem_text", read_only=True, default="")
+    options = QuestionOptionSerializer(many=True, read_only=True)
+    answer = serializers.CharField(
+        source="answer_text", read_only=True, default="")
+    knowledge = serializers.SerializerMethodField()
+    #: 组过几份卷 / 考过几场 / 失分率。★ 由视图批量算好放进 context；
+    #: 没传时返回 null（前端显示「—」），**不返回 0** —— 0 会被读成「没出过」。
+    usage = serializers.SerializerMethodField()
+    #: 题干提到图但一张配图都没有（会阻断定稿、进不了组卷池）
+    missing_figure = serializers.SerializerMethodField()
     task_name = serializers.CharField(
         source="task.name", read_only=True, default="")
     #: 双轨（v2.0）：这张卡属于哪个库 / 是不是下载来的副本 / 来源题是否已更新
@@ -135,6 +148,10 @@ class QuestionListSerializer(ContentPermissionMixin, serializers.ModelSerializer
         fields = [
             "id", "uuid", "type", "subject", "grade_band",
             "stem_preview", "status", "source_type",
+            # ★ A5 题卡：完整题干 / 选项 / 答案 / 知识点（卡片视图用）
+            "stem", "options", "answer", "knowledge",
+            # ★ A1 使用记录 + A4 缺图（视图批量算，见 `_usage_map`）
+            "usage", "missing_figure",
             "difficulty_effective", "difficulty_band", "difficulty_source",
             "cognitive_level",
             "has_figure", "figure_count",
@@ -147,6 +164,48 @@ class QuestionListSerializer(ContentPermissionMixin, serializers.ModelSerializer
             # ★ 列表就要给：卡片上的「编辑」按钮据此显示/隐藏
             "can_edit",
         ]
+
+    def get_knowledge(self, obj) -> list[dict]:
+        """最多 3 个知识点，主知识点在前。
+
+        ★ 必须 `prefetch_related("knowledge_links__knowledge_node")`，
+          否则每行一次查询（20 行 = 40 次）。视图已经 prefetch。
+        """
+        links = list(obj.knowledge_links.all())
+        links.sort(key=lambda lk: (not lk.is_primary, -float(lk.weight or 0)))
+        return [
+            {"name": lk.knowledge_node.name, "is_primary": lk.is_primary}
+            for lk in links[:3]
+        ]
+
+    def get_usage(self, obj) -> dict | None:
+        """使用情况。
+
+        ★ 三种情况不能混：
+            有记录    → {"used_papers": 3, "exam_count": 2, "lost_rate": 0.62}
+            组过没考  → {"used_papers": 2, "exam_count": 0, "lost_rate": None}
+            **没算**  → None（视图没传 usage_map）
+          最后一种返回 0 会让前端显示「没出过」，那是撒谎。
+        """
+        m = self.context.get("usage_map")
+        if m is None:
+            return None
+        return m.get(obj.id) or {
+            "used_papers": 0, "exam_count": 0, "lost_rate": None,
+        }
+
+    def get_missing_figure(self, obj) -> bool:
+        """题干提到图但无配图。
+
+        ★ 视图 annotate 了 `_has_img` 就用它（一次 SQL 覆盖整页）；
+          没有注解（详情、单条）才退回实时查询 `referenced_figure_missing`。
+        """
+        from apps.questionbank.models import mentions_figure
+
+        has_img = getattr(obj, "_has_img", None)
+        if has_img is None:
+            return obj.referenced_figure_missing
+        return (not has_img) and mentions_figure(obj.stem_text)
 
     def get_source_drift(self, obj) -> bool:
         """来源公共题是否已更新（漂移角标的数据源）。

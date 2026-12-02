@@ -316,6 +316,20 @@
   font-size: var(--zf-text-sm);
 }
 
+/* ── 填空位 ──
+   `utils/math.ts` 把题干/选项/答案里的 `____` / `＿＿＿＿` 换成这个元素。
+   ★ 必须是全局类：内容经 `v-html` 注入，scoped 样式管不到。
+   ★ `vertical-align: -2px` 让横线落在基线上，与文字底边齐平；
+     不设它时横线会浮到字中间。 */
+.zf-blank {
+  display: inline-block;
+  min-width: 62px;
+  height: 1em;
+  margin: 0 3px;
+  vertical-align: -2px;
+  border-bottom: 1.5px solid var(--zf-text-tertiary);
+}
+
 /* ★ 窄屏顶栏：导航改为横向滚动而不是挤压换行。
    导入确认页等长页面要在 390–1200px 下可用，顶栏不能先被压垮。 */
 @media (max-width: 1200px) {

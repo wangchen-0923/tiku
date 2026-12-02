@@ -35,8 +35,30 @@ export interface QuestionBrief {
   type: string
   subject: string
   grade_band: string
-  /** ★ 80 字摘要，不是全文 */
+  /** ★ 80 字摘要，不是全文（表格视图用） */
   stem_preview: string
+  /** ★ 完整题干（卡片视图用）。与 `stem_preview` 并存各有消费方 */
+  stem: string
+  /** ★ 选项（卡片视图渲染 A/B/C/D；非选择题为 []） */
+  options: QuestionOption[]
+  /** ★ 答案（卡片里折叠展示，默认收起） */
+  answer: string
+  /** ★ 知识点，主知识点在前，最多 3 个 */
+  knowledge: { name: string; is_primary: boolean }[]
+  /**
+   * 使用情况。★ `null` 表示**后端没算**（不是"没出过"）。
+   * - `used_papers`：「组过几份卷」，含还没考的
+   * - `exam_count`：「考过几场」，只有考过才有学生表现
+   * - `lost_rate`：失分率 0–1，`null` = 样本不足（< rate_min_n）
+   */
+  usage: {
+    used_papers: number
+    exam_count: number
+    lost_rate: number | null
+    rate_min_n: number
+  } | null
+  /** ★ 题干提到图但一张配图都没有：会阻断定稿、进不了组卷池 */
+  missing_figure: boolean
   status: string
   source_type: string
   /** ★ 字符串（后端是 Decimal，序列化成 "3.00"） */

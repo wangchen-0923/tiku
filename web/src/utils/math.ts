@@ -323,6 +323,22 @@ export function escapeHtml(s: string): string {
 }
 
 /**
+ * 填空位：连续 3 个以上半角下划线，或 2 个以上全角下划线。
+ *
+ * ★★ 为什么要在渲染出口统一处理（而不是各页面自己替换）：
+ *
+ *   `________` 是**字符**，不是横线。它在等宽字体下会粘成一坨、
+ *   在换行处会断成两截、行高也会因为下划线位置而跳动。
+ *   而它同时出现在题干、选项、答案三处 —— 收在 `renderMathText` 一处，
+ *   题库、答题页、学情、练习册全部同时生效。
+ *
+ * ★ 存量两种写法都有（全角 `＿＿＿＿` 多见于从 Word 粘贴的题），
+ *   所以两种都要认。
+ */
+const BLANK_RE = /_{3,}|＿{2,}/g
+const BLANK_HTML = '<span class="zf-blank" aria-label="填空"></span>'
+
+/**
  * 纯文本 → 可直接 `v-html` 的安全 HTML（文本转义 + 公式渲染）。
  *
  * 用于「没有富文本，只有纯文本」的场景：题干快照、答案、解析。
@@ -334,7 +350,9 @@ export function renderMathText(text: string | null | undefined): string {
     .map((seg) =>
       seg.type === 'math'
         ? renderTex(seg.value, seg.display)
-        : escapeHtml(seg.value).replace(/\n/g, '<br>'),
+        : escapeHtml(seg.value)
+            .replace(BLANK_RE, BLANK_HTML)
+            .replace(/\n/g, '<br>'),
     )
     .join('')
 }

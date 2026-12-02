@@ -81,6 +81,17 @@ def _figure_blocked_statuses() -> list[str]:
 FIGURE_MENTION_KEYWORDS = ("下图", "如图", "见图", "图中", "图1", "图 1")
 
 
+def mentions_figure(text: str) -> bool:
+    """题干里是否提到了图。
+
+    ★ **唯一匹配入口**：`Question.referenced_figure_missing`（单题属性）与
+      题库列表的批量标注都走这里。以前 `apps/paper/services.py` 还有一份
+      `FIGURE_WORDS`（内容略有不同、且**没有任何使用点**）——
+      那是会分叉的第二份判据，已删除。
+    """
+    return any(k in (text or "") for k in FIGURE_MENTION_KEYWORDS)
+
+
 class QuestionQuerySet(models.QuerySet):
     """题目查询集。
 
@@ -816,10 +827,9 @@ class Question(SoftDeleteModel):
         """
         if self.images.filter(deleted_at__isnull=True).exists():
             return False
-        text = self.stem_text or ""
         # ★ 关键词来自模块常量，与 `usable_for_paper()` 共用同一份，
         #   改判据只能改一处（见 `FIGURE_MENTION_KEYWORDS` 的说明）。
-        return any(k in text for k in FIGURE_MENTION_KEYWORDS)
+        return mentions_figure(self.stem_text)
 
     def sync_figure_counters(self, save: bool = True) -> tuple[bool, int]:
         """把 `has_figure` / `figure_count` 与配图表对齐。

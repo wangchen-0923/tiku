@@ -410,6 +410,95 @@ function statusLabel(v: string): string {
   return Q.QUESTION_STATUS_LABEL[v] ?? v
 }
 
+// ══════════════════════════════════════════════════════════
+//  题卡（A1/A4/A5）
+// ══════════════════════════════════════════════════════════
+
+/**
+ * 难度柱要亮几根（1–5）。
+ *
+ * ★ 参考项目用 3 根柱对应"易/中/难"，我们的 `difficulty_effective` 是
+ *   1.00–5.00 的连续值 —— 3 根柱会把 3.20 和 4.80 显示成一样。
+ *   四舍五入到整数档，5 根柱才装得下这份精度。
+ */
+function diffSteps(row: QuestionBrief): number {
+  const v = Number(row.difficulty_effective)
+  if (!Number.isFinite(v)) return 0
+  return Math.min(5, Math.max(1, Math.round(v)))
+}
+
+/**
+ * 选项列数：按**最长选项的字数**，不是按选项个数。
+ *
+ * ★ `A. 3` 和 `A. 圆锥的侧面展开图是一个扇形` 需要的宽度完全不同 ——
+ *   按个数排会把 4 个短选项排成竖列（浪费半屏），
+ *   把 4 个长选项挤成 4 列（每列 6 个字，读不成句）。
+ */
+function optCols(options: { content_text: string }[]): 1 | 2 | 4 {
+  const mx = Math.max(...options.map((o) => (o.content_text || '').trim().length))
+  if (mx <= 9) return 4
+  if (mx <= 20) return 2
+  return 1
+}
+
+/** 失分率的颜色：≥60% 红、≥30% 橙、其余灰。只看数字，整串不染色 */
+function lostTone(rate: number): string {
+  if (rate >= 0.6) return 'is-hot'
+  if (rate >= 0.3) return 'is-warm'
+  return ''
+}
+
+/** 使用记录的一行文案；空串 = 新题，不占位置 */
+function usageText(row: QuestionBrief): string {
+  const u = row.usage
+  if (!u) return ''
+  if (u.exam_count > 0) {
+    return u.lost_rate === null
+      ? `考过 ${u.exam_count} 次 · 样本不足`
+      : `考过 ${u.exam_count} 次`
+  }
+  if (u.used_papers > 0) return `组过 ${u.used_papers} 次，还没考过`
+  return ''
+}
+
+/** 失分率百分比文案（`lost_rate` 是 0–1 的小数） */
+function lostPct(rate: number): string {
+  return `${Math.round(rate * 100)}%`
+}
+
+/** 使用记录的 tooltip：把两个口径的差别说清，否则「组过」和「考过」会被读成同义词 */
+function usageTitle(row: QuestionBrief): string {
+  const u = row.usage
+  if (!u) return ''
+  const parts: string[] = []
+  if (u.used_papers) parts.push(`组进过 ${u.used_papers} 份卷子`)
+  if (u.exam_count) parts.push(`有 ${u.exam_count} 场考试的作答记录`)
+  if (u.lost_rate === null && u.exam_count) {
+    parts.push(`每场作答人数少于 ${u.rate_min_n} 人，失分率不稳定，不显示`)
+  }
+  return parts.join('；')
+}
+
+/**
+ * 题库为空时的三个入口（A2）。
+ *
+ * ★ 顺序按**省力程度**排：粘贴导入 → AI 出题 → 手动新建。
+ *   最省力的排第一，最费劲的排最后 —— 老师会点第一个。
+ * ★ 每个入口都写「怎么用」而不是功能名：「粘贴导入」和「导入」的区别
+ *   只有一句说明能讲清。
+ */
+const QB_WAYS = [
+  { key: 'import', title: '粘贴导入', desc: '从 Word 或文本粘贴，自动拆成题' },
+  { key: 'ai', title: 'AI 出题', desc: '说清知识点和题量，逐题确认' },
+  { key: 'create', title: '手动新建', desc: '单题补录，题干选项答案一起填' },
+] as const
+
+function runWay(key: string): void {
+  if (key === 'import') void router.push({ name: 'ImportPaper' })
+  else if (key === 'ai') aiOpen.value = true
+  else createOpen.value = true
+}
+
 /**
  * 已选筛选条件（chips）。
  *
@@ -422,6 +511,30 @@ interface FilterChip {
   label: string
   clear: () => void
 }
+
+/**
+ * 老师**主动**加的筛选（不含「只看可组卷」）。
+ *
+ * ★★ 为什么不能直接用 `activeChips.length`：
+ *   `onlyUsable` 默认就是 true，它也会生成一个 chip（「只看可组卷 ×」）。
+ *   而那是**默认值**，不是老师的筛选意图。
+ *
+ *   实测踩到过：题库 0 条时，页面显示「没有符合条件的题目 + 清空筛选」——
+ *   老师点「清空」还是 0 条（因为清的只是默认值），只能反复点。
+ *   而「题库还是空的 + 三个入口」才是此刻该说的话。
+ */
+const hasManualFilter = computed(
+  () =>
+    !!(
+      filters.search ||
+      filters.type ||
+      filters.status ||
+      filters.difficultyBand ||
+      filters.cognitiveLevel ||
+      filters.hasFigure ||
+      filters.figurePending
+    ),
+)
 
 const activeChips = computed<FilterChip[]>(() => {
   const out: FilterChip[] = []
@@ -1041,6 +1154,34 @@ async function confirmDownload(): Promise<void> {
             </a>
             <div class="stem-meta">
               <span v-if="row.has_figure" class="figchip">图 {{ row.figure_count }}</span>
+              <!-- ★ 题干提到图但一张配图都没有：这类题**进不了组卷池**（
+                   usable_for_paper 的第三个条件），不给标记的话老师只会在
+                   「组卷说题不够」时间接感受到它。 -->
+              <span
+                v-if="row.missing_figure"
+                class="figmiss"
+                title="题干提到图，但没有任何配图 —— 会阻断定稿，也进不了组卷池。去编辑里补一张"
+              >
+                缺图
+              </span>
+              <!-- ★ A1：用过几次 / 失分多少。没有记录就不占位置（新题不显示灰字） -->
+              <span
+                v-if="usageText(row)"
+                class="quse"
+                :title="usageTitle(row)"
+              >
+                <template v-if="row.usage && row.usage.exam_count > 0">
+                  {{ usageText(row) }}
+                  <template v-if="row.usage.lost_rate !== null">
+                    <span class="quse__sep">·</span>
+                    失分
+                    <b :class="lostTone(row.usage.lost_rate)">
+                      {{ lostPct(row.usage.lost_rate) }}
+                    </b>
+                  </template>
+                </template>
+                <template v-else>{{ usageText(row) }}</template>
+              </span>
               <el-tag
                 v-if="row.source_drift"
                 size="small"
@@ -1112,15 +1253,31 @@ async function confirmDownload(): Promise<void> {
         </el-table-column>
         <template #empty>
           <EmptyState
-            :tone="!loading && activeChips.length ? 'guide' : 'plain'"
-            :text="loading ? '读取中…' : '没有符合条件的题目'"
-            :action-text="!loading && activeChips.length ? '清空筛选' : ''"
+            :tone="!loading && (hasManualFilter || !total) ? 'guide' : 'plain'"
+            :text="loading ? '读取中…' : (hasManualFilter ? '没有符合条件的题目' : '题库还是空的')"
+            :action-text="!loading && hasManualFilter ? '清空筛选' : ''"
             @action="clearAllFilters"
-          />
+          >
+            <template v-if="!loading && !hasManualFilter && !total" #actions>
+              <button
+                v-for="w in QB_WAYS"
+                :key="w.key"
+                type="button"
+                class="qway"
+                @click="runWay(w.key)"
+              >
+                <span class="qway__t">{{ w.title }}</span>
+                <span class="qway__d">{{ w.desc }}</span>
+              </button>
+            </template>
+          </EmptyState>
         </template>
       </el-table>
 
-      <!-- ★ 卡片视图：题干两行直读、配图与难度进卡片底部 —— 适合浏览找题 -->
+      <!-- ★★ 卡片视图 = 题卡（A5）。
+           一道题在列表里就是它**考试时的样子**，只是答案折起来。
+           改之前这里只有字段（题型/状态/难度/认知），题干还两行截断 ——
+           看完只知道「有这么一道题」，要判断能不能用必须点进详情。 -->
       <div v-else v-loading="loading" class="qcards">
         <article
           v-for="row in rows"
@@ -1137,34 +1294,73 @@ async function confirmDownload(): Promise<void> {
               @change="toggleCard(row)"
             />
             <el-tag size="small" effect="plain">{{ typeLabel(row.type) }}</el-tag>
-            <el-tag size="small" :type="studentStatus(row.status)">
-              {{ statusLabel(row.status) }}
-            </el-tag>
-            <el-tag v-if="row.sub_count > 0" size="small" type="info" effect="plain">
+            <!-- ★ 难度柱：5 根，比「3.00 中」快得多。
+                 参考项目是 3 根（易/中/难），我们的 1–5 连续值需要更细的刻度 -->
+            <span
+              class="qdiff"
+              :class="`d${diffSteps(row)}`"
+              :title="`难度 ${Number(row.difficulty_effective || 0).toFixed(2)} · ${Q.DIFFICULTY_BAND_LABEL[row.difficulty_band] ?? ''}`"
+            >
+              <i v-for="n in 5" :key="n" />
+            </span>
+            <span
+              v-for="k in (row.knowledge || []).slice(0, 2)"
+              :key="k.name"
+              class="qkp"
+              :title="k.name"
+            >
+              {{ k.name }}
+            </span>
+            <span v-if="row.sub_count > 0" class="qsub">
               整题 · {{ row.sub_count }} 问
-            </el-tag>
+            </span>
             <div class="sp"></div>
-            <span v-if="row.has_figure" class="figchip">图 {{ row.figure_count }}</span>
-          </div>
-          <div class="qcard__stem">
-            <MathText mode="text" :source="row.stem_preview" />
-          </div>
-          <div class="qcard__meta">
-            <span v-if="row.difficulty_effective" class="diff">
-              <span class="zf-num">
-                {{ Number(row.difficulty_effective).toFixed(2) }}
-              </span>
-              <span class="diff__band">
-                {{ Q.DIFFICULTY_BAND_LABEL[row.difficulty_band] ?? row.difficulty_band }}
-              </span>
-            </span>
-            <span v-if="row.cognitive_level">
-              认知
-              {{ Q.COGNITIVE_LEVEL_LABEL[row.cognitive_level] ?? row.cognitive_level }}
-            </span>
             <span v-if="row.source_drift" class="drift">来源已更新</span>
+            <span v-if="row.missing_figure" class="figmiss">缺图</span>
+            <span v-else-if="row.has_figure" class="figchip">图 {{ row.figure_count }}</span>
           </div>
+
+          <!-- ★ 完整题干，不截断。填空位由 `utils/math.ts` 渲染成横线 -->
+          <div class="qcard__stem">
+            <MathText mode="text" :source="row.stem || row.stem_preview" />
+          </div>
+
+          <!-- ★ 选项：按**最长选项字数**排 4/2/1 列（不是按选项个数） -->
+          <div
+            v-if="row.options && row.options.length"
+            class="qopts"
+            :class="`c${optCols(row.options)}`"
+          >
+            <div v-for="o in row.options" :key="o.id">
+              <b>{{ o.label }}.</b><MathText mode="text" :source="o.content_text" />
+            </div>
+          </div>
+
+          <!-- ★ 答案默认折叠：组卷时不需要答案，印刷时才要。
+               `@click.stop` 必须加在 details 上 —— 否则点「答案与解析」
+               会冒泡到卡片，直接跳进详情。 -->
+          <details v-if="row.answer" class="qans" @click.stop>
+            <summary>答案与解析</summary>
+            <div class="qans__body">
+              <b>答案</b><span>{{ row.answer }}</span>
+            </div>
+          </details>
+
+          <!-- ★ 底部一行：左「用过几次 / 失分多少」，右操作按钮。
+               放底部而不是标签行 —— 标签行还要装题型、难度柱、两个知识点，
+               再加这段会挤到换行，题干就被推远了。 -->
           <div class="qcard__acts">
+            <span v-if="usageText(row)" class="qcard__use" :title="usageTitle(row)">
+              {{ usageText(row) }}
+              <template v-if="row.usage && row.usage.lost_rate !== null">
+                <span class="quse__sep">·</span>
+                失分
+                <b :class="lostTone(row.usage.lost_rate)">
+                  {{ lostPct(row.usage.lost_rate) }}
+                </b>
+              </template>
+            </span>
+            <div class="sp"></div>
             <el-button size="small" text type="primary" @click.stop="openDetail(row)">
               详情
             </el-button>
@@ -1188,14 +1384,29 @@ async function confirmDownload(): Promise<void> {
             </el-button>
           </div>
         </article>
+
+        <!-- ★ 空态：有筛选 → 清空筛选；题库真的空 → 三个入口（A2） -->
         <EmptyState
           v-if="!rows.length && !loading"
           class="qb-empty--card"
-          :tone="activeChips.length ? 'guide' : 'plain'"
-          text="没有符合条件的题目"
-          :action-text="activeChips.length ? '清空筛选' : ''"
+          :tone="hasManualFilter || !total ? 'guide' : 'plain'"
+          :text="hasManualFilter ? '没有符合条件的题目' : '题库还是空的'"
+          :action-text="hasManualFilter ? '清空筛选' : ''"
           @action="clearAllFilters"
-        />
+        >
+          <template v-if="!hasManualFilter && !total" #actions>
+            <button
+              v-for="w in QB_WAYS"
+              :key="w.key"
+              type="button"
+              class="qway"
+              @click="runWay(w.key)"
+            >
+              <span class="qway__t">{{ w.title }}</span>
+              <span class="qway__d">{{ w.desc }}</span>
+            </button>
+          </template>
+        </EmptyState>
       </div>
 
       <div class="pager">
@@ -1545,6 +1756,79 @@ async function confirmDownload(): Promise<void> {
   background: var(--zf-brand-subtle);
   color: var(--zf-brand);
 }
+/* ★ 缺图：题干提到图但一张配图都没有。用警示色不是为了好看 ——
+   这类题**进不了组卷池**，不标出来老师只会在「题不够」时莫名少题。 */
+.figmiss {
+  font-size: 11px;
+  line-height: 18px;
+  padding: 0 7px;
+  border-radius: 4px;
+  background: var(--zf-danger-subtle, #fdecec);
+  color: var(--zf-danger, #d9453d);
+}
+/* ★ 使用记录：12px 灰字，只有数字带色。整串染色会让一列看起来全是红的 */
+.quse {
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-tertiary);
+}
+.quse b {
+  font-weight: var(--zf-weight-medium, 500);
+  font-variant-numeric: tabular-nums;
+}
+.quse b.is-hot { color: var(--zf-danger, #d9453d); }
+.quse b.is-warm { color: var(--zf-warning, #e08700); }
+.quse__sep {
+  margin: 0 5px;
+  color: var(--zf-border);
+}
+/* 难度柱：5 根 4×12px。前 3 根深灰，第 4–5 根转红（难题要跳出来） */
+.qdiff {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 18px;
+  /* 与左右标签各留一点：柱子本身 5 根，贴住标签会读成标签的一部分 */
+  margin: 0 2px;
+}
+.qdiff i {
+  width: 5px;
+  height: 13px;
+  border-radius: 1.5px;
+  background: var(--zf-border);
+}
+.qdiff.d1 i:nth-child(-n + 1),
+.qdiff.d2 i:nth-child(-n + 2),
+.qdiff.d3 i:nth-child(-n + 3),
+.qdiff.d4 i:nth-child(-n + 3),
+.qdiff.d5 i:nth-child(-n + 4) {
+  background: var(--zf-text-secondary);
+}
+.qdiff.d4 i:nth-child(4),
+.qdiff.d5 i:nth-child(5) {
+  background: var(--zf-danger, #d9453d);
+}
+/* 知识点标签：★ 必须限宽 —— 我们的知识点名是「常用有弹性元件挠性联轴器」
+   这种 12 字长名，不限宽会把整个标签行撑成两行 */
+.qkp {
+  font-size: 11.5px;
+  line-height: 18px;
+  padding: 0 7px;
+  border-radius: 4px;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: var(--zf-brand-subtle, #eef4fe);
+  color: var(--zf-brand, #2a5fae);
+}
+.qsub {
+  font-size: 11.5px;
+  line-height: 18px;
+  padding: 0 7px;
+  border-radius: 4px;
+  background: var(--zf-fill, #f2f4f7);
+  color: var(--zf-text-secondary);
+}
 .qb-table :deep(.el-table__row) {
   cursor: pointer;
 }
@@ -1597,15 +1881,77 @@ async function confirmDownload(): Promise<void> {
   gap: 6px;
   flex-wrap: wrap;
 }
+/* ★★ 题干：14px / 行高 1.85，**不截断**。
+   题干是要逐字读的内容，不是列表项。
+   13px/1.6 + 两行截断的代价是「看到半句就得点进详情」——
+   而那正是老师在题库里最频繁的动作。 */
 .qcard__stem {
-  font-size: var(--zf-text-sm);
+  font-size: var(--zf-text-base);
   color: var(--zf-text-primary);
-  line-height: 1.6;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  line-height: 1.85;
+  word-break: break-word;
 }
+/* 选项：列数由 `optCols()` 决定，这里只给三种网格 */
+.qopts {
+  display: grid;
+  gap: 2px 18px;
+  margin-top: 2px;
+  font-size: var(--zf-text-sm);
+  line-height: 1.75;
+  color: var(--zf-text-primary);
+}
+.qopts.c4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.qopts.c2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.qopts.c1 { grid-template-columns: minmax(0, 1fr); }
+.qopts b {
+  font-weight: 600;
+  /* ★ 4px 不是 2px：2px 时「A.0.45%」会贴在一起，
+     字母和选项内容分不开，读起来像「A.0」是一个数 */
+  margin-right: 4px;
+  color: var(--zf-text-secondary);
+}
+/* 答案：默认折叠。绿底块而不是一行黑字 —— 长题干里要能一眼定位 */
+.qans {
+  font-size: var(--zf-text-xs);
+}
+.qans summary {
+  cursor: pointer;
+  color: var(--zf-text-tertiary);
+  width: max-content;
+  list-style: none;
+}
+.qans summary::-webkit-details-marker { display: none; }
+.qans summary::before {
+  content: '▸ ';
+  font-size: 10px;
+}
+.qans[open] summary::before { content: '▾ '; }
+.qans summary:hover { color: var(--zf-text-primary); }
+.qans__body {
+  display: flex;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 7px 10px;
+  border-radius: var(--zf-radius-sm);
+  background: var(--zf-success-subtle, #f7faf7);
+  font-size: var(--zf-text-sm);
+  line-height: 1.7;
+}
+.qans__body b {
+  flex: none;
+  color: var(--zf-success, #167a45);
+}
+/* 卡片里的使用记录单独一行（顶部标签行已经够挤，挤在一起会换行错位） */
+.qcard__use {
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-tertiary);
+}
+.qcard__use b {
+  font-weight: var(--zf-weight-medium, 500);
+  font-variant-numeric: tabular-nums;
+}
+.qcard__use b.is-hot { color: var(--zf-danger, #d9453d); }
+.qcard__use b.is-warm { color: var(--zf-warning, #e08700); }
 .qcard__meta {
   display: flex;
   align-items: center;
@@ -1616,13 +1962,47 @@ async function confirmDownload(): Promise<void> {
 }
 .qcard__acts {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
   gap: 4px;
   padding-top: 6px;
   border-top: 1px dashed var(--zf-border-subtle);
 }
 .drift {
   color: var(--zf-warning, #b8860b);
+}
+
+/* ════ 空态三入口（A2）════
+   三张等高卡片：标题 + 一句怎么用。
+   ★ min-height 必须给：三个入口的说明长短不一，不锁高会参差不齐。 */
+.qway {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  /* ★ 定宽而不是 min/max：三个入口的说明长短不一，用 min-max 会得到
+     200/220/244 三种宽度，并排看着参差。等宽更好读。 */
+  width: 220px;
+  min-height: 74px;
+  padding: var(--zf-space-3) var(--zf-space-4);
+  text-align: left;
+  border: 1px solid var(--zf-border);
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-surface, #fff);
+  cursor: pointer;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.qway:hover {
+  border-color: var(--zf-brand);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 6%);
+}
+.qway__t {
+  font-size: var(--zf-text-base);
+  font-weight: var(--zf-weight-medium, 500);
+  color: var(--zf-text-primary);
+}
+.qway__d {
+  font-size: var(--zf-text-xs);
+  line-height: 1.5;
+  color: var(--zf-text-tertiary);
 }
 
 /* ════ 空态 ════ */

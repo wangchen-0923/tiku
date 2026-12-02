@@ -170,6 +170,74 @@ def _assert_figures_writable(request: Request, figure_ids: list[int]) -> None:
 #  题目
 # ══════════════════════════════════════════════════════════════
 
+#: 算失分率的最小作答人次。低于它只报次数、不报比例。
+#: ★ 与 `ItemStat.MIN_SAMPLES`（30，用来判定题目好坏的难度/区分度）**不是一回事**：
+#:   这里只给老师一个「这题学生错多少」的参考，10 人以上就有意义。
+#:   本地库实测 ItemStat 最大 n=1，这条闸门会让大多数题显示「样本不足」——
+#:   那是**事实**，不是缺陷：报「失分 100%」才是骗人。
+USAGE_RATE_MIN_N = 10
+
+
+def _usage_map(org_id: int, qids: list[int]) -> dict[int, dict]:
+    """一批题目的使用情况（一次查询覆盖整页，不做 N+1）。
+
+    ★★ 两个数**口径不同，不能互相替代**：
+
+      `used_papers`  `PaperItem` 里出现过的**不同试卷数** —— 回答「我组过这题吗」，
+                     包含组了但还没考的卷子。
+      `exam_count`   `ItemStat` 的场次数 —— 回答「这题考过几次」，只有考过才有
+                     学生表现可参考。
+      `lost_rate`    `1 - Σ(p·n)/Σn` —— 只累加 `n >= USAGE_RATE_MIN_N` 的场次，
+                     `p` 是 `mean / max_score`（得分率），所以失分率 = 1 - p。
+    """
+    from django.db.models import Count
+
+    from apps.analytics.models import ItemStat
+    from apps.paper.models import PaperItem
+
+    if not qids:
+        return {}
+
+    used: dict[int, int] = {}
+    for row in (
+        PaperItem.objects.for_org(org_id)
+        .filter(question_id__in=qids)
+        .values("question_id")
+        .annotate(n=Count("paper_id", distinct=True))
+    ):
+        used[int(row["question_id"])] = int(row["n"])
+
+    exams: dict[int, set[int]] = {}
+    num: dict[int, float] = {}
+    den: dict[int, int] = {}
+    for row in (
+        ItemStat.objects.for_org(org_id)
+        .filter(paper_item__question_id__in=qids)
+        .values("paper_item__question_id", "assignment_id", "n", "p")
+    ):
+        qid = int(row["paper_item__question_id"])
+        exams.setdefault(qid, set()).add(row["assignment_id"])
+        n = int(row["n"] or 0)
+        p = row["p"]
+        # ★ 样本不足 / 没有 p 的场次两种都不进失分率，但**场次仍算**：
+        #   「考过 1 次 · 样本不足」这句话依赖 exam_count 有这个 1。
+        if n < USAGE_RATE_MIN_N or p is None:
+            continue
+        num[qid] = num.get(qid, 0.0) + float(p) * n
+        den[qid] = den.get(qid, 0) + n
+
+    out: dict[int, dict] = {}
+    for qid in qids:
+        d = den.get(qid, 0)
+        out[qid] = {
+            "used_papers": used.get(qid, 0),
+            "exam_count": len(exams.get(qid, ())),
+            "lost_rate": round(1 - num[qid] / d, 4) if d else None,
+            # 让前端能区分「没有成绩」和「样本不够算比例」
+            "rate_min_n": USAGE_RATE_MIN_N,
+        }
+    return out
+
 
 class QuestionListCreateView(APIView):
     """`GET /api/v1/questions/` 列表 · `POST` 新建。"""
@@ -300,10 +368,17 @@ class QuestionListCreateView(APIView):
         # ★ 待绑定知识点（批次 B · D6）：从公共库下载、还没选自己知识点的题。
         #   这些题**不进组卷池**（见 `usable_for_paper` 条件 4），
         #   必须有入口能筛出来，否则教师只能凭记忆找。
-        if q.get("needs_knowledge") in ("1", "true", "True"):
-            from django.db.models import Exists, OuterRef
+        # ★★ 这一行 import 必须放在**所有分支之前**。
+        #   原来每个分支各自 `from django.db.models import Exists`，
+        #   而 Python 把函数内任何一处的 import 都当成**整个函数的局部变量** ——
+        #   于是当那个分支没走到时，后面的 `Exists(...)` 直接
+        #   `UnboundLocalError: cannot access local variable 'Exists'`。
+        from django.db.models import Count, Exists, OuterRef
 
-            from apps.questionbank.models import QuestionKnowledge as _QK
+        from apps.questionbank.models import QuestionImage
+        from apps.questionbank.models import QuestionKnowledge as _QK
+
+        if q.get("needs_knowledge") in ("1", "true", "True"):
 
             qs = qs.filter(source_question_id__isnull=False).annotate(
                 _has_kp=Exists(_QK.objects.filter(question_id=OuterRef("pk")))
@@ -312,12 +387,7 @@ class QuestionListCreateView(APIView):
         # ★ 配图待确认（放在作用域收窄**之后**：两者都只是 filter，
         #   顺序不影响结果，但放在这里读起来是「先定能看哪些题，再筛状态」）
         if q.get("figure_pending") in ("1", "true", "True"):
-            from django.db.models import Exists, OuterRef
-
-            from apps.questionbank.models import (
-                FIGURE_BLOCKING_STATUSES,
-                QuestionImage,
-            )
+            from apps.questionbank.models import FIGURE_BLOCKING_STATUSES
 
             qs = qs.filter(Exists(
                 QuestionImage.objects.filter(
@@ -326,9 +396,29 @@ class QuestionListCreateView(APIView):
                 )
             ))
 
+        # ★★ A1/A4/A5（2026-12-02）：三处改动都改这一个接口，一次改完 ——
+        #   否则「加使用记录」一次、「加缺图标」一次、「加题卡字段」又一次。
+        #
+        #   · `_has_img` 一次 Exists 覆盖整页（`missing_figure` 用它，不再逐条查）
+        #   · `options` / `knowledge_links` 一次 prefetch（卡片视图渲染选项与知识点）
+        #   · `task` / `bank` 一次 join：它们由 `task_name` / `bank_kind` 的
+        #     `source=` 直接取属性，原来每行各查一次（5 行 6 次查询，实测）
+        qs = qs.select_related("task", "bank").annotate(
+            _has_img=Exists(
+                QuestionImage.objects.filter(
+                    question_id=OuterRef("pk"), deleted_at__isnull=True)
+            )
+        ).prefetch_related("options", "knowledge_links__knowledge_node")
+
         paginator = StandardPagination()
         page = paginator.paginate_queryset(qs, request, view=self)
-        data = QuestionListSerializer(page, many=True, context={"request": request}).data
+        data = QuestionListSerializer(
+            page, many=True,
+            context={
+                "request": request,
+                "usage_map": _usage_map(_org_id(request), [q.id for q in page]),
+            },
+        ).data
         return paginator.get_paginated_response(data)
 
     def post(self, request: Request) -> Response:
