@@ -319,7 +319,7 @@ const title = computed(() => {
 <template>
   <el-drawer
     v-model="visible"
-    :size="560"
+    :size="520"
     :title="title"
     destroy-on-close
   >

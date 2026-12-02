@@ -1107,7 +1107,7 @@ async function onDelete(id: number): Promise<void> {
     </div>
 
     <!-- 待匹配知识卡：先入库、后挂点 -->
-    <el-drawer v-model="unmatchedVisible" title="待匹配知识卡" size="760px">
+    <el-drawer v-model="unmatchedVisible" title="待匹配知识卡" :size="880">
       <div class="kb-unmatched">
         <div class="kb-unmatched__head">
           <p class="kb-unmatched__hint">
@@ -1277,7 +1277,7 @@ async function onDelete(id: number): Promise<void> {
 
     <!-- P4：AI 拆解候选 → 老师逐条确认 → 入库并绑原文块 -->
     <el-drawer
-      v-model="parseVisible" title="AI 拆解候选" size="880px"
+      v-model="parseVisible" title="AI 拆解候选" :size="880"
       :close-on-click-modal="false" @closed="stopParsePolling"
     >
       <div class="kb-parse">

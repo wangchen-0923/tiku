@@ -598,7 +598,7 @@ function costText(cost: number): string {
     v-model="visible"
     class="ai-gen-drawer"
     title="AI 生题"
-    size="620px"
+    :size="720"
     :close-on-click-modal="!submitting"
   >
     <!-- ══════ 可用性 ══════ -->

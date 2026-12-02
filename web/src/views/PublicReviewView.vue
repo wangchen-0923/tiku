@@ -441,7 +441,7 @@ onMounted(() => void load())
     </section>
 
     <!-- 详情：走 `/questions/public/{id}/`，待审状态也能看 -->
-    <el-drawer v-model="detailOpen" title="题目详情" size="640px">
+    <el-drawer v-model="detailOpen" title="题目详情" :size="720">
       <div v-loading="detailLoading">
         <template v-if="detail">
           <div class="zf-muted detail-sub">

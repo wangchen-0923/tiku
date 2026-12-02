@@ -221,7 +221,7 @@ const gap = computed(() => fam.value?.completeness.missing ?? [])
 </script>
 
 <template>
-  <el-drawer v-model="visible" :size="640" title="图族" destroy-on-close>
+  <el-drawer v-model="visible" :size="720" title="图族" destroy-on-close>
     <div v-loading="loading" class="fe">
       <el-alert
         v-if="error"

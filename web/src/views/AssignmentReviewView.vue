@@ -3134,7 +3134,7 @@ onBeforeUnmount(() => {
     <el-drawer
       v-model="clusterOpen"
       title="同题答案聚类"
-      size="520px"
+      :size="520"
     >
       <div v-loading="clusterLoading" class="cluster">
         <el-alert
