@@ -11,6 +11,7 @@ from django.urls import path
 
 from apps.analytics.views import (
     ClassHeatmapView,
+    ClassroomExamsView,
     ClassroomMasterySummaryView,
     ClassroomOverviewView,
     ClassroomTaskProgressView,
@@ -47,6 +48,9 @@ urlpatterns: list = [
          ClassroomOverviewView.as_view(), name="classroom-overview"),
     path("classrooms/<int:pk>/task-progress/",
          ClassroomTaskProgressView.as_view(), name="classroom-task-progress"),
+    # ★ 历次作业的成绩条 + 需要关注（学情页顶部，2026-12-02）
+    path("classrooms/<int:pk>/exams/",
+         ClassroomExamsView.as_view(), name="classroom-exams"),
     path("classrooms/<int:pk>/students/<int:sid>/task-mastery/",
          StudentTaskMasteryView.as_view(), name="student-task-mastery"),
     # ── 按任务的统计 ──

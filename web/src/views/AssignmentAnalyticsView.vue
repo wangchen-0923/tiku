@@ -22,7 +22,7 @@
  *   老师会拿两个口径的数据做对比。
  */
 import { ElMessage } from 'element-plus'
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import * as A from '@/api/analytics'
@@ -77,6 +77,128 @@ const allScores = ref<G.ScoreRow[]>([])
 const measure = ref<A.MeasurementReport | null>(null)
 const loading = ref(false)
 const error = ref('')
+
+/**
+ * 班级历次作业（考试条 + 需要关注）。
+ *
+ * ★ 独立请求、独立 loading：考试条挂了**不能**拖垮主报告 ——
+ *   老师真正要看的是这场考试的分数分布与能力矩阵。
+ */
+const ex = ref<A.ClassroomExams | null>(null)
+const exLoading = ref(false)
+
+/**
+ * 总览态（跨考试视角）。
+ *
+ * ★ 用 query 而不是单独路由：切回单次视图**不丢上下文**，
+ *   而且「总览」本来就属于这个页面，不是另一个页面。
+ */
+const isOverview = computed(() => route.query.view === 'overview')
+
+async function loadExams(): Promise<void> {
+  const cid = store.detail?.classroom_id
+  if (!cid) return
+  exLoading.value = true
+  try {
+    ex.value = await A.classroomExams(cid, id.value)
+  } catch (e) {
+    ElMessage.warning(e instanceof Error ? e.message : '考试条加载失败')
+  } finally {
+    exLoading.value = false
+  }
+  // ★ 当前那一场可能在横向滚动区的右侧看不见，必须主动滚到中间。
+  //   打开学情页却看不出「我现在在看哪一场」，比没有考试条更糟。
+  await nextTick()
+  const strip = document.querySelector('.exstrip') as HTMLElement | null
+  const on = strip?.querySelector('.excard.on') as HTMLElement | null
+  if (strip && on) {
+    strip.scrollLeft = on.offsetLeft - strip.clientWidth / 2 + on.clientWidth / 2
+  }
+}
+
+/** 点考试卡：当前这场 → 回到单次视图；其他 → 跳到那场 */
+function gotoExam(aid: number): void {
+  if (aid === id.value) {
+    void router.replace({ query: {} })
+    return
+  }
+  void router.push({ name: 'AssignmentAnalytics', params: { id: aid } })
+}
+
+function gotoOverview(): void {
+  void router.replace({ query: { view: 'overview' } })
+}
+
+/** 得分率差 → 「↑3.2」/「↓1.4」（百分点，不是百分比） */
+function deltaText(d: number): string {
+  return `${d >= 0 ? '↑' : '↓'}${Math.abs(d * 100).toFixed(1)}`
+}
+
+// ── 走势折线（总览态）──
+// ★ 手写 SVG 而不是引图表库：只有一个折线，为它引一套图表依赖不值得；
+//   而且这里要严格按 `--zf-*` 变量上色，图表库反而要覆盖一堆默认样式。
+/**
+ * 折线视口。
+ *
+ * ★ 宽度取 1400 而不是 1000：容器实际约 1390px，`viewBox` 宽度接近它时
+ *   缩放比接近 1，SVG 里的 `text` 几乎不被拉伸。
+ *   之前用 1000 宽 + `preserveAspectRatio="none"`，文字被横向拉宽 1.4 倍，
+ *   「67%」这种数字明显变形 —— 而变形在缩略图上很难发现。
+ */
+const ovW = 1400
+const ovH = 130
+const ovPadL = 44
+const ovPadR = 20
+const ovPadT = 16
+
+/** 只画**有成绩**的考试：没录分的那场没有点，不是 0 分 */
+const ovExams = computed(() =>
+  (ex.value?.exams ?? []).filter((e) => e.mean_rate !== null),
+)
+
+const ovPoints = computed(() => {
+  const list = ovExams.value
+  if (!list.length) return []
+  const step = list.length > 1
+    ? (ovW - ovPadL - ovPadR) / (list.length - 1)
+    : 0
+  return list.map((e, i) => ({
+    x: ovPadL + step * i,
+    y: ovPadT + (ovH - ovPadT) * (1 - (e.mean_rate as number)),
+    label: `${Math.round((e.mean_rate as number) * 100)}%`,
+    date: e.date.slice(5),
+    current: e.is_current,
+  }))
+})
+
+const ovLine = computed(() =>
+  ovPoints.value.map((p) => `${p.x},${p.y}`).join(' '),
+)
+
+const ovGrid = computed(() =>
+  [0, 50, 100].map((v) => ({
+    v,
+    y: ovPadT + (ovH - ovPadT) * (1 - v / 100),
+  })),
+)
+
+/**
+ * 「需要关注」为空时的文案。
+ *
+ * ★★ 三种情况是**三种不同的事实**，不能合并成「暂无数据」：
+ *   考 1 次  → 样本不够，看不出来
+ *   考 2 次  → 能看进步与不及格，连续退步还看不出
+ *   考 ≥3 次 → 真的没有需要关注的人
+ *   合并成一句「暂无」，老师就不会再回来看。
+ */
+const watchEmptyText = computed(() => {
+  const n = ovExams.value.length
+  if (n < 2) return `至少要考两次才能看出来。这个班目前有 ${n} 次有成绩的考试。`
+  if (n < 3) {
+    return '考两次能看出「进步」与「连续不及格」；连续退步要至少考三次才看得出来。'
+  }
+  return '没有需要关注的学生 —— 没有连续退步、也没有反复不及格的人。'
+})
 const minAnswered = ref(2)
 
 /** 选中的学生（默认第一个），用于「个人学情」面板 */
@@ -409,6 +531,8 @@ onMounted(async () => {
   //   25 题 × 45 人要等十几秒。首次访问后端会自动算一次。
   void loadItems(false)
   void loadSummary()
+  // ★ 考试条也不阻塞：主报告先出来
+  void loadExams()
 })
 
 async function pick(sid: number): Promise<void> {
@@ -462,6 +586,140 @@ async function pick(sid: number): Promise<void> {
          分成两页签而不是再加一块卡片：「总览」是**这张卷怎么样**，
          「题目分析」是**第 11 题哪里有问题**——查问题的动线不一样，
          混在一页会让老师在 6 个卡片里找那道题。 -->
+    <!-- ══════════ ★ 考试条（C1）：这个班历次作业 ══════════
+         「换一次看」原来要退回作业列表、找到那一份、再点学情 —— 四步。
+         选中态用黑底白字而不是蓝色：强调色只表示「当前」，不表示「重要」。 -->
+    <div v-if="ex && ex.exams.length" class="exstrip">
+      <button
+        type="button"
+        class="excard"
+        :class="{ on: isOverview }"
+        @click="gotoOverview"
+      >
+        <span class="excard__t">总览</span>
+        <span class="excard__m">{{ ex.exams.length }} 次 · 放在一起看</span>
+      </button>
+      <button
+        v-for="e in ex.exams"
+        :key="e.assignment_id"
+        type="button"
+        class="excard"
+        :class="{ on: e.is_current && !isOverview, nodata: e.mean_rate === null }"
+        :title="e.title"
+        @click="gotoExam(e.assignment_id)"
+      >
+        <span class="excard__t">{{ e.title }}</span>
+        <span class="excard__m">
+          <template v-if="e.mean_rate !== null">
+            {{ e.date }} · 得分率 {{ (e.mean_rate * 100).toFixed(0) }}%
+            <i v-if="e.delta_rate !== null" :class="e.delta_rate >= 0 ? 'up' : 'down'">
+              {{ deltaText(e.delta_rate) }}
+            </i>
+          </template>
+          <template v-else>{{ e.date }} · 未录成绩</template>
+        </span>
+      </button>
+    </div>
+
+    <!-- ══════════ ★ 总览态：跨考试 ══════════ -->
+    <div v-if="isOverview" class="zf-stack">
+      <section class="zf-card">
+        <div class="zf-card__head">
+          <h2 class="zf-card__title">班级走势</h2>
+          <span class="zf-dim" :style="{ fontSize: 'var(--zf-text-xs)' }">
+            不同卷子满分不同，用得分率比较；与上一次有成绩的考试比
+          </span>
+        </div>
+        <div v-if="ovPoints.length < 2" class="zf-dim" :style="{ fontSize: 'var(--zf-text-xs)' }">
+          至少要有 2 次有成绩的考试才能看走势。这个班目前有 {{ ovPoints.length }} 次。
+        </div>
+        <svg
+          v-else
+          class="trend"
+          :viewBox="`0 0 ${ovW} ${ovH + 22}`"
+        >
+          <g>
+            <line
+              v-for="g in ovGrid"
+              :key="g.v"
+              :x1="ovPadL"
+              :x2="ovW - ovPadR"
+              :y1="g.y"
+              :y2="g.y"
+              class="trend__grid"
+            />
+            <text
+              v-for="g in ovGrid"
+              :key="'t' + g.v"
+              :x="ovPadL - 6"
+              :y="g.y + 3.5"
+              text-anchor="end"
+              class="trend__axis"
+            >
+              {{ g.v }}
+            </text>
+          </g>
+          <polyline :points="ovLine" class="trend__line" />
+          <circle
+            v-for="(pt, i) in ovPoints"
+            :key="i"
+            :cx="pt.x"
+            :cy="pt.y"
+            :r="pt.current ? 4.5 : 3"
+            :class="pt.current ? 'trend__dot is-cur' : 'trend__dot'"
+          />
+          <text
+            v-for="(pt, i) in ovPoints"
+            :key="'v' + i"
+            :x="pt.x"
+            :y="pt.y - 9"
+            text-anchor="middle"
+            :class="pt.current ? 'trend__val is-cur' : 'trend__val'"
+          >
+            {{ pt.label }}
+          </text>
+          <text
+            v-for="(pt, i) in ovPoints"
+            :key="'d' + i"
+            :x="pt.x"
+            :y="ovH + 14"
+            text-anchor="middle"
+            class="trend__axis"
+          >
+            {{ pt.date }}
+          </text>
+        </svg>
+      </section>
+
+      <section class="zf-card">
+        <div class="zf-card__head">
+          <h2 class="zf-card__title">
+            需要关注
+            <span v-if="ex && ex.watch.length" class="zf-dim" :style="{ fontWeight: 400 }">
+              {{ ex.watch.length }} 人
+            </span>
+          </h2>
+          <span class="zf-dim" :style="{ fontSize: 'var(--zf-text-xs)' }">
+            只看连续的趋势，单次波动不报
+          </span>
+        </div>
+        <div v-if="!ex || !ex.watch.length" class="zf-dim" :style="{ fontSize: 'var(--zf-text-sm)' }">
+          {{ watchEmptyText }}
+        </div>
+        <div v-for="w in ex?.watch ?? []" :key="w.student_id + w.reason" class="wrow">
+          <span class="wrow__why">{{ w.reason_label }}</span>
+          <span class="wrow__who">{{ w.student_name }}</span>
+          <span
+            class="wrow__num"
+            :class="w.reason === 'RISE' ? 'up' : 'down'"
+          >
+            {{ w.detail }}
+          </span>
+        </div>
+      </section>
+    </div>
+
+    <template v-if="!isOverview">
     <el-radio-group v-model="tab" size="small" class="tabbar">
       <el-radio-button value="overview">总览</el-radio-button>
       <el-radio-button value="items">
@@ -1257,6 +1515,7 @@ async function pick(sid: number): Promise<void> {
         <EmptyState v-else-if="!itemLoading" text="还没有逐题数据（先批改出成绩）" />
       </div>
     </section>
+    </template>
   </div>
 </template>
 
@@ -1516,6 +1775,125 @@ async function pick(sid: number): Promise<void> {
    样本不足的行不标红 —— 那是数据不够，不是题目有问题。 */
 :deep(.row-bad) { background: rgba(217, 48, 37, 0.06); }
 :deep(.row-muted) { color: var(--zf-text-tertiary); }
+
+/* ── 考试条（C1） ──
+   ★ 选中态黑底白字而不是蓝色：强调色只表示「当前」，不表示「重要」。
+   ★ 未录成绩的卡用虚线框 + 透明底，但**仍可点**（点进去就是录分入口）。 */
+.exstrip {
+  display: flex;
+  gap: var(--zf-space-2);
+  overflow-x: auto;
+  padding: 2px 0 6px;
+}
+.excard {
+  flex: 0 0 auto;
+  min-width: 164px;
+  max-width: 208px;
+  padding: 7px 11px;
+  text-align: left;
+  border: 1px solid var(--zf-border);
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-surface, #fff);
+  cursor: pointer;
+  transition: border-color 0.15s;
+}
+.excard:hover {
+  border-color: var(--zf-brand);
+}
+.excard.on {
+  background: var(--zf-text-primary);
+  border-color: var(--zf-text-primary);
+}
+.excard.on .excard__t { color: #fff; }
+.excard.on .excard__m { color: rgb(255 255 255 / 72%); }
+.excard__t {
+  display: block;
+  font-size: var(--zf-text-sm);
+  color: var(--zf-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.excard__m {
+  display: block;
+  margin-top: 3px;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-tertiary);
+  white-space: nowrap;
+}
+.excard__m i {
+  font-style: normal;
+  margin-left: 2px;
+}
+.excard__m i.up { color: var(--zf-success); }
+.excard__m i.down { color: var(--zf-danger); }
+.excard.on .excard__m i.up,
+.excard.on .excard__m i.down { color: #fff; }
+.excard.nodata {
+  border-style: dashed;
+  background: transparent;
+}
+
+/* ── 走势折线 ──
+   ★ 手写 SVG 而不是引图表库：只有一条折线，为它加一套依赖不值得。 */
+.trend {
+  display: block;
+  width: 100%;
+  height: 150px;
+}
+.trend__grid { stroke: var(--zf-border); stroke-width: 1; }
+.trend__axis {
+  font-size: 10px;
+  fill: var(--zf-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+.trend__line {
+  fill: none;
+  stroke: var(--zf-text-primary);
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.trend__dot {
+  fill: #fff;
+  stroke: var(--zf-text-primary);
+  stroke-width: 1.6;
+}
+.trend__dot.is-cur { fill: var(--zf-text-primary); }
+.trend__val {
+  font-size: 11px;
+  fill: var(--zf-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.trend__val.is-cur { fill: var(--zf-text-primary); }
+
+/* ── 需要关注 ── */
+.wrow {
+  display: flex;
+  align-items: baseline;
+  gap: var(--zf-space-2);
+  padding: var(--zf-space-2) 0;
+  border-bottom: 1px solid var(--zf-bg-subtle);
+}
+.wrow:last-child { border-bottom: 0; }
+.wrow__why {
+  flex: none;
+  width: 190px;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-tertiary);
+}
+.wrow__who {
+  flex: none;
+  width: 76px;
+  font-size: var(--zf-text-sm);
+  color: var(--zf-text-primary);
+}
+.wrow__num {
+  font-size: var(--zf-text-sm);
+  font-variant-numeric: tabular-nums;
+}
+.wrow__num.down { color: var(--zf-danger); }
+.wrow__num.up { color: var(--zf-success); }
 
 /* ── 学情摘要 ── */
 .hr-sub {

@@ -332,6 +332,35 @@ class ClassroomTaskProgressView(APIView):
         return ok(MasterySelector.class_task_progress(org_id, sids))
 
 
+class ClassroomExamsView(APIView):
+    """`GET /api/v1/analytics/classrooms/{pk}/exams/`
+
+    班级**历次作业的成绩条**：学情页顶部的考试选择器 + 「需要关注」名单。
+
+    ★ 与 `task-progress/` 的分工：
+      `task-progress/`  掌握度口径（按任务聚合证据），回答「学到哪、掌握到哪」
+      `exams/`          **分数**口径（按次作业的均分/得分率/名次），回答「考得怎么样」
+      两者数据源不同、不互相推导 —— 掌握度不是分数，分数也不是掌握度。
+
+    ★ 查 `?current=<assignment_id>` 时，那一场会带 `is_current=true`。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        from apps.analytics.exams import classroom_exams
+
+        org_id = _org_id(request)
+        assert_classroom_scope(request.user, int(pk))
+        raw = request.query_params.get("current")
+        try:
+            cur = int(raw) if raw else None
+        except (TypeError, ValueError):
+            raise ValidationFailed(detail=f"current 必须是整数，收到 {raw!r}")
+        return ok(classroom_exams(
+            org_id, int(pk), current_assignment_id=cur))
+
+
 class StudentTaskMasteryView(APIView):
     """`GET /api/v1/analytics/classrooms/{pk}/students/{sid}/task-mastery/`
 

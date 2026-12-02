@@ -718,3 +718,59 @@ export function topDistractor(
   if (!entries.length) return null
   return { label: entries[0][0], count: entries[0][1] }
 }
+
+// ══════════════════════════════════════════════════
+//  班级历次作业（学情页考试条 + 需要关注，2026-12-02）
+// ══════════════════════════════════════════════════
+
+export interface ClassExam {
+  assignment_id: number
+  title: string
+  /** `YYYY-MM-DD` */
+  date: string
+  /** 卷面总分（不同场次满分不同，比较必须用 `mean_rate`） */
+  total_score: number
+  mean: number | null
+  /** 得分率 0–1；`null` = 这场还没有任何评分记录 */
+  mean_rate: number | null
+  /**
+   * 与**上一次有成绩的考试**比的得分率差（0.032 = +3.2 个百分点）。
+   * ★ `null` 表示「没有可比的上一次」，不是「持平」。
+   */
+  delta_rate: number | null
+  answered: number
+  is_current: boolean
+}
+
+export interface WatchItem {
+  student_id: number
+  student_name: string
+  reason: 'DROP_STREAK' | 'FAIL_TWICE' | 'RISE'
+  /** 已含具体数字的短句，直接展示 */
+  reason_label: string
+  /** 依据（「第 12 → 15 → 19 名」/「45% · 53%」） */
+  detail: string
+  value: number
+}
+
+export interface ClassroomExams {
+  classroom_id: number
+  /** 按时间正序 */
+  exams: ClassExam[]
+  watch: WatchItem[]
+  /** 口径说明，界面上要写出来 */
+  basis: string
+}
+
+/**
+ * 班级历次作业的成绩条。
+ *
+ * ★ `current` 传当前打开的那场：后端会把它标 `is_current`，
+ *   前端就不用自己按 id 比对（比对逻辑只留一处）。
+ */
+export function classroomExams(classroomId: number, current?: number) {
+  return http.get<ClassroomExams>(
+    `/api/v1/analytics/classrooms/${classroomId}/exams/`,
+    { current },
+  )
+}
