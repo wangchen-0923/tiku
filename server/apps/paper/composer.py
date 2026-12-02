@@ -45,12 +45,26 @@ from __future__ import annotations
 
 import hashlib
 import random
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
 #: 数值难度的合法区间（`difficulty_effective` 的有效范围）。
 DIFFICULTY_MIN = 1.0
 DIFFICULTY_MAX = 5.0
+
+#: 知识点分散的默认强度（`compose_config.kp_spread` 缺省时用它）。
+#: 0 = 不限制（改之前的行为）；2 = 默认；4 = 严格。
+DEFAULT_KP_SPREAD = 2
+
+#: 同一知识点在一份卷子里的软上限。超过它时该题被扣到队尾，
+#: 但**候选不足时仍然会被选中** —— 硬上限会凭空造缺口。
+DEFAULT_KP_MAX_PER_NODE = 4
+
+#: 每级 `kp_spread` 对应的「已选同知识点每道」扣分。
+#: 0.225 × 2 = 0.45，与参考项目一致；初始分是 0–1 的随机数，
+#: 所以 0.45 足以把「第 2 道同知识点」压到绝大多数题后面。
+_SPREAD_PENALTY_UNIT = 0.225
 
 #: 降级时每次扩大的难度幅度。
 _DEGRADE_STEP = 1.0
@@ -431,6 +445,86 @@ def _degrade_ladder(lo: float, hi: float) -> list[tuple[float, float, int]]:
     return uniq
 
 
+def parse_spread(config: Any) -> int:
+    """读取 `compose_config.kp_spread`（0–4）。缺省 = `DEFAULT_KP_SPREAD`。
+
+    ★ 缺省**不是 0**：0 是改之前的行为（纯洗牌、同知识点可能连着出 5 道），
+      那正是要修的问题。但 0 仍然保留 —— 它也是「回归基线」：
+      `kp_spread=0` 时抽出的题必须与改之前逐题一致，用例锁死这一点。
+    """
+    if not isinstance(config, dict):
+        return DEFAULT_KP_SPREAD
+    raw = config.get("kp_spread")
+    if raw is None:
+        return DEFAULT_KP_SPREAD
+    v = _as_int(raw, field_name="kp_spread")
+    if v < 0 or v > 4:
+        raise ComposeConfigError(f"kp_spread 只能是 0–4，收到 {v}")
+    return v
+
+
+def _pick_spread(
+    pool: list[Candidate],
+    need: int,
+    *,
+    spread: int,
+    rng: random.Random,
+    seen: Counter,
+    max_per_node: int = DEFAULT_KP_MAX_PER_NODE,
+) -> list[Candidate]:
+    """从候选池里挑 `need` 道，尽量让同一知识点不扎堆。
+
+    ★★ 为什么用「扣分」而不是「硬上限」：
+
+      硬上限（同一知识点最多 3 道）在候选不足时会**直接造出缺口**。
+      老师看到「判断题差 2 道」，而真实原因是「同一个知识点最多 3 道」——
+      这条因果链他接不上，只会以为题库不够。
+
+      扣分是软的：真的没别的题了，同知识点的题照样被选中，只是排在后面。
+      缺口只由**真实的候选不足**决定，warning 里也说得清。
+
+    ★★ 扣分必须**每轮重算**：已经选中的同知识点越多，后面的题扣得越狠。
+      一次性打分再排序会让第 4 道同知识点的题和第 1 道同分，
+      那就退化成了「洗牌」——只是把扎堆往后挪了几位。
+
+    ★ `spread=0` 走**原路径**（排序 + 洗牌），保证与改之前逐题一致。
+    """
+    if need <= 0 or not pool:
+        return []
+    if spread <= 0:
+        ordered = sorted(pool, key=lambda c: c.id)
+        rng.shuffle(ordered)
+        return ordered[:need]
+
+    # ★★ 先按 id 排序再赋随机数：`rng.random()` 是**按遍历顺序**取值，
+    #   如果候选池本身的顺序不稳定（DB 没写 ORDER BY 时就是这样），
+    #   同一道题会分到不同的初始分，同 seed 也就抽不出同一批题。
+    #   验收脚本的「候选池乱序输入 → 同 seed 结果仍一致」当场抓到这一点。
+    ordered = sorted(pool, key=lambda c: c.id)
+    remaining: list[tuple[float, Candidate]] = [
+        (rng.random(), c) for c in ordered
+    ]
+    picked: list[Candidate] = []
+    local: Counter = Counter(seen)
+    unit = _SPREAD_PENALTY_UNIT * spread
+
+    while remaining and len(picked) < need:
+        best_i = 0
+        best_v: float | None = None
+        for i, (base, c) in enumerate(remaining):
+            v = base - sum(local[n] for n in c.node_ids) * unit
+            # 超过软上限 → 压到队尾（+10 而不是 +inf：候选真不够时仍能选中）
+            if c.node_ids and all(local[n] >= max_per_node for n in c.node_ids):
+                v -= 10.0
+            if best_v is None or v > best_v:
+                best_v = v
+                best_i = i
+        _, chosen = remaining.pop(best_i)
+        picked.append(chosen)
+        local.update(chosen.node_ids)
+    return picked
+
+
 def compose(
     *,
     config: Any,
@@ -439,6 +533,7 @@ def compose(
     required_nodes: tuple[int, ...] = (),
     exclude_ids: set[int] | None = None,
     allow_partial: bool = False,
+    spread: int = DEFAULT_KP_SPREAD,
 ) -> ComposePlan:
     """按规则从候选池组卷。
 
@@ -464,6 +559,9 @@ def compose(
     taken: set[int] = set()
 
     plans: list[SectionPlan] = []
+    # ★ 全卷级别的知识点计数：跨大题也要分散（选择题抽了 3 道齿轮传动，
+    #   判断题就不该再连着出同一知识点）
+    node_seen: Counter = Counter()
     for idx, sec in enumerate(sections):
         lo, hi = sec["difficulty_range"]
         plan = SectionPlan(
@@ -489,10 +587,12 @@ def compose(
                 continue
             # ★ 排序后再洗：让「同 seed 可复现」不依赖数据库返回顺序。
             #   `order_by("id")` 是稳定基准，`rng.shuffle` 在其上打乱。
-            pool.sort(key=lambda c: c.id)
-            rng.shuffle(pool)
+            # ★ 分散抽题（见 `_pick_spread`）：spread=0 时就是原来的
+            #   排序 + 洗牌 + 取前 N，逐题一致
             need = plan.need - plan.got
-            picked_here = pool[:need]
+            picked_here = _pick_spread(
+                pool, need, spread=spread, rng=rng, seen=node_seen,
+            )
 
             # ★★ 只在**真的从这里选了题**时才更新「实际生效区间」。
             #
@@ -513,6 +613,8 @@ def compose(
                 continue
             plan.picked.extend(picked_here)
             taken.update(c.id for c in picked_here)
+            for c in picked_here:
+                node_seen.update(c.node_ids)
             plan.effective_range = (d_lo, d_hi)
             plan.degrade_level = level
 

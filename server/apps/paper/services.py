@@ -45,8 +45,45 @@ A_PAPER_COMPOSE = "paper.compose"
 #: 是成绩争议时能还原的凭据。
 A_PAPER_TOTAL = "paper.total_score_change"
 
-#: 题干里表示「有图」的词。★ 用于识别「提到图但没图」的缺陷题。
-FIGURE_WORDS = ("如图", "下图", "上图", "图所示", "图1", "图 1", "见图", "示意图")
+def _node_spread(plan: Any, config: Any) -> dict[str, Any]:
+    """这份卷子的知识点分布（组卷结果回显用）。
+
+    ★ 只给三个数，多了老师不会看：
+      `nodes`       覆盖了几个知识点
+      `max_count`   最集中的那个知识点出了几道
+      `over_limit`  超过软上限（默认 4 道）的知识点有几个 —— 这是**提示**不是错误：
+                    真的没别的题了，多出几道同知识点也比组不成卷好
+    """
+    from collections import Counter
+
+    from apps.paper import composer as C
+
+    cnt: Counter = Counter()
+    for sec in plan.sections:
+        for cand in sec.picked:
+            for n in set(cand.node_ids):
+                cnt[n] += 1
+
+    spread = C.parse_spread(config)
+    if not cnt:
+        return {"spread": spread, "nodes": 0, "max_count": 0,
+                "over_limit": 0, "limit": C.DEFAULT_KP_MAX_PER_NODE}
+    return {
+        "spread": spread,
+        "nodes": len(cnt),
+        "max_count": max(cnt.values()),
+        "over_limit": sum(
+            1 for k in cnt.values() if k > C.DEFAULT_KP_MAX_PER_NODE),
+        "limit": C.DEFAULT_KP_MAX_PER_NODE,
+    }
+
+
+#: 题干里表示「有图」的词 —— **不在这里定义**。
+#: 唯一事实源是 `apps.questionbank.models.FIGURE_MENTION_KEYWORDS` +
+#: `mentions_figure()`：`Question.referenced_figure_missing` 与
+#: `QuestionQuerySet.usable_for_paper()` 都读那一份。
+#: ★ 这里原来有一份 `FIGURE_WORDS`（内容还不一样），且**没有任何使用点** ——
+#:   第二份判据迟早分叉，已删除。
 
 
 def _figure_scale_of(im: QuestionImage) -> float:
@@ -257,6 +294,8 @@ class PaperService:
             seed=seed,
             required_nodes=required_nodes,
             allow_partial=allow_partial,
+            # ★ 知识点分散强度：配置里没写就用默认（2），0 = 保持改之前的行为
+            spread=C.parse_spread(config),
         )
 
         # ── 4. 落库 ──
@@ -346,6 +385,9 @@ class PaperService:
             "warnings": plan.warnings(),
             "gaps": plan.gaps(),
             "candidate_truncated": truncated,
+            # ★ 知识点分布回显：老师能直接看到「这份卷子覆盖了几个知识点、
+            #   最集中的是哪个出了几道」，不用自己去数
+            "node_spread": _node_spread(plan, config),
         }
         return out
 
