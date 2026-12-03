@@ -22,7 +22,7 @@
  *   老师会拿两个口径的数据做对比。
  */
 import { ElMessage } from 'element-plus'
-import { computed, nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import * as A from '@/api/analytics'
@@ -528,7 +528,21 @@ async function submitFix(): Promise<void> {
   if (ok) fix.value = null
 }
 
-onMounted(async () => {
+/**
+ * 加载整页。
+ *
+ * ★★ 抽成函数是因为**路由参数会变**：考试条上点另一场，
+ *   `gotoExam` 走的是 `router.push({ name: 'AssignmentAnalytics', params: { id } })`
+ *   —— 同一个路由名，Vue 复用组件实例，`onMounted` 不会再执行。
+ *
+ *   症状：地址变成另一场作业，标题、分数分布、能力矩阵全是上一场的。
+ *   而「换一场看」正是考试条唯一的存在理由 —— 换不动等于这条功能是假的。
+ *
+ *   ★ 这是「新功能暴露既有缺陷」的又一例：以前只能从作业列表点进来，
+ *     永远是新的挂载，所以从来没暴露过。
+ */
+async function loadAll(): Promise<void> {
+  if (!id.value) return
   store.reset()
   await store.load(id.value)
   await store.loadStudents()
@@ -541,6 +555,13 @@ onMounted(async () => {
   void loadSummary()
   // ★ 考试条也不阻塞：主报告先出来
   void loadExams()
+}
+
+onMounted(() => void loadAll())
+
+// ★ 同一组件、不同 id：必须重新加载。删了这行「换一场看」就只是换了个网址。
+watch(id, (nid) => {
+  if (nid) void loadAll()
 })
 
 async function pick(sid: number): Promise<void> {
