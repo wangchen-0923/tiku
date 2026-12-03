@@ -25,6 +25,10 @@ import type { Course } from '@/api/knowledge'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import RowActions, { type RowAction } from '@/components/ui/RowActions.vue'
+import SelectionBar, { type BatchAction } from '@/components/ui/SelectionBar.vue'
+import {
+  failureSummary, runBatch, type BatchResult,
+} from '@/utils/batch'
 
 const router = useRouter()
 
@@ -308,7 +312,9 @@ async function handleDelete(row: PaperBrief): Promise<void> {
 }
 
 /** 行点击进组卷（与「组卷」按钮同一条路；按钮各自 stop） */
-function onRowClick(row: PaperBrief): void {
+function onRowClick(row: PaperBrief, column?: { type?: string }): void {
+  // ★ 勾选列与操作列不触发整行跳转：老师点复选框时不该被带走
+  if (column?.type === 'selection') return
   void router.push({ name: 'PaperCompose', params: { id: row.id } })
 }
 
@@ -325,6 +331,102 @@ async function handleDuplicate(row: PaperBrief): Promise<void> {
 function reload(): void {
   page.value = 1
   void load()
+}
+
+/* ── 批量操作（2026-12-04）──────────────────────────────────
+   ★ 只把「此刻真的能做的」放进批量条：
+     归档只对已定稿、删除只对草稿。混选时按钮上写明可作用几条，
+     剩下的不会被偷偷跳过 —— 数量对不上就是最典型的静默降级。 */
+const selected = ref<PaperBrief[]>([])
+const batchKey = ref('')
+const tableRef = ref<{ clearSelection: () => void } | null>(null)
+
+const batchActions = computed<BatchAction[]>(() => {
+  const archivable = selected.value.filter(
+    (r) => r.status === 'FINALIZED' && r.can_edit !== false,
+  )
+  const deletable = selected.value.filter((r) => r.status === 'DRAFT')
+  const acts: BatchAction[] = []
+  if (archivable.length) {
+    acts.push({ key: 'archive', label: `归档 ${archivable.length} 份` })
+  }
+  if (deletable.length) {
+    acts.push({ key: 'delete', label: `删除 ${deletable.length} 份`, danger: true })
+  }
+  return acts
+})
+
+function onSelectionChange(rows: PaperBrief[]): void {
+  selected.value = rows
+}
+
+function clearSelection(): void {
+  selected.value = []
+  tableRef.value?.clearSelection()
+}
+
+async function onBatch(key: string): Promise<void> {
+  if (key === 'archive') await batchArchive()
+  else if (key === 'delete') await batchDelete()
+}
+
+async function batchArchive(): Promise<void> {
+  const targets = selected.value.filter(
+    (r) => r.status === 'FINALIZED' && r.can_edit !== false,
+  )
+  if (!targets.length) return
+  try {
+    await ElMessageBox.confirm(
+      `归档选中的 ${targets.length} 份试卷？历史作答、成绩与卷面快照都会保留。`,
+      '批量归档',
+      { confirmButtonText: '归档', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  batchKey.value = 'archive'
+  try {
+    const r = await runBatch(targets.map((t) => t.id), (id) => api.archivePaper(id))
+    reportBatch('归档', r)
+    clearSelection()
+    await load()
+  } finally {
+    batchKey.value = ''
+  }
+}
+
+async function batchDelete(): Promise<void> {
+  const targets = selected.value.filter((r) => r.status === 'DRAFT')
+  if (!targets.length) return
+  try {
+    await ElMessageBox.confirm(
+      `删除选中的 ${targets.length} 份草稿？删除后不可恢复。`,
+      '批量删除',
+      { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  batchKey.value = 'delete'
+  try {
+    const r = await runBatch(targets.map((t) => t.id), (id) => api.deletePaper(id))
+    reportBatch('删除', r)
+    clearSelection()
+    await load()
+  } finally {
+    batchKey.value = ''
+  }
+}
+
+/** ★ 部分失败必须摊开说：成功 5 条、失败 1 条时只说「已完成」是撒谎 */
+function reportBatch(verb: string, r: BatchResult): void {
+  if (!r.failed.length) {
+    ElMessage.success(`已${verb} ${r.ok} 份`)
+    return
+  }
+  ElMessage.warning(
+    `已${verb} ${r.ok} 份，${r.failed.length} 份未成功：${failureSummary(r.failed)}`,
+  )
 }
 </script>
 
@@ -391,13 +493,25 @@ function reload(): void {
         </el-select>
         <el-button size="small" @click="load">刷新</el-button>
       </div>
+      <SelectionBar
+        :count="selected.length"
+        :total="rows.length"
+        :actions="batchActions"
+        :busy-key="batchKey"
+        @clear="clearSelection"
+        @action="onBatch"
+      />
       <el-table
+        ref="tableRef"
         v-loading="loading"
         :data="rows"
         row-key="id"
         class="pp-table"
         @row-click="onRowClick"
+        @selection-change="onSelectionChange"
       >
+        <!-- ★ 勾选列固定在最左：表格可横向滚动时，勾选框不能跟着跑出视野 -->
+        <el-table-column type="selection" width="44" fixed="left" />
         <el-table-column label="试卷" min-width="240">
           <template #default="{ row }">
             <div class="pp-title">{{ row.title }}</div>

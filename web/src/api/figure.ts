@@ -78,6 +78,11 @@ export interface FigureAsset {
   course_id: number
   created_at: string
   updated_at: string
+  /**
+   * 当前用户能否修改这张图（后端按 `created_by` 判定）。
+   * ★ 为 false 时抽屉以只读打开 —— 不要用「先让改、失败再提示」的方式。
+   */
+  can_edit?: boolean
 }
 
 export interface FigureFamily {

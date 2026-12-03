@@ -24,6 +24,8 @@ import type { PaperBrief } from '@/api/paper'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import RowActions, { type RowAction } from '@/components/ui/RowActions.vue'
+import SelectionBar, { type BatchAction } from '@/components/ui/SelectionBar.vue'
+import { failureSummary, runBatch } from '@/utils/batch'
 
 const router = useRouter()
 
@@ -162,6 +164,90 @@ async function handleCreate(): Promise<void> {
 function reload(): void {
   page.value = 1
   void load()
+}
+
+/* ── 批量操作（2026-12-04）──────────────────────────────────
+   ★ 三个动作各有自己的状态前提，互不重叠：
+       关闭收卷 → 只有「已发布」
+       归档     → 已发布 / 已关闭（草稿归档没有意义，它还没发出去）
+       删除     → 只有草稿
+     批量条按当前选中项实时算出可做几条，做不了的不会被静默放过。 */
+const selected = ref<A.AssignmentBrief[]>([])
+const batchKey = ref('')
+const tableRef = ref<{ clearSelection: () => void } | null>(null)
+
+const batchActions = computed<BatchAction[]>(() => {
+  const closable = selected.value.filter((r) => r.status === 'PUBLISHED')
+  const archivable = selected.value.filter(
+    (r) => r.status === 'PUBLISHED' || r.status === 'CLOSED',
+  )
+  const deletable = selected.value.filter((r) => r.status === 'DRAFT')
+  const acts: BatchAction[] = []
+  if (closable.length) {
+    acts.push({ key: 'close', label: `关闭收卷 ${closable.length} 份` })
+  }
+  if (archivable.length) {
+    acts.push({ key: 'archive', label: `归档 ${archivable.length} 份` })
+  }
+  if (deletable.length) {
+    acts.push({ key: 'delete', label: `删除 ${deletable.length} 份`, danger: true })
+  }
+  return acts
+})
+
+function onSelectionChange(rows: A.AssignmentBrief[]): void {
+  selected.value = rows
+}
+
+function clearSelection(): void {
+  selected.value = []
+  tableRef.value?.clearSelection()
+}
+
+async function onBatch(key: string): Promise<void> {
+  const targets = selected.value.filter((r) =>
+    key === 'close' ? r.status === 'PUBLISHED'
+      : key === 'archive' ? (r.status === 'PUBLISHED' || r.status === 'CLOSED')
+        : r.status === 'DRAFT',
+  )
+  if (!targets.length) return
+
+  const verb = key === 'close' ? '关闭收卷' : key === 'archive' ? '归档' : '删除'
+  const hint = key === 'close'
+    ? '关闭后学生不能再提交，已交的答卷仍可批改。'
+    : key === 'archive'
+      ? '归档后从默认列表收起，成绩与学情保留。'
+      : '删除后不可恢复，仅草稿可删。'
+  try {
+    await ElMessageBox.confirm(
+      `${verb}选中的 ${targets.length} 份作业？${hint}`,
+      `批量${verb}`,
+      { confirmButtonText: verb, cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+
+  batchKey.value = key
+  try {
+    const run = key === 'close'
+      ? (id: number) => A.closeAssignment(id)
+      : key === 'archive'
+        ? (id: number) => A.archiveAssignment(id)
+        : (id: number) => A.deleteAssignment(id)
+    const r = await runBatch(targets.map((t) => t.id), run)
+    if (!r.failed.length) {
+      ElMessage.success(`已${verb} ${r.ok} 份`)
+    } else {
+      ElMessage.warning(
+        `已${verb} ${r.ok} 份，${r.failed.length} 份未成功：${failureSummary(r.failed)}`,
+      )
+    }
+    clearSelection()
+    await load()
+  } finally {
+    batchKey.value = ''
+  }
 }
 
 function rowActions(row: A.AssignmentBrief): RowAction[] {
@@ -359,7 +445,23 @@ function boardGo(item: A.ProgressBoardItem): void {
         </el-select>
         <el-button size="small" @click="load">刷新</el-button>
       </div>
-      <el-table v-loading="loading" :data="rows" row-key="id" class="list-table">
+      <SelectionBar
+        :count="selected.length"
+        :total="rows.length"
+        :actions="batchActions"
+        :busy-key="batchKey"
+        @clear="clearSelection"
+        @action="onBatch"
+      />
+      <el-table
+        ref="tableRef"
+        v-loading="loading"
+        :data="rows"
+        row-key="id"
+        class="list-table"
+        @selection-change="onSelectionChange"
+      >
+        <el-table-column type="selection" width="44" fixed="left" />
         <!-- ★ 不显示 ID 列：它对老师没有意义，64px 却是压不进一屏的主因之一。
              要 ID 时在详情页 URL 上就能看到。 -->
         <el-table-column label="标题" min-width="180" show-overflow-tooltip>

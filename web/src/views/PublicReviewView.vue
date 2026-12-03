@@ -77,16 +77,34 @@ async function load(): Promise<void> {
     const data = await Q.listPublicReviewQueue({
       status: filters.status || undefined,
       keyword: filters.keyword || undefined,
-      limit: 200,
+      limit: pageSize.value,
+      offset: (page.value - 1) * pageSize.value,
     })
     queue.value = data
     rows.value = data.items
+    total.value = data.total ?? data.items.length
   } catch (e) {
     errorMsg.value = String((e as Error)?.message ?? e)
     rows.value = []
   } finally {
     loading.value = false
   }
+}
+
+/**
+ * 分页（2026-12-04）。
+ *
+ * ★ 原来固定 `limit: 200`，看着像「一页全给你」，实际是**静默截断**：
+ *   第 201 道待审题不会报错，也不会出现在任何地方，审核员永远不知道它存在。
+ *   现在按页取，并把总数写出来 —— 数字对不上时能一眼看见。
+ */
+const page = ref(1)
+const pageSize = ref(20)
+const total = ref(0)
+
+function reload(): void {
+  page.value = 1
+  void load()
 }
 
 /** 详情抽屉（**必须走 public 详情端点**：待审题走普通端点会 404）。 */
@@ -295,7 +313,7 @@ onMounted(() => void load())
 
     <section class="zf-card">
       <div class="zf-card__body filter-bar">
-        <el-select v-model="filters.status" style="width: 140px" @change="load">
+        <el-select v-model="filters.status" style="width: 140px" @change="reload">
           <el-option
             v-for="s in statusOptions"
             :key="s.value"
@@ -308,8 +326,8 @@ onMounted(() => void load())
           placeholder="搜索题干"
           clearable
           style="max-width: 240px"
-          @keyup.enter="load"
-          @clear="load"
+          @keyup.enter="reload"
+          @clear="reload"
         />
         <el-button size="small" :disabled="!selected.length" @click="batch('APPROVE')">
           批量通过（{{ selected.length }}）
@@ -447,10 +465,23 @@ onMounted(() => void load())
               : '没有待审核题目'"
             :action-text="filters.keyword || filters.status !== 'PENDING_REVIEW'
               ? '清空筛选' : ''"
-            @action="filters.keyword = ''; filters.status = 'PENDING_REVIEW'; load()"
+            @action="filters.keyword = ''; filters.status = 'PENDING_REVIEW'; reload()"
           />
         </template>
       </el-table>
+
+      <div class="pager">
+        <el-pagination
+          v-model:current-page="page"
+          v-model:page-size="pageSize"
+          :total="total"
+          :page-sizes="[20, 50, 100]"
+          layout="total, sizes, prev, pager, next"
+          background
+          @current-change="load"
+          @size-change="reload"
+        />
+      </div>
     </section>
 
     <!-- 详情：走 `/questions/public/{id}/`，待审状态也能看 -->
@@ -557,6 +588,13 @@ onMounted(() => void load())
   align-items: center;
   gap: var(--zf-space-3);
   flex-wrap: wrap;
+}
+/* 分页与表格同卡：上边用极细分隔线收尾，两端对齐不居中飘着 */
+.pager {
+  display: flex;
+  justify-content: flex-end;
+  padding: var(--zf-space-3) var(--zf-space-4);
+  border-top: 1px solid var(--zf-border-subtle);
 }
 .stem-link {
   color: var(--zf-text-primary);

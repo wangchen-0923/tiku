@@ -120,8 +120,12 @@ class FigureAssetListCreateView(APIView):
             copyright_note=v.get("copyright_note") or "",
             usable_publicly=bool(v.get("usable_publicly")),
             status=v.get("status") or LifecycleStatus.DRAFT,
+            created_by_id=request.user.pk,
         )
-        return created(FigureAssetSerializer(obj).data, message="图片已入库")
+        return created(
+            FigureAssetSerializer(obj, context={"request": request}).data,
+            message="图片已入库",
+        )
 
 
 class FigureAssetDetailView(APIView):
@@ -151,7 +155,10 @@ class FigureAssetDetailView(APIView):
             setattr(obj, k, v)
         obj.full_clean()
         obj.save()
-        return ok(FigureAssetSerializer(obj).data, message="已保存")
+        return ok(
+            FigureAssetSerializer(obj, context={"request": request}).data,
+            message="已保存",
+        )
 
     def delete(self, request: Request, pk: int) -> Response:
         """软删。

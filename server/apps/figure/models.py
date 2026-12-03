@@ -195,6 +195,16 @@ class FigureFamily(SoftDeleteModel):
     )
     note = models.CharField(_("说明"), max_length=200, blank=True, default="")
 
+    # ── 归属（2026-12-04）──
+    # ★★ 这一列是图库写权限的**唯一依据**。没有它时
+    #   `can_write_content()` 会在 `getattr(obj, "created_by_id")` 上抛
+    #   `AttributeError` —— 表现成「点编辑 500」，而不是「403 不能改」。
+    #   为空表示历史数据未回填（本迁移已按课程归属人回填），仅管理员可改。
+    created_by = models.ForeignKey(
+        "accounts.User", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+", verbose_name=_("创建人"),
+    )
+
     objects = FigureFamilyManager()
 
     class Meta:
@@ -350,6 +360,14 @@ class FigureAsset(SoftDeleteModel):
     status = models.CharField(
         _("生命周期"), max_length=20, choices=LifecycleStatus.choices,
         default=LifecycleStatus.DRAFT,
+    )
+
+    # ── 归属（2026-12-04）──
+    # ★★ 同 `FigureFamily.created_by`：写权限只认创建者，
+    #   缺这一列时权限函数抛 `AttributeError`，编辑图片直接 500。
+    created_by = models.ForeignKey(
+        "accounts.User", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+", verbose_name=_("创建人"),
     )
 
     objects = FigureAssetManager()

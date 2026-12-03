@@ -36,6 +36,8 @@ import type { TreeNode } from '@/api/knowledge'
 import { useAuthStore } from '@/stores/auth'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
+import SelectionBar, { type BatchAction } from '@/components/ui/SelectionBar.vue'
+import { failureSummary, runBatch } from '@/utils/batch'
 
 const route = useRoute()
 const router = useRouter()
@@ -365,33 +367,86 @@ function showAiDrafts(): void {
   ElMessage.success('已切到「草稿」视图；审阅通过后才会进入可组卷的题')
 }
 
+/* ── 批量操作（2026-12-04 统一到 SelectionBar）────────────────
+   ★ 与试卷/作业/答题卡同一套：勾选后出现在表格上方，右上角是动作。
+     原来这里是固定在屏幕底部的胶囊浮条 —— 和另外三张表两套语言，
+     而且浮条会盖住最后几行与分页。 */
+const batchKey = ref('')
+
+const batchActions = computed<BatchAction[]>(() => {
+  const approvable = selected.value.filter(
+    (q) => q.status === 'DRAFT' || q.status === 'PENDING_REVIEW',
+  )
+  const deletable = selected.value.filter((q) => q.status === 'DRAFT')
+  const acts: BatchAction[] = []
+  if (approvable.length) {
+    acts.push({ key: 'approve', label: `通过 ${approvable.length} 题` })
+  }
+  if (deletable.length) {
+    acts.push({ key: 'delete', label: `删除 ${deletable.length} 题`, danger: true })
+  }
+  return acts
+})
+
+async function onBatch(key: string): Promise<void> {
+  if (key === 'approve') await batchApprove()
+  else if (key === 'delete') await batchDelete()
+}
+
 /** 批量审核通过 */
 async function batchApprove(): Promise<void> {
-  if (!selected.value.length) {
-    ElMessage.warning('请先勾选题目')
+  const targets = selected.value.filter(
+    (q) => q.status === 'DRAFT' || q.status === 'PENDING_REVIEW',
+  )
+  if (!targets.length) return
+  batchKey.value = 'approve'
+  try {
+    // ★ 审核入参是 `action`，不是 `approve`
+    const r = await runBatch(targets.map((q) => q.id), (id) =>
+      Q.approveQuestion(id, { action: 'APPROVE' }),
+    )
+    await Promise.all([load(), loadStats(), loadCounts()])
+    if (r.failed.length) {
+      ElMessage.warning(
+        `${r.ok} 题已通过，${r.failed.length} 题失败：${failureSummary(r.failed)}`,
+      )
+    } else {
+      ElMessage.success(`${r.ok} 题已通过`)
+    }
+    clearSelection()
+  } finally {
+    batchKey.value = ''
+  }
+}
+
+/** 批量删除：只对草稿开放 —— 已通过的题可能已被组卷引用，删了会让卷子缺题 */
+async function batchDelete(): Promise<void> {
+  const targets = selected.value.filter((q) => q.status === 'DRAFT')
+  if (!targets.length) return
+  try {
+    await ElMessageBox.confirm(
+      `删除选中的 ${targets.length} 道草稿题？删除后不可恢复。`,
+      '批量删除题目',
+      { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
     return
   }
-  const ids = selected.value.map((q) => q.id)
-  let ok = 0
-  const failed: string[] = []
-  for (const id of ids) {
-    try {
-      // ★ 审核入参是 `action`，不是 `approve`
-      await Q.approveQuestion(id, { action: 'APPROVE' })
-      ok += 1
-    } catch (e) {
-      failed.push(`#${id}（${e instanceof Error ? e.message : '失败'}）`)
+  batchKey.value = 'delete'
+  try {
+    const r = await runBatch(targets.map((q) => q.id), (id) => Q.deleteQuestion(id))
+    await Promise.all([load(), loadStats(), loadCounts()])
+    if (r.failed.length) {
+      ElMessage.warning(
+        `已删除 ${r.ok} 题，${r.failed.length} 题未成功：${failureSummary(r.failed)}`,
+      )
+    } else {
+      ElMessage.success(`已删除 ${r.ok} 题`)
     }
+    clearSelection()
+  } finally {
+    batchKey.value = ''
   }
-  await load()
-  await loadStats()
-  await loadCounts()
-  if (failed.length) {
-    ElMessage.warning(`${ok} 题已通过，${failed.length} 题失败：${failed.slice(0, 3).join('；')}`)
-  } else {
-    ElMessage.success(`${ok} 题已通过`)
-  }
-  clearSelection()
 }
 
 const studentStatus = (s: string): 'success' | 'info' | 'warning' | 'danger' =>
@@ -1157,6 +1212,17 @@ function onHeaderCommand(command: string): void {
         </div>
       </div>
 
+      <SelectionBar
+        v-if="!isPublic"
+        :count="selected.length"
+        :total="rows.length"
+        :actions="batchActions"
+        :busy-key="batchKey"
+        empty-hint="所选题目都已通过审核，没有可批量执行的动作"
+        @clear="clearSelection"
+        @action="onBatch"
+      />
+
       <el-table
         v-if="viewMode === 'list'"
         ref="tableRef"
@@ -1469,17 +1535,6 @@ function onHeaderCommand(command: string): void {
       </div>
     </section>
 
-    <!-- ★ 批量浮条：勾选后出现，取消勾选即消失 —— 不再占着筛选条里的位置 -->
-    <transition name="batchup">
-      <div v-if="!isPublic && selected.length" class="batchbar">
-        <span>已选 <b>{{ selected.length }}</b> 题</span>
-        <div class="sp"></div>
-        <el-button size="small" @click="clearSelection">取消选择</el-button>
-        <el-button size="small" type="primary" @click="batchApprove">
-          批量通过
-        </el-button>
-      </div>
-    </transition>
     </template>
 
     <QuestionDetailDrawer
@@ -2059,34 +2114,6 @@ function onHeaderCommand(command: string): void {
   justify-content: flex-end;
   padding: var(--zf-space-4) var(--zf-space-5);
   border-top: 1px solid var(--zf-border-subtle);
-}
-
-/* ════ 批量浮条 ════ */
-.batchbar {
-  position: fixed;
-  left: 50%;
-  bottom: 24px;
-  transform: translateX(-50%);
-  z-index: 30;
-  display: flex;
-  align-items: center;
-  gap: var(--zf-space-3);
-  min-width: 380px;
-  padding: 10px 18px;
-  background: var(--zf-bg-surface, #fff);
-  border: 1px solid var(--zf-border-subtle);
-  border-radius: 999px;
-  box-shadow: 0 8px 24px rgba(28, 28, 26, 0.14);
-  font-size: var(--zf-text-sm);
-}
-.batchup-enter-active,
-.batchup-leave-active {
-  transition: opacity 160ms ease, transform 160ms ease;
-}
-.batchup-enter-from,
-.batchup-leave-to {
-  opacity: 0;
-  transform: translate(-50%, 10px);
 }
 
 /* ════ 双轨 ════ */

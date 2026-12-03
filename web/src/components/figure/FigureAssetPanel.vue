@@ -247,7 +247,11 @@ defineExpose({ reload: load })
             </span>
           </div>
           <div class="fcard__body">
-            <div class="fcard__title" :title="a.title">{{ a.title }}</div>
+            <div class="fcard__title" :title="a.title">
+              {{ a.title }}
+              <!-- ★ 别人的图：先在卡片上说明，别等老师点进去才发现改不了 -->
+              <span v-if="a.can_edit === false" class="fcard__ro">只读</span>
+            </div>
             <div class="fcard__meta">{{ metaLine(a) }}</div>
             <div v-if="a.family_name" class="fcard__family">
               {{ a.family_name }}
@@ -377,6 +381,18 @@ defineExpose({ reload: load })
   color: var(--zf-text-primary);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 只读标记：跟着标题走，不抢标题的宽度 —— 超出仍以省略号收尾 */
+.fcard__ro {
+  margin-left: 6px;
+  padding: 0 5px;
+  border: 1px solid var(--zf-border);
+  border-radius: var(--zf-radius-xs);
+  color: var(--zf-text-tertiary);
+  font-size: 10px;
+  font-weight: 400;
+  vertical-align: 1px;
 }
 
 .fcard__meta {

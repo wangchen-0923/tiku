@@ -32,6 +32,8 @@ const panel = ref<InstanceType<typeof FigureAssetPanel> | null>(null)
 
 const drawerOpen = ref(false)
 const editAssetId = ref<number | null>(null)
+/** 当前打开的底图是否只读（别人创建的图） */
+const editingReadonly = ref(false)
 const uploads = ref<UploadedAsset[]>([])
 
 onMounted(async () => {
@@ -46,14 +48,22 @@ onMounted(async () => {
   }
 })
 
+/**
+ * 打开底图抽屉。
+ *
+ * ★ 别人的图以**只读**打开（2026-12-04）：图库写权限只认创建者，
+ *   直接给可编辑表单，老师填完点保存才吃到 403 —— 白干一遍。
+ */
 function openEdit(a: FigureAsset): void {
   editAssetId.value = a.id
+  editingReadonly.value = a.can_edit === false
   uploads.value = []
   drawerOpen.value = true
 }
 
 function openCreate(assets: UploadedAsset[]): void {
   editAssetId.value = null
+  editingReadonly.value = false
   uploads.value = assets
   drawerOpen.value = true
 }
@@ -102,6 +112,7 @@ function reload(): void {
       :asset-id="editAssetId"
       :uploads="uploads"
       :course-id="courseId"
+      :readonly="editingReadonly"
       @saved="reload"
     />
   </div>

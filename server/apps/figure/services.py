@@ -361,6 +361,9 @@ class FigureFamilyService:
             subject_shape=subject_shape.strip(),
             status=LifecycleStatus.DRAFT,
             note="导入页四选项图拆分生成",
+            # ★ 形参早就在签名里，但函数体一直没用它 —— 典型的
+            #   「调用方传了、实现悄悄丢了」，界面上看不出任何异常。
+            created_by_id=created_by_id,
         )
         for i, aid in enumerate(asset_ids):
             is_correct = i == correct_index
@@ -380,6 +383,7 @@ class FigureFamilyService:
                 defect_kind="",
                 source_type=FigureSourceType.SELF_DRAWN,
                 status=LifecycleStatus.DRAFT,
+                created_by_id=created_by_id,
             )
         return family
 
@@ -567,6 +571,7 @@ class FigureAssetService:
         copyright_note: str = "",
         usable_publicly: bool = False,
         status: str = LifecycleStatus.DRAFT,
+        created_by_id: int | None = None,
     ) -> FigureAsset:
         obj = FigureAsset(
             org_id=org_id,
@@ -583,6 +588,9 @@ class FigureAssetService:
             copyright_note=copyright_note,
             usable_publicly=usable_publicly,
             status=status,
+            # ★ 写权限只认创建者（`can_write_content`）。不写这一列，
+            #   新建的图立刻变成「谁都改不了」的无主资产。
+            created_by_id=created_by_id,
         )
         obj.full_clean()
         obj.save()

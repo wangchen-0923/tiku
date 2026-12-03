@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from rest_framework import serializers
 
+from apps.common.serializers import ContentPermissionMixin
+
 from .models import (
     Arrangement,
     DefectKind,
@@ -23,8 +25,11 @@ from .models import (
 )
 
 
-class FigureAssetSerializer(serializers.ModelSerializer):
+class FigureAssetSerializer(ContentPermissionMixin, serializers.ModelSerializer):
     """底图输出。
+
+    ★ `can_edit` 来自 `ContentPermissionMixin`：图库写权限只认创建者。
+      前端据此把别人的图以**只读**打开，而不是「能填、保存才 403」。
 
     ★ `thumb_url` 由 `media.Asset.thumb_keys` 拼——不在这里现算，靠
       `asset_thumb` 上下文预置；没有就返回空串而不是报错（老图可能还没缩略图）。
@@ -54,7 +59,7 @@ class FigureAssetSerializer(serializers.ModelSerializer):
             "tags", "question_types",
             "family", "family_name", "family_role", "defect_kind",
             "source_type", "copyright_note", "usable_publicly", "status",
-            "course_id", "created_at", "updated_at",
+            "course_id", "created_at", "updated_at", "can_edit",
         ]
         read_only_fields = ["created_at", "updated_at"]
 

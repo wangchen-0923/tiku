@@ -46,6 +46,12 @@ const props = defineProps<{
   uploads: UploadedAsset[]
   /** 新建态必须知道归到哪门课 */
   courseId: number | undefined
+  /**
+   * 只读态（2026-12-04）：图库的写权限只认创建者，别人建的图能看不能改。
+   * ★ 只读时**不渲染保存/删除**，而不是渲染成禁用 —— 一排灰按钮
+   *   仍然在说「这里本来能改」，而事实是这张图不归你。
+   */
+  readonly?: boolean
 }>()
 const emit = defineEmits<{
   'update:modelValue': [v: boolean]
@@ -342,7 +348,19 @@ const title = computed(() => {
         />
       </div>
 
-      <el-form label-width="84px" label-position="left">
+      <!-- ★ 只读说明放在表单之前：看到「不能改」再去看灰掉的字段，
+           比改完点保存被 403 更省事 -->
+      <el-alert
+        v-if="readonly"
+        type="info"
+        :closable="false"
+        show-icon
+        title="这张图由其他老师创建，你只能查看"
+        description="图库按创建者归属；需要调整请让创建者修改，或另传一张自己的图。"
+        class="fd__readonly"
+      />
+
+      <el-form label-width="84px" label-position="left" :disabled="readonly">
         <el-form-item label="图名" required>
           <el-input v-model="form.title" maxlength="200" placeholder="如：支架主视图" />
         </el-form-item>
@@ -500,8 +518,9 @@ const title = computed(() => {
           </div>
         </div>
 
-        <!-- ══════════ 标注 ══════════ -->
+        <!-- ══════════ 标注（只读态整块不出现：标注也是写操作） ══════════ -->
         <FigureAnnotationSection
+          v-if="!readonly"
           :figure-id="asset.id"
           :asset-id="asset.asset_id"
           :width="asset.width"
@@ -511,19 +530,19 @@ const title = computed(() => {
 
       <div class="fd__foot">
         <el-button
-          v-if="!isCreate"
+          v-if="!isCreate && !readonly"
           type="danger"
           plain
           @click="remove"
         >
           删除
         </el-button>
-        <span v-if="!isCreate && asset?.family" class="fd__hint fd__hint--inline">
+        <span v-if="!isCreate && !readonly && asset?.family" class="fd__hint fd__hint--inline">
           这张图在族「{{ asset.family_name }}」里，需先移出族才能删除。
         </span>
         <div class="fd__spacer" />
-        <el-button @click="visible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="save">
+        <el-button @click="visible = false">{{ readonly ? '关闭' : '取消' }}</el-button>
+        <el-button v-if="!readonly" type="primary" :loading="saving" @click="save">
           {{
             isCreate
               ? idx < queueSize - 1
@@ -596,6 +615,10 @@ const title = computed(() => {
   display: flex;
   gap: var(--zf-space-2);
   align-items: center;
+}
+
+.fd__readonly {
+  margin-bottom: var(--zf-space-3);
 }
 
 .fd__foot {

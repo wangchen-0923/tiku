@@ -704,6 +704,11 @@ function onRosterAction(key: string, row: G.GradingRosterRow): void {
   if (key === 'detail') openDetail(row)
 }
 
+/** 手机卡片上只放一个动作：当前状态最该做的那件事（批改 / 录分 / 看详情） */
+function primaryAction(row: G.GradingRosterRow): RowAction | undefined {
+  return rosterActions(row)[0]
+}
+
 function onScoreAction(key: string, row: G.ScoreRow): void {
   if (key === 'modify') void handleModify(row)
   if (key === 'void') void handleVoid(row)
@@ -821,6 +826,63 @@ function onHeaderCommand(command: string): void {
             清除
           </el-button>
         </div>
+        <!-- ★ 手机端名单改卡片（2026-12-04）：
+             390px 下表格要横向滚才能看到得分与状态，而「谁还没批、得几分」
+             正是老师站在教室里最想一眼看到的两件事。 -->
+        <ul class="gw-cards">
+          <li
+            v-for="row in pagedRosterRows"
+            :key="row.student_id ?? row.student_no"
+            class="gw-card"
+          >
+            <div class="gw-card__top">
+              <div class="gw-card__who">
+                <b>{{ row.student_name }}</b>
+                <span>{{ row.student_no }}</span>
+              </div>
+              <div class="gw-card__score">
+                <template v-if="row.total_score !== null">
+                  <b>{{ row.total_score }}</b>
+                  <small>分</small>
+                </template>
+                <small v-else class="gw-card__noscore">未出分</small>
+              </div>
+            </div>
+            <div class="gw-card__mid">
+              <el-tag size="small" :type="rowStateTone(row)" effect="light">
+                {{ rowStateLabel(row) }}
+              </el-tag>
+              <!-- ★ 机器判 0/0（没有客观题可判）不显示：它只是噪音，
+                   还会让人误以为「机器一道都没判」 -->
+              <span
+                v-if="row.submitted && row.auto_item_count"
+                class="gw-card__fact"
+              >
+                机器 {{ row.scored_auto }}/{{ row.auto_item_count }}
+              </span>
+              <span v-if="row.needs_review" class="gw-card__fact is-bad">
+                待复核 {{ row.needs_review }}
+              </span>
+              <span v-if="row.remaining_manual" class="gw-card__fact is-bad">
+                待录分 {{ row.remaining_manual }}
+              </span>
+            </div>
+            <div class="gw-card__foot">
+              <span class="gw-card__src">{{ sourceText(row) }}</span>
+              <el-button
+                size="small"
+                :type="primaryAction(row)?.key === 'grade' ? 'primary' : 'default'"
+                :disabled="primaryAction(row)?.disabled"
+                @click="primaryAction(row) && onRosterAction(primaryAction(row)!.key, row)"
+              >
+                {{ primaryAction(row)?.label ?? '详情' }}
+              </el-button>
+            </div>
+          </li>
+          <li v-if="!rosterLoading && !pagedRosterRows.length" class="gw-card is-empty">
+            名单里还没有学生
+          </li>
+        </ul>
         <el-table
           v-loading="rosterLoading"
           :data="pagedRosterRows"
@@ -1537,6 +1599,102 @@ function onHeaderCommand(command: string): void {
   :deep(.grading-detail-dialog .el-dialog__body) { height: 75vh; }
   .detail-body { flex-direction: column; }
   .scan-pane { width: 100%; height: 40vh; }
+}
+
+/* ── 手机名单卡片（2026-12-04）─────────────────────────────
+   ★ 只在 ≤720px 出现：桌面/平板上八列表格更快扫读，不需要卡片。
+   ★ 顺序按「老师最想先看到的」排：姓名 → 得分 → 状态 → 待办 → 动作。 */
+.gw-cards { display: none; }
+
+@media (max-width: 720px) {
+  .gw-table { display: none; }
+  .roster-pager { padding-left: 0; padding-right: 0; }
+  /* 手机上「每页 20 条」与总条数占掉半行，翻页键才是要点的 */
+  .roster-pager :deep(.el-pagination__sizes),
+  .roster-pager :deep(.el-pagination__total) { display: none; }
+
+  .gw-cards {
+    display: grid;
+    gap: 8px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .gw-card {
+    display: grid;
+    gap: 8px;
+    padding: 12px 14px;
+    border: 1px solid var(--zf-border-subtle);
+    border-radius: var(--zf-radius-md);
+    background: var(--zf-bg-surface);
+  }
+  .gw-card.is-empty {
+    color: var(--zf-text-tertiary);
+    font-size: var(--zf-text-sm);
+    text-align: center;
+  }
+  .gw-card__top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--zf-space-3);
+  }
+  .gw-card__who {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+  }
+  .gw-card__who b {
+    font-size: var(--zf-text-md);
+    font-weight: var(--zf-weight-semibold);
+    color: var(--zf-text-primary);
+  }
+  .gw-card__who span {
+    color: var(--zf-text-tertiary);
+    font-size: var(--zf-text-xs);
+    font-variant-numeric: tabular-nums;
+  }
+  .gw-card__score {
+    flex: none;
+    display: flex;
+    align-items: baseline;
+    gap: 2px;
+  }
+  .gw-card__score b {
+    font-size: var(--zf-text-xl);
+    font-variant-numeric: tabular-nums;
+    color: var(--zf-text-primary);
+  }
+  /* 未出分不做成一个大破折号：那是「0 分」的视觉近亲 */
+  .gw-card__noscore { color: var(--zf-text-tertiary); }
+  .gw-card__score small {
+    color: var(--zf-text-tertiary);
+    font-size: var(--zf-text-xs);
+  }
+  .gw-card__mid {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .gw-card__fact {
+    color: var(--zf-text-secondary);
+    font-size: var(--zf-text-xs);
+    font-variant-numeric: tabular-nums;
+  }
+  .gw-card__fact.is-bad { color: var(--zf-danger); }
+  .gw-card__foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--zf-space-3);
+    padding-top: 8px;
+    border-top: 1px dashed var(--zf-border-subtle);
+  }
+  .gw-card__src {
+    color: var(--zf-text-tertiary);
+    font-size: var(--zf-text-xs);
+  }
 }
 .scan-page-tabs {
   flex: none;
