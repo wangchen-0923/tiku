@@ -79,7 +79,17 @@ def cleanup(org_id: int) -> None:
                 "DELETE FROM score_result WHERE assignment_id = %s", [a.id])
             cur.execute("DELETE FROM response WHERE assignment_id = %s", [a.id])
         a.hard_delete()
-    KnowledgeMastery._base_manager.filter(org_id=org_id).delete()
+    # ★★ 只清**自己造的学生**，不按 org 全删（2026-12-03）。
+    #
+    #    原来写的是 `filter(org_id=org_id).delete()` —— 跑一次把全机构
+    #    **931 行**掌握度清空，界面上每个班的学情画布全灰，而脚本自己
+    #    的断言全绿（它只关心自己造的那一份）。
+    #
+    #    这和 `verify_response_services` 删 1679 条评分是同一个模式：
+    #    清理只写 org，没写「哪些是我造的」。
+    #    本脚本自建的学生统一是 `test_pr_*`，按它删。
+    KnowledgeMastery._base_manager.filter(
+        student__username__startswith="test_pr_").delete()
     for p in Paper._base_manager.filter(org_id=org_id):
         if p.title.startswith("TEST") or p.is_personalized:
             # ★★ 先清掉**引用这张卷的作业**（2026-11-23）：`Assignment.paper`

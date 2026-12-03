@@ -164,6 +164,10 @@ WATERLINE_MODELS = (
     ("PaperItem", "paper", "卷面题"),
     ("Response", "response", "作答"),
     ("Assignment", "assignment", "作业"),
+    # ★ 派生表也盯（2026-12-03 补）：`KnowledgeMastery` 被脚本按 org 清空过
+    #   931 行，而前四张表纹丝不动 —— 只盯源数据会漏掉「界面直接用的派生数据」。
+    #   派生表允许被**重算**（行数可能变），但**掉到 0** 一定是被清了。
+    ("KnowledgeMastery", "analytics", "掌握度"),
 )
 
 
