@@ -140,6 +140,91 @@ def _parse(out: str, rc: int) -> tuple[str, int | None, int | None]:
     return "", None, None
 
 
+#: 数据水位线要盯的表，以及「掉行数意味着什么」。
+#:
+#: ★★ 为什么需要（2026-12-03）：
+#:
+#:   某次验证跑完，班级 257 的 **1679 条 `ScoreResult` 全空**，
+#:   而 209 个脚本**全部报得通**。原因是这些脚本对真实数据的破坏
+#:   不在任何一条断言的覆盖范围内 —— 它们只断言「我造的那份数据对不对」。
+#:
+#:   真凶没锁死（每个脚本都用自建 org，grep 也找不到裸的整表 delete），
+#:   最可能是某个脚本对**真实试卷**跑了组卷（`compose_by_rule` 会先清卷面题，
+#:   `ScoreResult.paper_item` 是 CASCADE）。三道门已补：
+#:     · `verify_paper_draft_lock.py` 锁定稿卷的结构
+#:     · `seed_demo_scores.cleanup` 无清单不删
+#:     · 本水位线
+#:
+#:   水位线不抓凶手，只保证**下一次一定被发现**：
+#:   跑完全量，行数掉了就红，而不是等到截图发现一屏「未录成绩」。
+#: `(模型名, app_label, 中文含义)` —— ★ 第二项是 **app_label**，
+#: 不是模块路径：`apps.get_model("grading", "ScoreResult")`。
+WATERLINE_MODELS = (
+    ("ScoreResult", "grading", "学生评分"),
+    ("PaperItem", "paper", "卷面题"),
+    ("Response", "response", "作答"),
+    ("Assignment", "assignment", "作业"),
+)
+
+
+def _waterline(env: dict[str, str]) -> dict[str, int] | None:
+    """取关键表行数快照。取不到就返回 `None`（不阻断跑全量）。
+
+    ★ 用**独立子进程**取，不 import 到本进程：本脚本只是调度器，
+      自己连库会把连接和子进程搅在一起（那些脚本都在同一个库上跑）。
+    """
+    code = (
+        "import json, sys\n"
+        "import django\n"
+        "django.setup()\n"
+        "from django.apps import apps\n"
+        "out = {}\n"
+        f"for name, app, _label in {WATERLINE_MODELS!r}:\n"
+        "    out[name] = apps.get_model(app, name).objects.count()\n"
+        "print('WATERLINE=' + json.dumps(out))\n"
+    )
+    try:
+        p = subprocess.run(
+            [PY, "-c", code], cwd=str(HERE), env=env,
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=60,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    for ln in (p.stdout or "").splitlines():
+        if ln.startswith("WATERLINE="):
+            import json as _json
+            try:
+                return _json.loads(ln[len("WATERLINE="):])
+            except Exception:  # noqa: BLE001
+                return None
+    return None
+
+
+def diff_waterline(
+    before: dict[str, int] | None,
+    after: dict[str, int] | None,
+) -> list[tuple[str, str, int, int]]:
+    """对比两次快照，返回**行数下降**的表：`[(label, name, before, after)]`。
+
+    ★ 抽成纯函数是为了能被断言：告警逻辑本身如果没测过，
+      「它会在该响的时候响」就只是推测。
+      实测踩过的同类：`_watch` 的退步方向写反，用例没覆盖就一直静默。
+
+    ★ 只报**下降**，不报上升：验证脚本自建数据后忘了清理会让行数上升，
+      那是脏数据，不是数据丢失 —— 两者的处理方式完全不同。
+    """
+    if not before or not after:
+        return []
+    dropped: list[tuple[str, str, int, int]] = []
+    for name, _app, label in WATERLINE_MODELS:
+        b = before.get(name, 0)
+        a = after.get(name, 0)
+        if a < b:
+            dropped.append((label, name, b, a))
+    return dropped
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default="", help="只跑名字含这些关键字的（逗号分隔）")
@@ -162,6 +247,9 @@ def main() -> int:
     env = _env()
     rows: list[dict] = []
     t_all = time.time()
+
+    # ★ 数据水位线：跑前记一次，跑完再记一次。掉了就是**验证把真实数据删了**。
+    wl_before = _waterline(env)
 
     print(f"共 {len(files)} 个脚本 · 真库 postgres:15433 · 逐个串行\n")
     for i, f in enumerate(files, 1):
@@ -228,6 +316,9 @@ def main() -> int:
     bad = [r for r in rows if r["status"] not in ("OK", "VERDICT")]
     total = time.time() - t_all
 
+    # ★ 跑完再取一次水位线（放在汇总之前，证据文件要用）
+    wl_after = _waterline(env)
+
     lines = [
         "# 全量验收复跑",
         "",
@@ -252,6 +343,30 @@ def main() -> int:
         lines.append(
             f"| {i} | `{r['name']}` | {cell} "
             f"| {r['summary'] or '—'} | {r['elapsed']:.0f}s |")
+    # ★★ 数据水位线：掉行数必须在证据里留痕（不是只 print 一下）。
+    #    209 个脚本全绿而 1679 条评分消失，就是「绿」这个信号不够用。
+    dropped = diff_waterline(wl_before, wl_after)
+    if wl_before and wl_after:
+        lines += ["", "## 数据水位线", ""]
+        if dropped:
+            lines += [
+                "**★ 跑完有表行数下降 —— 验证过程删掉了真实数据：**", "",
+                "| 表 | 含义 | 跑前 | 跑后 | 少了 |",
+                "|---|---|---|---|---|",
+            ]
+            for label, name, b, af in dropped:
+                lines.append(f"| `{name}` | {label} | {b} | {af} | **{b - af}** |")
+            lines += [
+                "",
+                "> 这些表不该被验证脚本改动。先查是哪条脚本动了真实数据，"
+                "再用 `scripts/seed_demo_scores.py` 重建演示成绩。",
+            ]
+        else:
+            parts = "、".join(
+                f"{label} {wl_after.get(name, 0)}" for name, _m, label in WATERLINE_MODELS
+            )
+            lines.append(f"跑前跑后一致（{parts}）。")
+
     if verdict:
         lines += ["", "## 如实判红（业务未实现 / 数据不具备，**不是脚本故障**）", ""]
         for r in verdict:
@@ -273,6 +388,15 @@ def main() -> int:
         print("真故障：")
         for r in bad:
             print(f"  ✗ {r['name']} · {r['status']} · {r['tail'][:120]}")
+    if wl_before and wl_after:
+        dropped_main = diff_waterline(wl_before, wl_after)
+        if dropped_main:
+            print("\n★★ 数据水位线告警 —— 验证过程删掉了真实数据：")
+            for label, _name, b, af in dropped_main:
+                print(f"  {label} 少了 {b - af} 行（{b} → {af}）")
+            print("  先查是哪条脚本动了真实数据，再用 seed_demo_scores 重建。")
+        else:
+            print("数据水位线：跑前跑后一致")
     print(f"证据：{out_path}")
     print("=" * 72)
     return 0 if not bad else 1

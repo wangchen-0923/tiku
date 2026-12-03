@@ -321,6 +321,34 @@ def main() -> int:
         pd = _assert_paper_draft_writable(fake_request(), draft.id)
         check("草稿卷两个函数都放行", pd.id == draft.id)
 
+        # ══════════════════════════════════════════════════════
+        #  D. 数据水位线的告警逻辑（纯函数，不碰库）
+        # ══════════════════════════════════════════════════════
+        print("\n── D. 数据水位线的告警逻辑 ──")
+        # ★ 这段防的是「1679 条评分消失但 209 个脚本全绿」那次事故：
+        #   告警逻辑本身也必须被测 —— 没测过的告警等于没有告警。
+        sys.path.insert(0, r"D://tiku//scripts")
+        from run_verify_all import diff_waterline
+
+        base = {"ScoreResult": 1679, "PaperItem": 341,
+                "Response": 900, "Assignment": 14}
+        same = diff_waterline(base, dict(base))
+        check("行数一致 → 不告警", same == [], f"{same}")
+
+        drop = diff_waterline(base, {**base, "ScoreResult": 0})
+        check("评分从 1679 掉到 0 → 告警（正是那次事故）",
+              len(drop) == 1 and drop[0][1] == "ScoreResult"
+              and drop[0][2] == 1679 and drop[0][3] == 0,
+              f"{drop}")
+
+        grow = diff_waterline(base, {**base, "Response": 1200})
+        check("行数上升 → 不告警（那是脏数据，不是丢失）",
+              grow == [], f"{grow}")
+
+        check("取不到快照（None）→ 不告警、不崩",
+              diff_waterline(None, base) == []
+              and diff_waterline(base, None) == [])
+
         print("\n（事务回滚，自建数据不落库）")
         transaction.set_rollback(True)
 
