@@ -691,8 +691,16 @@ function formatTime(s: string | null): string {
           纯线上作业：未绑定答题卡，不可扫描；逐生乱序仍按发布时冻结。
         </p>
 
+        <!-- ★★ 只有**已绑定答题卡**时这句才成立（2026-12-03）。
+             原来的条件只看有没有乱序，于是纯线上作业上出现自相矛盾的两句：
+               上一句「纯线上作业：未绑定答题卡，不可扫描」
+               这一句「线下扫描作业不支持逐生乱序，请先关闭乱序」
+             老师会以为系统在要求他做一件做不了的事（没绑定怎么关扫描乱序）。
+             判据用 `sheet_template_id`（null = 未绑定），不用 `sheet_template_name`
+             —— 后者是展示字段，可能为空串但它不是判据。 -->
         <el-alert
-          v-if="store.detail.shuffle_questions || store.detail.shuffle_options"
+          v-if="store.detail.sheet_template_id
+            && (store.detail.shuffle_questions || store.detail.shuffle_options)"
           type="warning"
           :closable="false"
           show-icon
