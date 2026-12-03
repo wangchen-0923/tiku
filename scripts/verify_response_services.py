@@ -80,8 +80,24 @@ def cleanup(org_id: int) -> None:
             )
         StudentTotalScore._base_manager.filter(assignment=a).delete()
         a.hard_delete()
-    for s in ScoreResult._base_manager.filter(org_id=org_id):
-        s.delete()
+    # ★★ 这里原来还有两行：
+    #       for s in ScoreResult._base_manager.filter(org_id=org_id):
+    #           s.delete()
+    #    它按**整个机构**删评分，没有 `title__startswith="TEST"` 过滤 ——
+    #    而本函数上面每一张表（Assignment / Paper / SheetTemplate /
+    #    Classroom / Question）都带着自己的前缀过滤，只有这一处漏了。
+    #
+    #    2026-12-03 实测后果：全量跑完，演示班级的 **1679 条 ScoreResult
+    #    全空**，而 210 个脚本里 207 个报得通。`run_verify_all` 的
+    #    数据水位线当场抓到（1679 → 0）。
+    #
+    #    为什么可以整段删掉：上面那个 `for a in ...title__startswith="TEST"`
+    #    的循环里，对每个 TEST 作业已经用原生 SQL 删过
+    #    `DELETE FROM score_result WHERE assignment_id = %s`。
+    #    再按 org 兜一遍，兜的不是孤儿，而是**别人的真实评分**。
+    #
+    #    ★ 判据：清理只按「自己造的东西」定位（前缀 / 记下的 id），
+    #      绝不按 org / 全表。`Assignment` 是 PROTECT，不会留孤儿评分。
     for p in Paper._base_manager.filter(org_id=org_id, title__startswith="TEST"):
         PaperItem._base_manager.filter(paper=p).delete()
         p.hard_delete()
