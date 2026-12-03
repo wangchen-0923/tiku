@@ -964,7 +964,7 @@ async function pick(sid: number): Promise<void> {
           class="zf-dim"
           style="margin: 12px 0 0; font-size: var(--zf-text-xs)"
         >
-          ★ 灰色格表示**样本不足**，不是「掌握度 0」。
+          灰色格表示<b>样本不足</b>，不是「掌握度 0」。
           点任意格子可查看该学生的个人学情。
         </p>
       </div>
@@ -1017,8 +1017,8 @@ async function pick(sid: number): Promise<void> {
             </el-table-column>
           </el-table>
           <p class="zf-dim" style="margin: 10px 0 0; font-size: var(--zf-text-xs)">
-            ★「要补练」＝ 置信度足够且掌握度低；
-            「要再测」＝ 掌握度低但**样本不足**，还不能下结论。
+            「要补练」＝ 置信度足够且掌握度低；
+            「要再测」＝ 掌握度低但<b>样本不足</b>，还不能下结论。
             两者处置方式不同，不要混。
           </p>
         </div>
@@ -1080,7 +1080,7 @@ async function pick(sid: number): Promise<void> {
         </el-table>
         <EmptyState v-else text="还没有错题统计。它随批改自动重算；若刚批改完，点「刷新」。" />
         <p class="zf-dim" style="margin: 10px 0 0; font-size: var(--zf-text-xs)">
-          ★ 干扰项比正确率有用：「80% 的人选了 B」说明这是**普遍误解**，
+          干扰项比正确率有用：「80% 的人选了 B」说明这是<b>普遍误解</b>，
           而不是随机猜错。
         </p>
       </div>
@@ -1124,7 +1124,7 @@ async function pick(sid: number): Promise<void> {
              现在后端已经能算六类 —— 留着旧说明，老师会以为
              系统能力只有那么大。 -->
         <p class="zf-dim" style="margin: 10px 0 0; font-size: var(--zf-text-xs)">
-          ★ 本表只含「空白未答」（客观可判定，由系统直接算）与
+          本表只含「空白未答」（客观可判定，由系统直接算）与
           <b>老师确认过</b>的错因。AI 判的线索不计入 ——
           请到下方「待核实线索」逐条核对，确认后才会出现在这里。
         </p>
@@ -1214,7 +1214,7 @@ async function pick(sid: number): Promise<void> {
           <span v-if="judging">AI 正在判定…</span>
         </EmptyState>
         <p class="zf-dim" style="margin: 10px 0 0; font-size: var(--zf-text-xs)">
-          ★ 这些是系统判断的<b>线索</b>，没有计入任何正式统计。
+          这些是系统判断的<b>线索</b>，没有计入任何正式统计。
           点「确认」才进上表；「改判」会记下 AI 原判（用来算 AI 准确率）；
           「不是错因」等于「看过了，不属于这六类」，也不会进统计。
         </p>

@@ -667,7 +667,7 @@ const typeOptions = computed(() =>
             <div class="zf-dim" style="font-size: var(--zf-text-xs)">
               <template v-if="store.selectedNodeIds.length">
                 已选 {{ store.selectedNodeIds.length }} 个知识点
-                <span class="zf-dim">（★ 组卷时**不会**放宽知识点范围）</span>
+                <span class="zf-dim">（组卷时不会放宽知识点范围）</span>
               </template>
               <template v-else>不限（全部知识点）</template>
             </div>
@@ -1012,7 +1012,7 @@ const typeOptions = computed(() =>
           <p class="zf-muted" style="margin: 0 0 10px">
             {{ coverage.summary }}
             <span class="zf-dim">
-              （知识点只统计**已人工确认**的标注，AI 待确认不计入）
+              （知识点只统计<b>已人工确认</b>的标注，AI 待确认不计入）
             </span>
           </p>
 
@@ -1151,8 +1151,8 @@ const typeOptions = computed(() =>
                 </span>
               </div>
               <p v-if="coverage.difficulty.skewed" class="zf-dim hint">
-                ★ 难度偏斜：最大偏差 {{ (coverage.difficulty.max_drift * 100).toFixed(0) }}%
-                超过容差。偏斜是**告警**不是阻断——老师可能就是要一张全是基础题的卷。
+                难度偏斜：最大偏差 {{ (coverage.difficulty.max_drift * 100).toFixed(0) }}%
+                超过容差。偏斜是<b>告警</b>不是阻断——老师可能就是要一张全是基础题的卷。
               </p>
             </div>
           </div>

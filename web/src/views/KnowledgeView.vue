@@ -651,7 +651,7 @@ function metricTag(n: KnowledgeNodeRow): {
       <section class="kb__detail">
         <div v-if="!nodeId" class="zf-card">
           <div class="zf-card__body">
-            <EmptyState text="从左侧点一个**知识点**查看详情" />
+            <EmptyState text="从左侧点一个知识点查看详情" />
           </div>
         </div>
 
@@ -743,7 +743,7 @@ function metricTag(n: KnowledgeNodeRow): {
       </div>
       <div class="zf-card__body">
         <p class="zf-dim kb__hint" style="margin: 0 0 8px">
-          ★ 这些知识点**条目数不足**，AI 生题会被拦下。点一行可跳到它的详情。
+          这些知识点<b>条目数不足</b>，AI 生题会被拦下。点一行可跳到它的详情。
         </p>
         <el-table :data="lacking" size="small" max-height="280">
           <el-table-column prop="code" label="编码" width="150" />

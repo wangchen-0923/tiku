@@ -674,7 +674,7 @@ function costText(cost: number): string {
           （历史阈值 <b>{{ gate.kb_min_entries }}</b> 条，仅作展示）。
         </div>
         <div>
-          ★ 这不是失败：按页面提示补内容或调整配置后，再回来点生成即可。
+          这不是失败：按页面提示补内容或调整配置后，再回来点生成即可。
         </div>
         <div class="ai-acts">
           <el-button size="small" type="primary" plain @click="goKnowledge">
@@ -738,7 +738,7 @@ function costText(cost: number): string {
           v-if="Q.canHostSubQuestions(form.questionType)"
           class="ai-hint ai-hint--tight"
         >
-          ★ 该题型按<b>整题</b>生成：AI 会把材料写进题干，把要问的拆成若干小问
+          该题型按<b>整题</b>生成：AI 会把材料写进题干，把要问的拆成若干小问
           （各自带题型与配分）。生成后在详情里逐问核对 ——
           小问的答案错得比整段答案更隐蔽。
         </div>
@@ -746,7 +746,7 @@ function costText(cost: number): string {
           v-else-if="!Q.isAutoGradable(form.questionType)"
           class="ai-hint ai-hint--tight"
         >
-          ★ 该题型不能自动批改，生成后需要人工判分。
+          该题型不能自动批改，生成后需要人工判分。
         </div>
       </el-form-item>
 
@@ -829,7 +829,7 @@ function costText(cost: number): string {
       </div>
 
       <div v-if="timedOut" class="ai-hint ai-hint--note">
-        ★ 等待超过 5 分钟，已停止刷新。任务可能仍在后台执行 ——
+        等待超过 5 分钟，已停止刷新。任务可能仍在后台执行 ——
         稍后到题库刷一下看有没有新草稿；若长时间没有，
         多半是 worker 未启动（任务会一直停在「排队中」）。
       </div>

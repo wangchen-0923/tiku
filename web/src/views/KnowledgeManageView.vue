@@ -1212,7 +1212,7 @@ const REVIEW_LABEL: Record<string, string> = {
               </p>
 
               <p class="zf-dim km__note">
-                ★ 移动知识点到别的任务时，<strong>编码不会重算</strong>——
+                移动知识点到别的任务时，<strong>编码不会重算</strong>——
                 编码是稳定标识（题目引用它、老师教案上写着它），
                 不是位置描述。
               </p>
@@ -1256,7 +1256,7 @@ const REVIEW_LABEL: Record<string, string> = {
         <h2 class="zf-card__title">公共课程库</h2>
         <div class="zf-row">
           <span class="zf-muted km__entry">
-            只读资源。挂载会**复制**一份完整的树到你名下，含知识库内容。
+            只读资源。挂载会<b>复制</b>一份完整的树到你名下，含知识库内容。
           </span>
           <el-button size="small" @click="loadPublicCourses">刷新</el-button>
         </div>

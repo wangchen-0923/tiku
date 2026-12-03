@@ -822,7 +822,7 @@ function formatTime(s: string | null): string {
             </el-button>
           </div>
           <p class="zf-dim" style="margin: 12px 0 0; font-size: var(--zf-text-xs)">
-            ★ 链接里的 <code>publish_token</code> 是 32 位随机串，
+            链接里的 <code>publish_token</code> 是 32 位随机串，
             等价于「任务级口令」。它只授权「进入这个任务」，
             不授权「以谁的身份」——身份由学生填学号+姓名后确定。
           </p>

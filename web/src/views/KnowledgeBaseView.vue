@@ -1263,7 +1263,7 @@ async function onDelete(id: number): Promise<void> {
     <el-dialog v-model="reextractVisible" title="整份重新切块" width="640px">
       <p class="kb-dialog__hint">
         重新切块会升版本并重建原文块；旧块转入历史但仍可被题目引用追溯。
-        **留空则用资料当前全文重新切块**（推荐）；只有需要修正原文时才粘贴。
+        <b>留空则用资料当前全文重新切块</b>（推荐）；只有需要修正原文时才粘贴。
       </p>
       <el-input
         v-model="reextractText" type="textarea" :rows="10"

@@ -940,7 +940,7 @@ function removeHandwrite(i: number): void {
                         {{ fillRatioMin }} 倍。
                       </div>
                       <div class="zf-dim" style="margin-top: 4px">
-                        ★ 这两项是整张答题卡的填空题共用参数（不是逐题的），
+                        这两项是整张答题卡的填空题共用参数（不是逐题的），
                         保存模板后生效。小题间距只在该题「另起一行」时起作用
                         —— 同一行并排的两道小题之间是横向间距。
                       </div>

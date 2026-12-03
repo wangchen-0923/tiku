@@ -111,7 +111,7 @@ function onStrip(): void {
     </div>
 
     <div v-if="!compact" class="zf-mtbar__hint">
-      工具条作用于**当前光标所在的输入框**。选中一段内容再点按钮，
+      工具条作用于<b>当前光标所在的输入框</b>。选中一段内容再点按钮，
       会把这段包进公式里。
     </div>
   </div>

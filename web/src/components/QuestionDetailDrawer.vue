@@ -946,7 +946,7 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
                 Q.DIFFICULTY_SOURCE_LABEL[detail.difficulty_source] ??
                 detail.difficulty_source
               }}」。
-              全库都是默认值 3.00 会让个性化练习**选不出题** ——
+              全库都是默认值 3.00 会让个性化练习<b>选不出题</b> ——
               点「编辑」可手工补标注。
             </span>
           </template>
@@ -1406,7 +1406,7 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
               <el-button size="small" @click="addBlank">加一个空</el-button>
             </div>
             <span class="zf-dim qd__hint">
-              ★ 顺序必须与题面里的空位一致 —— 判分按「第 i 空」对位
+              顺序必须与题面里的空位一致 —— 判分按「第 i 空」对位
             </span>
           </el-form-item>
 
