@@ -65,7 +65,21 @@ const DIFF_STEPS = [1, 2, 3, 4, 5]
 
 const candidatesInPaper = computed(() => store.selectedIdSet)
 
-onMounted(async () => {
+/**
+ * 加载整页（卷 + 候选池 + 定稿检查 + 体检 + 课程树 + 标签）。
+ *
+ * ★★ 抽成函数是因为**路由参数会变**（2026-12-03 实测踩到）：
+ *
+ *   在已定稿卷上点「复制为草稿」，`router.push` 到 `/papers/{新 id}`。
+ *   Vue 复用同一个组件实例，`onMounted` **不会**再执行 ——
+ *   于是页面地址是新卷、显示的还是旧卷：「已定稿」标签、
+ *   锁定说明、没有「按规则组卷」按钮。而库里新卷明明是 DRAFT。
+ *
+ *   老师看到的是「复制完了，但新卷还是定稿的、还是不能改」，
+ *   第一反应是复制没生效，再点一次 → 复制出第二份。
+ */
+async function loadAll(): Promise<void> {
+  if (!paperId.value) return
   store.reset()
   await store.load(paperId.value)
   if (store.paper) {
@@ -95,6 +109,14 @@ onMounted(async () => {
       tagOptions.value = []
     }
   }
+}
+
+onMounted(() => void loadAll())
+
+// ★ 同一组件、不同 id：必须重新加载。没有这一行，复制/派生之后
+//   页面会停在上一份卷的状态上（见 `loadAll` 的说明）。
+watch(paperId, (id) => {
+  if (id) void loadAll()
 })
 
 // ══════════════════════════════════════════════════
@@ -171,6 +193,33 @@ watch(
  *   「控件是灰的」本身不是说明：不告诉原因，老师会以为是 bug。
  */
 const isFinalized = computed(() => store.paper?.status === 'FINALIZED')
+
+/**
+ * 已定稿卷的抽题规则**一行摘要**。
+ *
+ * ★ 已定稿不能改规则，那一栏 681px 的三组灰色输入框就只是在说
+ *   「当初按什么抽的」。信息要留，但不必占半屏 —— 折成一行，
+ *   右侧卷面和下方体检就能上移一整屏。
+ *
+ * ★ 不折叠而是换写法：折叠需要点一下才能看到，而「这份卷按什么规则来的」
+ *   是老师核对卷子时的常见问题，藏起来反而多一次交互。
+ */
+const ruleSummary = computed(() => {
+  const secs = store.config.sections
+  if (!secs.length) return '未设置抽题规则'
+  const parts = secs.map((sec) => {
+    const name = api.QUESTION_TYPE_LABEL[sec.type] ?? sec.type
+    const lo = sec.difficulty_range?.[0] ?? 1
+    const hi = sec.difficulty_range?.[1] ?? 5
+    // 1–5 是全区间，等于没限制，不写出来
+    const rng = lo === 1 && hi === 5 ? '' : `，难度 ${lo}–${hi}`
+    return `${name} ${sec.count} 道 × ${sec.score_each} 分${rng}`
+  })
+  const kp = store.selectedNodeIds.length
+    ? `指定 ${store.selectedNodeIds.length} 个知识点`
+    : '知识点不限'
+  return `${parts.join('；')}；${kp}`
+})
 
 /** 定稿日期（`MM-DD`）。用于副标题「定稿于 11-19」 */
 const finalizedOn = computed(() => {
@@ -516,9 +565,15 @@ const typeOptions = computed(() =>
       </div>
     </el-card>
 
+    <!-- ★ 已定稿：规则折成一行（不能改，681px 的灰控件只剩「当初怎么抽的」） -->
+    <div v-if="isFinalized" class="rule-brief">
+      <span class="rule-brief__l">抽题规则</span>
+      <span>{{ ruleSummary }}</span>
+    </div>
+
     <div class="cols">
       <!-- ══════════ 左：抽题规则 ══════════ -->
-      <section class="zf-card">
+      <section v-if="store.canEdit" class="zf-card">
         <div class="zf-card__head">
           <h2 class="zf-card__title">抽题规则</h2>
           <el-button
@@ -1226,6 +1281,24 @@ const typeOptions = computed(() =>
   margin: var(--zf-space-1) 0 0;
   font-size: var(--zf-text-sm);
 }
+/* 已定稿卷的规则摘要：一行灰字，替代 681px 的灰色控件 */
+.rule-brief {
+  display: flex;
+  gap: var(--zf-space-3);
+  align-items: baseline;
+  padding: var(--zf-space-2) var(--zf-space-3);
+  border: 1px solid var(--zf-border);
+  border-radius: var(--zf-radius-sm);
+  background: var(--zf-bg-surface, #fff);
+  font-size: var(--zf-text-sm);
+  color: var(--zf-text-secondary);
+}
+.rule-brief__l {
+  flex: none;
+  color: var(--zf-text-tertiary);
+  font-size: var(--zf-text-xs);
+}
+
 /* 已定稿说明：一条浅黄底信息条。
    ★ 用 info 色不用 warning 色：这不是异常，是正常的状态约束。 */
 .locked-note {
