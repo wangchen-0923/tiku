@@ -934,6 +934,31 @@ def run_migrate(py: list[str], env: dict[str, str], enabled: bool) -> None:
     ok(f"迁移完成（本次应用 {len(applied)} 条）")
 
 
+def survives(svc: Service, seconds: float) -> bool:
+    """进程在 `seconds` 内没有退出 → True。
+
+    ★ 为什么不能直接 `wait_http`：它一旦发现进程死了就 `die()`，
+      连重试的机会都没有。而重启时前端最常见的失败恰恰是
+      「刚起就退」（端口/缓存没放开），等两秒再起一次就好了。
+    """
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if not svc.alive():
+            return False
+        time.sleep(0.2)
+    return True
+
+
+def wait_port_released(port: int, seconds: float) -> bool:
+    """等端口回到 free。返回是否已释放。"""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if port_state("127.0.0.1", port)[0] == "free":
+            return True
+        time.sleep(0.25)
+    return port_state("127.0.0.1", port)[0] == "free"
+
+
 def wait_http(svc: Service, url: str, timeout: float, label: str) -> None:
     deadline = time.time() + timeout
     printed = False
@@ -1067,13 +1092,43 @@ def main() -> int:
 
     frontend_up = False
     if frontend_needed and frontend_free:
-        frontend = Service(
-            "frontend", [_which_any("pnpm") or "pnpm", "dev"],
-            WEB, os.environ.copy(), LOGDIR / "dev-frontend.log",
-        )
-        info(f"启动前端：pnpm dev（端口 {FRONTEND_PORT}，首次约 20s）")
-        frontend.start()
-        SERVICES.append(frontend)
+        # ★★ 重启时的经典竞态（2026-12-04 实测）：上一轮的 vite 被 --restart 结束后，
+        #   新进程可能在**打印任何东西之前**就退出（exit=5），日志里只剩一行命令行。
+        #   结果是「后端起来了、前端没起」的半套环境 —— 比两边都没起更难判断：
+        #   页面打不开会让人以为后端也挂了，而 start.py 已经中止退出、不再托管任何进程。
+        #   （当天实测：手动 pnpm dev 立刻就能起，说明不是依赖问题，只是端口/缓存
+        #     还没放开。所以这里对**早期退出**重试一次，先等端口释放再起。）
+        frontend = None
+        for attempt in (1, 2):
+            svc = Service(
+                "frontend", [_which_any("pnpm") or "pnpm", "dev"],
+                WEB, os.environ.copy(), LOGDIR / "dev-frontend.log",
+            )
+            info(f"启动前端：pnpm dev（端口 {FRONTEND_PORT}，首次约 20s）")
+            svc.start()
+            SERVICES.append(svc)
+            if survives(svc, 5.0):
+                frontend = svc
+                break
+            code = svc.proc.returncode if svc.proc else "?"
+            warn(
+                f"前端第 {attempt} 次启动后立即退出（exit={code}），"
+                "多为上一轮 vite 尚未完全退出；等待端口释放后重试"
+            )
+            # 死进程不再由 atexit 托管：留着它会让「已退出」在收尾时再报一次
+            if svc in SERVICES:
+                SERVICES.remove(svc)
+            if not wait_port_released(FRONTEND_PORT, 15):
+                break
+        if frontend is None:
+            die(
+                "前端两次启动都立即退出",
+                [
+                    f"完整日志：{LOGDIR / 'dev-frontend.log'}",
+                    f"手工确认端口：netstat -ano | findstr :{FRONTEND_PORT}",
+                    "也可以在 web/ 下直接跑 pnpm dev，看它自己报什么错",
+                ],
+            )
         wait_http(frontend, f"http://127.0.0.1:{FRONTEND_PORT}/", 180, "前端")
         frontend_up = True
     elif frontend_needed:
