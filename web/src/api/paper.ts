@@ -185,6 +185,24 @@ export interface ComposeResult {
     degrade_level: number
     effective_difficulty_range: [number, number]
   }>
+  /**
+   * 知识点分布（`compose_config.kp_max` 生效后的结果）。
+   *
+   * ★ 可选：旧响应没有这个键。`over_limit > 0` 不是错误 ——
+   *   候选真的不够时，多出几道同知识点也比组不成卷好。
+   */
+  node_spread?: {
+    /** 生效的分散强度（0 = 不限制） */
+    spread: number
+    /** 覆盖了几个知识点 */
+    nodes: number
+    /** 最集中的那个出了几道 */
+    max_count: number
+    /** 超过上限的知识点个数 */
+    over_limit: number
+    /** 上限值（0 = 不限制） */
+    limit: number
+  }
   warnings: Array<{
     type: string
     section_title: string

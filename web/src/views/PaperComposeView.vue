@@ -525,6 +525,18 @@ const typeOptions = computed(() =>
         </el-table-column>
       </el-table>
 
+      <!-- ★ 知识点分布：`kp_max` 生效后到底分散成什么样。
+           ### 后端早就返回了 `node_spread`，前端一直没消费 ——
+           ### 那等于「有判据、没入口」（AGENTS 2.3）。 -->
+      <p v-if="store.lastResult.node_spread" class="spread-line">
+        知识点覆盖 <b>{{ store.lastResult.node_spread.nodes }}</b> 个，
+        最集中的出了 <b>{{ store.lastResult.node_spread.max_count }}</b> 道
+        <template v-if="store.lastResult.node_spread.over_limit > 0">
+          —— 有 {{ store.lastResult.node_spread.over_limit }} 个超过
+          {{ store.lastResult.node_spread.limit }} 道上限（候选不足时自动放宽）
+        </template>
+      </p>
+
       <!-- ★ 降级警告：说清「放宽了什么、没放宽什么」 -->
       <el-alert
         v-for="(w, i) in store.lastResult.warnings"
@@ -1281,6 +1293,18 @@ const typeOptions = computed(() =>
   margin: var(--zf-space-1) 0 0;
   font-size: var(--zf-text-sm);
 }
+/* 知识点分布一行：比数字卡轻，但比没有强 —— 它回答「分散有没有生效」 */
+.spread-line {
+  margin: var(--zf-space-3) 0 0;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-tertiary);
+}
+.spread-line b {
+  font-weight: var(--zf-weight-medium, 500);
+  font-variant-numeric: tabular-nums;
+  color: var(--zf-text-secondary);
+}
+
 /* 已定稿卷的规则摘要：一行灰字，替代 681px 的灰色控件 */
 .rule-brief {
   display: flex;
