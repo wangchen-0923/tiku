@@ -394,11 +394,16 @@ function metricTag(n: KnowledgeNodeRow): {
           </div>
           <div>
             <div class="n">{{ pct(health.coverage) }}</div>
-            <div class="l">覆盖率</div>
+            <!-- ★ 叫「知识库覆盖率」不叫「覆盖率」（2026-12-03）：
+                 同屏下面还有一张「题目标注覆盖」，那里的「覆盖率 97.5%」
+                 是**题的**标注率（1943/1992），这里的 100% 是
+                 **知识点**有知识库的比例（261/262）。两个"覆盖率"
+                 单位不同、分母不同，同屏并列必然被读成一个东西。 -->
+            <div class="l">知识库覆盖率</div>
           </div>
           <div>
             <div class="n">{{ pct(health.utilisation) }}</div>
-            <div class="l">利用率</div>
+            <div class="l">知识库利用率</div>
           </div>
         </div>
 
@@ -429,7 +434,13 @@ function metricTag(n: KnowledgeNodeRow): {
           <div class="probs" :class="{ 'probs--ok': !zeroQuestion.length }">
             <div class="probs__n">{{ zeroQuestion.length }}</div>
             <div class="probs__t">零题知识点</div>
-            <div class="probs__d">组卷抽不到题</div>
+            <!-- ★ 它和左边的「讲练脱节」是**同一批人**（有知识库但没题 →
+                 一定是零题），实测两个数都是 19。不说明包含关系，
+                 老师会以为看错或重复统计：一个写"有知识库，没题"、
+                 一个写"组卷抽不到题"，数字还一样。 -->
+            <div class="probs__d">
+              组卷抽不到题<template v-if="lectureNoPractice.length">（含 {{ lectureNoPractice.length }} 个已有知识库）</template>
+            </div>
             <el-button
               v-if="zeroQuestion.length"
               size="small"
