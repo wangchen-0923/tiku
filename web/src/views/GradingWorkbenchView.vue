@@ -977,8 +977,14 @@ const studentName = (sid: number): string =>
     <section v-if="progress && progress.total > 0" class="zf-card">
       <div class="zf-card__head">
         <h2 class="zf-card__title">批改进度</h2>
+        <!-- ★★ 单位必须写出来（2026-12-03）：「12 / 12」没有单位时，
+             老师会当成 12 个学生都批完了。而这个数是**评分条数**（人×题）：
+             45 人的班、每份 12 道题，满分是 540，不是 45。
+             同一屏上方的名单是「人」口径（已交卷 1 人），两个口径并列
+             且都不标单位，必然被读成一个意思。
+             ★ 这条是已知缺陷的老账：`progress().done/total` 一直是题口径。 -->
         <span class="zf-dim" style="font-size: var(--zf-text-xs)">
-          {{ progress.done }} / {{ progress.total }}
+          {{ progress.done }} / {{ progress.total }} 道评分
         </span>
       </div>
       <div class="zf-card__body">
@@ -990,7 +996,8 @@ const studentName = (sid: number): string =>
         <div class="statgrid">
           <div>
             <div class="n">{{ progress.total }}</div>
-            <div class="l">评分总数</div>
+            <!-- ★「评分总数」读不出是题还是人，补成「条（人×题）」。 -->
+            <div class="l">评分条数（人×题）</div>
           </div>
           <div>
             <div class="n ok">{{ progress.done }}</div>
