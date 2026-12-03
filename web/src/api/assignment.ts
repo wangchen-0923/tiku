@@ -80,6 +80,7 @@ export interface AssignmentBrief {
    */
   auto_grade_on_submit: boolean
   created_at: string
+  updated_at?: string
 }
 
 export interface SubmissionStats {
@@ -181,6 +182,7 @@ export async function listAssignments(params: {
   status?: string
   classroomId?: number
   paperId?: number
+  keyword?: string
 } = {}): Promise<Paged<AssignmentBrief>> {
   return http.get<Paged<AssignmentBrief>>('/api/v1/assignments/', {
     page: params.page,
@@ -188,7 +190,12 @@ export async function listAssignments(params: {
     status: params.status,
     classroom_id: params.classroomId,
     paper_id: params.paperId,
+    keyword: params.keyword,
   })
+}
+
+export async function deleteAssignment(id: number): Promise<{ id: number }> {
+  return http.del<{ id: number }>(`/api/v1/assignments/${id}/delete/`)
 }
 
 export async function getAssignment(id: number): Promise<AssignmentDetail> {

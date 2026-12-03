@@ -151,42 +151,46 @@ const blankPositions = computed(() => [
     <!-- ══════════ 卷头 ══════════ -->
     <div class="plf__section">卷头</div>
     <el-form size="small" label-position="top" class="plf__form">
-      <el-form-item label="卷面标题（留空则用试卷名称；只改卷面，不改试卷名）">
-        <el-input
-          v-model="model.title_text" maxlength="120" show-word-limit
-          :placeholder="paperTitle || '试卷标题'"
-        >
-          <template #prepend>
-            <el-switch v-model="model.show_title" size="small" />
-          </template>
-        </el-input>
-        <div class="plf__hint">左侧开关 = 是否印标题</div>
+      <el-form-item label="卷面标题">
+        <div class="plf__row">
+          <el-switch
+            v-model="model.show_title"
+            size="small"
+            aria-label="印标题"
+          />
+          <el-input
+            v-model="model.title_text" maxlength="120" show-word-limit
+            :placeholder="paperTitle || '试卷标题'"
+          />
+        </div>
       </el-form-item>
 
-      <el-form-item label="考生信息（一行两端对齐，标签后画下划线）">
+      <el-form-item label="考生信息">
         <el-checkbox-group v-model="model.student_fields">
           <el-checkbox v-for="f in STUDENT_FIELDS" :key="f" :value="f">
             {{ f }}
           </el-checkbox>
         </el-checkbox-group>
-        <div class="plf__hint">顺序固定：学号、座号、班级、姓名、得分</div>
       </el-form-item>
-      <el-form-item label="追加文本（≤60 字，单独一行）">
+      <el-form-item label="追加文本">
         <el-input
           v-model="model.student_line_extra" maxlength="60"
           placeholder="如：考场：____"
         />
       </el-form-item>
 
-      <el-form-item label="注意事项（印在考生信息下方）">
-        <el-input
-          v-model="model.notes_text" type="textarea" :rows="3"
-          maxlength="1000" show-word-limit
-          placeholder="每行一条，如：&#10;1. 请用黑色签字笔作答。&#10;2. 答案写在答题卡上。"
-        />
-        <div class="plf__hint">
-          开关：<el-switch v-model="model.show_notes" size="small" />
-          （与文本非空同时成立才印）
+      <el-form-item label="注意事项">
+        <div class="plf__row plf__row--top">
+          <el-switch
+            v-model="model.show_notes"
+            size="small"
+            aria-label="印注意事项"
+          />
+          <el-input
+            v-model="model.notes_text" type="textarea" :rows="3"
+            maxlength="1000" show-word-limit
+            placeholder="每行一条，如：&#10;1. 请用黑色签字笔作答。&#10;2. 答案写在答题卡上。"
+          />
         </div>
       </el-form-item>
 
@@ -207,18 +211,18 @@ const blankPositions = computed(() => [
     <!-- ══════════ 选项与分值 ══════════ -->
     <div class="plf__section">选项与分值</div>
     <el-form size="small" label-position="top" class="plf__form">
-      <el-form-item label="逐题选项排列（只列单选题 / 多选题）">
+      <el-form-item label="逐题选项排列">
         <el-table
           v-if="choiceQuestions.length" :data="choiceQuestions"
           size="small" max-height="300" border
         >
           <el-table-column prop="seq" label="题号" width="58" />
-          <el-table-column label="题干（前 20 字）" min-width="120">
+          <el-table-column label="题干" min-width="120">
             <template #default="{ row }">
               <span :title="row.preview">{{ row.preview }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="选项排列" width="176">
+          <el-table-column label="选项排列" width="196">
             <template #default="{ row }">
               <el-select
                 :model-value="overrideOf(row.seq)" size="small"
@@ -233,37 +237,26 @@ const blankPositions = computed(() => [
           </el-table-column>
         </el-table>
         <div v-else class="plf__hint">这份卷子没有单选题或多选题。</div>
-        <div class="plf__hint">
-          自动判定：能一行四列就四列，否则两行两列，再否则四行一列；
-          仍超宽按列宽折行（不截断）。手动指定优先，不再自动降级。
-        </div>
       </el-form-item>
 
-      <el-form-item label="选项字号（pt）">
+      <el-form-item label="选项字号">
         <el-input-number
           :model-value="model.option_font_pt ?? undefined"
           :min="6" :max="24" :step="0.5" controls-position="right"
           style="width: 100%"
-          :placeholder="`跟随正文（当前 ${followOptionFont} pt）`"
+          :placeholder="`跟随正文 · ${followOptionFont} pt`"
           @update:model-value="
             (v: number | undefined) => (model.option_font_pt = v ?? null)
           "
         />
-        <div class="plf__hint">
-          留空 = 跟随正文（当前 {{ followOptionFont }} pt）；调大会同步变宽、
-          变高并影响 4→2→1 自动判定
-        </div>
       </el-form-item>
 
       <div class="plf__grid2">
-        <el-form-item label="题号前印（　　）">
+        <el-form-item label="答题括号">
           <el-switch v-model="model.answer_bracket" />
         </el-form-item>
-        <el-form-item label="印分值">
+        <el-form-item label="大题分值">
           <el-switch v-model="model.show_score" />
-          <div class="plf__hint">
-            在分组标题后显示本大题题数与总分
-          </div>
         </el-form-item>
       </div>
     </el-form>
@@ -272,7 +265,12 @@ const blankPositions = computed(() => [
     <div class="plf__section">空白区</div>
     <div class="plf__blanks">
       <div v-for="(b, i) in blanks" :key="b.id" class="plf__blank">
-        <el-select v-model="b.after_seq" size="small" style="flex: 1">
+        <el-select
+          v-model="b.after_seq"
+          size="small"
+          placeholder="第 N 题后"
+          style="flex: 1"
+        >
           <el-option
             v-for="p in blankPositions" :key="p.value"
             :label="p.label" :value="p.value"
@@ -290,11 +288,8 @@ const blankPositions = computed(() => [
       <el-button
         size="small" plain :disabled="blanks.length >= 50" @click="addBlank"
       >
-        + 新增空白区（最多 50 个）
+        + 新增空白区
       </el-button>
-      <div class="plf__hint">
-        空白区按「第 N 题后」定位；放不下时整块移到下一页。
-      </div>
     </div>
   </div>
 </template>
@@ -317,6 +312,7 @@ const blankPositions = computed(() => [
   gap: 0 10px;
 }
 .plf__row { display: flex; align-items: center; gap: 10px; width: 100%; }
+.plf__row--top { align-items: flex-start; }
 .plf__hint {
   font-size: 11px;
   line-height: 1.6;

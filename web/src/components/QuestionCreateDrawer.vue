@@ -39,6 +39,32 @@ const emit = defineEmits<{
   created: [id: number]
 }>()
 
+function hasDraftContent(): boolean {
+  return form.stem_text.trim().length > 0
+}
+
+async function requestClose(): Promise<void> {
+  if (hasDraftContent()) {
+    try {
+      await ElMessageBox.confirm(
+        '题干已经填写，关闭后会丢失。确定放弃？',
+        '未保存的题目',
+        { confirmButtonText: '放弃并关闭', cancelButtonText: '继续编辑' },
+      )
+    } catch {
+      return
+    }
+  }
+  visible.value = false
+}
+
+function beforeClose(done: () => void): void {
+  void requestClose().then(() => {
+    // requestClose 已通过 v-model 关闭时不再调用 done，避免重复触发
+    if (visible.value) done()
+  })
+}
+
 const visible = computed({
   get: () => props.modelValue,
   set: (v: boolean) => emit('update:modelValue', v),
@@ -545,7 +571,13 @@ async function submit(forceNoDupCheck = false): Promise<void> {
 </script>
 
 <template>
-  <el-drawer v-model="visible" :size="720" title="新建题目" destroy-on-close>
+  <el-drawer
+    v-model="visible"
+    :size="720"
+    title="新建题目"
+    destroy-on-close
+    :before-close="beforeClose"
+  >
     <div class="qc">
       <el-alert
         v-if="error"
@@ -902,10 +934,10 @@ async function submit(forceNoDupCheck = false): Promise<void> {
       </div>
 
       <div class="qc__actions">
+        <el-button @click="requestClose">取消</el-button>
         <el-button type="primary" :loading="saving" @click="submit()">
           创建（草稿）
         </el-button>
-        <el-button @click="visible = false">取消</el-button>
       </div>
     </div>
 
@@ -1091,10 +1123,14 @@ async function submit(forceNoDupCheck = false): Promise<void> {
   color: var(--zf-text-tertiary);
 }
 .qc__actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
   flex: none;
   display: flex;
-  gap: 8px;
-  padding-top: 14px;
+  justify-content: flex-end;
+  gap: var(--zf-space-2);
+  padding: var(--zf-space-3) 0 var(--zf-space-2);
   border-top: 1px solid var(--zf-border-subtle);
   background: var(--zf-bg-surface);
 }

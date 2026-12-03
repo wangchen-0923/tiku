@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PageHeader from '@/components/ui/PageHeader.vue'
 /**
  * 试卷导出页（`P1-62b` / 契约 v2）。
  *
@@ -319,56 +320,65 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', onBeforeUnload)
 function backToCompose(): void {
   void router.push({ name: 'PaperCompose', params: { id: paperId.value } })
 }
+
+function onExportCommand(command: string): void {
+  if (command === 'docx') void doExport('docx')
+  else if (command === 'answer') void doExport('answer')
+  else if (command === 'back') backToCompose()
+}
 </script>
 
 <template>
   <div v-loading="loading" class="pex">
-    <!-- ── 页头 ── -->
-    <div class="pex__head">
-      <div class="pex__title-wrap">
-        <h1 class="zf-page-title">
-          {{ paper?.title ?? '试卷导出' }}
-          <el-tag
-            v-if="paper" size="small"
-            :type="P.PAPER_STATUS_TONE[paper.status]"
-          >
-            {{ P.PAPER_STATUS_LABEL[paper.status] }}
-          </el-tag>
-          <el-tag v-if="dirty" size="small" type="warning">未保存</el-tag>
-        </h1>
-        <p class="pex__sub">
-          预览与 PDF / Word / 答案 PDF 使用同一份排版参数
-          <span class="zf-dim">· {{ pageCount }} 页</span>
-        </p>
-      </div>
-      <div class="pex__actions">
-        <el-button @click="backToCompose">返回组卷</el-button>
+    <PageHeader>
+      <template #title>
+        {{ paper?.title ?? '试卷导出' }}
+        <el-tag
+          v-if="paper" size="small"
+          :type="P.PAPER_STATUS_TONE[paper.status]"
+        >
+          {{ P.PAPER_STATUS_LABEL[paper.status] }}
+        </el-tag>
+        <el-tag v-if="dirty" size="small" type="warning">未保存</el-tag>
+      </template>
+      <template #desc>{{ pageCount }} 页</template>
+      <template #actions>
         <el-button :loading="saving" @click="handleSave">保存版式</el-button>
+        <el-dropdown trigger="click" @command="onExportCommand">
+          <el-button>其他导出</el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item
+                command="docx"
+                :disabled="!!blocking.length"
+              >
+                导出 Word
+              </el-dropdown-item>
+              <el-dropdown-item
+                command="answer"
+                :disabled="!!blocking.length"
+              >
+                导出答案 PDF
+              </el-dropdown-item>
+              <el-dropdown-item command="back" divided>
+                返回组卷
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
         <el-button
           type="primary" :loading="exporting === 'pdf'"
           :disabled="!!blocking.length" @click="doExport('pdf')"
         >
           导出 PDF
         </el-button>
-        <el-button
-          :loading="exporting === 'docx'"
-          :disabled="!!blocking.length" @click="doExport('docx')"
-        >
-          导出 Word
-        </el-button>
-        <el-button
-          :loading="exporting === 'answer'"
-          :disabled="!!blocking.length" @click="doExport('answer')"
-        >
-          导出答案
-        </el-button>
-      </div>
-    </div>
+      </template>
+    </PageHeader>
 
     <!-- ★ 有未保存改动时：导出区必须显式提示（不静默保存/丢弃） -->
     <el-alert
       v-if="dirty" type="warning" :closable="false" show-icon
-      title="版式参数有未保存改动 —— 导出会使用当前参数；可点「保存并导出」"
+      title="版式参数有未保存改动，导出会使用当前参数"
       class="pex__dirty"
     />
 
@@ -466,16 +476,6 @@ function backToCompose(): void {
   height: calc(100vh - 88px);
   min-height: 520px;
 }
-.pex__head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-.pex__title-wrap { min-width: 260px; }
-.pex__sub { margin: 2px 0 0; font-size: 12px; color: var(--zf-text-secondary); }
-.pex__actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .pex__dirty { margin: 0; }
 
 .pex__body {

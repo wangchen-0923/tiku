@@ -190,7 +190,18 @@ class PaperListCreateView(APIView):
         purpose = (q.get("purpose") or "").strip() or None
         course_id = q.get("course_id")
 
-        if q.get("only_finalized") in ("1", "true", "True"):
+        keyword = (q.get("keyword") or "").strip()
+        if keyword:
+            from apps.paper.models import Paper
+
+            qs = Paper.objects.for_org(org_id).select_related("course").filter(
+                title__icontains=keyword)
+            if status_v:
+                qs = qs.filter(status=status_v)
+            if purpose:
+                qs = qs.filter(purpose=purpose)
+            qs = qs.order_by("-id")
+        elif q.get("only_finalized") in ("1", "true", "True"):
             qs = PaperSelector.finalized(
                 org_id,
                 course_id=int(course_id) if course_id else None,
@@ -324,6 +335,21 @@ class PaperDetailView(APIView):
             compose_config=v.get("compose_config"),
         )
         return ok(PaperDetailSerializer(updated, context={"request": request}).data)
+
+
+class PaperArchiveView(APIView):
+    """`POST /api/v1/papers/{id}/archive/` 归档已定稿试卷。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        _assert_paper_writable(request, pk)
+        p = PaperService.archive_paper(
+            org_id=_org_id(request), paper_id=pk, operator_id=request.user.id)
+        return ok(
+            PaperDetailSerializer(p, context={"request": request}).data,
+            message="已归档，历史成绩与卷面快照保留",
+        )
 
 
 class PaperPreviewView(APIView):

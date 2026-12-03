@@ -47,6 +47,7 @@
   font-size: var(--zf-text-lg);
   color: var(--zf-text-primary);
   letter-spacing: 0.02em;
+  text-decoration: none;
 }
 
 .zf-topbar__brand small {
@@ -161,6 +162,124 @@
 
 .zf-card__body {
   padding: var(--zf-space-5);
+}
+
+/* ── 列表页统一节奏 ─────────────────────────────────────────
+   四个主列表此前各写一份工具栏：搜索框、状态、课程、刷新高低不齐。
+   这里只统一“容器与控件”的尺寸，不改变各页自己的业务控件。 */
+.pp-listhead,
+.list-head {
+  min-height: 56px;
+  background: color-mix(in srgb, var(--zf-bg-surface) 94%, var(--zf-bg-subtle));
+}
+
+.pp-listhead .el-input__wrapper,
+.pp-listhead .el-select__wrapper,
+.list-head .el-input__wrapper,
+.list-head .el-select__wrapper,
+.zf-card__head .el-input__wrapper,
+.zf-card__head .el-select__wrapper {
+  min-height: 32px;
+  box-shadow: 0 0 0 1px var(--zf-border) inset;
+  transition: box-shadow var(--zf-duration-fast) var(--zf-ease-fast);
+}
+
+.pp-listhead .el-input__wrapper:hover,
+.pp-listhead .el-select__wrapper:hover,
+.list-head .el-input__wrapper:hover,
+.list-head .el-select__wrapper:hover,
+.zf-card__head .el-input__wrapper:hover,
+.zf-card__head .el-select__wrapper:hover {
+  box-shadow: 0 0 0 1px var(--zf-border-strong) inset;
+}
+
+.pp-listhead .el-input__wrapper.is-focus,
+.pp-listhead .el-select__wrapper.is-focused,
+.list-head .el-input__wrapper.is-focus,
+.list-head .el-select__wrapper.is-focused,
+.zf-card__head .el-input__wrapper.is-focus,
+.zf-card__head .el-select__wrapper.is-focused {
+  box-shadow: 0 0 0 1px var(--zf-brand) inset, 0 0 0 3px var(--zf-brand-subtle);
+}
+
+.el-table th.el-table__cell {
+  color: var(--zf-text-tertiary);
+  font-size: 11px;
+  font-weight: var(--zf-weight-medium);
+  letter-spacing: 0.03em;
+}
+
+.el-table .el-table__row {
+  transition: background var(--zf-duration-fast) var(--zf-ease-fast);
+}
+
+.el-table .el-table__row:hover > td.el-table__cell {
+  background: color-mix(in srgb, var(--zf-brand-subtle) 46%, var(--zf-bg-surface));
+}
+
+.el-table .el-button.is-link {
+  transition: color var(--zf-duration-fast) var(--zf-ease-fast);
+}
+
+/* 行内“更多”不抢主操作，但悬停时必须变得明确可点 */
+.zf-row-actions > .el-button:last-child {
+  color: var(--zf-text-secondary);
+}
+
+.zf-row-actions > .el-button:last-child:hover {
+  color: var(--zf-brand);
+}
+
+/* 所有可交互元素共用一种焦点语言：2px 品牌色、2px 间距。
+   表格行、卡片按钮这类自绘控件不在 Element 的默认焦点样式覆盖内。 */
+a:focus-visible,
+button:focus-visible,
+[role="button"]:focus-visible,
+.el-button:focus-visible,
+.el-checkbox__input.is-focus .el-checkbox__inner,
+.el-radio-button__original-radio:focus-visible + .el-radio-button__inner {
+  outline: 2px solid var(--zf-brand);
+  outline-offset: 2px;
+}
+
+/* 数据类文字统一等宽数字，任务数、分数、人数滚动更新时不会左右跳。 */
+.zf-table-num,
+.home__count,
+.home__summary b,
+.tc__metric b,
+.tc__duration,
+.tc__total,
+.el-pagination__total {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum";
+}
+
+/* 标签统一高度与字重：避免同一行里 18/20/22px 高低不齐。 */
+.el-tag {
+  font-weight: var(--zf-weight-normal);
+  line-height: 20px;
+}
+
+.el-tag--small {
+  height: 20px;
+  padding-inline: 7px;
+}
+
+/* 主按钮只加一层极浅的立体感，不用大阴影。 */
+.el-button--primary:not(.is-text):not(.is-link) {
+  box-shadow: 0 1px 1px rgba(31, 45, 92, 0.08);
+}
+
+.el-button--primary:not(.is-text):not(.is-link):active {
+  box-shadow: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
 }
 
 /* ── 键值行 ── */
@@ -354,6 +473,29 @@
 @media (max-width: 720px) {
   .zf-topbar__right { gap: var(--zf-space-1); }
   .zf-topbar__right .zf-muted { display: none; }
+
+  /* ★ 窄屏不再让桌面表格把布局视口撑宽。表格保留自己的横向滚动，
+     页面本身固定在视口内；教师仍可滑动查看列。 */
+  html, body, #app { max-width: 100%; overflow-x: hidden; }
+  .zf-stack, .zfs__main, .zfs__content { min-width: 0; max-width: 100%; }
+  .zf-card, .zf-card__body { min-width: 0; max-width: 100%; }
+  .zf-card__body { overflow-x: auto; }
+  .el-table { font-size: var(--zf-text-xs); }
+  .zf-page-head { gap: var(--zf-space-2); }
+  .zf-page-head__acts {
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .zf-page-head__acts .el-button {
+    flex: 0 0 auto;
+    min-height: 38px;
+  }
+  .el-dialog { width: calc(100vw - 24px) !important; margin-top: 4vh !important; }
+  .el-drawer { max-width: 92vw; }
+  .el-message-box { width: calc(100vw - 32px) !important; }
+
+  /* 行内操作在窄屏保持可点，不缩成 10px 小字 */
+  .zf-row-actions .el-button { min-height: 32px; }
 }
 
 

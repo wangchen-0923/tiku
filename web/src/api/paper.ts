@@ -233,6 +233,7 @@ export async function listPapers(params: {
   purpose?: string
   courseId?: number
   onlyFinalized?: boolean
+  keyword?: string
 } = {}): Promise<Paged<PaperBrief>> {
   return http.get<Paged<PaperBrief>>('/api/v1/papers/', {
     page: params.page,
@@ -241,6 +242,7 @@ export async function listPapers(params: {
     purpose: params.purpose,
     course_id: params.courseId,
     only_finalized: params.onlyFinalized ? 'true' : undefined,
+    keyword: params.keyword,
   })
 }
 
@@ -281,6 +283,10 @@ export async function deletePaper(id: number): Promise<{ id: number }> {
  *   这样后续能做 AB 卷等值校验——等值的前提是「两份卷可比」，
  *   而可比性靠 `paper_group_id` 串起来。
  */
+export async function archivePaper(id: number): Promise<PaperDetail> {
+  return http.post<PaperDetail>(`/api/v1/papers/${id}/archive/`)
+}
+
 export async function duplicatePaper(
   id: number,
   body: { variant_label?: string; title?: string; share_group?: boolean } = {},

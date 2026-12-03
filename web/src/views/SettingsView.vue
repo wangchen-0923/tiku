@@ -30,6 +30,7 @@ import { computed } from 'vue'
 import { useRouter } from 'vue-router'
 
 import type { Capability } from '@/constants/permissions'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import { useAuthStore } from '@/stores/auth'
 
 const router = useRouter()
@@ -143,11 +144,7 @@ function open(name: string): void {
 
 <template>
   <div class="zf-stack">
-    <div class="zf-row" style="justify-content: space-between">
-      <div>
-        <h1 class="zf-page-title">设置</h1>
-      </div>
-    </div>
+    <PageHeader title="设置" />
 
     <div class="set-grid">
       <section

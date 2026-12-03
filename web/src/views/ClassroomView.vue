@@ -737,6 +737,7 @@ const collectOpen = ref(false)
 const collectId = ref<number | null>(null)
 const collectData = ref<AS.HandInPayload | null>(null)
 const collectBusy = ref(false)
+const handInTarget = ref<AS.HandInState>('HANDED')
 
 /** `student_id → 收交状态`（座位表按它上色） */
 const handInMap = computed(() => {
@@ -767,12 +768,11 @@ async function reloadCollect(): Promise<void> {
 }
 
 /**
- * 点座位切换收交状态：未登记 → 已交 → 未交 → 未登记（三态循环）。
+ * 点座位把学生标成工具栏当前选中的状态。
  *
- * ★ 三态而不是两态：标错了必须能改回来。两态（交/未交）一旦点错，
- *   就只能去别处撤销，而这里没有别处。
- * ★ 循环顺序把「已交」放第一档：老师最常见的动作是「收到本子点一下」，
- *   默认落在已交，而不是让他在两个动作之间选。
+ * ★ 不再循环切换。循环要求老师记住「下一次会变成什么」，与「我现在要
+ *   标成未交」相比多一步判断。目标状态可见后再点座位，动作与结果一一对应。
+ * ★ 仍需保留三态：标错了可以再点回未登记。
  */
 async function toggleHandIn(rosterId: number): Promise<void> {
   const row = roster.value.find((r) => r.id === rosterId)
@@ -782,9 +782,7 @@ async function toggleHandIn(rosterId: number): Promise<void> {
     ElMessage.warning('这名学生没有绑定账号，无法登记收交')
     return
   }
-  const cur = handInMap.value.get(row.student_id) ?? 'UNKNOWN'
-  const next = cur === 'UNKNOWN' ? 'HANDED'
-    : cur === 'HANDED' ? 'MISSING' : 'UNKNOWN'
+  const next = handInTarget.value
   collectBusy.value = true
   try {
     const r = await AS.setHandIn(aid, [row.student_id], next)
@@ -929,7 +927,13 @@ async function onSeatChanged(): Promise<void> {
       />
 
       <div v-if="!current" class="zf-card">
-        <EmptyState text="还没有班级 —— 点左下角「新建班级」开始。建完班要先导入名册， 发布作业与答题卡认人都靠它。" />
+        <EmptyState tone="guide" text="还没有班级">
+          <template #action>
+            <el-button v-if="canManage" type="primary" @click="openCreate">
+              新建班级
+            </el-button>
+          </template>
+        </EmptyState>
       </div>
 
       <template v-else>
@@ -1004,18 +1008,6 @@ async function onSeatChanged(): Promise<void> {
           </button>
         </div>
 
-        <!-- ══════ 模式条 ══════ -->
-        <el-radio-group
-          :model-value="mode" size="small"
-          @update:model-value="setMode($event as Mode)"
-        >
-          <el-radio-button
-            v-for="m in MODES" :key="m.value" :label="m.value"
-          >
-            {{ m.label }}
-          </el-radio-button>
-        </el-radio-group>
-
         <!-- ══════ 概览 ══════ -->
         <div v-show="mode === 'overview'">
           <!-- ══════ 收交登记（P1）：把「本子收到没有」标在座位表上 ══════
@@ -1050,13 +1042,17 @@ async function onSeatChanged(): Promise<void> {
                   </b>
                   · 未登记 {{ collectData.stats.unknown }}
                 </span>
+                <el-radio-group v-model="handInTarget" size="small">
+                  <el-radio-button value="HANDED">标为已交</el-radio-button>
+                  <el-radio-button value="MISSING">标为未交</el-radio-button>
+                  <el-radio-button value="UNKNOWN">清除登记</el-radio-button>
+                </el-radio-group>
                 <el-button
                   size="small" :disabled="!collectData.stats.missing"
                   @click="copyMissing"
                 >
                   复制未交名单
                 </el-button>
-                <span class="zf-dim">点座位切换：未登记 → 已交 → 未交</span>
               </template>
               <span v-else class="zf-dim">这个班还没有进行中的作业</span>
             </template>
@@ -1147,18 +1143,10 @@ async function onSeatChanged(): Promise<void> {
               <!-- ★ 这两列最容易混：「座号」是老师自己编的编号（答题卡与考场
                    沿用），「座位」是系统按桌椅排布算出的坐标。光靠 `title`
                    要悬停才看得到，所以副标直接写进表头。 -->
-              <el-table-column label="座号" width="86">
-                <template #header>
-                  <div>座号</div>
-                  <div class="cls__th-sub">老师编的</div>
-                </template>
+              <el-table-column label="座号（自编）" width="104">
                 <template #default="{ row }">{{ row.seat_no || '—' }}</template>
               </el-table-column>
-              <el-table-column label="座位" width="96">
-                <template #header>
-                  <div>座位</div>
-                  <div class="cls__th-sub">排布算的</div>
-                </template>
+              <el-table-column label="座位（系统）" width="108">
                 <template #default="{ row }">
                   <span v-if="row.seat_key">{{ row.seat_key }}</span>
                   <span v-else class="zf-dim">未排</span>
@@ -1217,6 +1205,19 @@ async function onSeatChanged(): Promise<void> {
             :min-confidence="minConfidence"
             :loading="studyLoading"
           />
+        </div>
+
+        <div class="cls__dock">
+          <el-radio-group
+            :model-value="mode" size="small"
+            @update:model-value="setMode($event as Mode)"
+          >
+            <el-radio-button
+              v-for="m in MODES" :key="m.value" :label="m.value"
+            >
+              {{ m.label }}
+            </el-radio-button>
+          </el-radio-group>
         </div>
       </template>
     </div>
@@ -1287,24 +1288,21 @@ async function onSeatChanged(): Promise<void> {
       width="440px"
     >
       <el-form label-width="72px" size="small">
-        <el-form-item label="学号" required>
+        <el-form-item
+          :label="stuMode === 'edit' ? '学号（不可改）' : '学号'"
+          required
+        >
           <el-input
             v-model="stuForm.student_no"
             :disabled="stuMode === 'edit'"
             placeholder="与答题卡学号区一致"
           />
-          <div v-if="stuMode === 'edit'" class="zf-dim cls__hint">
-            学号不可改：它是答题卡认人的唯一依据，改学号等于换一个人。
-          </div>
         </el-form-item>
         <el-form-item label="姓名" required>
           <el-input v-model="stuForm.name" />
         </el-form-item>
-        <el-form-item label="座号">
+        <el-form-item label="座号（自编）">
           <el-input v-model="stuForm.seat_no" placeholder="可留空" />
-          <div class="zf-dim cls__hint">
-            座号是你的座位号；系统排的坐标在「概览」的座位表里。
-          </div>
         </el-form-item>
       </el-form>
       <el-alert
@@ -1459,14 +1457,52 @@ async function onSeatChanged(): Promise<void> {
 }
 
 
-/* 计数格可下钻：用真实按钮，键盘也能 Tab 到 */
-.cls__count {
+/* 计数收成一条对象摘要：不再用六张等高大卡占据首屏 */
+.cls__counts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  padding: 2px 0;
+  background: var(--zf-bg-surface);
+  border: 1px solid var(--zf-border);
+  border-radius: var(--zf-radius-md);
+}
+
+.cls__counts > .zf-count {
+  display: flex;
+  align-items: baseline;
+  gap: var(--zf-space-1);
+  min-width: 0;
+  padding: var(--zf-space-2) var(--zf-space-3);
+  border: 0;
+  border-right: 1px solid var(--zf-border-subtle);
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+}
+
+.cls__counts > .zf-count:last-child {
+  border-right: 0;
+}
+
+.cls__counts > .cls__count {
   font: inherit;
   cursor: pointer;
-  border: 1px solid var(--zf-border-subtle);
-  text-align: center;
 }
-.cls__count:hover { border-color: var(--zf-brand-border); }
+
+.cls__counts > .zf-count:hover {
+  background: var(--zf-bg-hover);
+}
+
+.cls__counts .zf-count__n {
+  font-size: var(--zf-text-base);
+  line-height: 1.2;
+}
+
+.cls__counts .zf-count__l {
+  margin: 0;
+  white-space: nowrap;
+}
 
 .cls__panel { display: flex; flex-direction: column; gap: var(--zf-space-3); }
 /* 学业进度条与座位表之间留一档间距：两者是同一屏的两个区块 */
@@ -1514,14 +1550,27 @@ async function onSeatChanged(): Promise<void> {
 }
 .cls__toolbar-acts { display: flex; gap: var(--zf-space-2); }
 
-.cls__hint { font-size: var(--zf-text-xs); line-height: 1.5; margin-top: 2px; }
+/* 模式切换固定在画布底部，主内容不再被一条模式栏切断 */
+.cls__dock {
+  position: sticky;
+  bottom: 0;
+  z-index: var(--zf-z-sticky);
+  display: flex;
+  justify-content: center;
+  padding: var(--zf-space-2) 0;
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    var(--zf-bg-page) 35%
+  );
+}
 
-/* 表头副标：10px，比正文低一档 —— 用来区分「座号 / 座位」这类近义词 */
-.cls__th-sub {
-  font-size: 10px;
-  font-weight: var(--zf-weight-regular, 400);
-  line-height: 1.2;
-  color: var(--zf-text-tertiary);
+.cls__dock :deep(.el-radio-group) {
+  padding: var(--zf-space-1);
+  background: var(--zf-bg-surface);
+  border: 1px solid var(--zf-border);
+  border-radius: var(--zf-radius-pill);
+  box-shadow: var(--zf-shadow-xs);
 }
 
 /* 名册里的姓名：是「看档案」的入口，长得像链接但用 button（键盘可达） */

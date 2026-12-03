@@ -32,6 +32,7 @@ import {
 } from '@/api/knowledge'
 import { flattenNodes, getCourseTree, listCourses } from '@/api/knowledge'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 const loading = ref(false)
 const items = ref<KnowledgeDocumentItem[]>([])
@@ -949,28 +950,59 @@ async function onDelete(id: number): Promise<void> {
 
 <template>
   <div class="kb-page">
-    <header class="kb-page__head">
-      <div>
-        <h1>独立知识库</h1>
-        <p class="kb-page__sub">
-          上传教材资料 → 抽取切块 → AI 拆解候选 → 确认入库 → 题目引文可追溯
-        </p>
-      </div>
-      <div class="kb-page__actions">
-        <!-- ★ 待匹配：没挂点的卡不阻塞入库，但必须让老师看得见、接得上 -->
+    <PageHeader title="独立知识库">
+      <template #actions>
         <el-button
           v-if="unmatchedCount"
           plain type="warning"
           @click="openUnmatched"
-        >待匹配知识卡 {{ unmatchedCount }}</el-button>
+        >
+          待匹配知识卡 {{ unmatchedCount }}
+        </el-button>
         <el-button
           type="primary" :disabled="courseId === null || courseId === UNASSIGNED"
           @click="uploadVisible = true"
-        >上传资料</el-button>
-      </div>
-    </header>
+        >
+          上传资料
+        </el-button>
+      </template>
+    </PageHeader>
 
-    <div class="kb-layout">
+    <section
+      v-if="courseId === null || courseId === UNASSIGNED"
+      class="zf-card kb-guide"
+    >
+      <div class="kb-guide__copy">
+        <span class="kb-guide__eyebrow">教材 → 原文 → 知识卡</span>
+        <h2>先选择课程，再上传资料</h2>
+        <p class="zf-muted">
+          知识库按课程隔离。选课后上传教材，系统抽取原文块，再由 AI 提出可追溯的知识卡候选。
+        </p>
+        <ol class="kb-guide__steps">
+          <li><i>1</i><span><b>选择课程</b><small>决定资料归属与可引用范围</small></span></li>
+          <li><i>2</i><span><b>上传教材</b><small>支持 PDF、Word、TXT</small></span></li>
+          <li><i>3</i><span><b>确认知识卡</b><small>逐条核对后再入库</small></span></li>
+        </ol>
+      </div>
+      <div class="kb-guide__action">
+        <el-select
+          :model-value="courseId"
+          placeholder="选择课程开始"
+          style="width: 260px"
+          @update:model-value="onPickCourse"
+        >
+          <el-option
+            v-for="c in courses"
+            :key="c.id"
+            :label="c.name"
+            :value="c.id"
+          />
+        </el-select>
+        <small>课程由知识体系管理</small>
+      </div>
+    </section>
+
+    <div v-else class="kb-layout">
       <!-- 左：资料列表 -->
       <section class="kb-panel kb-panel--list">
         <div class="kb-panel__title">
@@ -1012,14 +1044,18 @@ async function onDelete(id: number): Promise<void> {
             </template>
           </el-table-column>
           <template #empty>
-            <EmptyState>
-              <template v-if="courseId === null">
-                先在上方选择课程：知识库按课程隔离，资料只出现在所属课程下。
-              </template>
-              <template v-else>
-                这门课程还没有资料。点右上角「上传资料」，上传时写入本课程。
-              </template>
-            </EmptyState>
+            <EmptyState
+              v-if="courseId === null"
+              tone="guide"
+              text="先选择课程"
+            />
+            <EmptyState
+              v-else
+              tone="guide"
+              text="这门课程还没有资料"
+              action-text="上传资料"
+              @action="uploadVisible = true"
+            />
           </template>
         </el-table>
       </section>
@@ -1162,10 +1198,7 @@ async function onDelete(id: number): Promise<void> {
 
     <!-- 上传对话框 -->
     <el-dialog v-model="uploadVisible" title="上传教材资料" width="480px">
-      <p class="kb-dialog__hint">
-        支持 .docx / .pdf / .txt，上传后自动抽取文本并按标题切块。
-        入库下一步：在资料详情点「AI 拆解」，逐条确认候选后提交。
-      </p>
+      <p class="kb-dialog__hint">支持 .docx / .pdf / .txt</p>
       <el-upload
         class="kb-dialog__upload"
         :auto-upload="false" :limit="1" accept=".docx,.pdf,.txt"
@@ -1504,10 +1537,81 @@ async function onDelete(id: number): Promise<void> {
 </template>
 
 <style scoped>
-.kb-page { padding: 20px 24px; }
-.kb-page__head { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 16px; }
-.kb-page__head h1 { margin: 0; font-size: 22px; }
-.kb-page__sub { margin: 6px 0 0; color: var(--el-text-color-secondary); font-size: 13px; }
+.kb-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--zf-space-4);
+}
+.kb-guide {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 32px;
+  min-height: 220px;
+  padding: 30px 34px;
+  border-color: var(--zf-brand-border);
+  background:
+    radial-gradient(circle at 88% 12%, rgba(77, 107, 254, 0.08), transparent 28%),
+    var(--zf-bg-surface);
+}
+.kb-guide__copy { min-width: 0; max-width: 700px; }
+.kb-guide__eyebrow {
+  display: inline-block;
+  margin-bottom: 10px;
+  color: var(--zf-brand);
+  font-size: 11px;
+  font-weight: var(--zf-weight-medium);
+  letter-spacing: 0.06em;
+}
+.kb-guide h2 { margin: 0 0 7px; font-size: 20px; letter-spacing: -0.02em; }
+.kb-guide p { margin: 0; font-size: 13px; line-height: 1.7; }
+.kb-guide__steps {
+  display: flex;
+  gap: 0;
+  margin: 22px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.kb-guide__steps li {
+  position: relative;
+  display: flex;
+  flex: 1;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  padding: 0 16px 0 14px;
+  border-left: 1px solid var(--zf-border);
+}
+.kb-guide__steps li:first-child { padding-left: 0; border-left: 0; }
+.kb-guide__steps i {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--zf-border-strong);
+  border-radius: 50%;
+  color: var(--zf-text-secondary);
+  font-size: 10px;
+  font-style: normal;
+  line-height: 1;
+}
+.kb-guide__steps span { display: grid; gap: 1px; min-width: 0; }
+.kb-guide__steps b { color: var(--zf-text-primary); font-size: 12px; font-weight: var(--zf-weight-medium); }
+.kb-guide__steps small { color: var(--zf-text-tertiary); font-size: 11px; }
+.kb-guide__action { display: grid; justify-items: end; gap: 8px; }
+.kb-guide__action small { color: var(--zf-text-tertiary); font-size: 11px; }
+@media (max-width: 900px) {
+  .kb-guide { grid-template-columns: 1fr; gap: 22px; }
+  .kb-guide__action { justify-items: start; }
+}
+@media (max-width: 720px) {
+  .kb-guide { padding: 20px; }
+  .kb-guide__steps { flex-direction: column; gap: 10px; }
+  .kb-guide__steps li { padding: 0 0 0 12px; border-left: 1px solid var(--zf-border); }
+  .kb-guide__steps li:first-child { padding-left: 12px; border-left: 1px solid var(--zf-border); }
+  .kb-guide .el-select { width: 100% !important; }
+}
 .kb-layout { display: grid; grid-template-columns: minmax(380px, 5fr) minmax(420px, 7fr); gap: 16px; }
 .kb-panel { background: var(--el-bg-color); border: 1px solid var(--el-border-color-lighter); border-radius: 8px; padding: 14px; }
 .kb-panel__title { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; font-weight: 600; }

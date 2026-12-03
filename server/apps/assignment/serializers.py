@@ -23,6 +23,7 @@ from __future__ import annotations
 from rest_framework import serializers
 
 from apps.assignment.models import Assignment, AssignmentStudent
+from apps.common.serializers import ContentPermissionMixin
 
 
 # ══════════════════════════════════════════════════════════════
@@ -30,7 +31,7 @@ from apps.assignment.models import Assignment, AssignmentStudent
 # ══════════════════════════════════════════════════════════════
 
 
-class AssignmentListSerializer(serializers.ModelSerializer):
+class AssignmentListSerializer(ContentPermissionMixin, serializers.ModelSerializer):
     """任务列表（轻量）。"""
 
     classroom_name = serializers.CharField(
@@ -55,7 +56,7 @@ class AssignmentListSerializer(serializers.ModelSerializer):
             "answer_visibility", "score_visibility",
             "allow_late", "pass_ratio", "auto_practice",
             "auto_grade_on_submit",
-            "created_at",
+            "created_at", "updated_at", "can_edit",
         ]
 
     def get_status_label(self, obj) -> str:

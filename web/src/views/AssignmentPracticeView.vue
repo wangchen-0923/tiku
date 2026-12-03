@@ -26,6 +26,8 @@ import * as P from '@/api/practice'
 import { getRoster, type GradingRosterRow } from '@/api/grading'
 import { getAssignment } from '@/api/assignment'
 import { downloadBlob } from '@/api/sheet'
+import EmptyState from '@/components/ui/EmptyState.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 const route = useRoute()
 const assignmentId = computed(() => Number(route.params.id))
@@ -276,20 +278,17 @@ onMounted(load)
 
 <template>
   <div class="practice-page">
-    <div class="head">
-      <div>
-        <h1 class="zf-page-title">精准练习 · 一生一卷</h1>
-        <p class="page-sub">
-          来源作业：{{ assignmentTitle || '—' }} — 按学情为每个学生生成专属练习
-        </p>
-      </div>
-      <div class="head-actions">
+    <PageHeader title="精准练习 · 一生一卷">
+      <template #desc>来源作业：{{ assignmentTitle || '—' }}</template>
+      <template #actions>
         <el-button :loading="busy" @click="loadEntryCode">班级练习码</el-button>
-        <el-button @click="$router.push({ name: 'AssignmentDetail', params: { id: assignmentId } })">
+        <el-button
+          @click="$router.push({ name: 'AssignmentDetail', params: { id: assignmentId } })"
+        >
           返回作业
         </el-button>
-      </div>
-    </div>
+      </template>
+    </PageHeader>
 
     <!-- 班级练习码：发到班级群供学生长期进入「我的练习」 -->
     <el-alert
@@ -372,7 +371,7 @@ onMounted(load)
             导出打印包
           </el-button>
         </div>
-        <div v-if="!sets.length" class="empty">暂无练习集，先生成一份。</div>
+        <EmptyState v-if="!sets.length" text="暂无练习集" />
         <ul v-else class="set-list">
           <li
             v-for="s in sets"
@@ -458,7 +457,7 @@ onMounted(load)
         </template>
 
         <template v-else-if="preview">
-          <h2 class="panel-title">预演结果（未落库）</h2>
+          <h2 class="panel-title">预演结果 · 未保存</h2>
           <p class="hint">
             目标知识点：{{ (preview.target_nodes ?? []).join(' / ') || '—' }}
             · 策略 {{ preview.strategy }}
@@ -484,14 +483,10 @@ onMounted(load)
               <span class="reason">{{ s.reason }}</span>
             </li>
           </ol>
-          <p class="hint">确认无误后点左侧「生成练习卷」正式落库。</p>
         </template>
 
         <template v-else>
-          <div class="placeholder">
-            <p>选择一个学生，点「预演」查看会出哪些题。</p>
-            <p>预演不写库，可反复调整。</p>
-          </div>
+          <EmptyState text="选择学生后预演，查看会出哪些题。" />
         </template>
       </section>
     </div>
@@ -499,10 +494,11 @@ onMounted(load)
 </template>
 
 <style scoped>
-.practice-page { padding: var(--zf-space-4); }
-.head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--zf-space-4); flex-wrap: wrap; }
-.page-sub { margin: var(--zf-space-1) 0 0; font-size: var(--zf-text-sm); color: var(--zf-text-secondary); }
-.head-actions { display: flex; gap: var(--zf-space-2); }
+.practice-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--zf-space-4);
+}
 .entry-code { margin: var(--zf-space-3) 0; }
 .code-body { display: flex; align-items: center; gap: var(--zf-space-2); margin-top: 6px; flex-wrap: wrap; }
 .code-body code { font-size: 12px; word-break: break-all; }
@@ -527,6 +523,5 @@ onMounted(load)
 .stem { flex: 1; }
 .node { color: var(--zf-text-secondary); font-size: 12px; white-space: nowrap; }
 .reason { color: var(--zf-text-secondary); max-width: 34%; }
-.empty, .placeholder { color: var(--zf-text-secondary); font-size: var(--zf-text-sm); padding: var(--zf-space-4); text-align: center; }
 @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
 </style>

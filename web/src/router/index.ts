@@ -26,6 +26,12 @@ const router = createRouter({
       meta: { title: '概览' },
     },
     {
+      path: '/tasks',
+      name: 'TaskCenter',
+      component: () => import('@/views/TaskCenterView.vue'),
+      meta: { title: '任务', minLevel: LEVEL.TEACHER },
+    },
+    {
       path: '/login',
       name: 'Login',
       component: () => import('@/views/LoginView.vue'),

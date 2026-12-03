@@ -24,7 +24,9 @@ from rest_framework.views import APIView
 
 from apps.common.exceptions import ErrorCode, ZfError
 from apps.common.pagination import StandardPagination
-from apps.common.scoping import Scope, scope_of
+from apps.common.scoping import (
+    Scope, assert_content_writable, can_write_content, scope_of,
+)
 from apps.common.permissions import IsTeacherAccount
 from apps.common.responses import created, ok
 from apps.sheet.selectors import (
@@ -174,7 +176,8 @@ class TemplateListCreateView(APIView):
         paginator = StandardPagination()
         page = paginator.paginate_queryset(qs, request, view=self)
         return paginator.get_paginated_response(
-            SheetTemplateSerializer(page, many=True).data)
+            SheetTemplateSerializer(
+                page, many=True, context={"request": request}).data)
 
     def post(self, request: Request) -> Response:
         s = TemplateCreateSerializer(data=request.data)
@@ -205,6 +208,10 @@ class TemplateDetailView(APIView):
         return ok(SheetTemplateDetailSerializer(t).data)
 
     def patch(self, request: Request, pk: int) -> Response:
+        t = TemplateSelector.get(_org_id(request), pk)
+        if t is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="答题卡不存在")
+        assert_content_writable(request.user, t, what="该答题卡")
         s = TemplateUpdateSerializer(data=request.data, partial=True)
         s.is_valid(raise_exception=True)
         v = dict(s.validated_data)
@@ -219,6 +226,7 @@ class TemplateDetailView(APIView):
         t = TemplateSelector.get(org_id, pk)
         if t is None:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="答题卡不存在")
+        assert_content_writable(request.user, t, what="该答题卡")
         if t.status == "DRAFT":
             TemplateService.delete_draft(
                 org_id=org_id, template_id=pk, operator_id=request.user.id)

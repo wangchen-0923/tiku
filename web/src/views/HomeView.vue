@@ -1,28 +1,24 @@
 <script setup lang="ts">
 /**
- * 首页 · 待办工作台（计划 U25）。
+ * 概览 · 继续工作台。
  *
- * ★★ 这一页回答的是**「我现在该做什么」**，不是「系统里有多少东西」。
- *
- *   旧版首页是「题库规模 + 题型分布 + 服务状态」——那是**交付验收**看的，
- *   老师每天打开它得不到任何动作提示：1944 道题跟今天要做的事没关系。
- *   新版按教学主链路「内容 → 组卷 → 发布 → 批改 → 扫描」给出 6 张卡，
- *   每张卡的回答都是「还剩几件 + 点哪儿去处理」。
- *
- * ★★ 6 个数字全部来自 `GET /api/v1/workbench/` 一个接口，而且
- *   **每个数字都与对应列表的 count 走同一套取数**（后端 `source` 字段
- *   就是那条对应关系，`scripts/verify_workbench.py` 会逐个比对）。
- *   理由很实际：首页写 12、点进去 13，老师从此不信首页的任何数字。
- *
- * ★★ `count === 0` 不显示「0」而显示「已清空」：
- *   待办为 0 是**好消息**，不该看起来像一个待处理的告警。
+ * ★ 待办只在有值时占位置；待办清空后，页面仍然要能回答
+ *   「我上次做到哪、从哪儿继续」。
+ * ★ 最近工作全部来自真实接口，不造示例数据。
  */
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 
 import { http } from '@/api/http'
+import { listAssignments } from '@/api/assignment'
+import type { AssignmentBrief } from '@/api/assignment'
+import { listPapers } from '@/api/paper'
+import type { PaperBrief } from '@/api/paper'
+import { listClassrooms } from '@/api/org'
+import type { Classroom } from '@/api/org'
 import { countQuestions } from '@/api/questionbank'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 interface WorkbenchCard {
   key: string
@@ -35,14 +31,28 @@ interface WorkbenchCard {
   source: { api: string; query: Record<string, unknown>; kind: string }
 }
 
+interface RecentItem {
+  key: string
+  kind: '试卷' | '作业'
+  title: string
+  meta: string
+  updatedAt: string
+  routeName: 'PaperCompose' | 'AssignmentDetail'
+  id: number
+}
+
 const router = useRouter()
 
 const loading = ref(true)
+const recentLoading = ref(true)
 const errorMsg = ref('')
 const cards = ref<WorkbenchCard[]>([])
 const note = ref('')
 
-/** 题库规模（次要信息，放页脚一行，不占卡片位置） */
+const recentPapers = ref<PaperBrief[]>([])
+const recentAssignments = ref<AssignmentBrief[]>([])
+const classrooms = ref<Classroom[]>([])
+
 const total = ref<number | null>(null)
 const usable = ref<number | null>(null)
 
@@ -51,45 +61,78 @@ const usableRatio = computed(() => {
   return `${Math.round((usable.value / total.value) * 100)}%`
 })
 
-/** 有代办的总件数（卡片右上角的汇总） */
 const pendingTotal = computed(() =>
   cards.value.reduce((n, c) => n + c.count, 0),
 )
 
-/** 有几张卡还有东西没处理 */
-const activeCards = computed(() => cards.value.filter((c) => c.count > 0).length)
-
-/**
- * 有值的待办卡。
- *
- * ★★ 0 值的卡**不占格子**（2026-12-03）：原来 7 张卡里 5 张写着「已清空」，
- *   占 575px、首屏 64%，老师要扫 7 张才找到那 2 项真正要处理的。
- *   判据：2 项待处理，却要看 7 张卡才能定位 → 效率 2/7。
- *   现在只渲染有值的，其余收成一行文字（仍然告诉老师「都清空了」）。
- */
-const activeCardList = computed(() => cards.value.filter((c) => c.count > 0))
-
-/** 已清空的待办名（一行文字，不再是 5 张空卡） */
+const activeCards = computed(() => cards.value.filter((c) => c.count > 0))
 const clearedNames = computed(() =>
   cards.value.filter((c) => c.count === 0).map((c) => c.title),
 )
 
-const TONE_STYLE: Record<string, string> = {
-  danger: 'var(--zf-danger, #d9534f)',
-  warning: 'var(--zf-warning, #e6a23c)',
-  info: 'var(--zf-info, #409eff)',
-  success: 'var(--zf-success, #67c23a)',
+const activeClassrooms = computed(() =>
+  classrooms.value.filter((c) => (c.status ?? 'ACTIVE') === 'ACTIVE'),
+)
+
+const recentItems = computed<RecentItem[]>(() => {
+  const papers: RecentItem[] = recentPapers.value.map((p) => ({
+    key: `paper-${p.id}`,
+    kind: '试卷',
+    title: p.title,
+    meta: [p.course_name, `${p.item_count} 题`, `${p.total_score} 分`]
+      .filter(Boolean)
+      .join(' · '),
+    updatedAt: p.updated_at,
+    routeName: 'PaperCompose',
+    id: p.id,
+  }))
+  const assignments: RecentItem[] = recentAssignments.value.map((a) => ({
+    key: `assignment-${a.id}`,
+    kind: '作业',
+    title: a.title,
+    meta: [a.classroom_name, a.paper_title].filter(Boolean).join(' · '),
+    updatedAt: a.updated_at || a.published_at || a.created_at,
+    routeName: 'AssignmentDetail',
+    id: a.id,
+  }))
+  return [...papers, ...assignments]
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+    .slice(0, 5)
+})
+
+const TONE_STYLE: Record<WorkbenchCard['tone'], string> = {
+  danger: 'var(--zf-danger)',
+  warning: 'var(--zf-warning)',
+  info: 'var(--zf-info)',
+  success: 'var(--zf-success)',
 }
 
 function go(card: WorkbenchCard): void {
-  // ★ 0 件也允许点进去看一眼（「确认真的清空了」是合理的动作）
   void router.push({ path: card.action.path, query: card.action.query as never })
+}
+
+function openRecent(item: RecentItem): void {
+  void router.push({ name: item.routeName, params: { id: item.id } })
+}
+
+function openClassroom(c: Classroom): void {
+  void router.push({ name: 'Classroom', query: { c: String(c.id) } })
+}
+
+function shortDate(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  return new Intl.DateTimeFormat('zh-CN', {
+    month: 'numeric',
+    day: 'numeric',
+  }).format(d)
 }
 
 async function load(): Promise<void> {
   loading.value = true
+  recentLoading.value = true
   errorMsg.value = ''
-  // ★ 两件事互不依赖：待办读失败也不该让题库规模跟着空掉
+
   const [wb, t, u] = await Promise.allSettled([
     http.get<{ cards: WorkbenchCard[]; note: string; generated_at: string }>(
       '/api/v1/workbench/',
@@ -106,8 +149,19 @@ async function load(): Promise<void> {
   }
   if (t.status === 'fulfilled') total.value = t.value
   if (u.status === 'fulfilled') usable.value = u.value
-
   loading.value = false
+
+  const [papers, assignments, rooms] = await Promise.allSettled([
+    listPapers({ pageSize: 5 }),
+    listAssignments({ pageSize: 5 }),
+    listClassrooms(),
+  ])
+  if (papers.status === 'fulfilled') recentPapers.value = papers.value.items
+  if (assignments.status === 'fulfilled') {
+    recentAssignments.value = assignments.value.items
+  }
+  if (rooms.status === 'fulfilled') classrooms.value = rooms.value
+  recentLoading.value = false
 }
 
 onMounted(load)
@@ -115,18 +169,14 @@ onMounted(load)
 
 <template>
   <div class="zf-stack">
-    <div class="wb__head">
-      <h1 class="zf-page-title">待办</h1>
-      <div class="wb__summary">
-        <span v-if="loading" class="zf-dim">统计中…</span>
-        <template v-else-if="cards.length">
-          <span class="wb__num">{{ activeCards }}</span>
-          <span class="zf-muted">
-            项待处理（共 {{ pendingTotal }} 件）
-          </span>
-        </template>
-      </div>
-    </div>
+    <PageHeader title="概览">
+      <template #actions>
+        <span v-if="!loading && cards.length" class="home__summary">
+          <b>{{ activeCards.length }}</b> 项待处理
+          <span class="zf-dim">· {{ pendingTotal }} 件</span>
+        </span>
+      </template>
+    </PageHeader>
 
     <el-alert
       v-if="errorMsg"
@@ -145,190 +195,446 @@ onMounted(load)
       :title="note"
     />
 
-    <!-- ══════════ 6 张待办卡片 ══════════ -->
-    <div v-loading="loading" class="wb__grid">
-      <button
-        v-for="c in activeCardList"
-        :key="c.key"
-        class="wb__card"
-        type="button"
-        @click="go(c)"
-      >
-        <div class="wb__cardhead">
-          <span class="wb__title">{{ c.title }}</span>
-          <span
-            class="wb__dot"
-            :style="{ background: c.count ? TONE_STYLE[c.tone] : 'transparent' }"
-          />
+    <div v-loading="loading || recentLoading" class="home__grid">
+      <section class="home__main">
+        <div class="home__sectionhead">
+          <h2>继续工作</h2>
+          <span class="zf-dim">按最近更新</span>
         </div>
 
-        <div class="wb__count">
-          <span class="wb__num" :style="{ color: TONE_STYLE[c.tone] }">
-            {{ c.count }}
-          </span>
-          <span class="zf-muted wb__unit">{{ c.unit }}</span>
+        <div v-if="recentItems.length" class="home__recent">
+          <button
+            v-for="item in recentItems"
+            :key="item.key"
+            type="button"
+            class="home__recentrow"
+            @click="openRecent(item)"
+          >
+            <span
+              class="home__kind"
+              :class="item.kind === '作业' ? 'home__kind--assignment' : 'home__kind--paper'"
+            >{{ item.kind }}</span>
+            <span class="home__recentbody">
+              <b>{{ item.title }}</b>
+              <small>{{ item.meta }}</small>
+            </span>
+            <span class="home__recentdate">{{ shortDate(item.updatedAt) }}</span>
+            <span class="home__chev" aria-hidden="true">›</span>
+          </button>
         </div>
 
-        <p class="wb__hint">{{ c.hint }}</p>
+        <EmptyState
+          v-else-if="!recentLoading"
+          tone="guide"
+          text="还没有试卷或作业"
+        >
+          <template #actions>
+            <el-button size="small" @click="router.push({ name: 'PaperList' })">
+              去组卷
+            </el-button>
+            <el-button
+              size="small"
+              type="primary"
+              @click="router.push({ name: 'AssignmentList' })"
+            >
+              去布置作业
+            </el-button>
+          </template>
+        </EmptyState>
 
-        <span class="wb__action">
-          {{ c.action.label }}
-          <span aria-hidden="true">→</span>
-        </span>
-      </button>
+        <div v-if="activeClassrooms.length" class="home__sectionhead">
+          <h2>班级</h2>
+          <RouterLink class="home__link" :to="{ name: 'Classroom' }">
+            全部班级
+          </RouterLink>
+        </div>
+        <div v-if="activeClassrooms.length" class="home__classes">
+          <button
+            v-for="c in activeClassrooms.slice(0, 6)"
+            :key="c.id"
+            type="button"
+            class="home__class"
+            @click="openClassroom(c)"
+          >
+            <b>{{ c.name }}</b>
+            <small>
+              {{ [c.grade, c.major_name].filter(Boolean).join(' · ') || c.academic_year }}
+            </small>
+            <span>{{ c.student_count ?? '—' }} 人</span>
+          </button>
+        </div>
+
+        <div class="home__sectionhead">
+          <h2>快捷开始</h2>
+          <span class="zf-dim">常用动作</span>
+        </div>
+        <div class="home__quick">
+          <button type="button" @click="router.push({ name: 'PaperList' })">
+            <span class="home__quickicon" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6zM14 3v5h5M9 12h7M9 16h5" /></svg>
+            </span>
+            <span><b>组一份卷</b><small>从题库选题、配分、定稿</small></span>
+          </button>
+          <button type="button" @click="router.push({ name: 'AssignmentList' })">
+            <span class="home__quickicon" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M7 4h10v3H7zM5 5h2M17 5h2v16H5V5M9 11l1.5 1.5L14 9M9 17h6" /></svg>
+            </span>
+            <span><b>布置作业</b><small>选卷、选班、设置时间窗</small></span>
+          </button>
+          <button type="button" @click="router.push({ name: 'ImportPaper' })">
+            <span class="home__quickicon" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M5 16v4h14v-4" /></svg>
+            </span>
+            <span><b>导入新题</b><small>上传 PDF / Word，校对后入库</small></span>
+          </button>
+        </div>
+      </section>
+
+      <aside class="home__side">
+        <div class="home__sectionhead">
+          <h2>待处理</h2>
+          <span v-if="!loading" class="zf-dim">{{ activeCards.length }} 项</span>
+        </div>
+
+        <div v-if="activeCards.length" class="home__todos">
+          <button
+            v-for="c in activeCards"
+            :key="c.key"
+            type="button"
+            class="home__todo"
+            @click="go(c)"
+          >
+            <span class="home__todotop">
+              <b>{{ c.title }}</b>
+              <span class="home__count" :style="{ color: TONE_STYLE[c.tone] }">
+                {{ c.count }}
+                <small>{{ c.unit }}</small>
+              </span>
+            </span>
+            <span class="home__todohint">{{ c.hint }}</span>
+            <span class="home__todoaction">{{ c.action.label }} →</span>
+          </button>
+        </div>
+
+        <EmptyState
+          v-else-if="!loading && cards.length"
+          text="当前没有待处理事项"
+        />
+        <EmptyState
+          v-else-if="!loading && !cards.length && !errorMsg"
+          text="没有需要处理的待办"
+        />
+
+        <p v-if="!loading && clearedNames.length" class="home__cleared">
+          {{ clearedNames.join('、') }} 已清空
+        </p>
+      </aside>
     </div>
 
-    <!-- ★ 已清空的项收成一行：仍然告诉老师「都处理完了」，
-         但不再用 5 张等高的空卡占掉大半屏 -->
-    <p v-if="!loading && clearedNames.length" class="wb__cleared">
-      {{ clearedNames.join('、') }} 都已清空
+    <p class="home__meta">
+      题库 {{ total ?? '—' }} 题 · 可组卷 {{ usable ?? '—' }} 题
+      <span v-if="usableRatio" class="zf-dim">（{{ usableRatio }}）</span>
     </p>
-
-    <EmptyState v-if="!loading && !cards.length && !errorMsg" text="没有需要处理的待办。" />
-
-    <!-- ══════════ 页脚：题库规模（次要信息） ══════════ -->
-    <section class="zf-card wb__foot">
-      <div class="zf-card__body wb__footbody">
-        <span class="zf-muted">
-          题库 <strong>{{ total ?? '—' }}</strong> 题
-          · 可组卷 <strong>{{ usable ?? '—' }}</strong> 题
-          <span v-if="usableRatio" class="zf-dim">（{{ usableRatio }}）</span>
-        </span>
-      </div>
-    </section>
   </div>
 </template>
 
 <style scoped>
-.wb__head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--zf-space-4);
-  flex-wrap: wrap;
-}
-
-
-.page-sub {
-  margin: var(--zf-space-1) 0 0;
+.home__summary {
   font-size: var(--zf-text-sm);
+  color: var(--zf-text-secondary);
+  font-variant-numeric: tabular-nums;
 }
 
-.wb__summary {
-  font-size: var(--zf-text-sm);
-  padding-top: var(--zf-space-2);
-}
-
-.wb__grid {
-  display: grid;
-  /* ★ auto-fit 而不是固定 3 列：待办只剩 2 项时，两张卡各占一半，
-     而不是「两张 + 一个空格子」 */
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-  gap: var(--zf-space-4);
-}
-
-/* 已清空的一行文字：比 5 张空卡轻得多，但信息不丢 */
-.wb__cleared {
-  margin: calc(var(--zf-space-2) * -1) 0 0;
-  font-size: var(--zf-text-xs);
-  color: var(--zf-text-tertiary);
-}
-
-/* ★ 用 <button> 而不是 <div @click>：待办卡是可点击控件，
-   键盘 Tab 要能到达、回车要能触发。 */
-.wb__card {
-  display: flex;
-  flex-direction: column;
-  gap: var(--zf-space-2);
-  padding: var(--zf-space-4);
-  text-align: left;
-  cursor: pointer;
-  background: var(--zf-bg-card, #fff);
-  border: 1px solid var(--zf-border, #e4e7ed);
-  border-radius: var(--zf-radius-lg, 10px);
-  transition: border-color 0.15s, box-shadow 0.15s;
-  font: inherit;
-}
-
-.wb__card:hover {
-  border-color: var(--zf-color-primary, #409eff);
-  box-shadow: 0 2px 10px rgb(0 0 0 / 6%);
-}
-
-.wb__cardhead {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.wb__title {
-  font-size: var(--zf-text-base);
-  font-weight: var(--zf-weight-semibold);
+.home__summary b {
   color: var(--zf-text-primary);
+  font-size: var(--zf-text-lg);
 }
 
-.wb__dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
+.home__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(300px, 0.85fr);
+  gap: var(--zf-space-5);
+  align-items: start;
 }
 
-.wb__count {
+.home__main,
+.home__side {
+  min-width: 0;
+}
+
+.home__sectionhead {
   display: flex;
   align-items: baseline;
-  gap: var(--zf-space-1);
-  min-height: 40px;
+  justify-content: space-between;
+  gap: var(--zf-space-3);
+  margin: 0 0 var(--zf-space-2);
 }
 
-.wb__num {
-  font-size: 30px;
-  font-weight: var(--zf-weight-semibold);
-  font-variant-numeric: tabular-nums;
-  line-height: 1.1;
-  color: var(--zf-text-primary);
+.home__sectionhead:not(:first-child) {
+  margin-top: var(--zf-space-6);
 }
 
-.wb__unit {
-  font-size: var(--zf-text-xs);
-}
-
-.wb__hint {
+.home__sectionhead h2 {
   margin: 0;
+  font-size: var(--zf-text-md);
+  font-weight: var(--zf-weight-semibold);
+}
+
+.home__link {
+  color: var(--zf-brand);
   font-size: var(--zf-text-xs);
-  line-height: var(--zf-leading-loose);
+  text-decoration: none;
+}
+
+.home__recent,
+.home__todos {
+  background: var(--zf-bg-surface);
+  border: 1px solid var(--zf-border);
+  border-radius: var(--zf-radius-lg);
+  overflow: hidden;
+}
+
+.home__recentrow {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr) auto 14px;
+  align-items: center;
+  gap: var(--zf-space-3);
+  width: 100%;
+  padding: var(--zf-space-3) var(--zf-space-4);
+  border: 0;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.home__recentrow:last-child {
+  border-bottom: 0;
+}
+
+.home__recentrow:hover {
+  background: var(--zf-bg-hover);
+}
+
+.home__recentrow:hover .home__chev {
+  color: var(--zf-brand);
+  transform: translateX(2px);
+}
+
+.home__kind {
+  display: inline-flex;
+  justify-content: center;
+  padding: 2px 0;
+  border-radius: var(--zf-radius-xs);
+  font-size: var(--zf-text-xs);
+  font-weight: var(--zf-weight-medium);
+}
+.home__kind--assignment {
+  background: var(--zf-brand-subtle);
+  color: var(--zf-brand);
+}
+.home__kind--paper {
+  background: var(--zf-bg-subtle);
   color: var(--zf-text-secondary);
 }
 
-.wb__action {
-  margin-top: auto;
-  font-size: var(--zf-text-xs);
-  color: var(--zf-color-primary, #409eff);
-}
-
-.wb__footbody {
+.home__recentbody {
   display: flex;
   flex-direction: column;
-  gap: var(--zf-space-1);
-  font-size: var(--zf-text-sm);
+  min-width: 0;
+  gap: 2px;
 }
 
-.wb__footnote {
+.home__recentbody b,
+.home__recentbody small {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.home__recentbody b {
+  font-size: var(--zf-text-sm);
+  font-weight: var(--zf-weight-medium);
+}
+
+.home__recentbody small {
+  color: var(--zf-text-tertiary);
+  font-size: var(--zf-text-xs);
+}
+
+.home__recentdate {
+  color: var(--zf-text-tertiary);
+  font-size: var(--zf-text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.home__chev {
+  color: var(--zf-text-tertiary);
+  font-size: var(--zf-text-lg);
+  transition: color var(--zf-duration-fast) var(--zf-ease-fast),
+    transform var(--zf-duration-fast) var(--zf-ease-fast);
+}
+
+.home__classes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--zf-space-2);
+}
+
+.home__class {
+  display: flex;
+  flex: 0 1 200px;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--zf-space-3);
+  border: 1px solid var(--zf-border);
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-surface);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.home__class:hover {
+  border-color: var(--zf-brand-border);
+}
+
+.home__class b {
+  font-size: var(--zf-text-sm);
+  font-weight: var(--zf-weight-medium);
+}
+
+.home__class small {
+  color: var(--zf-text-tertiary);
+  font-size: var(--zf-text-xs);
+}
+
+.home__class span {
+  margin-top: var(--zf-space-1);
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.home__todo {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  padding: var(--zf-space-3) var(--zf-space-4);
+  border: 0;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-surface);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.home__todo:last-child {
+  border-bottom: 0;
+}
+
+.home__todo:hover {
+  background: var(--zf-bg-hover);
+}
+
+.home__todotop {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--zf-space-3);
+}
+
+.home__todohint {
+  color: var(--zf-text-secondary);
   font-size: var(--zf-text-xs);
   line-height: var(--zf-leading-loose);
 }
 
-.wb__ts {
-  margin-left: var(--zf-space-2);
+.home__count {
+  flex: none;
+  min-width: 2ch;
+  text-align: right;
+  font-size: var(--zf-text-2xl);
+  font-weight: var(--zf-weight-semibold);
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
 }
 
-@media (max-width: 1100px) {
-  .wb__grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+.home__count small {
+  color: var(--zf-text-tertiary);
+  font-size: var(--zf-text-xs);
+  font-weight: var(--zf-weight-normal);
 }
 
-@media (max-width: 720px) {
-  .wb__grid {
+.home__todoaction {
+  color: var(--zf-brand);
+  font-size: var(--zf-text-xs);
+}
+
+.home__cleared {
+  margin: var(--zf-space-2) 0 0;
+  padding: 0 var(--zf-space-1);
+  color: var(--zf-text-tertiary);
+  font-size: var(--zf-text-xs);
+}
+
+.home__quick {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--zf-space-2);
+}
+.home__quick > button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 72px;
+  padding: 12px 14px;
+  border: 1px solid var(--zf-border);
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-surface);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--zf-duration-fast) var(--zf-ease-fast),
+    background var(--zf-duration-fast) var(--zf-ease-fast);
+}
+.home__quick > button:hover { border-color: var(--zf-brand-border); background: var(--zf-brand-subtle); }
+.home__quick > button:focus-visible { outline: 2px solid var(--zf-brand); outline-offset: 2px; }
+.home__quickicon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  background: var(--zf-bg-subtle);
+  color: var(--zf-brand);
+}
+.home__quickicon svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.home__quick span:last-child { display: grid; gap: 2px; min-width: 0; }
+.home__quick b { font-size: var(--zf-text-sm); font-weight: var(--zf-weight-medium); }
+.home__quick small { overflow: hidden; color: var(--zf-text-tertiary); font-size: 11px; white-space: nowrap; text-overflow: ellipsis; }
+
+.home__meta {
+  margin: 0;
+  padding-top: var(--zf-space-1);
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-xs);
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 900px) {
+  .home__quick { grid-template-columns: 1fr; }
+  .home__quick > button { min-height: 60px; }
+}
+
+@media (max-width: 1000px) {
+  .home__grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }

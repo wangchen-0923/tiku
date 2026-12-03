@@ -21,7 +21,7 @@
  *   `failed[].student_id` 反查学号后单独列出来。
  */
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import * as G from '@/api/grading'
@@ -30,6 +30,9 @@ import { getAssetBlob } from '@/api/paper'
 import ScanImageViewer from '@/components/ScanImageViewer.vue'
 import { useAssignmentStore } from '@/stores/assignment'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
+import RowActions from '@/components/ui/RowActions.vue'
+import type { RowAction } from '@/components/ui/RowActions.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -51,7 +54,6 @@ const rosterLoading = ref(false)
 const gradingOne = ref<number | null>(null)
 const detailRow = ref<G.GradingRosterRow | null>(null)
 const detailVisible = ref(false)
-const rosterThumbs = ref<Record<number, string>>({})
 const detailItems = ref<G.GradingStudentItem[]>([])
 const detailLoading = ref(false)
 const detailImages = ref<Record<string, string>>({})
@@ -317,33 +319,6 @@ async function handleGradeOne(row: G.GradingRosterRow): Promise<void> {
   }
 }
 
-/** 名单当前页显示标注缩略图（只加载 20 人）。 */
-async function loadRosterThumbs(
-  rows: G.GradingRosterRow[],
-): Promise<void> {
-  for (const row of rows) {
-    const page = row.scan_pages?.[0]
-    if (!page || rosterThumbs.value[page.card_id]) continue
-    try {
-      const blob = await O.getAnnotatedCardBlob(page.card_id)
-      rosterThumbs.value[page.card_id] = URL.createObjectURL(blob)
-    } catch { /* 无扫描图/标注失败时显示 — */ }
-  }
-}
-
-watch(pagedRosterRows, (rows) => {
-  void loadRosterThumbs(rows)
-}, { immediate: true })
-
-function rosterThumb(row: G.GradingRosterRow): string {
-  const page = row.scan_pages?.[0]
-  return page ? (rosterThumbs.value[page.card_id] ?? '') : ''
-}
-
-onBeforeUnmount(() => {
-  for (const u of Object.values(rosterThumbs.value)) URL.revokeObjectURL(u)
-})
-
 /** 查看详情：该生**全部题**（含未批的主观题）+ 扫描图/标注图。 */
 async function openDetail(row: G.GradingRosterRow): Promise<void> {
   if (!row.student_id) return
@@ -373,9 +348,6 @@ async function loadDetailImages(
       const old = detailImages.value[key]
       if (old) URL.revokeObjectURL(old)
       delete detailImages.value[key]
-      const thumbOld = rosterThumbs.value[p.card_id]
-      if (thumbOld) URL.revokeObjectURL(thumbOld)
-      delete rosterThumbs.value[p.card_id]
     }
   }
   await Promise.all(pages.flatMap((p) => {
@@ -444,9 +416,13 @@ function statusLabel(row: G.GradingRosterRow): string {
 
 /** 来源小字：扫描 / 线上（空则 —）。 */
 function sourceText(row: G.GradingRosterRow): string {
-  if (row.answer_source === 'SCAN') return '扫描'
-  if (row.answer_source === 'ONLINE') return '线上'
-  return '—'
+  const source =
+    row.answer_source === 'SCAN'
+      ? '扫描'
+      : row.answer_source === 'ONLINE'
+        ? '线上'
+        : '—'
+  return row.submitted_at ? `${source} · ${timeText(row.submitted_at)}` : source
 }
 
 /** 合并后的「状态」列：未交就是未交，已交才谈批改状态。 */
@@ -665,7 +641,6 @@ async function handleManualItem(item: G.GradingStudentItem): Promise<void> {
     await Promise.all([loadRoster(), refresh()])
     detailItems.value = await G.getStudentItems(id.value, row.student_id)
     await loadDetailImages(row, true)
-    await loadRosterThumbs([row])
     ElMessage.success('已保存，批改状态已更新')
   } catch (e) {
     if (e === 'cancel' || e === 'close') return
@@ -693,26 +668,78 @@ async function handleVoid(row: G.ScoreRow): Promise<void> {
 
 const studentName = (sid: number): string =>
   store.students.find((s) => s.student_id === sid)?.student_name ?? `#${sid}`
+
+function rosterActions(row: G.GradingRosterRow): RowAction[] {
+  const out: RowAction[] = []
+  if (row.grading_state === 'PENDING_AUTO') {
+    out.push({
+      key: 'grade',
+      label: '批改',
+      disabled: !row.submitted || !row.student_id,
+    })
+  } else if (row.grading_state === 'PENDING_MANUAL') {
+    out.push({
+      key: 'detail',
+      label: '录分',
+      disabled: !row.student_id,
+    })
+  } else {
+    out.push({
+      key: 'detail',
+      label: '查看详情',
+      disabled: !row.student_id,
+    })
+  }
+  if (
+    out[0]?.key === 'grade' &&
+    row.student_id
+  ) {
+    out.push({ key: 'detail', label: '查看详情' })
+  }
+  return out
+}
+
+function onRosterAction(key: string, row: G.GradingRosterRow): void {
+  if (key === 'grade') void handleGradeOne(row)
+  if (key === 'detail') openDetail(row)
+}
+
+function onScoreAction(key: string, row: G.ScoreRow): void {
+  if (key === 'modify') void handleModify(row)
+  if (key === 'void') void handleVoid(row)
+}
+
+function onHeaderCommand(command: string): void {
+  if (command === 'detail') {
+    void router.push({ name: 'AssignmentDetail', params: { id: id.value } })
+  } else if (command === 'review') {
+    void router.push({ name: 'AssignmentReview', params: { id: id.value } })
+  }
+}
 </script>
 
 <template>
-  <div v-loading="loading" class="zf-stack">
-    <div class="head">
-      <div>
-        <h1 class="zf-page-title">批改 · {{ store.detail?.title ?? '' }}</h1>
-        <p class="zf-muted page-sub">
-          {{ store.detail?.classroom_name }} ·
-          {{ store.detail?.paper_title }}
-        </p>
-      </div>
-      <div class="zf-row">
-        <el-button @click="router.push({ name: 'AssignmentDetail', params: { id } })">
-          返回详情
-        </el-button>
+  <div v-loading="loading" class="zf-stack gw-grid">
+    <PageHeader>
+      <template #title>批改 · {{ store.detail?.title ?? '' }}</template>
+      <template #desc>
+        {{ store.detail?.classroom_name }} · {{ store.detail?.paper_title }}
+      </template>
+      <template #actions>
         <el-button @click="refresh">刷新</el-button>
-        <!-- ★ 只在**有学生待自动批改**时出现（2026-11-21）：
-             扫描上传时跑过 `_maybe_auto_grade`，正常情况这里恒为 0，
-             按钮留着只会让人以为「还得再点一次才算批完」。 -->
+        <el-dropdown trigger="click" @command="onHeaderCommand">
+          <el-button>更多</el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="detail">
+                返回作业详情
+              </el-dropdown-item>
+              <el-dropdown-item command="review">
+                主观题阅卷
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
         <el-button
           v-if="pendingAuto > 0"
           type="primary"
@@ -720,28 +747,10 @@ const studentName = (sid: number): string =>
           :disabled="!submittedCount"
           @click="handleAutoGrade"
         >
-          批改全班（{{ pendingAuto }} 人待自动批改）
+          批改全班 · {{ pendingAuto }} 人
         </el-button>
-        <!-- ★★ 2026-11-22 删掉两处（用户明确要求）：
-             ① 按钮后的「已自动批改 N 题 · M 题待复核」—— N 取自
-                `by_state.AUTO_GRADED`（「还没被确认的机器分」），
-                点过一次确认就掉到 0，写着「已自动批改 0 题」而其实
-                机器判了 783 题，比不显示更误导；
-             ② 「批量确认」按钮 —— 客观题识别率接近 100%，不需要教师
-                逐个点「确认」；它只改状态、不动分数、不影响统计
-                （SCORE_FINAL_STATES 本来就含 AUTO_GRADED），
-                是纯审计动作，却把上面那个数字清成 0。
-                后端 `confirm-class` 接口保留（判据脚本在用）。 -->
-        <!-- ★ 主观题「按题批」的唯一入口（需求 4）。
-             这一页是按学生看，主观题连着批 45 份要一直重新找位置，
-             所以把「按题」视角放在这里而不是作业详情页。 -->
-        <el-button
-          @click="router.push({ name: 'AssignmentReview', params: { id } })"
-        >
-          主观题阅卷
-        </el-button>
-      </div>
-    </div>
+      </template>
+    </PageHeader>
 
     <el-alert
       v-if="error"
@@ -760,7 +769,7 @@ const studentName = (sid: number): string =>
     />
 
     <!-- ── ★ 学生名单（交卷情况 + 批改进度） ── -->
-    <section class="zf-card">
+    <section class="zf-card gw-roster">
       <div class="zf-card__head">
         <h2 class="zf-card__title">学生名单</h2>
       </div>
@@ -828,18 +837,6 @@ const studentName = (sid: number): string =>
               <div class="gw-sub">{{ sourceText(row) }}</div>
             </template>
           </el-table-column>
-          <el-table-column label="扫描图" width="72">
-            <template #default="{ row }">
-              <img
-                v-if="rosterThumb(row)"
-                :src="rosterThumb(row)"
-                class="gw-thumb"
-                alt="标注图"
-                @click="openDetail(row)"
-              />
-              <span v-else class="zf-dim">—</span>
-            </template>
-          </el-table-column>
           <!-- ★ 状态与批改状态合并为一列：未交显示「未交」，已交显示批改状态。
                两列并排时，「已交卷 / 待人工录分」看起来像两条互相矛盾的结论。
                ★★ 四态模型保持不变（用户 2026-11-22 明确要求）：
@@ -901,11 +898,6 @@ const studentName = (sid: number): string =>
               <span v-else class="zf-dim">—</span>
             </template>
           </el-table-column>
-          <el-table-column label="交卷时间" min-width="150">
-            <template #default="{ row }">
-              <span class="gw-time">{{ timeText(row.submitted_at) }}</span>
-            </template>
-          </el-table-column>
           <el-table-column label="得分" width="80">
             <template #default="{ row }">
               <b v-if="row.total_score !== null" class="gw-score">
@@ -914,49 +906,19 @@ const studentName = (sid: number): string =>
               <span v-else class="zf-dim">—</span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="160" fixed="right">
+          <el-table-column label="操作" width="132" fixed="right">
             <template #default="{ row }">
-              <el-button
-                v-if="row.grading_state === 'PENDING_AUTO'"
-                size="small"
-                text
-                type="primary"
-                :disabled="!row.submitted || !row.student_id"
-                :loading="gradingOne === row.row_id"
-                @click="handleGradeOne(row)"
-              >
-                批改
-              </el-button>
-              <el-button
-                v-else-if="row.grading_state === 'PENDING_MANUAL'"
-                size="small"
-                text
-                type="warning"
-                :disabled="!row.student_id"
-                @click="openDetail(row)"
-              >
-                录分
-              </el-button>
-              <el-button
-                v-else
-                size="small"
-                text
-                disabled
-              >
-                {{ row.grading_state === 'DONE' ? '已批改' : '批改' }}
-              </el-button>
-              <el-button
-                size="small"
-                text
-                :disabled="!row.student_id"
-                @click="openDetail(row)"
-              >
-                查看详情
-              </el-button>
+              <RowActions
+                :items="rosterActions(row)"
+                @action="onRosterAction($event, row)"
+              />
             </template>
           </el-table-column>
           <template #empty>
-            <EmptyState :text="rosterLoading ? '读取中…' : '名单里还没有学生'" />
+            <EmptyState
+              v-if="!rosterLoading"
+              text="名单里还没有学生"
+            />
           </template>
         </el-table>
         <div class="roster-pager">
@@ -974,7 +936,10 @@ const studentName = (sid: number): string =>
     </section>
 
     <!-- ── 进度 ── -->
-    <section v-if="progress && progress.total > 0" class="zf-card">
+    <section
+      v-if="progress && progress.total > 0"
+      class="zf-card gw-progress"
+    >
       <div class="zf-card__head">
         <h2 class="zf-card__title">批改进度</h2>
         <!-- ★★ 单位必须写出来（2026-12-03）：「12 / 12」没有单位时，
@@ -1016,7 +981,7 @@ const studentName = (sid: number): string =>
     </section>
 
     <!-- ── 待人工确认队列 ── -->
-    <section v-if="queue && queue.count" class="zf-card">
+    <section v-if="queue && queue.count" class="zf-card gw-queue">
       <div class="zf-card__head">
         <h2 class="zf-card__title">待人工确认</h2>
         <el-tag v-if="queue.count" type="warning" size="small">
@@ -1028,10 +993,6 @@ const studentName = (sid: number): string =>
         <!-- ★ 这段文案必须留（措辞随「批量确认」下线改过一次）：
              没有它，老师会以为「机器判过 = 都算数」，而这一列恰恰是
              机器**自己拿不准**的那些，必须逐条看或改分。 -->
-        <p class="zf-dim" style="margin: 0 0 12px; font-size: var(--zf-text-xs)">
-          这些是机器判不准的评分（识别置信度低、或学生答案与标答只对上一部分），
-          需逐条确认或改分；客观题已自动判完，不必再逐个确认。
-        </p>
         <el-table v-if="queue.items.length" :data="queue.items" size="small">
           <el-table-column label="学生" width="110">
             <template #default="{ row }">
@@ -1073,7 +1034,7 @@ const studentName = (sid: number): string =>
     </section>
 
     <!-- ── 评分明细 ── -->
-    <section class="zf-card">
+    <section class="zf-card gw-scores">
       <div class="zf-card__head">
         <h2 class="zf-card__title">评分明细</h2>
         <div class="zf-row">
@@ -1113,21 +1074,21 @@ const studentName = (sid: number): string =>
       </div>
       <div class="zf-card__body">
         <el-table :data="shown" size="small" max-height="560">
-          <el-table-column label="学生" width="110">
+          <el-table-column label="学生" width="96" show-overflow-tooltip>
             <template #default="{ row }">
               {{ row.student_name || studentName(row.student_id) }}
             </template>
           </el-table-column>
-          <el-table-column prop="seq" label="题号" width="62" />
-          <el-table-column label="题型" width="118">
+          <el-table-column prop="seq" label="题号" width="54" />
+          <el-table-column label="题型" width="90">
             <template #default="{ row }">
               {{ G.questionTypeLabel(row.question_type) }}
             </template>
           </el-table-column>
-          <el-table-column label="得分" width="104">
+          <el-table-column label="得分" width="94">
             <template #default="{ row }">{{ G.scoreText(row) }}</template>
           </el-table-column>
-          <el-table-column label="对错" width="70">
+          <el-table-column label="对错" width="60">
             <template #default="{ row }">
               <el-tag
                 v-if="row.is_correct === true"
@@ -1146,43 +1107,36 @@ const studentName = (sid: number): string =>
               <span v-else class="zf-dim">—</span>
             </template>
           </el-table-column>
-          <el-table-column label="状态" width="126">
+          <el-table-column label="状态" width="108">
             <template #default="{ row }">
               <el-tag size="small" :type="G.SCORE_STATE_TONE[row.state]">
                 {{ row.state_label || G.scoreStateLabel(row.state) }}
               </el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="判分说明" min-width="200">
+          <el-table-column label="判分说明" min-width="160">
             <template #default="{ row }">
-              <span class="zf-dim" style="font-size: var(--zf-text-xs)">
+              <span class="zf-dim score-reason">
                 {{ (row.deduction_reasons || []).map(G.reasonText).join('；') || '—' }}
               </span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="140">
+          <el-table-column label="操作" width="116">
             <template #default="{ row }">
-              <el-button
-                size="small"
-                text
-                @click="handleModify(row)"
-                :disabled="row.state === 'VOID'"
-              >
-                改分
-              </el-button>
-              <el-button
-                size="small"
-                text
-                type="danger"
-                @click="handleVoid(row)"
-                :disabled="row.state === 'VOID'"
-              >
-                作废
-              </el-button>
+              <RowActions
+                :items="[
+                  { key: 'modify', label: '改分', disabled: row.state === 'VOID' },
+                  { key: 'void', label: '作废', danger: true, disabled: row.state === 'VOID' },
+                ]"
+                @action="onScoreAction($event, row)"
+              />
             </template>
           </el-table-column>
           <template #empty>
-            <EmptyState :text="loading ? '读取中…' : '还没有评分记录。先点「批改全班」。'" />
+            <EmptyState
+              v-if="!loading"
+              text="还没有评分记录"
+            />
           </template>
         </el-table>
       </div>
@@ -1238,9 +1192,11 @@ const studentName = (sid: number): string =>
                 </span>
               </el-button>
             </div>
-            <p class="zf-dim scan-tip">
-              点击大图可放大；「标注」绿=正确 红=错误，未作答不标。
-            </p>
+            <div class="scan-legend" aria-label="标注图颜色">
+              <span><i class="is-ok" />正确</span>
+              <span><i class="is-bad" />错误</span>
+              <span class="zf-dim">未作答不标</span>
+            </div>
           </div>
         </aside>
         <section class="score-pane">
@@ -1333,7 +1289,10 @@ const studentName = (sid: number): string =>
               </template>
             </el-table-column>
             <template #empty>
-              <EmptyState :text="detailLoading ? '读取中…' : '这名学生还没有可显示的题目'" />
+              <EmptyState
+                v-if="!detailLoading"
+                text="这名学生还没有可显示的题目"
+              />
             </template>
           </el-table>
         </section>
@@ -1395,9 +1354,6 @@ const studentName = (sid: number): string =>
         </div>
       </div>
       <template #footer>
-        <span class="zf-dim subs__tip">
-          只提交各问得分，总分由后端求和；漏填的小问会被当成 0 分。
-        </span>
         <el-button @click="subDialogVisible = false">取消</el-button>
         <el-button
           type="primary"
@@ -1412,20 +1368,32 @@ const studentName = (sid: number): string =>
 </template>
 
 <style scoped>
-.auto-hint {
-  font-size: var(--zf-text-sm);
-  align-self: center;
-}
-.head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
+.gw-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
   gap: var(--zf-space-4);
-  flex-wrap: wrap;
+  align-items: start;
 }
-.page-sub {
-  margin: var(--zf-space-1) 0 0;
-  font-size: var(--zf-text-sm);
+.gw-grid > * {
+  min-width: 0;
+}
+.gw-grid > .zf-page-head,
+.gw-grid > .el-alert {
+  grid-column: 1 / -1;
+}
+.gw-roster,
+.gw-scores {
+  grid-column: 1;
+}
+.gw-progress,
+.gw-queue {
+  grid-column: 2;
+}
+@media (max-width: 1280px) {
+  .gw-grid {
+    display: flex;
+    flex-direction: column;
+  }
 }
 .statgrid {
   display: grid;
@@ -1505,23 +1473,11 @@ const studentName = (sid: number): string =>
   font-size: var(--zf-text-base);
   font-variant-numeric: tabular-nums;
 }
-.gw-time {
-  font-size: var(--zf-text-xs);
-  color: var(--zf-text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-.gw-thumb {
-  width: 34px;
-  height: 44px;
-  object-fit: cover;
-  border: 1px solid var(--zf-border-subtle);
-  border-radius: 3px;
-  background: #fafafa;
-  cursor: zoom-in;
-  display: block;
-}
 .gw-table :deep(.el-table__row td.el-table__cell) {
   padding: 7px 0;
+}
+.score-reason {
+  font-size: var(--zf-text-xs);
 }
 
 .roster-pager {
@@ -1588,10 +1544,29 @@ const studentName = (sid: number): string =>
   flex-wrap: wrap;
   gap: 6px;
 }
-.scan-tip {
+.scan-legend {
   flex: none;
-  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--zf-space-3);
   font-size: var(--zf-text-xs);
+  color: var(--zf-text-secondary);
+}
+.scan-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--zf-space-1);
+}
+.scan-legend i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.scan-legend .is-ok {
+  background: var(--zf-success);
+}
+.scan-legend .is-bad {
+  background: var(--zf-danger);
 }
 .scan-empty {
   flex: 1;
@@ -1713,10 +1688,6 @@ const studentName = (sid: number): string =>
 }
 .subs__input {
   width: 108px;
-}
-.subs__tip {
-  font-size: var(--zf-text-xs);
-  margin-right: var(--zf-space-3);
 }
 /* 得分列下方的「逐问 / 仅总分」小字 */
 .detail-score-note {

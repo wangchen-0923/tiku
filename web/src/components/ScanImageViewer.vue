@@ -64,6 +64,11 @@ function setMode(m: 'fit' | '100' | '200'): void {
   applyMode()
 }
 
+function zoomBy(factor: number): void {
+  scale.value = Math.min(6, Math.max(0.05, scale.value * factor))
+  mode.value = 'custom'
+}
+
 function onLoad(e: Event): void {
   const img = e.target as HTMLImageElement
   naturalW.value = img.naturalWidth || 1
@@ -153,7 +158,35 @@ watch(fitScale, (v) => {
         <el-radio-button value="200">200%</el-radio-button>
       </el-radio-group>
       <span class="zoom-text">{{ Math.round(scale * 100) }}%</span>
-      <span class="hint">滚轮缩放 · 拖拽平移 · 点击全屏</span>
+      <div class="viewer-actions">
+        <el-button
+          size="small"
+          text
+          aria-label="缩小"
+          title="缩小"
+          @click="zoomBy(1 / 1.25)"
+        >
+          −
+        </el-button>
+        <el-button
+          size="small"
+          text
+          aria-label="放大"
+          title="放大"
+          @click="zoomBy(1.25)"
+        >
+          +
+        </el-button>
+        <el-button
+          size="small"
+          text
+          aria-label="全屏查看"
+          title="全屏查看"
+          @click="previewOpen = true"
+        >
+          全屏
+        </el-button>
+      </div>
     </div>
     <div
       ref="box"
@@ -207,9 +240,11 @@ watch(fitScale, (v) => {
   color: var(--zf-text-secondary);
   font-variant-numeric: tabular-nums;
 }
-.hint {
-  font-size: var(--zf-text-xs);
-  color: var(--zf-text-secondary);
+.viewer-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
 }
 .viewer-box {
   flex: 1;
@@ -220,7 +255,7 @@ watch(fitScale, (v) => {
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  background: #f5f5f5;
+  background: var(--zf-bg-subtle);
   cursor: grab;
   touch-action: none;
 }

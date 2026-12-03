@@ -46,6 +46,7 @@ import ScanImageViewer from '@/components/ScanImageViewer.vue'
 import { joinAccepted, splitAccepted } from '@/utils/fillBlank'
 import { useAssignmentStore } from '@/stores/assignment'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -2290,35 +2291,30 @@ onBeforeUnmount(() => {
 <template>
   <div class="review">
     <!-- ═════════ 顶栏 ═════════ -->
-    <header class="review__head">
-      <div class="review__title">
-        <h1 class="zf-page-title">主观题阅卷</h1>
-        <p class="zf-muted review__sub">
-          {{ store.detail?.title ?? '' }}
-          <span v-if="store.detail?.classroom_name">
-            · {{ store.detail.classroom_name }}
-          </span>
-        </p>
-      </div>
-      <div class="zf-row">
+    <PageHeader title="主观题阅卷">
+      <template #desc>
+        {{ store.detail?.title ?? '' }}
+        <span v-if="store.detail?.classroom_name">
+          · {{ store.detail.classroom_name }}
+        </span>
+      </template>
+      <template #actions>
         <span class="review__overall">
           整卷 <b>{{ overall.graded }}</b> / {{ overall.total }}
           （{{ overallPct }}%）
         </span>
         <el-button
-          size="small"
           @click="router.push({ name: 'GradingWorkbench', params: { id } })"
         >
           按学生批
         </el-button>
         <el-button
-          size="small"
           @click="router.push({ name: 'AssignmentDetail', params: { id } })"
         >
           返回详情
         </el-button>
-      </div>
-    </header>
+      </template>
+    </PageHeader>
 
     <el-alert
       v-if="error"
@@ -2605,14 +2601,19 @@ onBeforeUnmount(() => {
                   :disabled="!activeItemId || saving"
                   @click="runSuggest"
                 >
-                  取这一份的评分建议
+                  获取评分建议
                 </el-button>
                 <el-checkbox v-model="dualSuggest" size="small">
                   双评仲裁
                 </el-checkbox>
-                <span class="zf-dim dsug__hint">
-                  只给建议、不落分；要落分走「批改队列」
-                </span>
+                <el-tag
+                  v-if="adoptable"
+                  size="small"
+                  type="warning"
+                  effect="plain"
+                >
+                  建议未写入成绩
+                </el-tag>
                 <el-button
                   v-if="adoptable"
                   size="small"
@@ -3232,15 +3233,6 @@ onBeforeUnmount(() => {
   /* ★ 小屏（笔记本 1366×768）下 520 会超过可用高度，用 min() 让位 */
   min-height: min(520px, calc(100vh - 120px));
 }
-.review__head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--zf-space-4);
-  flex-wrap: wrap;
-}
-.review__title { min-width: 0; }
-.review__sub { margin: 2px 0 0; font-size: var(--zf-text-sm); }
 .review__overall {
   font-size: var(--zf-text-sm);
   color: var(--zf-text-secondary);

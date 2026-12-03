@@ -304,7 +304,15 @@ onMounted(() => {
       </el-tabs>
 
       <div v-loading="loading" class="list">
-        <div v-if="!currentList.length" class="empty">这里暂时没有练习。</div>
+        <div v-if="!currentList.length" class="empty">
+          <template v-if="activeTab === 'pending'">
+            没有待完成练习。扫老师发的练习码，或向老师确认班级练习码。
+          </template>
+          <template v-else-if="activeTab === 'completed'">
+            还没有已完成练习；提交后会出现在这里。
+          </template>
+          <template v-else>没有已过期练习。</template>
+        </div>
         <div v-for="p in currentList" :key="p.id" class="card practice-card">
           <div class="card-head">
             <h3>{{ p.title }}</h3>

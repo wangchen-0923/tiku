@@ -17,6 +17,7 @@ from apps.assignment.views import (
     AssignmentArchiveView,
     AssignmentBindSheetView,
     AssignmentCloseView,
+    AssignmentDeleteView,
     AssignmentDetailView,
     AssignmentListCreateView,
     AssignmentPublishView,
@@ -35,6 +36,7 @@ app_name = "assignment"
 urlpatterns: list = [
     path("", AssignmentListCreateView.as_view(), name="list-create"),
     path("<int:pk>/", AssignmentDetailView.as_view(), name="detail"),
+    path("<int:pk>/delete/", AssignmentDeleteView.as_view(), name="delete"),
     path("<int:pk>/bind-sheet/", AssignmentBindSheetView.as_view(),
          name="bind-sheet"),
     path("<int:pk>/publish/", AssignmentPublishView.as_view(), name="publish"),

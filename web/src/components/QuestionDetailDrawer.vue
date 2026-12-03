@@ -34,6 +34,7 @@ import { figureAttachLabel } from '@/utils/figureLabel'
 import { loadFigureImage } from '@/utils/figureImage'
 import { joinAccepted, splitAccepted } from '@/utils/fillBlank'
 import FigureImage from './FigureImage.vue'
+import ImpactPreview from './ui/ImpactPreview.vue'
 import MathText from './MathText.vue'
 
 const props = withDefaults(defineProps<{
@@ -398,6 +399,14 @@ const nodeLabelById = computed(() => {
   }
   return map
 })
+
+const selectedNodeTags = computed(() =>
+  form.node_ids.map((id) => ({
+    id,
+    name: nodeLabelById.value.get(id) ?? `#${id}`,
+    primary: id === form.primary_node_id,
+  })),
+)
 
 /** 主知识点必须在已选集合里：取消勾选后自动改选第一个。 */
 function onNodesChange(v: number[]): void {
@@ -1294,9 +1303,6 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
         <el-form label-width="88px" label-position="left">
           <el-form-item label="题型">
             <el-tag size="small">{{ typeLabel }}</el-tag>
-            <span class="zf-dim qd__hint" style="margin-left: 8px">
-              题型不可改 —— 换了题型就是另一道题
-            </span>
           </el-form-item>
 
           <el-form-item label="题干" required>
@@ -1319,13 +1325,8 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
             :closable="false"
             show-icon
             class="qd__multi-tip"
-            :title="`这是整题（${detail.sub_questions.length} 个小问），答案由小问派生`"
-          >
-            <div class="zf-dim qd__hint">
-              这里可以改题干、解析、难度与知识点；<b>小问内容改不了</b>
-              —— 小问的答案与配分会决定判分与学情，改它们要走录入/导入页。
-            </div>
-          </el-alert>
+            :title="`整题 · 含 ${detail.sub_questions.length} 个小问`"
+          />
 
           <!-- 选择题选项 -->
           <el-form-item v-if="isChoice || isTrueFalse" label="选项">
@@ -1500,17 +1501,12 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
                 />
               </el-option-group>
             </el-select>
-            <span class="zf-dim qd__hint">
-              挂了几个点，这道题的得分就按权重摊给它们（主 1.0 / 次 0.3）；
-              只挂一个时与以前完全一致。
-            </span>
           </el-form-item>
 
           <el-form-item v-if="form.node_ids.length" label="主知识点">
             <el-select
               v-model="form.primary_node_id"
               filterable
-              placeholder="决定这道题归哪一章"
               style="width: 100%"
             >
               <el-option
@@ -1520,10 +1516,16 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
                 :value="nid"
               />
             </el-select>
-            <span class="zf-dim qd__hint">
-              主知识点必须在本题所在任务内 —— 它决定组卷时这道题出现在哪一章。
-              其余点按次要处理，不改变章节归属。
-            </span>
+            <ImpactPreview label="学情归因" class="qd__impact">
+              <span
+                v-for="n in selectedNodeTags"
+                :key="n.id"
+                class="qd__nodetag"
+              >
+                {{ n.name }}
+                <b>{{ n.primary ? '主 · 100%' : '次 · 30%' }}</b>
+              </span>
+            </ImpactPreview>
           </el-form-item>
         </el-form>
 
@@ -1869,6 +1871,20 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
 .qd__hint {
   font-size: var(--zf-text-xs);
   line-height: var(--zf-leading-loose);
+}
+.qd__impact {
+  width: 100%;
+  margin-top: var(--zf-space-2);
+}
+.qd__nodetag {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--zf-space-1);
+  margin-right: var(--zf-space-2);
+}
+.qd__nodetag b {
+  color: var(--zf-brand);
+  font-weight: var(--zf-weight-medium);
 }
 .qd__actions {
   display: flex;

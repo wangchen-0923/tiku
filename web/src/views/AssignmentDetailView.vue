@@ -33,6 +33,7 @@ import { getAssetBlob } from '@/api/paper'
 import ScanImageViewer from '@/components/ScanImageViewer.vue'
 import { useAssignmentStore } from '@/stores/assignment'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -540,60 +541,44 @@ async function copyEntry(): Promise<void> {
 function formatTime(s: string | null): string {
   return s ? new Date(s).toLocaleString() : '—'
 }
+
+function onHeaderCommand(command: string): void {
+  if (command === 'back') {
+    void router.push({ name: 'AssignmentList' })
+  } else if (command === 'analytics') {
+    void router.push({ name: 'AssignmentAnalytics', params: { id: id.value } })
+  } else if (command === 'practice') {
+    void router.push({ name: 'AssignmentPractice', params: { id: id.value } })
+  } else if (command === 'close') {
+    void handleClose()
+  } else if (command === 'archive') {
+    void handleArchive()
+  }
+}
 </script>
 
 <template>
   <div v-loading="store.loading" class="zf-stack">
-    <!-- ── 头部 ── -->
-    <div class="head">
-      <div>
-        <h1 class="zf-page-title">
-          {{ store.detail?.title ?? '作业' }}
-          <el-tag
-            v-if="store.detail"
-            size="small"
-            :type="A.ASSIGNMENT_STATUS_TONE[store.detail.status]"
-          >
-            {{ A.assignmentStatusLabel(store.detail.status) }}
-          </el-tag>
-        </h1>
-        <p class="zf-muted page-sub">
-          {{ store.detail?.classroom_name }} ·
-          {{ store.detail?.paper_title }} ·
-          答题卡：{{ store.detail?.sheet_template_name || '未绑定' }}
-          <span v-if="store.detail?.sheet_template_version">
-            v{{ store.detail.sheet_template_version }}
-          </span>
-        </p>
-      </div>
-      <div class="zf-row">
-        <el-button @click="router.push({ name: 'AssignmentList' })">
-          返回列表
-        </el-button>
-        <!-- ★ 批改 / 学情只在已发布后才有意义（草稿没有作答）。
-             用 `v-if` 而不是禁用：禁用按钮会让人反复点。 -->
-        <template v-if="store.detail && store.detail.status !== 'DRAFT'">
-          <!-- ★ 主观题阅卷入口已移到「批改工作台」（需求 4）：
-               改卷是「从批改进去、按题切过去」的一条线，
-               在详情页再放一个入口会让老师分不清该点哪个。 -->
-          <el-button
-            @click="router.push({ name: 'GradingWorkbench', params: { id } })"
-          >
-            批改
-          </el-button>
-          <el-button
-            @click="router.push({ name: 'AssignmentAnalytics', params: { id } })"
-          >
-            学情
-          </el-button>
-          <!-- ★ 精准练习（一生一卷）：从已发布的作业出发，按学情为每个学生
-               生成专属练习卷。放在详情页二级入口，不占一级导航。 -->
-          <el-button
-            @click="router.push({ name: 'AssignmentPractice', params: { id } })"
-          >
-            精准练习
-          </el-button>
-        </template>
+    <PageHeader>
+      <template #title>
+        {{ store.detail?.title ?? '作业' }}
+        <el-tag
+          v-if="store.detail"
+          size="small"
+          :type="A.ASSIGNMENT_STATUS_TONE[store.detail.status]"
+        >
+          {{ A.assignmentStatusLabel(store.detail.status) }}
+        </el-tag>
+      </template>
+      <template #desc>
+        {{ store.detail?.classroom_name }} ·
+        {{ store.detail?.paper_title }} ·
+        答题卡：{{ store.detail?.sheet_template_name || '未绑定' }}
+        <span v-if="store.detail?.sheet_template_version">
+          v{{ store.detail.sheet_template_version }}
+        </span>
+      </template>
+      <template #actions>
         <el-button
           v-if="store.canPublish"
           type="primary"
@@ -603,21 +588,48 @@ function formatTime(s: string | null): string {
           发布
         </el-button>
         <el-button
-          v-if="store.canClose"
-          :loading="store.saving"
-          @click="handleClose"
+          v-else-if="store.detail && store.detail.status !== 'DRAFT'"
+          type="primary"
+          @click="router.push({ name: 'GradingWorkbench', params: { id } })"
         >
-          关闭作答
+          批改
         </el-button>
-        <el-button
-          v-if="store.canArchive"
-          :loading="store.saving"
-          @click="handleArchive"
-        >
-          归档
-        </el-button>
-      </div>
-    </div>
+        <el-dropdown trigger="click" @command="onHeaderCommand">
+          <el-button>更多</el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item
+                v-if="store.detail && store.detail.status !== 'DRAFT'"
+                command="analytics"
+              >
+                查看学情
+              </el-dropdown-item>
+              <el-dropdown-item
+                v-if="store.detail && store.detail.status !== 'DRAFT'"
+                command="practice"
+              >
+                精准练习
+              </el-dropdown-item>
+              <el-dropdown-item command="back">
+                返回作业列表
+              </el-dropdown-item>
+              <el-dropdown-item
+                v-if="store.canClose"
+                command="close"
+              >
+                关闭作答
+              </el-dropdown-item>
+              <el-dropdown-item
+                v-if="store.canArchive"
+                command="archive"
+              >
+                归档
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+      </template>
+    </PageHeader>
 
     <!-- ══ 进度时间线（P2）══
          ★ 放在头部正下方：老师回到系统第一句就是「这套到哪了」，
@@ -648,9 +660,6 @@ function formatTime(s: string | null): string {
       <template #default>
         <p v-if="store.publishHint.items.length" style="margin: 4px 0 0">
           学号：{{ store.publishHint.items.join('、') }}
-        </p>
-        <p class="zf-dim" style="margin: 6px 0 0; font-size: var(--zf-text-xs)">
-          按提示补齐后即可发布；答题卡绑定与校验在下方「答题卡绑定」完成。
         </p>
       </template>
     </el-alert>
@@ -1037,7 +1046,10 @@ function formatTime(s: string | null): string {
             </template>
           </el-table-column>
           <template #empty>
-            <EmptyState :text="store.studentsLoading ? '读取中…' : '没有符合条件的学生'" />
+            <EmptyState
+              v-if="!store.studentsLoading"
+              text="没有符合条件的学生"
+            />
           </template>
         </el-table>
         <div class="list-pager">
@@ -1230,17 +1242,6 @@ function formatTime(s: string | null): string {
 </template>
 
 <style scoped>
-.head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--zf-space-4);
-  flex-wrap: wrap;
-}
-.page-sub {
-  margin: var(--zf-space-1) 0 0;
-  font-size: var(--zf-text-sm);
-}
 .entry {
   display: flex;
   gap: var(--zf-space-6);

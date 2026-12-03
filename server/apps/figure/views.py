@@ -96,7 +96,8 @@ class FigureAssetListCreateView(APIView):
         paginator = StandardPagination()
         page = paginator.paginate_queryset(qs, request, view=self)
         return paginator.get_paginated_response(
-            FigureAssetSerializer(page, many=True).data
+            FigureAssetSerializer(
+                page, many=True, context={"request": request}).data
         )
 
     def post(self, request: Request) -> Response:
@@ -139,7 +140,8 @@ class FigureAssetDetailView(APIView):
         return obj
 
     def get(self, request: Request, pk: int) -> Response:
-        return ok(FigureAssetSerializer(self._get(request, pk)).data)
+        return ok(FigureAssetSerializer(
+            self._get(request, pk), context={"request": request}).data)
 
     def patch(self, request: Request, pk: int) -> Response:
         obj = self._get(request, pk)

@@ -92,7 +92,7 @@ const toneText = computed(() => TONE_LABEL[String(props.tone)] ?? '')
 
 <template>
   <el-drawer
-    v-model="open" size="420px" :with-header="false"
+    v-model="open" size="min(420px, 92vw)" :with-header="false"
     :modal="false" :lock-scroll="false"
     modal-class="pf-modal"
     class="pf"
@@ -109,12 +109,23 @@ const toneText = computed(() => TONE_LABEL[String(props.tone)] ?? '')
             {{ classroomName }}
           </p>
         </div>
-        <el-tag
-          size="small" :type="row.is_bound ? 'success' : 'info'"
-          effect="plain"
-        >
-          {{ row.is_bound ? '已绑账号' : '未绑账号' }}
-        </el-tag>
+        <div class="pf__head-actions">
+          <el-tag
+            size="small" :type="row.is_bound ? 'success' : 'info'"
+            effect="plain"
+          >
+            {{ row.is_bound ? '已绑账号' : '未绑账号' }}
+          </el-tag>
+          <el-button
+            text
+            circle
+            aria-label="关闭学生档案"
+            title="关闭"
+            @click="open = false"
+          >
+            ×
+          </el-button>
+        </div>
       </header>
 
       <div class="pf__seat">
@@ -277,6 +288,16 @@ const toneText = computed(() => TONE_LABEL[String(props.tone)] ?? '')
   align-items: flex-start;
   justify-content: space-between;
   gap: var(--zf-space-3);
+}
+.pf__head-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--zf-space-1);
+  flex: none;
+}
+.pf__head-actions :deep(.el-button) {
+  font-size: var(--zf-text-lg);
+  line-height: 1;
 }
 
 .pf__seat {
@@ -461,7 +482,8 @@ const toneText = computed(() => TONE_LABEL[String(props.tone)] ?? '')
 .pf__acts {
   display: flex;
   gap: var(--zf-space-2);
-  padding-top: var(--zf-space-1);
   margin-top: auto;
+  padding-top: var(--zf-space-3);
+  border-top: 1px solid var(--zf-border-subtle);
 }
 </style>

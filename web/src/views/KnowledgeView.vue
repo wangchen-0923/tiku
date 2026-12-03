@@ -22,7 +22,8 @@
  *   会让任何一方变化都要改对方的序列化器。
  */
 import { computed, onMounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 import * as K from '@/api/knowledge'
 import MathText from '@/components/MathText.vue'
@@ -47,6 +48,7 @@ const loading = ref(false)
 const error = ref('')
 const keyword = ref('')
 const route = useRoute()
+const router = useRouter()
 
 /**
  * 只看有问题的知识点（讲练脱节 / 知识库不足 / 零题）。
@@ -54,7 +56,15 @@ const route = useRoute()
  * ★ 初值取 URL `?onlyProblem=1`：首页工作台「无题知识点」待办卡
  *   就是带这个参数跳进来的。不带参数时保持 `false`（正常浏览）。
  */
-const onlyProblem = ref(route.query.onlyProblem === '1')
+const onlyProblem = ref(
+  route.query.onlyProblem === '1' || route.query.issue === 'zero_question',
+)
+const issueMode = ref(String(route.query.issue || ''))
+const issueLabel = computed(() => ({
+  lecture: '有知识卡、没有练习题',
+  practice: '有练习题、知识卡不足',
+  zero_question: '没有练习题的知识点',
+} as Record<string, string>)[issueMode.value] || '')
 
 // 选中的知识点
 const nodeId = ref<number | undefined>(undefined)
@@ -81,16 +91,63 @@ const metricById = computed(() => {
  *     而不是一个层级，不该出现在树上）。
  */
 const TREE_ROOT_ID = -1
+function toggleIssue(value: string): void {
+  if (issueMode.value === value) {
+    issueMode.value = ''
+    onlyProblem.value = false
+    return
+  }
+  issueMode.value = value
+  onlyProblem.value = true
+}
+
+function matchesIssue(n: KnowledgeNodeRow): boolean {
+  if (issueMode.value === 'zero_question') return n.question_count === 0
+  if (issueMode.value === 'lecture') return K.isLectureWithoutPractice(n)
+  if (issueMode.value === 'practice') return K.isPracticeWithoutLecture(n)
+  if (onlyProblem.value) {
+    return K.isLectureWithoutPractice(n) || K.isPracticeWithoutLecture(n)
+      || n.question_count === 0 || n.entry_count === 0
+  }
+  return true
+}
+
 const treeData = computed(() => {
   if (!tree.value) return []
-  return [
-    {
+  const raw = tree.value.parts.flatMap((p) => p.chapters ?? [])
+  const filterOn = !!keyword.value.trim() || onlyProblem.value || !!issueMode.value
+  if (!filterOn) {
+    return [{
       id: TREE_ROOT_ID,
       name: tree.value.course?.name ?? '课程',
       level: 'ROOT',
-      children: tree.value.parts.flatMap((p) => p.chapters ?? []),
-    },
-  ]
+      children: raw,
+    }]
+  }
+  const k = keyword.value.trim().toLowerCase()
+  const keep = new Set(nodes.value.filter((n) => matchesIssue(n) && (
+    !k || n.name.toLowerCase().includes(k) || n.code.toLowerCase().includes(k)
+      || n.task_name.toLowerCase().includes(k)
+  )).map((n) => n.id))
+  const prune = (nodes: Array<Record<string, unknown>>): Array<Record<string, unknown>> => {
+    const out: Array<Record<string, unknown>> = []
+    for (const n of nodes) {
+      const children = Array.isArray(n.children)
+        ? prune(n.children as Array<Record<string, unknown>>)
+        : []
+      const isLeaf = String(n.level || '') === 'NODE'
+      if ((isLeaf && keep.has(Number(n.id))) || children.length) {
+        out.push({ ...n, children })
+      }
+    }
+    return out
+  }
+  return [{
+    id: TREE_ROOT_ID,
+    name: tree.value.course?.name ?? '课程',
+    level: 'ROOT',
+    children: prune(raw as Array<Record<string, unknown>>),
+  }]
 })
 
 const filteredNodes = computed(() => {
@@ -104,7 +161,13 @@ const filteredNodes = computed(() => {
         n.task_name.toLowerCase().includes(k),
     )
   }
-  if (onlyProblem.value) {
+  if (issueMode.value === 'zero_question') {
+    rows = rows.filter((n) => n.question_count === 0)
+  } else if (issueMode.value === 'lecture') {
+    rows = rows.filter((n) => K.isLectureWithoutPractice(n))
+  } else if (issueMode.value === 'practice') {
+    rows = rows.filter((n) => K.isPracticeWithoutLecture(n))
+  } else if (onlyProblem.value) {
     rows = rows.filter(
       (n) =>
         K.isLectureWithoutPractice(n) ||
@@ -303,38 +366,8 @@ function metricTag(n: KnowledgeNodeRow): {
 
 <template>
   <div class="kb">
-    <!-- ══════════ 顶部：课程 + 健康度 ══════════ -->
-    <div class="kb__head">
-      <div>
-        <h1 class="kb__title">知识体系</h1>
-      </div>
-      <div class="zf-row">
-        <!-- ★★ 二级入口（2026-10-23 导航分组）。
-             这两个动作原来在顶栏一级，现在收进「知识体系」菜单；
-             在落地页各留一个按钮，避免用户绕回顶栏。
-             ★ 判据 `knowledge.node.manage`（2026-11-23 降到 TEACHER）：
-               批次 B「一人一棵树」之后课程按人归属，教师必须能进这一页
-               建自己那棵树 —— 这是全项目**唯一**的建课入口。
-               别人的树由后端 `can_write_course()`（只认创建者）挡住，
-               后台的 `Org_ALL` 也不再放行写。
-             ★ 「知识点补标」放前面：它是**导致**下面「零题知识点」告警
-               的那个动作，看到问题的人下一步就想补，动线最短。 -->
-        <el-button @click="$router.push({ name: 'QuestionMarkKnowledge' })">
-          知识点补标
-        </el-button>
-        <el-button
-          v-if="auth.can('knowledge.node.manage')"
-          @click="$router.push({ name: 'KnowledgeManage' })"
-        >
-          知识体系管理
-        </el-button>
-        <!-- ★ 考纲（P6）：一份考纲 = 一份知识点名单 = 组卷标签。
-             页面与后端早就有，但没有任何入口——老师只能靠猜 URL。
-             ★ 不放顶栏：一级导航有「≤ 11 项」的硬约束（verify_nav_hierarchy
-               守着，超了 1440 宽就要横向滚动），所以挂在这个页头。 -->
-        <el-button @click="$router.push({ name: 'SyllabusManage' })">
-          考纲设置
-        </el-button>
+    <PageHeader title="知识体系">
+      <template #actions>
         <el-select
           v-model="courseId"
           placeholder="选择课程"
@@ -348,8 +381,30 @@ function metricTag(n: KnowledgeNodeRow): {
           />
         </el-select>
         <el-button @click="loadCourse">刷新</el-button>
-      </div>
-    </div>
+        <el-dropdown
+          trigger="click"
+          @command="(name: string) => router.push({ name })"
+        >
+          <el-button>知识工具</el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="QuestionMarkKnowledge">
+                知识点补标
+              </el-dropdown-item>
+              <el-dropdown-item
+                v-if="auth.can('knowledge.node.manage')"
+                command="KnowledgeManage"
+              >
+                知识体系管理
+              </el-dropdown-item>
+              <el-dropdown-item command="SyllabusManage">
+                考纲设置
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+      </template>
+    </PageHeader>
 
     <el-alert
       v-if="error"
@@ -407,51 +462,54 @@ function metricTag(n: KnowledgeNodeRow): {
           </div>
         </div>
 
-        <!-- ★ 两类结构性问题各自成一条，因为它们**处方不同** -->
-        <div class="problems">
-          <div
-            class="probs"
-            :class="{ 'probs--ok': !lectureNoPractice.length }"
+        <div class="problembar" role="group" aria-label="结构性问题">
+          <span class="problembar__lead">
+            {{ issueLabel || '需要处理' }}
+          </span>
+          <button
+            type="button"
+            class="problembar__chip"
+            :class="{ 'is-active': issueMode === 'lecture' }"
+            :aria-pressed="issueMode === 'lecture'"
+            @click="toggleIssue('lecture')"
           >
-            <div class="probs__n">{{ lectureNoPractice.length }}</div>
-            <div class="probs__t">讲练脱节</div>
-            <div class="probs__d">有知识库，没题</div>
-          </div>
-          <div
-            class="probs"
-            :class="{ 'probs--ok': !practiceNoLecture.length }"
+            有知识卡没题 <b>{{ lectureNoPractice.length }}</b>
+          </button>
+          <button
+            type="button"
+            class="problembar__chip"
+            :class="{ 'is-active': issueMode === 'practice' }"
+            :aria-pressed="issueMode === 'practice'"
+            @click="toggleIssue('practice')"
           >
-            <div class="probs__n">{{ practiceNoLecture.length }}</div>
-            <div class="probs__t">知识库不足</div>
-            <div class="probs__d">有题，知识库不够</div>
-          </div>
-          <!-- ★★ 零题知识点是「知识点补标」的靶子（2026-10-23）。
-               这一格显示的数字，正好就是补标页要消灭的数字：
-               先看到「21 个点一道题都没有」，下一步就该去补，
-               所以按钮长在这里，而不是让用户自己回顶栏找。
-               ★ 只在**有问题时**出现：数量为 0 时给一个「去补标」按钮，
-                 等于让老师去干一件已经干完的事。 -->
-          <div class="probs" :class="{ 'probs--ok': !zeroQuestion.length }">
-            <div class="probs__n">{{ zeroQuestion.length }}</div>
-            <div class="probs__t">零题知识点</div>
-            <!-- ★ 它和左边的「讲练脱节」是**同一批人**（有知识库但没题 →
-                 一定是零题），实测两个数都是 19。不说明包含关系，
-                 老师会以为看错或重复统计：一个写"有知识库，没题"、
-                 一个写"组卷抽不到题"，数字还一样。 -->
-            <div class="probs__d">
-              组卷抽不到题<template v-if="lectureNoPractice.length">（含 {{ lectureNoPractice.length }} 个已有知识库）</template>
-            </div>
-            <el-button
-              v-if="zeroQuestion.length"
-              size="small"
-              text
-              type="primary"
-              class="probs__act"
-              @click="$router.push({ name: 'QuestionMarkKnowledge' })"
-            >
-              去补标 ›
-            </el-button>
-          </div>
+            有题知识卡不足 <b>{{ practiceNoLecture.length }}</b>
+          </button>
+          <button
+            type="button"
+            class="problembar__chip"
+            :class="{ 'is-active': issueMode === 'zero_question' }"
+            :aria-pressed="issueMode === 'zero_question'"
+            @click="toggleIssue('zero_question')"
+          >
+            没有练习题 <b>{{ zeroQuestion.length }}</b>
+          </button>
+          <button
+            v-if="issueMode"
+            type="button"
+            class="problembar__clear"
+            @click="toggleIssue(issueMode)"
+          >
+            取消筛选
+          </button>
+          <el-button
+            v-if="zeroQuestion.length"
+            size="small"
+            text
+            type="primary"
+            @click="$router.push({ name: 'QuestionMarkKnowledge' })"
+          >
+            去补标 ›
+          </el-button>
         </div>
       </div>
     </section>
@@ -606,7 +664,12 @@ function metricTag(n: KnowledgeNodeRow): {
             clearable
             style="margin-bottom: 8px"
           />
-          <el-checkbox v-model="onlyProblem" size="small">
+          <el-checkbox
+            v-model="onlyProblem"
+            size="small"
+            @change="issueMode = ''"
+
+          >
             只显示有问题的
           </el-checkbox>
 
@@ -806,23 +869,6 @@ function metricTag(n: KnowledgeNodeRow): {
   flex-direction: column;
   gap: var(--zf-space-4);
 }
-.kb__head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--zf-space-4);
-  flex-wrap: wrap;
-}
-.kb__title {
-  margin: 0;
-  font-size: var(--zf-text-2xl);
-  font-weight: var(--zf-weight-semibold);
-  color: var(--zf-text-primary);
-}
-.kb__sub {
-  margin: var(--zf-space-1) 0 0;
-  font-size: var(--zf-text-sm);
-}
 .kb__hint {
   font-size: var(--zf-text-xs);
   line-height: var(--zf-leading-loose);
@@ -856,46 +902,59 @@ function metricTag(n: KnowledgeNodeRow): {
 }
 
 /* ── 两类结构性问题 ── */
-.problems {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: var(--zf-space-3);
+.problembar {
+  display: flex;
+  align-items: center;
+  gap: var(--zf-space-2);
+  flex-wrap: wrap;
+  min-height: 44px;
   margin-top: var(--zf-space-4);
-}
-.probs {
-  padding: var(--zf-space-3);
-  border: 1px solid var(--zf-warning);
+  padding: 6px 8px 6px 12px;
+  border: 1px solid var(--zf-border-subtle);
   border-radius: var(--zf-radius-sm);
-  background: var(--zf-warning-bg);
-}
-/* ★ 没问题时收成绿色 —— 一排红色方块会让老师麻木 */
-.probs--ok {
-  border-color: var(--zf-border-subtle);
   background: var(--zf-bg-subtle);
 }
-.probs__n {
-  font-size: var(--zf-text-xl);
-  font-weight: var(--zf-weight-semibold);
-  font-variant-numeric: tabular-nums;
-}
-.probs__t {
-  font-size: var(--zf-text-sm);
-  font-weight: var(--zf-weight-semibold);
-  margin-top: 2px;
-}
-.probs__d {
+.problembar__lead {
   font-size: var(--zf-text-xs);
   color: var(--zf-text-secondary);
-  line-height: var(--zf-leading-loose);
-  margin-top: 4px;
+  margin-right: 2px;
 }
-/* ★ 卡片内的入口按钮：`el-button--text` 自带 0 左右内边距会把它
-   顶到卡片边缘外，这里让它跟文字左对齐。 */
-.probs__act {
-  margin-top: 2px;
-  padding-left: 0;
-  padding-right: 0;
+.problembar__chip {
+  border: 0;
+  border-radius: 999px;
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-secondary);
+  padding: 4px 10px;
+  font: inherit;
+  font-size: var(--zf-text-xs);
+  cursor: pointer;
 }
+.problembar__chip b {
+  color: var(--zf-warning);
+  font-variant-numeric: tabular-nums;
+  margin-left: 2px;
+}
+.problembar__chip.is-active {
+  background: var(--zf-warning-bg);
+  color: var(--zf-text-primary);
+  box-shadow: inset 0 0 0 1px var(--zf-warning);
+}
+.problembar__chip:focus-visible,
+.problembar__clear:focus-visible {
+  outline: 2px solid var(--zf-brand);
+  outline-offset: 2px;
+}
+.problembar__clear {
+  margin-left: auto;
+  padding: 2px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--zf-text-tertiary);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.problembar__clear:hover { color: var(--zf-text-primary); }
 
 /* ── 主体两栏 ── */
 .kb__body {
@@ -915,7 +974,8 @@ function metricTag(n: KnowledgeNodeRow): {
 }
 .kb__el-tree {
   margin-top: 8px;
-  max-height: 560px;
+  max-height: calc(100vh - 330px);
+  min-height: 360px;
   overflow: auto;
 }
 .kb__node {

@@ -599,11 +599,15 @@ const title = computed(() => {
 }
 
 .fd__foot {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
   display: flex;
   gap: var(--zf-space-2);
   align-items: center;
-  padding-top: var(--zf-space-3);
+  padding: var(--zf-space-3) 0 var(--zf-space-2);
   border-top: 1px solid var(--zf-border);
+  background: var(--zf-bg-surface);
 }
 
 .fd__spacer {

@@ -23,6 +23,7 @@ import { LEVEL } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import type { PublicReviewItem, PublicReviewQueue, QuestionDetail } from '@/api/questionbank'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 const auth = useAuthStore()
 
@@ -269,10 +270,11 @@ onMounted(() => void load())
 
 <template>
   <div class="zf-stack">
-    <div class="zf-row" style="justify-content: space-between">
-      <h1 class="zf-page-title">公共题审核</h1>
-      <el-button @click="load">刷新</el-button>
-    </div>
+    <PageHeader title="公共题审核">
+      <template #actions>
+        <el-button @click="load">刷新</el-button>
+      </template>
+    </PageHeader>
 
     <!-- ★ 积压数字（R7 的可视化抓手） -->
     <section v-if="queue" class="stat-row">
@@ -412,8 +414,11 @@ onMounted(() => void load())
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="196">
+        <el-table-column label="操作" width="230">
           <template #default="{ row }">
+            <el-button size="small" text type="primary" @click="openDetail(row)">
+              详情
+            </el-button>
             <template v-if="row.status === 'PENDING_REVIEW'">
               <el-button size="small" text type="success" @click="approveOne(row)">
                 通过
@@ -435,7 +440,15 @@ onMounted(() => void load())
           </template>
         </el-table-column>
         <template #empty>
-          <EmptyState :text="loading ? '读取中…' : '没有符合条件的题目'" />
+          <EmptyState
+            v-if="!loading"
+            :text="filters.keyword || filters.status !== 'PENDING_REVIEW'
+              ? '当前筛选下没有题目'
+              : '没有待审核题目'"
+            :action-text="filters.keyword || filters.status !== 'PENDING_REVIEW'
+              ? '清空筛选' : ''"
+            @action="filters.keyword = ''; filters.status = 'PENDING_REVIEW'; load()"
+          />
         </template>
       </el-table>
     </section>
@@ -511,14 +524,14 @@ onMounted(() => void load())
   flex-wrap: wrap;
 }
 .stat-card {
-  flex: 1 1 120px;
+  flex: 1 1 0;
   padding: var(--zf-space-4);
   background: var(--zf-bg-surface);
   border: 1px solid var(--zf-border-subtle);
   border-radius: var(--zf-radius-lg);
 }
 .stat-card--wide {
-  flex: 0 0 150px;
+  flex: 1 1 0;
 }
 .stat-card__num {
   font-size: var(--zf-text-2xl);

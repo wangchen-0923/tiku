@@ -233,6 +233,7 @@ defineExpose({ reload: load })
           tabindex="0"
           @click="emit('edit', a)"
           @keyup.enter="emit('edit', a)"
+          @keyup.space.prevent="emit('edit', a)"
         >
           <div class="fcard__pic">
             <FigureImage

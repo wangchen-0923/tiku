@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PageHeader from '@/components/ui/PageHeader.vue'
 /**
  * 图库（`/figures`）。
  *
@@ -64,9 +65,8 @@ function reload(): void {
 
 <template>
   <div class="fl">
-    <div class="fl__head">
-      <h1 class="fl__title">图库</h1>
-      <div class="fl__right">
+    <PageHeader title="图库">
+      <template #actions>
         <el-select
           v-model="courseId"
           placeholder="选择课程"
@@ -80,8 +80,8 @@ function reload(): void {
             :value="c.id"
           />
         </el-select>
-      </div>
-    </div>
+      </template>
+    </PageHeader>
 
     <el-tabs v-model="tab" class="fl__tabs">
       <el-tab-pane label="底图" name="assets">
@@ -112,24 +112,6 @@ function reload(): void {
   display: flex;
   flex-direction: column;
   gap: var(--zf-space-4);
-}
-
-.fl__head {
-  display: flex;
-  gap: var(--zf-space-4);
-  align-items: center;
-  justify-content: space-between;
-}
-
-.fl__title {
-  margin: 0;
-  font-size: var(--zf-text-2xl);
-  font-weight: var(--zf-weight-semibold);
-  color: var(--zf-text-primary);
-}
-
-.fl__right {
-  flex: none;
 }
 
 .fl__tabs :deep(.el-tabs__header) {

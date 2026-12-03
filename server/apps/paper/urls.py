@@ -12,6 +12,7 @@ from apps.paper.views import (
     PaperAnalysisView,
     PaperAnswerExportView,
     PaperAnswerKeyView,
+    PaperArchiveView,
     PaperApplyAllocationView,
     PaperCandidatesView,
     PaperComposeView,
@@ -55,6 +56,7 @@ urlpatterns: list = [
     # ★ 发布前覆盖体检（21 文档任务六）：只读，定稿时同一份体检才拦人
     path("<int:pk>/coverage/", PaperCoverageView.as_view(), name="coverage"),
     path("<int:pk>/duplicate/", PaperDuplicateView.as_view(), name="duplicate"),
+    path("<int:pk>/archive/", PaperArchiveView.as_view(), name="archive"),
     path("<int:pk>/refresh-snapshots/",
          PaperRefreshSnapshotsView.as_view(), name="refresh-snapshots"),
     path("<int:pk>/analysis/", PaperAnalysisView.as_view(), name="analysis"),

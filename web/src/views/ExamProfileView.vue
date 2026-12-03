@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PageHeader from '@/components/ui/PageHeader.vue'
 /**
  * 真题 · 考点画像（`/exams`）。
  *
@@ -151,11 +152,8 @@ function ratioText(row: ExamNodeHeat): string {
 
 <template>
   <div class="ex">
-    <div class="ex__head">
-      <div class="ex__title-wrap">
-        <h1 class="ex__title">真题</h1>
-      </div>
-      <div class="ex__right">
+    <PageHeader title="真题">
+      <template #actions>
         <el-select
           v-model="courseId"
           placeholder="选择课程"
@@ -170,17 +168,14 @@ function ratioText(row: ExamNodeHeat): string {
           />
         </el-select>
         <el-checkbox v-model="includeUnverified">含未校对卷</el-checkbox>
-        <!-- ★ 录入入口挂在这里，不占一级导航：
-             看着画像时才会想到「我这儿有一套卷还没录」。 -->
         <el-button
-          size="small"
           type="primary"
           @click="router.push({ name: 'ExamEntry' })"
         >
           录入真题
         </el-button>
-      </div>
-    </div>
+      </template>
+    </PageHeader>
 
     <!-- ★ 口径变了就要说：含未校卷时数字会偏高，不能静悄悄地变 -->
     <el-alert
@@ -201,7 +196,7 @@ function ratioText(row: ExamNodeHeat): string {
       description="这些题不会出现在下面任何一个考点里 —— 它们不是「没考过」，只是还没归点。"
     />
 
-    <div class="ex__body">
+    <div class="ex__body" :class="{ 'is-empty': !profile && !loadingProfile }">
       <section class="ex__card ex__rank">
         <header class="ex__card-head">
           <h2 class="ex__h2">考点热度</h2>
@@ -250,7 +245,11 @@ function ratioText(row: ExamNodeHeat): string {
         </p>
       </section>
 
-      <section v-loading="loadingProfile" class="ex__card ex__detail">
+      <section
+        v-if="profile || loadingProfile"
+        v-loading="loadingProfile"
+        class="ex__card ex__detail"
+      >
         <template v-if="profile">
           <header class="ex__card-head">
             <h2 class="ex__h2">{{ profile.node.name }}</h2>
@@ -343,24 +342,6 @@ function ratioText(row: ExamNodeHeat): string {
   gap: var(--zf-space-4);
 }
 
-.ex__head {
-  display: flex;
-  gap: var(--zf-space-4);
-  align-items: flex-start;
-  justify-content: space-between;
-}
-
-.ex__title-wrap {
-  min-width: 0;
-}
-
-.ex__title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  color: var(--zf-text-primary);
-}
-
 .ex__sub {
   max-width: 760px;
   margin: var(--zf-space-1) 0 0;
@@ -380,6 +361,10 @@ function ratioText(row: ExamNodeHeat): string {
   grid-template-columns: minmax(360px, 1fr) minmax(320px, 420px);
   gap: var(--zf-space-4);
   align-items: start;
+}
+
+.ex__body.is-empty {
+  grid-template-columns: 1fr;
 }
 
 @media (max-width: 1080px) {

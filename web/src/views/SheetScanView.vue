@@ -18,6 +18,7 @@ import * as G from '@/api/grading'
 import * as O from '@/api/omr'
 import { getAssetBlob } from '@/api/paper'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -195,11 +196,14 @@ async function loadStudents(): Promise<void> {
   }
 }
 
+const reviewOnlyMode = computed(() => route.query.review === 'pending')
+
 async function loadCards(): Promise<void> {
-  if (!assignmentId.value) { cards.value = []; return }
+  if (!assignmentId.value && !reviewOnlyMode.value) { cards.value = []; return }
   try {
     cards.value = await O.listCards({
-      assignmentId: assignmentId.value, onlyPending: true,
+      assignmentId: assignmentId.value || undefined,
+      onlyPending: true,
     })
     await loadThumbs()
   } catch (e) {
@@ -241,7 +245,7 @@ async function openCard(card: O.ScanCard): Promise<void> {
 
 onMounted(async () => {
   await loadAssignments()
-  if (assignmentId.value) {
+  if (assignmentId.value || reviewOnlyMode.value) {
     await Promise.all([loadStudents(), loadCards()])
   }
 })
@@ -523,12 +527,11 @@ const LOCATE_HINTS = [
 
 <template>
   <div class="zf-stack">
-    <div class="head">
-      <h1 class="zf-page-title">扫描识别</h1>
-      <el-button @click="goBack">
-        返回
-      </el-button>
-    </div>
+    <PageHeader title="扫描识别">
+      <template #actions>
+        <el-button @click="goBack">返回答题卡</el-button>
+      </template>
+    </PageHeader>
 
     <el-alert v-if="error" type="error" :closable="false" show-icon
               :title="error" />
@@ -658,7 +661,12 @@ const LOCATE_HINTS = [
 
     <section class="zf-card">
       <div class="zf-card__head">
-        <h2 class="zf-card__title">待处理队列</h2>
+        <h2 class="zf-card__title">
+          待处理队列
+          <el-tag v-if="reviewOnlyMode" size="small" type="warning">
+            全部待确认
+          </el-tag>
+        </h2>
         <div class="zf-row">
           <el-button
             v-if="(progress?.pending ?? 0) > 0"
@@ -850,11 +858,6 @@ const LOCATE_HINTS = [
 </template>
 
 <style scoped>
-.head {
-  display: flex; align-items: flex-start; justify-content: space-between;
-  gap: var(--zf-space-4); flex-wrap: wrap;
-}
-.page-sub { margin: var(--zf-space-1) 0 0; font-size: var(--zf-text-sm); }
 .upload-hint { padding: 22px; color: var(--zf-text-secondary); }
 .statgrid {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(90px, 1fr));

@@ -137,7 +137,8 @@ def count_cards(user, org_id: int) -> list[dict[str, Any]]:
         "scan_needs_review", "待仲裁答题卡", scan_qs.count(),
         unit="张", tone="danger",
         hint="识别结果不确定（学号认不出 / 涂改冲突），不处理会算不进成绩",
-        action_label="去仲裁", action_path="/sheets/scan",
+        action_label="去确认", action_path="/sheets/scan",
+        action_query={"review": "pending"},
         source_api="/api/v1/omr/cards/",
         source_query={"only_uncertain": 1, "page_size": 1},
     ))
@@ -276,7 +277,7 @@ def count_cards(user, org_id: int) -> list[dict[str, Any]]:
         unit="个", tone="danger",
         hint="讲到但一道题都没有：个性化练习与学情组卷会在这些点上失败",
         action_label="去补题", action_path="/knowledge",
-        action_query={"onlyProblem": 1},
+        action_query={"issue": "zero_question"},
         source_api="/api/v1/knowledge/courses/{course_id}/nodes/",
         source_kind="derived",
         source_predicate="question_count == 0",

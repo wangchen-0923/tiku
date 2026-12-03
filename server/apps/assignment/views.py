@@ -105,6 +105,9 @@ class AssignmentListCreateView(APIView):
             qs = qs.filter(classroom_id=int(q["classroom_id"]))
         if q.get("paper_id"):
             qs = qs.filter(paper_id=int(q["paper_id"]))
+        keyword = (q.get("keyword") or "").strip()
+        if keyword:
+            qs = qs.filter(title__icontains=keyword)
         # ★ 作业是教师亲手布置的，**没有「公共作业」这回事** ——
         #   教师只看自己布置的；学校账户看本校全部（检查进度）。
         # ★ 2026-11-22：这里原来调 `scope_owned_or_public`，与本注释自相矛盾
@@ -265,6 +268,19 @@ class AssignmentArchiveView(APIView):
         a = AssignmentService.archive(
             org_id=org_id, assignment_id=pk, operator_id=request.user.id)
         return ok(AssignmentDetailSerializer(a).data, message="已归档")
+
+
+class AssignmentDeleteView(APIView):
+    """`DELETE /api/v1/assignments/{id}/` 删除草稿作业。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def delete(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        _must_get(org_id, pk)
+        AssignmentService.delete_draft(
+            org_id=org_id, assignment_id=pk, operator_id=request.user.id)
+        return ok({"id": pk}, message="草稿作业已删除")
 
 
 class AssignmentScanCardsView(APIView):

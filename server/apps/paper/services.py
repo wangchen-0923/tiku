@@ -1419,6 +1419,29 @@ class PaperService:
         )
         return p
 
+    @staticmethod
+    @transaction.atomic
+    def archive_paper(
+        *, org_id: int, paper_id: int, operator_id: int | None = None,
+    ) -> Paper:
+        """归档已定稿试卷；历史作答、快照与成绩全部保留。"""
+        from apps.common.constants import PaperStatus
+
+        p = PaperService._must_get(org_id, paper_id)
+        if p.status == PaperStatus.ARCHIVED:
+            return p
+        if p.status != PaperStatus.FINALIZED:
+            raise ValidationFailed(
+                detail="只有已定稿试卷可以归档；草稿请直接删除")
+        before = {"status": p.status}
+        p.status = PaperStatus.ARCHIVED
+        p.save(update_fields=["status", "updated_at"])
+        audit_log.record(
+            A_PAPER_UPDATE, p, operator_id, org_id=org_id,
+            before=before, after={"status": p.status}, reason="归档试卷",
+        )
+        return p
+
     # ══════════════════════════════════════════════════════════
     #  元信息更新
     # ══════════════════════════════════════════════════════════

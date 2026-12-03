@@ -40,6 +40,7 @@ import KnowledgeEntryEditor from '@/components/KnowledgeEntryEditor.vue'
 import NodeTagPanel from '@/components/NodeTagPanel.vue'
 import NodeOpsPanel from '@/components/NodeOpsPanel.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 // ══════════════════════════════════════════════════
 //  基础状态
@@ -183,6 +184,19 @@ async function loadCourse(): Promise<void> {
     if (selected.value) {
       const still = findNode(selected.value.key)
       if (!still) clearSelection()
+    }
+    // 右栏不再长期停在「未选择」：有知识点就打开第一个，教师可直接干活
+    if (!selected.value) {
+      const walk = (rows: FlatNode[]): FlatNode | null => {
+        for (const row of rows) {
+          if (row.type === 'NODE') return row
+          const hit = walk(row.children ?? [])
+          if (hit) return hit
+        }
+        return null
+      }
+      const first = walk(treeData.value)
+      if (first) void onNodeClick(first)
     }
   } catch (e) {
     error.value = errMsg(e)
@@ -873,70 +887,90 @@ const REVIEW_LABEL: Record<string, string> = {
   APPROVED: '已通过',
   REJECTED: '已驳回',
 }
+
+function onCourseCommand(command: string): void {
+  if (command === 'edit') openCourseEdit()
+  else if (command === 'remove') void removeCourse()
+  else if (command === 'submit') void submitCurrentCourse()
+}
 </script>
 
 <template>
   <div class="km">
-    <!-- ══════════ 顶栏 ══════════ -->
-    <div class="km__head">
-      <div>
-        <h1 class="km__title">知识体系管理</h1>
-        <p class="zf-muted km__sub">
-          课程 → 章 → 任务 → 知识点。改结构在这里，看指标去
-          <RouterLink :to="{ name: 'Knowledge' }">知识体系</RouterLink>。
-        </p>
-      </div>
-      <div class="zf-row">
-        <!-- ★ 三个 Tab：我的课程 / 公共课程库 / 待审核（仅管理员） -->
-        <RouterLink :to="{ name: 'SyllabusManage' }" class="zf-link">考纲设置</RouterLink>
-        <el-radio-group
-          :model-value="tab"
-          size="small"
-          @update:model-value="switchTab($event as 'mine' | 'public' | 'review')"
-        >
-          <el-radio-button value="mine">我的课程</el-radio-button>
-          <el-radio-button value="public">公共课程库</el-radio-button>
-          <el-radio-button v-if="isAdmin" value="review">
-            待审核{{ reviewQueue.length ? `（${reviewQueue.length}）` : '' }}
-          </el-radio-button>
-        </el-radio-group>
-        <el-select
-          v-if="tab === 'mine'"
-          v-model="courseId"
-          placeholder="选择课程"
-          style="width: 200px"
-          filterable
-        >
-          <el-option
-            v-for="c in courses"
-            :key="c.id"
-            :label="`${c.name}（${c.code}）`"
-            :value="c.id"
-          />
-        </el-select>
+    <PageHeader
+      title="知识体系管理"
+      desc="课程 → 章 → 任务 → 知识点"
+    >
+      <template #actions>
         <template v-if="tab === 'mine'">
-          <el-button @click="openCourseCreate">新建课程</el-button>
-          <el-button :disabled="!canEditCurrent" @click="openCourseEdit">
-            改课程
-          </el-button>
-          <el-button
-            type="danger"
-            plain
-            :disabled="!canEditCurrent"
-            @click="removeCourse"
-          >
-            删课程
-          </el-button>
-          <!-- ★ 提交共享：只有自己的课才显示（公共课本就在库里） -->
-          <el-button
-            v-if="canEditCurrent && !currentIsPublic"
-            :disabled="courseDetail?.review_status === 'PENDING'"
-            @click="submitCurrentCourse"
-          >
-            {{ courseDetail?.review_status === 'PENDING' ? '审核中' : '提交到公共库' }}
+          <el-dropdown trigger="click" @command="onCourseCommand">
+            <el-button>课程操作</el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item
+                  command="edit"
+                  :disabled="!canEditCurrent"
+                >
+                  修改课程
+                </el-dropdown-item>
+                <el-dropdown-item
+                  v-if="canEditCurrent && !currentIsPublic"
+                  command="submit"
+                  :disabled="courseDetail?.review_status === 'PENDING'"
+                >
+                  {{
+                    courseDetail?.review_status === 'PENDING'
+                      ? '审核中'
+                      : '提交到公共库'
+                  }}
+                </el-dropdown-item>
+                <el-dropdown-item
+                  command="remove"
+                  divided
+                  :disabled="!canEditCurrent"
+                >
+                  <span class="km__danger">删除课程</span>
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+          <el-button type="primary" @click="openCourseCreate">
+            新建课程
           </el-button>
         </template>
-      </div>
+      </template>
+    </PageHeader>
+
+    <div class="km__bar">
+      <el-radio-group
+        :model-value="tab"
+        size="small"
+        @update:model-value="switchTab($event as 'mine' | 'public' | 'review')"
+      >
+        <el-radio-button value="mine">我的课程</el-radio-button>
+        <el-radio-button value="public">公共课程库</el-radio-button>
+        <el-radio-button v-if="isAdmin" value="review">
+          待审核{{ reviewQueue.length ? `（${reviewQueue.length}）` : '' }}
+        </el-radio-button>
+      </el-radio-group>
+      <el-select
+        v-if="tab === 'mine'"
+        v-model="courseId"
+        placeholder="选择课程"
+        style="width: 220px"
+        filterable
+      >
+        <el-option
+          v-for="c in courses"
+          :key="c.id"
+          :label="`${c.name}（${c.code}）`"
+          :value="c.id"
+        />
+      </el-select>
+      <div class="sp" />
+      <RouterLink :to="{ name: 'SyllabusManage' }" class="zf-link">
+        考纲设置
+      </RouterLink>
     </div>
 
     <el-alert
@@ -1589,24 +1623,21 @@ const REVIEW_LABEL: Record<string, string> = {
 </template>
 
 <style scoped>
-.km__head {
+.km {
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
+  flex-direction: column;
   gap: var(--zf-space-4);
+}
+
+.km__bar {
+  display: flex;
+  align-items: center;
+  gap: var(--zf-space-2);
   flex-wrap: wrap;
 }
 
-.km__title {
-  margin: 0;
-  font-size: var(--zf-text-xl);
-  font-weight: var(--zf-weight-semibold);
-  color: var(--zf-text-primary);
-}
-
-.km__sub {
-  margin: var(--zf-space-1) 0 0;
-  font-size: var(--zf-text-sm);
+.km__danger {
+  color: var(--zf-danger);
 }
 
 .km__body {

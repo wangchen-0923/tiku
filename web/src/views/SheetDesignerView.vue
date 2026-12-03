@@ -10,10 +10,13 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
+import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
+
 import SheetPreview from '@/components/SheetPreview.vue'
 import { ApiError } from '@/api/http'
 import * as S from '@/api/sheet'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 interface DesignerStyle {
   name: string
@@ -79,6 +82,20 @@ const style = reactive<DesignerStyle>({
 })
 
 const sections = ref<S.TemplateSection[]>([S.newSection('SINGLE_CHOICE', 1)])
+
+const dirty = ref(false)
+let baseline = ''
+let hydrating = true
+useUnsavedGuard(dirty)
+
+function snapshot(): string {
+  return JSON.stringify({ name: name.value, style, sections: sections.value })
+}
+
+function markSaved(): void {
+  baseline = snapshot()
+  dirty.value = false
+}
 const status = ref<S.TemplateStatus>('DRAFT')
 const version = ref(1)
 const layout = ref<S.LayoutJson | null>(null)
@@ -237,6 +254,8 @@ function payloadStyle(): S.StylePayload {
 
 async function load(): Promise<void> {
   if (!templateId.value) {
+    hydrating = false
+    markSaved()
     schedulePreview()
     return
   }
@@ -272,8 +291,11 @@ async function load(): Promise<void> {
       : [S.newSection('SINGLE_CHOICE', 1)]) as S.TemplateSection[]
     sections.value.forEach((sec) => S.syncSectionItems(sec))
     await runPreview()
+    hydrating = false
+    markSaved()
   } catch (e) {
     error.value = e instanceof Error ? e.message : '加载失败'
+    hydrating = false
   } finally {
     loading.value = false
   }
@@ -283,9 +305,14 @@ onMounted(load)
 
 watch(
   [name, style, sections],
-  () => { if (!readonly.value) schedulePreview() },
+  () => {
+    if (hydrating) return
+    if (baseline) dirty.value = snapshot() !== baseline
+    if (!readonly.value) schedulePreview()
+  },
   { deep: true },
 )
+
 
 // ── 题目区域操作 ──
 
@@ -441,6 +468,7 @@ async function save(): Promise<boolean> {
       ElMessage.success('草稿已保存')
       await runPreview()
     }
+    markSaved()
     return true
   } catch (e) {
     const msg = e instanceof Error ? e.message : '保存失败'
@@ -545,38 +573,48 @@ function removeHandwrite(i: number): void {
   // 删除空字段后剩余字段重新均分，错误区同步清空。
   syncFieldErrorsAfterEdit()
 }
+
+function onHeaderCommand(command: string): void {
+  if (command === 'export') void exportPdf()
+  else if (command === 'back') void router.push({ name: 'SheetList' })
+}
 </script>
 
 <template>
   <div v-loading="loading" class="designer">
-    <div class="head">
-      <div>
-        <h1 class="zf-page-title">
-          {{ templateId ? '编辑答题卡' : '新建答题卡' }}
-          <el-tag size="small" :type="S.TEMPLATE_STATUS_TONE[status]">
-            {{ S.TEMPLATE_STATUS_LABEL[status] }}
-          </el-tag>
-        </h1>
-      </div>
-      <div class="zf-row">
-        <el-button @click="router.push({ name: 'SheetList' })">返回列表</el-button>
-        <el-button v-if="templateId" :disabled="!layout" @click="exportPdf">
-          导出 PDF
-        </el-button>
+    <PageHeader>
+      <template #title>
+        {{ templateId ? '编辑答题卡' : '新建答题卡' }}
+        <el-tag size="small" :type="S.TEMPLATE_STATUS_TONE[status]">
+          {{ S.TEMPLATE_STATUS_LABEL[status] }}
+        </el-tag>
+      </template>
+      <template #actions>
         <el-button
           v-if="readonly"
-          type="warning"
+          type="primary"
           @click="saveAsNewVersion"
         >
           另存为新版本
         </el-button>
-        <el-button
-          v-else
-          :loading="saving"
-          @click="save"
-        >
+        <el-button v-else :loading="saving" @click="save">
           保存草稿
         </el-button>
+        <el-dropdown trigger="click" @command="onHeaderCommand">
+          <el-button>更多</el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item
+                v-if="templateId"
+                command="export"
+                :disabled="!layout"
+              >
+                导出 PDF
+              </el-dropdown-item>
+              <el-dropdown-item command="back">返回答题卡列表</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
         <el-button
           v-if="!readonly"
           type="primary"
@@ -586,8 +624,8 @@ function removeHandwrite(i: number): void {
         >
           发布
         </el-button>
-      </div>
-    </div>
+      </template>
+    </PageHeader>
 
     <el-alert
       v-if="error"
@@ -1139,10 +1177,6 @@ function removeHandwrite(i: number): void {
 
 <style scoped>
 .designer { display: flex; flex-direction: column; gap: var(--zf-space-4); }
-.head {
-  display: flex; align-items: flex-start; justify-content: space-between;
-  gap: var(--zf-space-4); flex-wrap: wrap;
-}
 .workspace {
   display: grid; grid-template-columns: minmax(420px, 1fr) auto;
   gap: var(--zf-space-4); align-items: start;

@@ -16,6 +16,7 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import type { UploadFile } from 'element-plus'
 
 import * as I from '@/api/ingest'
 import type { IngestBatch, IngestItem, IngestApplyResult } from '@/api/ingest'
@@ -58,12 +59,20 @@ import { subAnswerText } from '@/utils/subAnswer'
 import EmptyState from '@/components/ui/EmptyState.vue'
 
 const file = ref<File | null>(null)
+
+function onPickMainFile(uploadFile: UploadFile): void {
+  if (uploadFile.raw) file.value = uploadFile.raw
+}
 /**
  * 参考答案文件（可选，2026-11-09）。
  * ★ 不选时 `uploadPaper()` 不会带 `answer_file` 这个键 —— 后端按
  *   「没有这个键」判「这次没有答案册」，按空文件判「传错了」。
  */
 const answerFile = ref<File | null>(null)
+
+function onPickAnswerFile(uploadFile: UploadFile): void {
+  if (uploadFile.raw) answerFile.value = uploadFile.raw
+}
 /**
  * 选中的是不是 Word。
  *
@@ -91,12 +100,12 @@ const explainMissing = ref(true)
  *   而且答案建议是风险最高的一项。AI 产物一律标「AI 建议」。
  */
 const aiScope = ref<I.AiScope[]>(['assist', 'node', 'difficulty'])
-const AI_SCOPE_OPTIONS: Array<{ value: I.AiScope; label: string; hint: string }> = [
-  { value: 'assist', label: '辅助识别', hint: '切题失败/题数异常时用 AI 兜底' },
-  { value: 'explain', label: '生成解析', hint: '缺解析的题生成解析（需人工确认）' },
-  { value: 'answer', label: '生成答案', hint: '给无答案的客观题建议答案（风险最高）' },
-  { value: 'node', label: '推荐知识点', hint: '按题目内容对照知识点给候选' },
-  { value: 'difficulty', label: '推荐难度', hint: '按题目内容建议 1–5 难度' },
+const AI_SCOPE_OPTIONS: Array<{ value: I.AiScope; label: string }> = [
+  { value: 'assist', label: 'AI 兜底切题' },
+  { value: 'explain', label: '生成解析' },
+  { value: 'answer', label: '建议答案 · 必核对' },
+  { value: 'node', label: '推荐知识点' },
+  { value: 'difficulty', label: '推荐难度' },
 ]
 
 /**
@@ -3728,10 +3737,18 @@ onBeforeUnmount(() => {
         <div class="imp__uploadrow">
           <div class="imp__filestate">
             <span class="imp__label">选择文件</span>
-            <input type="file"
-              accept=".doc,.docx,.pdf,.xlsx,.xls,.png,.jpg,.jpeg,.webp"
-              @change="(e) => { const f = (e.target as HTMLInputElement).files?.[0]; if (f) file = f }" />
-            <span v-if="file" class="imp__hint">已选：{{ file.name }}</span>
+            <div class="imp__filepick">
+              <el-upload
+                :auto-upload="false"
+                :show-file-list="false"
+                accept=".doc,.docx,.pdf,.xlsx,.xls,.png,.jpg,.jpeg,.webp"
+                :on-change="onPickMainFile"
+              >
+                <el-button>选择文件</el-button>
+              </el-upload>
+              <span v-if="file" class="imp__hint">{{ file.name }}</span>
+              <span v-else class="zf-dim">未选择</span>
+            </div>
             <!-- ★ 清单 #6（已签字）：空态灰字「Word / PDF / Excel / 图片」已删除，
                  与 `<input accept>` 后缀重复；「已选：」是状态反馈，保留。 -->
             <!-- ★ 2026-11-16：Word 要转 PDF 排版。这一句不是说明性装饰 ——
@@ -3775,14 +3792,20 @@ onBeforeUnmount(() => {
         <div class="imp__uploadrow imp__uploadrow--answer">
           <div class="imp__filestate">
             <span class="imp__label">答案文件（可选）</span>
-            <input type="file" accept=".docx,.pdf,.txt"
-              @change="(e) => {
-                const f = (e.target as HTMLInputElement).files?.[0];
-                if (f) answerFile = f
-              }" />
-            <span v-if="answerFile" class="imp__hint">
-              已选：{{ answerFile.name }}
-            </span>
+            <div class="imp__filepick">
+              <el-upload
+                :auto-upload="false"
+                :show-file-list="false"
+                accept=".docx,.pdf,.txt"
+                :on-change="onPickAnswerFile"
+              >
+                <el-button>选择文件</el-button>
+              </el-upload>
+              <span v-if="answerFile" class="imp__hint">
+                {{ answerFile.name }}
+              </span>
+              <span v-else class="zf-dim">未选择</span>
+            </div>
           </div>
           <el-button v-if="answerFile" text size="small"
             @click="answerFile = null">清除</el-button>
@@ -3848,9 +3871,7 @@ onBeforeUnmount(() => {
           <el-checkbox-group v-model="aiScope" size="small">
             <el-checkbox v-for="o in AI_SCOPE_OPTIONS" :key="o.value"
               :value="o.value">
-              <el-tooltip :content="o.hint" placement="top">
-                <span>{{ o.label }}</span>
-              </el-tooltip>
+              {{ o.label }}
             </el-checkbox>
           </el-checkbox-group>
           <!-- ★ P5：这里原来还有一句总述「AI 产出都标建议、确认后才入库」，已删
@@ -5101,10 +5122,18 @@ onBeforeUnmount(() => {
         <div class="imp__uploadrow">
           <div class="imp__filestate">
             <span class="imp__label">选择文件</span>
-            <input type="file"
-              accept=".doc,.docx,.pdf,.xlsx,.xls,.png,.jpg,.jpeg,.webp"
-              @change="(e) => { const f = (e.target as HTMLInputElement).files?.[0]; if (f) file = f }" />
-            <span v-if="file" class="imp__hint">已选：{{ file.name }}</span>
+            <div class="imp__filepick">
+              <el-upload
+                :auto-upload="false"
+                :show-file-list="false"
+                accept=".doc,.docx,.pdf,.xlsx,.xls,.png,.jpg,.jpeg,.webp"
+                :on-change="onPickMainFile"
+              >
+                <el-button>选择文件</el-button>
+              </el-upload>
+              <span v-if="file" class="imp__hint">{{ file.name }}</span>
+              <span v-else class="zf-dim">未选择</span>
+            </div>
           </div>
         </div>
         <!-- 科目范围：与首页上传卡片同一套语义（多选 / 不选 = 全部）。
@@ -5608,9 +5637,16 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: var(--zf-space-1);
 }
-.imp__filestate input[type="file"] {
-  font-size: var(--zf-text-sm);
-  color: var(--zf-text-secondary);
+.imp__filepick {
+  display: flex;
+  align-items: center;
+  gap: var(--zf-space-2);
+  min-width: 0;
+}
+.imp__filepick .imp__hint {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 /* ★ 2026-11-16：`.imp__scopetags`（只读标签组）整块删除 —— 科目范围已改回
    可编辑的多选下拉，那段样式没有调用方了。留着的代价是下一个人以为

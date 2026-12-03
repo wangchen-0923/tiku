@@ -11,6 +11,8 @@ import { useRouter } from 'vue-router'
 
 import * as S from '@/api/sheet'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
+import RowActions, { type RowAction } from '@/components/ui/RowActions.vue'
 
 const router = useRouter()
 const rows = ref<S.SheetTemplateBrief[]>([])
@@ -60,9 +62,13 @@ async function remove(row: S.SheetTemplateBrief): Promise<void> {
     await ElMessageBox.confirm(
       row.status === 'DRAFT'
         ? `删除草稿「${row.name}」？`
-        : `「${row.name}」已发布，将改为「已弃用」（历史扫描仍可识别）。继续？`,
-      '删除答题卡',
-      { confirmButtonText: '确定', cancelButtonText: '取消' },
+        : `停用「${row.name}」？历史扫描仍可识别，但新作业不能再选这张卡。`,
+      row.status === 'DRAFT' ? '删除草稿' : '停用答题卡',
+      {
+        confirmButtonText: row.status === 'DRAFT' ? '删除' : '停用',
+        cancelButtonText: '取消',
+        type: 'warning',
+      },
     )
   } catch {
     return
@@ -88,17 +94,41 @@ async function pdf(row: S.SheetTemplateBrief): Promise<void> {
 function scan(): void {
   void router.push({ name: 'SheetScan' })
 }
+
+function rowActions(row: S.SheetTemplateBrief): RowAction[] {
+  const acts: RowAction[] = []
+  if (row.status === 'DRAFT' && row.can_edit !== false) {
+    acts.push({ key: 'edit', label: '编辑' })
+  } else {
+    acts.push({ key: 'copy', label: '复制为新版本' })
+  }
+  if (row.asset_id) acts.push({ key: 'pdf', label: '下载 PDF' })
+  if (row.can_edit !== false) {
+    acts.push({
+      key: 'delete',
+      label: row.status === 'DRAFT' ? '删除草稿' : '停用此卡',
+      danger: true,
+    })
+  }
+  return acts
+}
+
+function onRowAction(key: string, row: S.SheetTemplateBrief): void {
+  if (key === 'edit') edit(row)
+  else if (key === 'copy') void copy(row)
+  else if (key === 'pdf') void pdf(row)
+  else if (key === 'delete') void remove(row)
+}
 </script>
 
 <template>
   <div class="zf-stack">
-    <div class="head">
-      <h1 class="zf-page-title">答题卡</h1>
-      <div class="zf-row">
+    <PageHeader title="答题卡">
+      <template #actions>
         <el-button @click="scan">扫描识别</el-button>
         <el-button type="primary" @click="createNew">新建答题卡</el-button>
-      </div>
-    </div>
+      </template>
+    </PageHeader>
 
     <el-alert
       v-if="error"
@@ -165,27 +195,19 @@ function scan(): void {
               </el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="250" fixed="right">
+          <el-table-column label="操作" width="190" fixed="right">
             <template #default="{ row }">
-              <el-button size="small" text type="primary" @click="edit(row)">
-                编辑
-              </el-button>
-              <el-button size="small" text @click="copy(row)">复制</el-button>
-              <el-button
-                size="small"
-                text
-                :disabled="!row.asset_id"
-                @click="pdf(row)"
-              >
-                PDF
-              </el-button>
-              <el-button size="small" text type="danger" @click="remove(row)">
-                删除
-              </el-button>
+              <RowActions :items="rowActions(row)" @action="(k) => onRowAction(k, row)" />
             </template>
           </el-table-column>
           <template #empty>
-            <EmptyState :text="loading ? '读取中…' : '还没有答题卡，点右上角「新建答题卡」'" />
+            <EmptyState
+              v-if="!loading"
+              tone="guide"
+              text="还没有答题卡"
+              action-text="新建答题卡"
+              @action="createNew"
+            />
           </template>
         </el-table>
       </div>
@@ -194,13 +216,6 @@ function scan(): void {
 </template>
 
 <style scoped>
-.head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--zf-space-4);
-  flex-wrap: wrap;
-}
 .count {
   font-size: var(--zf-text-xs);
 }

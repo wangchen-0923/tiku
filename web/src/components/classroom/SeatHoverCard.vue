@@ -124,8 +124,6 @@ const shownWeak = computed(() => props.weakNodes.slice(0, 2))
           </div>
         </div>
       </div>
-
-      <div class="hc__foot">点击查看档案</div>
     </div>
   </Teleport>
 </template>
@@ -258,12 +256,4 @@ const shownWeak = computed(() => props.weakNodes.slice(0, 2))
 }
 
 .hc__weak-item b { flex: none; font-variant-numeric: tabular-nums; }
-
-.hc__foot {
-  margin-top: var(--zf-space-2);
-  padding-top: var(--zf-space-2);
-  border-top: 1px solid var(--zf-border-subtle);
-  font-size: var(--zf-text-xs);
-  color: var(--zf-text-tertiary);
-}
 </style>

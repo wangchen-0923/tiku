@@ -489,7 +489,6 @@ const gap = computed(() => sm.capacityGap.value)
       </template>
       <div v-else class="ov__unplaced-head">
         <b>未排座 0 人</b>
-        <span class="zf-dim">全班都有座位（拖人到这里可以让他回到未排座）</span>
       </div>
     </div>
 

@@ -14,7 +14,7 @@
  * ★ 「同 seed 可复现」（TC-PAP-107）需要一个能被钉死的种子，
  *   所以对话框里有 `random_seed`，留空则由后端随机生成。
  */
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 
@@ -23,6 +23,7 @@ import type { ComposeMode, PaperBrief, PaperPurpose } from '@/api/paper'
 import { flattenNodes, getCourseTree, listCourses } from '@/api/knowledge'
 import type { Course } from '@/api/knowledge'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import RowActions, { type RowAction } from '@/components/ui/RowActions.vue'
 
 const router = useRouter()
@@ -34,7 +35,9 @@ const pageSize = ref(20)
 const loading = ref(false)
 const error = ref('')
 const courses = ref<Course[]>([])
-const filters = reactive({ status: '', courseId: undefined as number | undefined })
+const filters = reactive({
+  status: '', courseId: undefined as number | undefined, keyword: '',
+})
 
 const dialog = ref(false)
 const creating = ref(false)
@@ -89,6 +92,7 @@ async function load(): Promise<void> {
       pageSize: pageSize.value,
       status: filters.status || undefined,
       courseId: filters.courseId,
+      keyword: filters.keyword.trim() || undefined,
     })
     rows.value = d.items
     total.value = d.total
@@ -239,10 +243,14 @@ async function handleCreate(): Promise<void> {
 /** 行操作：组卷/预览常驻，派生进「更多」，删除（危险）永远不常驻且仅草稿可见 */
 function rowActions(row: PaperBrief): RowAction[] {
   const acts: RowAction[] = [
-    { key: 'compose', label: '组卷' },
+    { key: 'compose', label: row.status === 'DRAFT' ? '继续编辑' : '查看' },
     { key: 'preview', label: '预览' },
-    { key: 'duplicate', label: '派生' },
+    { key: 'duplicate', label: '复制为草稿' },
   ]
+  if (row.can_edit !== false) acts.push({ key: 'rename', label: '重命名' })
+  if (row.status === 'FINALIZED' && row.can_edit !== false) {
+    acts.push({ key: 'archive', label: '归档', danger: true })
+  }
   if (row.status === 'DRAFT') acts.push({ key: 'delete', label: '删除', danger: true })
   return acts
 }
@@ -252,6 +260,41 @@ function onRowAction(key: string, row: PaperBrief): void {
   else if (key === 'preview') void router.push({ name: 'PaperExport', params: { id: row.id } })
   else if (key === 'duplicate') void handleDuplicate(row)
   else if (key === 'delete') void handleDelete(row)
+  else if (key === 'rename') void handleRename(row)
+  else if (key === 'archive') void handleArchive(row)
+}
+
+async function handleRename(row: PaperBrief): Promise<void> {
+  try {
+    const { value } = await ElMessageBox.prompt('试卷标题', '重命名试卷', {
+      inputValue: row.title,
+      inputValidator: (v) => !!v.trim() || '标题不能为空',
+      confirmButtonText: '保存',
+      cancelButtonText: '取消',
+    })
+    await api.updatePaper(row.id, { title: value.trim() })
+    ElMessage.success('已重命名')
+    await load()
+  } catch (e) {
+    if (e === 'cancel' || e === 'close') return
+    ElMessage.error(String((e as Error)?.message ?? e))
+  }
+}
+
+async function handleArchive(row: PaperBrief): Promise<void> {
+  try {
+    await ElMessageBox.confirm(
+      `归档「${row.title}」？历史作答、成绩与卷面快照都会保留。`,
+      '归档试卷',
+      { confirmButtonText: '归档', cancelButtonText: '取消', type: 'warning' },
+    )
+    await api.archivePaper(row.id)
+    ElMessage.success('已归档')
+    await load()
+  } catch (e) {
+    if (e === 'cancel' || e === 'close') return
+    ElMessage.error(String((e as Error)?.message ?? e))
+  }
 }
 
 async function handleDelete(row: PaperBrief): Promise<void> {
@@ -287,11 +330,11 @@ function reload(): void {
 
 <template>
   <div class="zf-stack">
-    <div class="zf-row pp-head">
-      <h1 class="zf-page-title">试卷</h1>
-      <div class="sp"></div>
-      <el-button type="primary" @click="openCreate">新建试卷</el-button>
-    </div>
+    <PageHeader title="试卷">
+      <template #actions>
+        <el-button type="primary" @click="openCreate">新建试卷</el-button>
+      </template>
+    </PageHeader>
 
     <el-alert
       v-if="error"
@@ -307,6 +350,15 @@ function reload(): void {
         <span class="pp-listhead__t">全部试卷</span>
         <span class="zf-dim">共 {{ total }} 份</span>
         <div class="sp"></div>
+        <el-input
+          v-model="filters.keyword"
+          clearable
+          placeholder="搜索试卷标题"
+          size="small"
+          style="width: 180px"
+          @keyup.enter="reload"
+          @clear="reload"
+        />
         <el-select
           v-model="filters.status"
           clearable
@@ -389,7 +441,13 @@ function reload(): void {
           </template>
         </el-table-column>
         <template #empty>
-          <EmptyState :text="loading ? '读取中…' : '还没有试卷。点右上角「新建试卷」开始。'" />
+          <EmptyState
+            v-if="!loading"
+            tone="guide"
+            text="还没有试卷"
+            action-text="新建试卷"
+            @action="openCreate"
+          />
         </template>
       </el-table>
 
@@ -570,11 +628,6 @@ function reload(): void {
 </template>
 
 <style scoped>
-.pp-head {
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--zf-space-3);
-}
 .sp {
   flex: 1;
 }

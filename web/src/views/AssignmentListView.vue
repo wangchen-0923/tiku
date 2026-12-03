@@ -13,7 +13,7 @@
  *   `toISOString()` 会转成 UTC 带 `Z`，这是对的
  *   （README 第八节：ISO 8601 带时区）。
  */
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 
@@ -22,6 +22,8 @@ import type { CreateAssignmentBody } from '@/api/assignment'
 import { listPapers } from '@/api/paper'
 import type { PaperBrief } from '@/api/paper'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
+import RowActions, { type RowAction } from '@/components/ui/RowActions.vue'
 
 const router = useRouter()
 
@@ -34,7 +36,7 @@ const error = ref('')
 
 const papers = ref<PaperBrief[]>([])
 const classrooms = ref<Array<{ id: number; name: string; grade: string }>>([])
-const filters = reactive({ status: '' })
+const filters = reactive({ status: '', keyword: '' })
 
 const dialog = ref(false)
 const creating = ref(false)
@@ -64,6 +66,7 @@ async function load(): Promise<void> {
       page: page.value,
       pageSize: pageSize.value,
       status: filters.status || undefined,
+      keyword: filters.keyword.trim() || undefined,
     })
     rows.value = d.items
     total.value = d.total
@@ -161,6 +164,70 @@ function reload(): void {
   void load()
 }
 
+function rowActions(row: A.AssignmentBrief): RowAction[] {
+  const acts: RowAction[] = [
+    { key: 'detail', label: '详情' },
+    { key: 'grading', label: '批改' },
+    { key: 'analytics', label: '学情' },
+  ]
+  if (row.status === 'PUBLISHED') {
+    acts.push({ key: 'close', label: '关闭收卷', danger: true })
+  }
+  if (row.status === 'PUBLISHED' || row.status === 'CLOSED') {
+    acts.push({ key: 'archive', label: '归档', danger: true })
+  }
+  if (row.status === 'DRAFT') {
+    acts.push({ key: 'delete', label: '删除草稿', danger: true })
+  }
+  return acts
+}
+
+async function onRowAction(key: string, row: A.AssignmentBrief): Promise<void> {
+  if (key === 'detail') {
+    void router.push({ name: 'AssignmentDetail', params: { id: row.id } })
+    return
+  }
+  if (key === 'grading') {
+    void router.push({ name: 'GradingWorkbench', params: { id: row.id } })
+    return
+  }
+  if (key === 'analytics') {
+    void router.push({ name: 'AssignmentAnalytics', params: { id: row.id } })
+    return
+  }
+  try {
+    if (key === 'close') {
+      await ElMessageBox.confirm(
+        `关闭「${row.title}」后学生不能再提交；未交学生不会被自动判缺考。`,
+        '关闭收卷',
+        { confirmButtonText: '关闭收卷', cancelButtonText: '取消', type: 'warning' },
+      )
+      await A.closeAssignment(row.id)
+      ElMessage.success('已关闭收卷')
+    } else if (key === 'archive') {
+      await ElMessageBox.confirm(
+        `归档「${row.title}」？历史作答、成绩与学情都会保留。`,
+        '归档作业',
+        { confirmButtonText: '归档', cancelButtonText: '取消', type: 'warning' },
+      )
+      await A.archiveAssignment(row.id)
+      ElMessage.success('已归档')
+    } else if (key === 'delete') {
+      await ElMessageBox.confirm(
+        `删除草稿「${row.title}」？此操作会从列表移除草稿。`,
+        '删除草稿',
+        { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning' },
+      )
+      await A.deleteAssignment(row.id)
+      ElMessage.success('草稿已删除')
+    }
+    await load()
+  } catch (e) {
+    if (e === 'cancel' || e === 'close') return
+    ElMessage.error(String((e as Error)?.message ?? e))
+  }
+}
+
 // ══════════════════════════════════════════════════
 //  列表单元格的紧凑格式化
 //
@@ -245,12 +312,12 @@ function boardGo(item: A.ProgressBoardItem): void {
 
 <template>
   <div class="zf-stack">
-    <div class="zf-row al-head">
-      <h1 class="zf-page-title">作业</h1>
-      <div class="sp"></div>
-      <el-button @click="openBoard">卡住的作业</el-button>
-      <el-button type="primary" @click="openCreate">新建任务</el-button>
-    </div>
+    <PageHeader title="作业">
+      <template #actions>
+        <el-button @click="openBoard">卡住的作业</el-button>
+        <el-button type="primary" @click="openCreate">新建任务</el-button>
+      </template>
+    </PageHeader>
 
     <el-alert
       v-if="error"
@@ -266,6 +333,15 @@ function boardGo(item: A.ProgressBoardItem): void {
         <span class="list-head__t">全部作业</span>
         <span class="zf-dim">共 {{ total }} 次</span>
         <div class="sp"></div>
+        <el-input
+          v-model="filters.keyword"
+          clearable
+          placeholder="搜索作业标题"
+          size="small"
+          style="width: 180px"
+          @keyup.enter="reload"
+          @clear="reload"
+        />
         <el-select
           v-model="filters.status"
           clearable
@@ -363,34 +439,19 @@ function boardGo(item: A.ProgressBoardItem): void {
         </el-table-column>
         <!-- ★ 列表直接给三条主链路，而不是只留「详情」再让老师多点两次：
              作业列表最常见的下一步就是看批改进度或看学情。 -->
-        <el-table-column label="操作" width="200">
+        <el-table-column label="操作" width="170">
           <template #default="{ row }">
-            <el-button
-              size="small"
-              text
-              type="primary"
-              @click="router.push({ name: 'AssignmentDetail', params: { id: row.id } })"
-            >
-              详情
-            </el-button>
-            <el-button
-              size="small"
-              text
-              @click="router.push({ name: 'GradingWorkbench', params: { id: row.id } })"
-            >
-              批改
-            </el-button>
-            <el-button
-              size="small"
-              text
-              @click="router.push({ name: 'AssignmentAnalytics', params: { id: row.id } })"
-            >
-              学情
-            </el-button>
+            <RowActions :items="rowActions(row)" @action="(k) => onRowAction(k, row)" />
           </template>
         </el-table-column>
         <template #empty>
-          <EmptyState :text="loading ? '读取中…' : '还没有作业。点右上角「新建任务」开始。'" />
+          <EmptyState
+            v-if="!loading"
+            tone="guide"
+            text="还没有作业"
+            action-text="新建任务"
+            @action="openCreate"
+          />
         </template>
       </el-table>
 
@@ -548,11 +609,6 @@ function boardGo(item: A.ProgressBoardItem): void {
 </template>
 
 <style scoped>
-.al-head {
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--zf-space-3);
-}
 .sp {
   flex: 1;
 }

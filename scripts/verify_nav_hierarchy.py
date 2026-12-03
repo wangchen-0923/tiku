@@ -1,4 +1,4 @@
-"""验收：顶栏层级结构（2026-10-23 导航收敛）。
+"""验收：一级导航层级（2026-12-03 左侧分组外壳）。
 
     <python> scripts/verify_nav_hierarchy.py
 
@@ -6,23 +6,25 @@
 
 ★★ 这个脚本要拦住的是**回退**，不是功能缺陷。
 
-   收敛之前顶栏是 11 项，`.zf-topbar__nav` 只能横向滚动才看得全；
-   而滚动条是隐藏的（`scrollbar-width: none`），用户**看不出右边还有内容**。
-   所以「积分与凭证」实际上是进不去的。
+   2026-10 的顶栏在 11 项时横向滚动，滚动条隐藏，用户看不出右边还有内容。
+   2026-12 已改为 `components/ui/AppShell.vue` 的左侧四组导航：
+     工作台 / 教学资源 / 教学实施 / 管理
+   1366px 展开，1200–1365px 只留图标，低于 1200px 转顶部横向。
 
-   收敛之后一级只剩 8 个核心模块，被收起的 6 个入口进了各自页面。
    这份结构很容易被下一次「顺手加个入口」破坏——加一项不报错、
-   不告警，只是顶栏悄悄又开始滚。所以用静态断言钉住：
+   不告警，只是侧栏悄悄变长或重新出现横向滚动。所以用静态断言钉住：
 
-     1. 一级项的数量与名字（多一个就红）
-     2. 被收起的入口**不在** `<nav>` 里
+     1. 四个分组与固定入口顺序（多一个、少一个都红）
+     2. 收起的入口不在 `<nav>` 里；账号区入口不在一级导航
      3. 每个收起的入口在**它该在的页面里**确实有（否则等于功能丢了）
      4. 每个入口的 route name 在 router 里真实存在（写错就是点了 404）
      5. 入口的权限要求与目标页的 `minLevel` 不矛盾
+     6. 三档响应式断点仍在，而不是某次改动把折叠行为删了
 
 ★ 为什么不用真机脚本：真机要起前后端、要账号、要 30 秒，
   这种「结构有没有被破坏」的检查必须能在每次改动里跑。
-  渲染与点击由人工真机抽查（截图见 artifacts/nav_grouping/）。
+  渲染与点击由人工真机抽查（截图见
+  `artifacts/frontend-deep-optimization/after/`）。
 """
 
 from __future__ import annotations
@@ -70,6 +72,7 @@ def strip_comments(src: str) -> str:
 
 
 APP = strip_comments(read("App.vue"))
+SHELL = strip_comments(read("components/ui/AppShell.vue"))
 ROUTER = strip_comments(read("router/index.ts"))
 QLIST = strip_comments(read("views/QuestionListView.vue"))
 KB = strip_comments(read("views/KnowledgeView.vue"))
@@ -85,59 +88,70 @@ def nav_block(src: str) -> str:
     return m.group(1) if m else ""
 
 
-NAV = nav_block(APP)
+NAV = nav_block(SHELL)
+# 导航项写在 `const groups = computed(...)` 的数据里，模板只负责 v-for。
+# 断言必须读数据段，不能只读 `<nav>` 模板。
+NAV_DATA = (
+    SHELL.split("const groups = computed", 1)[1].split("function isActive", 1)[0]
+    if "const groups = computed" in SHELL and "function isActive" in SHELL
+    else ""
+)
 
 
 def nav_links(src: str) -> list[str]:
-    """顶栏里所有 RouterLink 的目标路由名。"""
-    return re.findall(r'<RouterLink[^>]*:to="\{ name: \'([A-Za-z]+)\' \}"', src)
+    """导航数据里所有入口的目标路由名。"""
+    return re.findall(r"label:\s*'[^']+',\s*name:\s*'([A-Za-z]+)'", src)
+
+
+def nav_pairs(src: str) -> list[tuple[str, str]]:
+    """导航数据里的 (显示名, route name)，按声明顺序。"""
+    return re.findall(
+        r"label:\s*'([^']+)',\s*name:\s*'([A-Za-z]+)'",
+        src,
+    )
 
 
 def check_nav_shape() -> None:
     print("\n== A 一级导航的形状 ==")
 
-    check("顶栏 nav 区块存在", bool(NAV.strip()))
+    check("App.vue 使用 AppShell", "<AppShell" in APP)
+    check("App.vue 不再自带业务 nav", nav_block(APP) == "")
+    check("AppShell 的 nav 区块存在", bool(NAV.strip()))
+    check("AppShell 的导航数据段存在", bool(NAV_DATA.strip()))
 
-    names = nav_links(NAV)
-    # ★ 2026-10-28：核心入口 8 → 9，多了「真题」（ExamProfile）。
-    #   这不是「顺手加了个入口」——「真题」和「题库」答的是两个问题：
-    #   题库答「我手里有什么题」，真题答「这个考点往年考多深、几分」。
-    #   真题库的数据源是独立的 `exam_*` 表，不进 question 表，
-    #   收进题库页也没有可挂的宿主（题库页的工具栏是「对题的批量操作」）。
-    #   ★★ 口径没松：仍是**固定清单 + 固定顺序**，再多一项照样红；
-    #      真要再加，得先在 1280px 宽度上量 `nav.scrollWidth <= clientWidth`。
-    #      2026-10-28 实测（`.cache/pw/probe_nav_width.mjs`，真机 msedge）：
-    #      1280px 下 9 项占 807px、平台管理员 10 项占 896px，`scroll == client`，
-    #      没有内容被藏进横向滚动。
-    # ★ 2026-11-24：核心入口 9 → 10，多了「知识库」（独立知识库板块 v6.1a）。
-    #   「知识库」答的是「我上传的教材资料与可追溯引文」，「知识体系」答的是
-    #   「知识点树与考纲」——数据源不同（KnowledgeDocument vs KnowledgeNode），
-    #   动作也不同（上传/切块 vs 建树/打标），所以并列为一级入口。
-    #   ★ 上限同步 +1：平台管理员多一项 PublicReview，10+1=11 仍不溢出
-    #     （需配合真机 nav 宽度探针复核，见 32 文档）。
-    core = ["Home", "QuestionList", "Knowledge", "KnowledgeBase", "Classroom",
-            "ExamProfile", "PaperList", "AssignmentList", "SheetList", "Settings"]
+    pairs = nav_pairs(NAV_DATA)
+    names = [name for _, name in pairs]
 
-    # ★ 一级项是**固定清单**：顺序也要对（概览→题库→知识体系→…→设置）。
-    #   顺序错不算 bug，但改动时看到这条红，会提醒「你是不是多加了什么」。
-    without_optional = [n for n in names if n != "PublicReview"]
+    expected = [
+        ("概览", "Home"),
+        ("任务", "TaskCenter"),
+        ("题库", "QuestionList"),
+        ("知识体系", "Knowledge"),
+        ("知识库", "KnowledgeBase"),
+        ("真题", "ExamProfile"),
+        ("班级", "Classroom"),
+        ("试卷", "PaperList"),
+        ("作业", "AssignmentList"),
+        ("答题卡", "SheetList"),
+        ("公共题审核", "PublicReview"),
+        ("设置", "Settings"),
+    ]
     check(
-        f"一级核心入口恰好 {len(core)} 个且顺序正确",
-        without_optional == core,
-        f"实际: {'|'.join(without_optional)}",
-    )
-    check(
-        "公共题审核只出现一次且在最后（仅平台管理员可见）",
-        names.count("PublicReview") == 1 and names[-1] == "PublicReview",
-        f"实际: {'|'.join(names)}",
-    )
-    check(
-        f"一级项总数 ≤ {len(core) + 1}（超了顶栏又要横向滚动）",
-        len(names) <= len(core) + 1,
-        f"实际 {len(names)} 项",
+        "一级入口固定 12 项（11 核心 + 公共题审核）且顺序正确",
+        pairs == expected,
+        f"实际: {'|'.join(f'{label}:{name}' for label, name in pairs)}",
     )
 
-    # ★★ 被收起的一律不许回顶栏。
+    # 四组是信息架构的一部分：入口数量不变但分组被删，也会让教师重新找一遍。
+    for group in ("工作台", "教学资源", "教学实施", "管理"):
+        check(f"分组「{group}」存在", f"label: '{group}'" in NAV_DATA)
+    check(
+        "公共题审核位于「管理」组（教学实施之后、设置之前）",
+        NAV_DATA.find("label: '管理'") < NAV_DATA.find("name: 'PublicReview'")
+        < NAV_DATA.find("name: 'Settings'"),
+    )
+
+    # ★★ 被收起的一律不许回一级导航。账号区允许有个人中心 / 积分，但不在 nav 里。
     hidden = {
         "难度打标": "QuestionMarkDifficulty",
         "导入题目": "ImportPaper",
@@ -148,14 +162,17 @@ def check_nav_shape() -> None:
     }
     for label, name in hidden.items():
         check(
-            f"「{label}」不在顶栏",
-            name not in names and label not in NAV,
-            f"nav 里仍有 {name} / {label}",
+            f"「{label}」不在左侧一级导航",
+            name not in names and label not in NAV_DATA,
+            f"一级导航数据里仍有 {name} / {label}",
         )
 
-    # ★ 明确「不是下拉菜单」：用户要求的是页内集成。
-    check("顶栏没有下拉菜单（不是把入口藏进菜单）",
-          "el-dropdown" not in NAV)
+    check("账号区保留个人中心", "name: 'Profile'" in SHELL)
+    check("账号区保留积分与凭证", "name: 'Billing'" in SHELL)
+    check("一级导航没有下拉菜单", "el-dropdown" not in NAV)
+
+    check("1365 断点仍折叠为图标", "max-width: 1365px" in SHELL)
+    check("1199 断点仍转顶部横向", "max-width: 1199px" in SHELL)
 
 
 def check_page_entries() -> None:
@@ -195,20 +212,21 @@ def check_page_entries() -> None:
 
     # ── 知识体系页：知识点补标 + 结构管理 ──
     check("知识体系页有「知识点补标」入口", "name: 'QuestionMarkKnowledge'" in KB)
-    check("知识体系页有「知识体系管理」入口", "name: 'KnowledgeManage'" in KB)
+    check(
+        "知识体系页有「知识体系管理」入口",
+        "name: 'KnowledgeManage'" in KB or 'command="KnowledgeManage"' in KB,
+    )
     check(
         "结构管理入口受 knowledge.node.manage 控制",
         "knowledge.node.manage" in KB,
     )
     # ★ 零题知识点卡是补标的靶子：按钮要跟着「数量 > 0」出现。
-    zero_card = re.search(r'probs--ok\': !zeroQuestion\.length[^>]*>(.*?)</div>\s*</div>',
-                          KB, flags=re.S)
     check(
-        "「去补标」按钮在零题知识点卡内且按数量条件渲染",
-        bool(zero_card)
-        and "QuestionMarkKnowledge" in zero_card.group(1)
-        and "v-if=\"zeroQuestion.length\"" in zero_card.group(1),
-        "零题知识点卡里找不到条件渲染的补标入口",
+        "「去补标」入口在问题状态条内且按零题数量条件渲染",
+        "problembar" in KB
+        and "v-if=\"zeroQuestion.length\"" in KB
+        and "name: 'QuestionMarkKnowledge'" in KB,
+        "问题状态条里找不到条件渲染的补标入口",
     )
 
     # ── 设置页：教师账号 + 积分与凭证 ──
@@ -322,7 +340,7 @@ def check_routes() -> None:
 
 
 def main() -> int:
-    print("顶栏层级结构（导航收敛）  静态检查")
+    print("一级导航层级（AppShell 分组）  静态检查")
     check_nav_shape()
     check_page_entries()
     check_routes()

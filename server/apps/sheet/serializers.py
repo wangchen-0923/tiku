@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from rest_framework import serializers
 
+from apps.common.serializers import ContentPermissionMixin
 from apps.sheet.models import PaperSheetBinding, SheetStyle, SheetTemplate
 
 
@@ -58,7 +59,7 @@ class StyleInputSerializer(serializers.Serializer):
     info_config = serializers.JSONField(required=False, default=dict)
 
 
-class SheetTemplateSerializer(serializers.ModelSerializer):
+class SheetTemplateSerializer(ContentPermissionMixin, serializers.ModelSerializer):
     """列表项（不含 sections / layout_json）。"""
 
     style_name = serializers.CharField(source="style.name", read_only=True)
@@ -73,7 +74,7 @@ class SheetTemplateSerializer(serializers.ModelSerializer):
             "id", "name", "version", "status", "style_id", "style_name",
             "page_size", "margin_mm", "page_count", "question_count",
             "total_score", "asset_id", "preview_asset_id",
-            "created_at", "updated_at",
+            "created_at", "updated_at", "can_edit",
         ]
 
 

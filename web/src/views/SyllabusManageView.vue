@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PageHeader from '@/components/ui/PageHeader.vue'
 /**
  * 考纲设置页（知识体系升级 · 一个考纲 = 一个标签）。
  *
@@ -252,17 +253,13 @@ async function onRenameNode(node: TreeNode): Promise<void> {
 
 <template>
   <div class="syl">
-    <div class="syl__head">
-      <div>
-        <h1 class="syl__title">考纲设置</h1>
-        <p class="zf-muted syl__sub">
-          一份考纲 = 一份知识点名单 = 一个组卷标签。预置考纲只读，复制成自己的副本后才能配置成员。
-        </p>
-      </div>
-      <div class="zf-row">
-        <RouterLink :to="{ name: 'KnowledgeManage' }" class="zf-link">返回知识体系管理</RouterLink>
-      </div>
-    </div>
+    <PageHeader title="考纲设置">
+      <template #actions>
+        <RouterLink :to="{ name: 'KnowledgeManage' }" class="zf-link">
+          返回知识体系管理
+        </RouterLink>
+      </template>
+    </PageHeader>
 
     <div v-loading="loading" class="syl__grid">
       <!-- 左栏：考纲列表 -->
@@ -363,10 +360,11 @@ async function onRenameNode(node: TreeNode): Promise<void> {
 </template>
 
 <style scoped>
-.syl { padding: 20px; }
-.syl__head { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 16px; }
-.syl__title { font-size: 20px; font-weight: 600; margin: 0 0 4px; }
-.syl__sub { margin: 0; font-size: 13px; }
+.syl {
+  display: flex;
+  flex-direction: column;
+  gap: var(--zf-space-4);
+}
 .syl__grid { display: grid; grid-template-columns: 220px minmax(360px, 1fr) 240px; gap: 12px; min-height: 560px; }
 .syl__col { background: var(--zf-surface, #fff); border: 1px solid var(--zf-border, #e5e7eb); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; }
 .syl__col-head { font-size: 14px; font-weight: 600; margin-bottom: 10px; display: flex; align-items: center; gap: 8px; }

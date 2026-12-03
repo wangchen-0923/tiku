@@ -938,6 +938,26 @@ class AssignmentService:
 
     @staticmethod
     @transaction.atomic
+    def delete_draft(
+        *, org_id: int, assignment_id: int, operator_id: int | None = None
+    ) -> Assignment:
+        """删除草稿作业；已发布作业只能关闭/归档，保留成绩证据。"""
+        a = Assignment.objects.for_org(org_id).filter(pk=assignment_id).first()
+        if a is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="任务不存在")
+        if a.status != AssignmentStatus.DRAFT:
+            raise ValidationFailed(
+                detail="只有草稿作业能删除；已发布作业请关闭或归档")
+        before = {"title": a.title, "status": a.status}
+        a.delete()
+        audit_log.record_strict(
+            A_ASSIGNMENT_CLOSE, a, operator_id,
+            before=before, after={"deleted": True}, reason="删除草稿作业",
+        )
+        return a
+
+    @staticmethod
+    @transaction.atomic
     def mark_absent(
         *,
         org_id: int,

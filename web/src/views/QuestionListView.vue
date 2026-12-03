@@ -35,6 +35,7 @@ import { flattenNodes, getCourseTree } from '@/api/knowledge'
 import type { TreeNode } from '@/api/knowledge'
 import { useAuthStore } from '@/stores/auth'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -899,35 +900,51 @@ async function confirmDownload(): Promise<void> {
     downloading.value = false
   }
 }
+
+function onHeaderCommand(command: string): void {
+  if (command === 'import') {
+    void router.push({ name: 'ImportPaper' })
+  } else if (command === 'difficulty') {
+    void router.push({ name: 'QuestionMarkDifficulty' })
+  } else if (command === 'figures') {
+    void router.push({ name: 'FigureLibrary' })
+  } else if (command === 'ai') {
+    aiOpen.value = true
+  }
+}
 </script>
 
 <template>
   <div class="zf-stack">
-    <div class="zf-row qb-head">
-      <h1 class="zf-page-title">题库</h1>
-      <div v-if="!isPublic && !isShared" class="zf-row qb-head__acts">
-        <el-button @click="router.push({ name: 'ImportPaper' })">
-          导入题目
-        </el-button>
-        <el-button @click="router.push({ name: 'QuestionMarkDifficulty' })">
-          难度打标
-        </el-button>
-        <el-button @click="router.push({ name: 'FigureLibrary' })">
-          图库
-        </el-button>
-        <el-button
-          v-if="auth.can('ai.generate')"
-          type="success"
-          plain
-          @click="aiOpen = true"
+    <PageHeader title="题库">
+      <template v-if="!isPublic && !isShared" #actions>
+        <el-dropdown
+          trigger="click"
+          @command="onHeaderCommand"
         >
-          AI 生题
-        </el-button>
+          <el-button>
+            更多
+            <span class="qb-head__chev" aria-hidden="true">⌄</span>
+          </el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="import">导入题目</el-dropdown-item>
+              <el-dropdown-item command="difficulty">难度打标</el-dropdown-item>
+              <el-dropdown-item command="figures">图库</el-dropdown-item>
+              <el-dropdown-item
+                v-if="auth.can('ai.generate')"
+                command="ai"
+              >
+                AI 生题
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
         <el-button type="primary" @click="createOpen = true">
           新建题目
         </el-button>
-      </div>
-    </div>
+      </template>
+    </PageHeader>
 
     <!-- ★★ 题库双轨（v2.0）。两个 Tab 的**权限与动作完全不同**：
          「我的题库」可增删改审；「公共题库」只读，唯一动作是下载。
@@ -1074,9 +1091,6 @@ async function confirmDownload(): Promise<void> {
           更多筛选
           <span v-if="moreActiveCount" class="more-badge">{{ moreActiveCount }}</span>
         </el-button>
-        <span v-if="isPublic" class="zf-dim pub-tip">
-          公共题不能直接组卷，请先下载到本校
-        </span>
       </div>
       <div v-if="moreOpen" class="zf-card__body more-bar">
         <el-select v-model="filters.status" placeholder="全部状态" style="width: 124px">
@@ -1286,12 +1300,13 @@ async function confirmDownload(): Promise<void> {
         </el-table-column>
         <template #empty>
           <EmptyState
-            :tone="!loading && (hasManualFilter || !total) ? 'guide' : 'plain'"
-            :text="loading ? '读取中…' : (hasManualFilter ? '没有符合条件的题目' : '题库还是空的')"
-            :action-text="!loading && hasManualFilter ? '清空筛选' : ''"
+            v-if="!loading"
+            :tone="hasManualFilter || !total ? 'guide' : 'plain'"
+            :text="hasManualFilter ? '没有符合条件的题目' : '题库还是空的'"
+            :action-text="hasManualFilter ? '清空筛选' : ''"
             @action="clearAllFilters"
           >
-            <template v-if="!loading && !hasManualFilter && !total" #actions>
+            <template v-if="!hasManualFilter && !total" #actions>
               <button
                 v-for="w in QB_WAYS"
                 :key="w.key"
@@ -1618,14 +1633,9 @@ async function confirmDownload(): Promise<void> {
 .dl-bind__path {
   font-size: var(--zf-text-xs);
 }
-.qb-head {
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--zf-space-3);
-}
-.qb-head__acts {
-  flex-wrap: wrap;
+.qb-head__chev {
+  margin-left: var(--zf-space-1);
+  color: var(--zf-text-tertiary);
 }
 
 /* ════ 概览卡 ════ */
@@ -2082,9 +2092,6 @@ async function confirmDownload(): Promise<void> {
 /* ════ 双轨 ════ */
 .bank-tabs {
   margin-bottom: var(--zf-space-1);
-}
-.pub-tip {
-  font-size: var(--zf-text-xs);
 }
 .dl-tip {
   margin: 0 0 var(--zf-space-3);

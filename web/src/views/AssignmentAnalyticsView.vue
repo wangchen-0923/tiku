@@ -31,6 +31,7 @@ import * as G from '@/api/grading'
 import { downloadBlob } from '@/api/sheet'
 import { useAssignmentStore } from '@/stores/assignment'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -288,6 +289,50 @@ function bandClass(
     heat.value?.min_confidence ?? 0.5,
   )
   return `cell cell--${b}`
+}
+
+const heatCursor = ref({ row: 0, col: 0 })
+
+function heatTabIndex(row: number, col: number): number {
+  return heatCursor.value.row === row && heatCursor.value.col === col ? 0 : -1
+}
+
+function focusHeatCell(row: number, col: number): void {
+  const rows = heat.value?.nodes.length ?? 0
+  const cols = heat.value?.students.length ?? 0
+  if (!rows || !cols) return
+  const next = {
+    row: Math.min(rows - 1, Math.max(0, row)),
+    col: Math.min(cols - 1, Math.max(0, col)),
+  }
+  heatCursor.value = next
+  void nextTick(() => {
+    const el = document.querySelector<HTMLButtonElement>(
+      `.heat__cell[data-row="${next.row}"][data-col="${next.col}"]`,
+    )
+    el?.focus()
+  })
+}
+
+function onHeatKey(e: KeyboardEvent, row: number, col: number): void {
+  const delta: Record<string, [number, number]> = {
+    ArrowUp: [-1, 0],
+    ArrowDown: [1, 0],
+    ArrowLeft: [0, -1],
+    ArrowRight: [0, 1],
+    Home: [0, -9999],
+    End: [0, 9999],
+  }
+  const d = delta[e.key]
+  if (!d) return
+  e.preventDefault()
+  if (e.key === 'Home') {
+    focusHeatCell(row, 0)
+  } else if (e.key === 'End') {
+    focusHeatCell(row, (heat.value?.students.length ?? 1) - 1)
+  } else {
+    focusHeatCell(row + d[0], col + d[1])
+  }
 }
 
 function cellTitle(nodeId: number, sid: number): string {
@@ -568,40 +613,46 @@ async function pick(sid: number): Promise<void> {
   picked.value = sid
   await loadDetail(sid)
 }
+
+function onHeaderCommand(command: string): void {
+  if (command === 'back') {
+    void router.push({ name: 'AssignmentDetail', params: { id: id.value } })
+  } else if (command === 'refresh') {
+    load()
+  }
+}
 </script>
 
 <template>
   <div v-loading="loading" class="zf-stack">
-    <div class="head">
-      <div>
-        <h1 class="zf-page-title">学情 · {{ store.detail?.title ?? '' }}</h1>
-        <p class="zf-muted page-sub">
-          {{ store.detail?.classroom_name }} ·
-          {{ store.detail?.paper_title }}
-        </p>
-      </div>
-      <div class="zf-row">
-        <el-button
-          @click="router.push({ name: 'AssignmentDetail', params: { id } })"
-        >
-          返回详情
-        </el-button>
+    <PageHeader>
+      <template #title>学情 · {{ store.detail?.title ?? '' }}</template>
+      <template #desc>
+        {{ store.detail?.classroom_name }} · {{ store.detail?.paper_title }}
+      </template>
+      <template #actions>
+        <el-dropdown trigger="click" @command="onHeaderCommand">
+          <el-button>更多</el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="back">返回作业详情</el-dropdown-item>
+              <el-dropdown-item command="refresh">刷新</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
         <el-button
           @click="router.push({ name: 'GradingWorkbench', params: { id } })"
         >
           去批改
         </el-button>
-        <!-- ★ 闭环第 4→5 步的直达口：看完学情就地按弱项生成练习，
-             不必先退回作业详情再点「精准练习」。 -->
         <el-button
           type="primary"
           @click="router.push({ name: 'AssignmentPractice', params: { id } })"
         >
           去生成练习
         </el-button>
-        <el-button @click="load">刷新</el-button>
-      </div>
-    </div>
+      </template>
+    </PageHeader>
 
     <el-alert
       v-if="error"
@@ -948,19 +999,30 @@ async function pick(sid: number): Promise<void> {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="n in heat.nodes" :key="n.id">
+              <tr v-for="(n, rowIdx) in heat.nodes" :key="n.id">
                 <th class="heat__row" :title="`${n.name}（${n.code}）`">
                   <!-- ★ 显示知识点**名称**（原来只显示编码，老师看不懂） -->
                   <span class="heat__name">{{ n.name || n.code }}</span>
                   <span class="heat__code">{{ n.code }}</span>
                 </th>
                 <td
-                  v-for="sid in heat.students"
+                  v-for="(sid, colIdx) in heat.students"
                   :key="sid"
-                  :class="bandClass(n.id, sid)"
-                  :title="cellTitle(n.id, sid)"
-                  @click="pick(sid)"
-                />
+                >
+                  <button
+                    type="button"
+                    class="heat__cell"
+                    :class="bandClass(n.id, sid)"
+                    :title="cellTitle(n.id, sid)"
+                    :aria-label="cellTitle(n.id, sid)"
+                    :tabindex="heatTabIndex(rowIdx, colIdx)"
+                    :data-row="rowIdx"
+                    :data-col="colIdx"
+                    @click="pick(sid)"
+                    @focus="heatCursor = { row: rowIdx, col: colIdx }"
+                    @keydown="onHeatKey($event, rowIdx, colIdx)"
+                  />
+                </td>
                 <td class="heat__avg">
                   <template
                     v-for="s in heat.node_summary.filter((x) => x.node_id === n.id)"
@@ -968,7 +1030,7 @@ async function pick(sid: number): Promise<void> {
                   >
                     <span v-if="s.avg_mastery !== null">
                       {{ (s.avg_mastery * 100).toFixed(0) }}%
-                      <span class="zf-dim" style="font-size: 10px">
+                      <span class="zf-dim heat__sample">
                         ({{ s.sample_students }})
                       </span>
                     </span>
@@ -979,15 +1041,11 @@ async function pick(sid: number): Promise<void> {
             </tbody>
           </table>
         </div>
-        <EmptyState v-else text="还没有掌握度数据。掌握度在批改后自动重算；若刚批改完，点「刷新」。" />
-        <p
-          v-if="heat?.cells.length"
-          class="zf-dim"
-          style="margin: 12px 0 0; font-size: var(--zf-text-xs)"
-        >
-          灰色格表示<b>样本不足</b>，不是「掌握度 0」。
-          点任意格子可查看该学生的个人学情。
-        </p>
+        <EmptyState v-else tone="guide" text="还没有掌握度数据">
+          <template #action>
+            <el-button size="small" @click="load">刷新</el-button>
+          </template>
+        </EmptyState>
       </div>
     </section>
 
@@ -1553,18 +1611,6 @@ async function pick(sid: number): Promise<void> {
 </template>
 
 <style scoped>
-.head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--zf-space-4);
-  flex-wrap: wrap;
-}
-.page-sub {
-  margin: var(--zf-space-1) 0 0;
-  font-size: var(--zf-text-sm);
-}
-
 /* ── 直方图 ── */
 .hist {
   display: flex;
@@ -1738,12 +1784,25 @@ async function pick(sid: number): Promise<void> {
   padding: 0 4px;
   font-variant-numeric: tabular-nums;
 }
+.heat__cell {
+  display: block;
+  padding: 0;
+  border: 0;
+  font: inherit;
+}
+.heat__cell:focus-visible {
+  outline: 2px solid var(--zf-brand);
+  outline-offset: 1px;
+}
 .cell {
   width: 22px;
   height: 22px;
   min-width: 22px;
   border-radius: 3px;
   cursor: pointer;
+}
+.heat__sample {
+  font-size: var(--zf-text-xs);
 }
 .cell--none { background: var(--zf-bg-hover); }
 .cell--unknown { background: var(--zf-bg-hover); }

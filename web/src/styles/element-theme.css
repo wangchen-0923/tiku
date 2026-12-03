@@ -62,3 +62,80 @@
   --el-box-shadow-light: var(--zf-shadow-sm);
   --el-box-shadow-lighter: var(--zf-shadow-xs);
 }
+
+/* ══════════════════════════════════════════════════════════
+   浮层统一：抽屉与弹窗
+   ══════════════════════════════════════════════════════════
+
+   ★ 只在**外壳**上统一，不改业务内容：
+     标题层级、关闭按钮尺寸、头/脚分隔线、底部按钮节奏。
+     这样 30+ 个页面里的浮层不必各自写一遍，也不会出现
+     「一个弹窗标题 18px、另一个 14px」这种同一产品两种声音。
+   ══════════════════════════════════════════════════════════ */
+
+.el-dialog {
+  border-radius: var(--zf-radius-lg);
+  overflow: hidden;
+  box-shadow: var(--zf-shadow-lg, 0 16px 48px rgb(0 0 0 / 16%));
+}
+
+.el-dialog__header {
+  margin: 0;
+  padding: var(--zf-space-4) var(--zf-space-5);
+  border-bottom: 1px solid var(--zf-border-subtle);
+}
+
+.el-dialog__header.show-close {
+  padding-right: 56px;
+}
+
+.el-dialog__title {
+  color: var(--zf-text-primary);
+  font-size: var(--zf-text-md);
+  font-weight: var(--zf-weight-semibold);
+  line-height: var(--zf-leading-snug, 1.4);
+}
+
+.el-dialog__headerbtn {
+  top: var(--zf-space-3);
+  right: var(--zf-space-3);
+  width: 32px;
+  height: 32px;
+}
+
+.el-dialog__body {
+  padding: var(--zf-space-5);
+  color: var(--zf-text-primary);
+}
+
+.el-dialog__footer {
+  padding: var(--zf-space-3) var(--zf-space-5) var(--zf-space-4);
+  border-top: 1px solid var(--zf-border-subtle);
+}
+
+.el-dialog__footer .el-button + .el-button {
+  margin-left: var(--zf-space-2);
+}
+
+.el-drawer__header {
+  margin: 0;
+  padding: var(--zf-space-4) var(--zf-space-5);
+  border-bottom: 1px solid var(--zf-border-subtle);
+  color: var(--zf-text-primary);
+}
+
+.el-drawer__title {
+  color: var(--zf-text-primary);
+  font-size: var(--zf-text-md);
+  font-weight: var(--zf-weight-semibold);
+  line-height: var(--zf-leading-snug, 1.4);
+}
+
+.el-drawer__close-btn {
+  width: 32px;
+  height: 32px;
+}
+
+.el-drawer__body {
+  padding: var(--zf-space-5);
+}

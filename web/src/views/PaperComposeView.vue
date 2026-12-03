@@ -35,6 +35,8 @@ import MathInput from '@/components/MathInput.vue'
 import MathText from '@/components/MathText.vue'
 import { usePaperStore } from '@/stores/paper'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import InlineReason from '@/components/ui/InlineReason.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -367,36 +369,41 @@ const typeOptions = computed(() =>
     label: l,
   })),
 )
+
+function onHeaderCommand(command: string): void {
+  if (command === 'save') {
+    void handleSaveConfig()
+  } else if (command === 'finalize') {
+    void handleFinalize()
+  } else if (command === 'back') {
+    void router.push({ name: 'PaperList' })
+  }
+}
 </script>
 
 <template>
   <div v-loading="store.loading" class="zf-stack">
-    <!-- ── 头部 ── -->
-    <div class="head">
-      <div>
-        <h1 class="zf-page-title">
-          {{ store.paper?.title ?? '组卷' }}
-          <el-tag
-            v-if="store.paper"
-            size="small"
-            :type="api.PAPER_STATUS_TONE[store.paper.status]"
-          >
-            {{ api.PAPER_STATUS_LABEL[store.paper.status] }}
-          </el-tag>
-        </h1>
-        <p class="zf-muted page-sub">
-          课程：{{ store.paper?.course_name || '—' }}
-          <span class="zf-dim">
-            · {{ store.paper ? (api.COMPOSE_MODE_LABEL[store.paper.compose_mode] ?? store.paper.compose_mode) : '—' }}
-          </span>
-          <span v-if="isFinalized && finalizedOn" class="zf-dim">
-            · 定稿于 {{ finalizedOn }}
-          </span>
-        </p>
-      </div>
-      <div class="zf-row">
-        <!-- ★ 已定稿：唯一能做的「改」是复制草稿。按钮放在这里，
-             和「为什么控件都灰了」的说明在同一屏。 -->
+    <PageHeader>
+      <template #title>
+        {{ store.paper?.title ?? '组卷' }}
+        <el-tag
+          v-if="store.paper"
+          size="small"
+          :type="api.PAPER_STATUS_TONE[store.paper.status]"
+        >
+          {{ api.PAPER_STATUS_LABEL[store.paper.status] }}
+        </el-tag>
+      </template>
+      <template #desc>
+        {{ store.paper?.course_name || '—' }}
+        <span class="zf-dim">
+          · {{ store.paper ? (api.COMPOSE_MODE_LABEL[store.paper.compose_mode] ?? store.paper.compose_mode) : '—' }}
+        </span>
+        <span v-if="isFinalized && finalizedOn" class="zf-dim">
+          · 定稿于 {{ finalizedOn }}
+        </span>
+      </template>
+      <template #actions>
         <el-button
           v-if="isFinalized"
           type="primary"
@@ -405,48 +412,47 @@ const typeOptions = computed(() =>
         >
           复制为草稿
         </el-button>
-        <el-button @click="router.push({ name: 'PaperList' })">返回列表</el-button>
         <el-button
-          v-if="store.canEdit"
+          v-else
           type="primary"
-          :loading="store.saving"
-          @click="handleSaveConfig"
-        >
-          保存配置
-        </el-button>
-        <el-button
-          v-if="store.canEdit"
-          type="success"
           :loading="store.saving"
           @click="handleCompose(false)"
         >
           按规则组卷
         </el-button>
-        <el-button
-          v-if="store.canEdit"
-          :disabled="!store.paper?.items.length"
-          @click="handleFinalize"
-        >
-          定稿
-        </el-button>
-        <!-- ★ 预览与导出：独立页面（`/papers/:id/export`，`P1-62b`）。
-             原抽屉已删除，不再有两套导出界面。 -->
+        <el-dropdown trigger="click" @command="onHeaderCommand">
+          <el-button>更多</el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item
+                v-if="store.canEdit"
+                command="save"
+              >
+                保存配置
+              </el-dropdown-item>
+              <el-dropdown-item
+                v-if="store.canEdit"
+                command="finalize"
+                :disabled="!store.paper?.items.length"
+              >
+                定稿
+              </el-dropdown-item>
+              <el-dropdown-item command="back">返回试卷列表</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
         <el-button
           :disabled="!store.paper?.items.length"
           @click="router.push({ name: 'PaperExport', params: { id: paperId } })"
         >
           预览与导出
         </el-button>
-      </div>
-    </div>
+      </template>
+    </PageHeader>
 
-    <!-- ★ 已定稿的说明：控件灰了必须说清为什么、以及怎么办。
-         文案里不写「请先撤回定稿」—— 系统里没有这个功能，
-         指过去是死路。 -->
-    <div v-if="isFinalized" class="locked-note">
-      已定稿：卷面题与配分不能再改。重跑组卷会删掉已有的成绩，
-      所以这里锁住。要调整请点「复制为草稿」，在副本上改完重新定稿。
-    </div>
+    <InlineReason v-if="isFinalized" tone="info">
+      已定稿，卷面题与配分锁定。
+    </InlineReason>
 
     <el-alert
       v-if="store.error"
@@ -456,26 +462,32 @@ const typeOptions = computed(() =>
       :title="store.error"
     />
 
-    <!-- ★ 配置改了但没重新组卷：这个提示必须显眼 -->
+    <!-- ★ 定稿后配置与卷面的差异不再可执行，不能继续提示「去组卷」。 -->
     <el-alert
-      v-if="store.configDirty || store.countMismatch"
+      v-if="!isFinalized && (store.configDirty || store.countMismatch)"
       type="warning"
       :closable="false"
       show-icon
       title="配置与卷面不一致"
     >
       <template #default>
-        <!-- ★ 原来这里是「配置尚未保存……请点『保存配置』再点『按规则组卷』」——
-             那是在用文字补流程的漏。已改成组卷时自动保存配置
-             （见 `stores/paper.ts` 的 `compose()`），这句话同时失效，
-             留着会让老师多做一步、还以为不做就出错。 -->
-        <p style="margin: 0">
-          配置要求
-          <b>{{ store.expectedCount }}</b> 题 / <b>{{ store.expectedScore }}</b> 分，
-          当前卷面
-          <b>{{ store.actualCount }}</b> 题 / <b>{{ store.actualScore }}</b> 分。
-          点「按规则组卷」按当前配置重新抽题。
-        </p>
+        <div class="mismatch">
+          <span>
+            配置要求 <b>{{ store.expectedCount }}</b> 题 /
+            <b>{{ store.expectedScore }}</b> 分；当前卷面
+            <b>{{ store.actualCount }}</b> 题 /
+            <b>{{ store.actualScore }}</b> 分
+          </span>
+          <el-button
+            size="small"
+            type="primary"
+            plain
+            :loading="store.saving"
+            @click="handleCompose(false)"
+          >
+            按此配置组卷
+          </el-button>
+        </div>
       </template>
     </el-alert>
 
@@ -981,7 +993,10 @@ const typeOptions = computed(() =>
             </template>
           </el-table-column>
           <template #empty>
-            <EmptyState :text="store.candidateLoading ? '读取中…' : '没有符合条件的候选题'" />
+            <EmptyState
+              v-if="!store.candidateLoading"
+              text="没有符合条件的候选题"
+            />
           </template>
         </el-table>
 
@@ -1282,16 +1297,12 @@ const typeOptions = computed(() =>
 </template>
 
 <style scoped>
-.head {
+.mismatch {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: var(--zf-space-4);
+  gap: var(--zf-space-3);
   flex-wrap: wrap;
-}
-.page-sub {
-  margin: var(--zf-space-1) 0 0;
-  font-size: var(--zf-text-sm);
 }
 /* 知识点分布一行：比数字卡轻，但比没有强 —— 它回答「分散有没有生效」 */
 .spread-line {
@@ -1323,17 +1334,6 @@ const typeOptions = computed(() =>
   font-size: var(--zf-text-xs);
 }
 
-/* 已定稿说明：一条浅黄底信息条。
-   ★ 用 info 色不用 warning 色：这不是异常，是正常的状态约束。 */
-.locked-note {
-  padding: var(--zf-space-2) var(--zf-space-3);
-  border-radius: var(--zf-radius-sm);
-  background: var(--zf-warning-subtle, #fdf6e8);
-  border: 1px solid var(--zf-warning-border, #f2e2c4);
-  font-size: var(--zf-text-sm);
-  line-height: 1.7;
-  color: var(--zf-text-secondary);
-}
 /* ★ 两栏：左配置、右卷面。窄屏自动堆叠。 */
 .cols {
   display: grid;

@@ -540,6 +540,8 @@ export interface SheetTemplateBrief {
   preview_asset_id: number | null
   created_at: string
   updated_at: string
+  /** 后端下发的写能力；共享已发布卡对非创建者为 false */
+  can_edit?: boolean
 }
 
 export interface SheetTemplateDetail extends SheetTemplateBrief {

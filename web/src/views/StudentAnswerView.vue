@@ -538,13 +538,23 @@ async function handleSubmit(): Promise<void> {
     <!-- ── 绑定身份 ── -->
     <div v-else-if="phase === 'bind'" class="sa__bind">
       <h1 class="sa__title">{{ entry?.title || '答题' }}</h1>
+
+      <template v-if="entry && !entry.is_open && !entry.allow_late">
+        <div class="sa__closed sa__closed--final">
+          <b>本次作业已关闭</b>
+          <div>
+            答题时间：{{ new Date(entry.start_at).toLocaleString() }} –
+            {{ new Date(entry.end_at).toLocaleString() }}
+          </div>
+          <div>现在无需填写学号姓名。如需补交，请联系老师重新开放。</div>
+        </div>
+      </template>
+
+      <template v-else>
       <p class="zf-muted sa__msg">请输入学号与姓名，确认你的身份</p>
 
       <div v-if="entry && !entry.is_open" class="sa__closed">
-        本次答题时间窗为
-        {{ new Date(entry.start_at).toLocaleString() }} –
-        {{ new Date(entry.end_at).toLocaleString() }}
-        <template v-if="!entry.allow_late">，目前已关闭</template>
+        已过常规答题时间；老师允许迟交，仍可进入。
       </div>
 
       <div class="sa__form">
@@ -576,6 +586,7 @@ async function handleSubmit(): Promise<void> {
           别人用你的学号就能替你答题。
         </p>
       </div>
+      </template>
     </div>
 
     <!-- ── 交卷完成 ── -->
@@ -881,6 +892,19 @@ async function handleSubmit(): Promise<void> {
   font-size: var(--zf-text-xs);
   line-height: var(--zf-leading-loose);
 }
+.sa__closed--final {
+  display: grid;
+  gap: 6px;
+  margin: 20px 0;
+  padding: 20px;
+  border: 1px solid var(--zf-border);
+  border-radius: 12px;
+  background: #fff;
+  color: var(--zf-text-primary);
+  font-size: var(--zf-text-sm);
+  line-height: 1.7;
+}
+.sa__closed--final b { font-size: 18px; }
 
 .sa__form {
   margin-top: var(--zf-space-5);
