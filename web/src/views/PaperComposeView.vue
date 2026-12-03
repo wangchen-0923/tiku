@@ -162,6 +162,42 @@ watch(
 //  操作
 // ══════════════════════════════════════════════════
 
+/**
+ * 已定稿（不能改卷面结构）。
+ *
+ * ★ 后端的 `_assert_paper_draft_writable` 会拦住四条改结构的路径
+ *   （重跑组卷 / 加题 / 删题 / 改配分），界面必须**在点之前**就说清，
+ *   而不是让老师改完配置、点「按规则组卷」才拿到 400。
+ *   「控件是灰的」本身不是说明：不告诉原因，老师会以为是 bug。
+ */
+const isFinalized = computed(() => store.paper?.status === 'FINALIZED')
+
+/** 定稿日期（`MM-DD`）。用于副标题「定稿于 11-19」 */
+const finalizedOn = computed(() => {
+  const t = store.paper?.finalized_at
+  return t ? t.slice(5, 10) : ''
+})
+
+/**
+ * 复制成草稿。
+ *
+ * ★ 这是已定稿卷**唯一**的修改出路（系统里没有「撤回定稿」，
+ *   PATCH 也改不了 status）。所以按钮必须出现在这个页面上：
+ *   文案说「要改请复制」，而复制按钮在另一个页面，等于指了个半截路。
+ */
+async function handleDuplicate(): Promise<void> {
+  if (!store.paper) return
+  try {
+    const np = await api.duplicatePaper(store.paper.id, {
+      title: `${store.paper.title}（草稿）`,
+    })
+    ElMessage.success('已复制为新卷（草稿），可以在新卷上改')
+    void router.push({ name: 'PaperCompose', params: { id: np.id } })
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '复制失败')
+  }
+}
+
 async function handleSaveConfig(): Promise<void> {
   const ok = await store.saveConfig()
   ElMessage[ok ? 'success' : 'error'](ok ? '配置已保存' : store.error)
@@ -304,9 +340,22 @@ const typeOptions = computed(() =>
           <span class="zf-dim">
             · {{ store.paper ? (api.COMPOSE_MODE_LABEL[store.paper.compose_mode] ?? store.paper.compose_mode) : '—' }}
           </span>
+          <span v-if="isFinalized && finalizedOn" class="zf-dim">
+            · 定稿于 {{ finalizedOn }}
+          </span>
         </p>
       </div>
       <div class="zf-row">
+        <!-- ★ 已定稿：唯一能做的「改」是复制草稿。按钮放在这里，
+             和「为什么控件都灰了」的说明在同一屏。 -->
+        <el-button
+          v-if="isFinalized"
+          type="primary"
+          :loading="store.saving"
+          @click="handleDuplicate"
+        >
+          复制为草稿
+        </el-button>
         <el-button @click="router.push({ name: 'PaperList' })">返回列表</el-button>
         <el-button
           v-if="store.canEdit"
@@ -342,6 +391,14 @@ const typeOptions = computed(() =>
       </div>
     </div>
 
+    <!-- ★ 已定稿的说明：控件灰了必须说清为什么、以及怎么办。
+         文案里不写「请先撤回定稿」—— 系统里没有这个功能，
+         指过去是死路。 -->
+    <div v-if="isFinalized" class="locked-note">
+      已定稿：卷面题与配分不能再改。重跑组卷会删掉已有的成绩，
+      所以这里锁住。要调整请点「复制为草稿」，在副本上改完重新定稿。
+    </div>
+
     <el-alert
       v-if="store.error"
       type="error"
@@ -359,15 +416,16 @@ const typeOptions = computed(() =>
       title="配置与卷面不一致"
     >
       <template #default>
+        <!-- ★ 原来这里是「配置尚未保存……请点『保存配置』再点『按规则组卷』」——
+             那是在用文字补流程的漏。已改成组卷时自动保存配置
+             （见 `stores/paper.ts` 的 `compose()`），这句话同时失效，
+             留着会让老师多做一步、还以为不做就出错。 -->
         <p style="margin: 0">
           配置要求
           <b>{{ store.expectedCount }}</b> 题 / <b>{{ store.expectedScore }}</b> 分，
           当前卷面
           <b>{{ store.actualCount }}</b> 题 / <b>{{ store.actualScore }}</b> 分。
-          <span v-if="store.configDirty">
-            配置尚未保存，或保存后未重新组卷。
-          </span>
-          请点「保存配置」再点「按规则组卷」。
+          点「按规则组卷」按当前配置重新抽题。
         </p>
       </template>
     </el-alert>
@@ -675,8 +733,10 @@ const typeOptions = computed(() =>
       </section>
     </div>
 
-    <!-- ══════════ 候选池 ══════════ -->
-    <section class="zf-card">
+    <!-- ══════════ 候选池 ══════════
+         ★ 已定稿不渲染：卷面结构锁死了，候选池一列都不能加。
+           留着它 = 550px 的「1929 道可用题」摆在那里，却一道也加不进去。 -->
+    <section v-if="store.canEdit" class="zf-card">
       <div class="zf-card__head">
         <h2 class="zf-card__title">候选池</h2>
         <span class="zf-dim" style="font-size: var(--zf-text-xs)">
@@ -872,8 +932,11 @@ const typeOptions = computed(() =>
       </div>
     </section>
 
-    <!-- ══════════ 定稿检查 ══════════ -->
-    <section v-if="store.finalizeInfo" class="zf-card">
+    <!-- ══════════ 定稿检查 ══════════
+         ★ 已定稿不渲染：这块说的是「能不能定稿」，而它已经定稿了。
+           保留会得到「可定稿 · 20 题 / 100.0 分」这种过去时的自相矛盾，
+           还和下面的「发布前体检」说同一件事。 -->
+    <section v-if="store.finalizeInfo && store.canEdit" class="zf-card">
       <div class="zf-card__head">
         <h2 class="zf-card__title">定稿检查</h2>
         <el-tag
@@ -914,8 +977,16 @@ const typeOptions = computed(() =>
       </div>
     </section>
 
-    <!-- ══════════ ★ 发布前体检（21 文档任务六） ══════════ -->
-    <section v-loading="coverageLoading" class="zf-card">
+    <!-- ══════════ ★ 发布前体检（21 文档任务六） ══════════
+         ★ 0 题不渲染：体检的全部结论就是「没有题目」，
+           而定稿检查已经说了 B-01「试卷必须有至少一道题」。
+           两处各占 400px 说同一件事，等于让老师读两遍同一句话。
+           组卷之后它会自己出现。 -->
+    <section
+      v-if="store.paper?.items.length"
+      v-loading="coverageLoading"
+      class="zf-card"
+    >
       <div class="zf-card__head">
         <h2 class="zf-card__title">发布前体检</h2>
         <div class="zf-row">
@@ -1154,6 +1225,17 @@ const typeOptions = computed(() =>
 .page-sub {
   margin: var(--zf-space-1) 0 0;
   font-size: var(--zf-text-sm);
+}
+/* 已定稿说明：一条浅黄底信息条。
+   ★ 用 info 色不用 warning 色：这不是异常，是正常的状态约束。 */
+.locked-note {
+  padding: var(--zf-space-2) var(--zf-space-3);
+  border-radius: var(--zf-radius-sm);
+  background: var(--zf-warning-subtle, #fdf6e8);
+  border: 1px solid var(--zf-warning-border, #f2e2c4);
+  font-size: var(--zf-text-sm);
+  line-height: 1.7;
+  color: var(--zf-text-secondary);
 }
 /* ★ 两栏：左配置、右卷面。窄屏自动堆叠。 */
 .cols {

@@ -277,6 +277,26 @@ export const usePaperStore = defineStore('paper', () => {
    */
   async function compose(allowPartial = false): Promise<'ok' | 'gaps' | 'error'> {
     if (!paper.value) return 'error'
+
+    // ★★ 先落配置，再组卷（2026-12-03）。
+    //
+    //   `compose_by_rule` 读的是**已存的** `paper.compose_config`，
+    //   而这个函数原来直接调组卷接口 —— 于是「改了配置没点保存」
+    //   会按**旧配置**抽题，界面上却显示新配置。
+    //
+    //   实测症状：老师把单选从 5 道改成 10 道，点「按规则组卷」，
+    //   拿到 5 道。他不会想到「没保存」，只会认为组卷算法坏了，
+    //   再点两次还是一样 —— 因为每次都用旧配置。
+    //
+    //   界面原来靠一条黄字提醒「请点『保存配置』再点『按规则组卷』」，
+    //   这是在**用文字兜布局/流程的漏**。改成一步到位：
+    //   点「按规则组卷」就是按我现在看到的样子组。
+    if (configDirty.value) {
+      const saved = await saveConfig()
+      // 保存失败（配置非法 / 已定稿）→ 不拿旧配置硬跑，直接把错抛给老师
+      if (!saved) return 'error'
+    }
+
     saving.value = true
     error.value = ''
     lastGaps.value = []
