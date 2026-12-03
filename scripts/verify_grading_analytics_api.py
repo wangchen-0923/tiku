@@ -116,16 +116,25 @@ def main() -> int:
         cleanup(org.id)
 
 
-def _purge_error_stats(org_id: int) -> None:
-    """清掉两张**无外键**的统计表（删任务不会级联删除它们）。
+def _purge_error_stats(org_id: int, assignment_ids: list[int]) -> None:
+    """清掉**本脚本造的**作业下的两张统计表。
 
-    ★ `QuestionErrorStat` 有 `assignment` FK 会级联，
-      但按 org 全清更稳妥（测试里也会直接造统计行）。
+    ★ `QuestionErrorStat` 有 `assignment` FK 会级联，但本脚本会直接造
+      统计行，所以仍要显式清 —— 只是范围限定在自己造的作业。
+
+    ★★ 原来是 `filter(org_id=org_id).delete()`（按机构全清）。
+      注释当时写的是「按 org 全清更稳妥」——**那个「稳妥」是反的**：
+      它把别人作业的错因分布一起清了，而自己的断言全绿。
+      和今天找到的「1679 条评分」「931 行掌握度」是同一个模式。
     """
     from apps.analytics.models import ErrorTagStat, QuestionErrorStat
 
-    ErrorTagStat._base_manager.filter(org_id=org_id).delete()
-    QuestionErrorStat._base_manager.filter(org_id=org_id).delete()
+    if not assignment_ids:
+        return
+    ErrorTagStat._base_manager.filter(
+        scope_type="ASSIGNMENT", scope_id__in=assignment_ids).delete()
+    QuestionErrorStat._base_manager.filter(
+        assignment_id__in=assignment_ids).delete()
 
 
 def cleanup(org_id: int) -> None:
@@ -158,6 +167,13 @@ def cleanup(org_id: int) -> None:
             org_id=org_id, biz_type="assignment", biz_id__in=_mine
         ).delete()
 
+    # ★ 删作业**之前**先记下 id：统计表要按它限定范围，
+    #   作业删完就查不到了。
+    _test_aids = list(
+        Assignment._base_manager.filter(
+            org_id=org_id, title__startswith="TESTAPI"
+        ).values_list("id", flat=True)
+    )
     for a in Assignment._base_manager.filter(org_id=org_id,
                                              title__startswith="TESTAPI"):
         AssignmentStudent._base_manager.filter(assignment=a).delete()
@@ -195,7 +211,7 @@ def cleanup(org_id: int) -> None:
     #   ★ 实测踩到过：这条漏删让 SQLite 基线反复出现
     #     `error_tag_stat = 1/2/9`，每次都要用 SQL 反查
     #     「scope_id 不在 assignment 里」才发现。
-    _purge_error_stats(org_id)
+    _purge_error_stats(org_id, _test_aids)
     for p in Paper._base_manager.filter(org_id=org_id,
                                         title__startswith="TESTAPI"):
         PaperItem._base_manager.filter(paper=p).delete()

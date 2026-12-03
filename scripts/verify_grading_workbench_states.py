@@ -77,6 +77,12 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 # ══════════════════════════════════════════════════════════
 def cleanup(org_id: int) -> None:
     """清掉本套件造的 TESTW 数据。★ 先子后父，且用 `_base_manager`（含软删行）。"""
+    # ★ 删作业之前先记 id：统计表要按它限定范围，作业删完就查不到
+    _test_aids = list(
+        Assignment._base_manager.filter(
+            org_id=org_id, title__startswith=PREFIX
+        ).values_list("id", flat=True)
+    )
     for a in Assignment._base_manager.filter(
             org_id=org_id, title__startswith=PREFIX):
         AssignmentStudent._base_manager.filter(assignment=a).delete()
@@ -84,9 +90,15 @@ def cleanup(org_id: int) -> None:
         Response._base_manager.filter(assignment=a).delete()
         StudentTotalScore._base_manager.filter(assignment=a).delete()
         a.hard_delete()
-    # 两张**无外键**的学情统计表：删任务不会级联，得手动扫
-    ErrorTagStat._base_manager.filter(org_id=org_id).delete()
-    QuestionErrorStat._base_manager.filter(org_id=org_id).delete()
+    # 两张**无外键**的学情统计表：删任务不会级联，得手动扫。
+    # ★★ 只能扫**本套件造的作业**（2026-12-03）：原来按 org 全删，
+    #   跑一次全机构的错因分布就空，而自己的断言全绿。
+    #   和「1679 条评分」「931 行掌握度」是同一个模式。
+    if _test_aids:
+        ErrorTagStat._base_manager.filter(
+            scope_type="ASSIGNMENT", scope_id__in=_test_aids).delete()
+        QuestionErrorStat._base_manager.filter(
+            assignment_id__in=_test_aids).delete()
 
     for p in Paper._base_manager.filter(org_id=org_id,
                                         title__startswith=PREFIX):

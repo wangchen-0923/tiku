@@ -104,8 +104,6 @@ def cleanup(org_id: int) -> None:
     #     所以「逐套跑一遍看哪套之后变成 1」就能定位到唯一产生者。
     from apps.analytics.models import ErrorTagStat, QuestionErrorStat
 
-    ErrorTagStat._base_manager.filter(org_id=org_id).delete()
-    QuestionErrorStat._base_manager.filter(org_id=org_id).delete()
     # ★★ 这里原来是 `DELETE FROM score_result WHERE org_id = %s` ——
     #   按机构全删。在 sqlite 空壳库上无害（那儿没有真实评分），
     #   但在真库上会把**全校所有批改记录**删掉，而当前开发库恰好
@@ -116,6 +114,20 @@ def cleanup(org_id: int) -> None:
             org_id=org_id, title__startswith="TEST"
         ).values_list("id", flat=True)
     )
+
+    # ★★ 两张统计表也按 `_test_aids` 限定（2026-12-03）。
+    #   原来这两行是 `filter(org_id=org_id).delete()` —— 按机构全清，
+    #   跑一次全机构的错因分布就空，而它自己的断言全绿。
+    #   和今天找到的两处（1679 条评分 / 931 行掌握度）是同一个模式。
+    #
+    #   · `QuestionErrorStat` 有 `assignment` FK，按 assignment 删
+    #   · `ErrorTagStat` 只有 `scope_type` + `scope_id` 裸字段，按
+    #     `scope_type="ASSIGNMENT"` + `scope_id__in` 删
+    if _test_aids:
+        QuestionErrorStat._base_manager.filter(
+            assignment_id__in=_test_aids).delete()
+        ErrorTagStat._base_manager.filter(
+            scope_type="ASSIGNMENT", scope_id__in=_test_aids).delete()
     if _test_aids:
         with connection.cursor() as cur:
             cur.execute(
