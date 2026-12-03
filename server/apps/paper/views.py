@@ -29,6 +29,7 @@ from urllib.parse import quote as _url_quote
 
 from typing import Any
 
+from apps.common.constants import PaperStatus
 from apps.common.exceptions import ErrorCode, ZfError
 from apps.common.pagination import StandardPagination
 from apps.common.permissions import require_school_admin, IsTeacherAccount
@@ -81,13 +82,62 @@ def _assert_paper_readable(request: Request, pk: int):
 
 
 def _assert_paper_writable(request: Request, pk: int):
-    """取卷 + 判归属。**所有改变试卷内容的端点都走这里**。
+    """取卷 + 判归属。**不改卷面结构**的端点走这里。
 
     ★ 判据只有 `assert_content_writable` 一份；这里只负责共用的取卷。
       分叉写会导致「有的端点拦、有的不拦」，而后者只在越权时才暴露。
+
+    ★★ 会改卷面**结构**的端点（加题 / 删题 / 重跑组卷 / 改配分）
+      必须走 `_assert_paper_draft_writable`，不要用这个 —— 它不判状态。
     """
     p = _must_get(_org_id(request), pk)
     assert_content_writable(request.user, p, what="该试卷", paper_id=pk)
+    return p
+
+
+def _assert_paper_draft_writable(request: Request, pk: int):
+    """取卷 + 判归属 + **必须是草稿**。改卷面结构的端点走这里。
+
+    ★★ 为什么必须单独一个函数，而不是给上面那个加个 `require_draft=`
+      布尔参数（2026-12-03）：
+
+      布尔参数会被忘。新增端点时复制上一行的调用，抄到的是
+      `_assert_paper_writable(request, pk)` —— 语法合法、类型合法、
+      评审也看不出少了什么，但它**不判状态**。
+
+      两个名字摆在一起，复制错了在 diff 里就是两行不同的字。
+
+    ★★ 为什么定稿后必须拦住改结构：
+
+      `ScoreResult.paper_item` 是 `on_delete=CASCADE`。
+      · 重跑组卷 → `compose_by_rule` 清空全卷 PaperItem → **该卷全部成绩消失**
+      · 删一道题 → 这道题的成绩消失
+      · 改配分 → 已算出的分数与满分不再是同一个口径
+
+      实测踩过：某次验证跑完，班级 257 的 1679 条评分全空。
+      根因没锁死（所有 verify 脚本都用自建 org），但这里是一道**真实的门**：
+      教师对已发布、已有成绩的卷子调一次 `POST /papers/{id}/compose/`
+      就能把整班成绩删掉，而且接口返回 200。
+
+    ★ 出路只有一条：`duplicate_paper`（复制出来的卷子是 DRAFT）。
+      所以文案指向「复制一份再改」，不写「请先撤回定稿」——
+      **系统里没有撤回定稿这个功能**，指过去是死路。
+    """
+    p = _assert_paper_writable(request, pk)
+    if p.status != PaperStatus.DRAFT:
+        raise ZfError(
+            ErrorCode.COMMON_VALIDATION_ERROR,
+            detail=(
+                # ★ 不要拼「已{display}」：`get_status_display()` 本身就是
+                #   「已定稿」，拼出来是「已已定稿」。
+                f"试卷「{p.title}」{p.get_status_display()}，"
+                f"不能修改卷面题与配分。"
+                f"已定稿的卷子是历史档案：改了会让已出的成绩对不上，"
+                f"重跑组卷还会删掉已有的全部评分。"
+                f"要改请先「复制」出草稿版再改。"
+            ),
+            extra={"paper_status": p.status},
+        )
     return p
 
 
@@ -354,7 +404,7 @@ class PaperApplyAllocationView(APIView):
     def post(self, request: Request, pk: int) -> Response:
         require_school_admin(request)
         org_id = _org_id(request)
-        _assert_paper_writable(request, pk)
+        _assert_paper_draft_writable(request, pk)
         s = PaperApplyAllocationSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         res = PaperService.apply_allocation(
@@ -627,7 +677,7 @@ class PaperItemsView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        _assert_paper_writable(request, pk)
+        _assert_paper_draft_writable(request, pk)
         s = PaperAddItemsSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         v = s.validated_data
@@ -656,7 +706,7 @@ class PaperItemsView(APIView):
           用 `question_id` 看似等价，但一旦出现重复就删错。
         """
         org_id = _org_id(request)
-        _assert_paper_writable(request, pk)
+        _assert_paper_draft_writable(request, pk)
         item_id = request.query_params.get("item_id")
         if not item_id:
             raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR,
@@ -860,7 +910,7 @@ class PaperComposeView(APIView):
         s.is_valid(raise_exception=True)
         v = s.validated_data
 
-        paper = _assert_paper_writable(request, pk)
+        paper = _assert_paper_draft_writable(request, pk)
         if paper.compose_mode != "RULE":
             raise ZfError(
                 ErrorCode.COMMON_VALIDATION_ERROR,
