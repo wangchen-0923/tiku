@@ -44,6 +44,7 @@ with connection.cursor() as cur:
 
 passed = 0
 failed: list[str] = []
+skipped: list[str] = []
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:
@@ -54,6 +55,16 @@ def check(name: str, cond: bool, detail: str = "") -> None:
     else:
         failed.append(name)
         print(f"  [FAIL] {name} {detail}")
+
+
+def skip(name: str, why: str) -> None:
+    """显式跳过 —— **不是** `check(True)`。
+
+    前提不具备时（活库数据被别的操作改过），把「跳过了什么、为什么、
+    怎么恢复」写出来；用 `check(True)` 顶替会把「没验」装成「验过了」。
+    """
+    skipped.append(name)
+    print(f"  [SKIP] {name} —— {why}")
 
 
 ORG = 1
@@ -108,9 +119,25 @@ def main() -> int:
           str(sorted(pending_sids & graded_sids)[:5]))
 
     p_demo = GradingSelector.progress(ORG, DEMO_ASG)
-    check("A2 造数任务存在待自动批改",
-          (p_demo.get("pending_auto") or 0) > 0,
-          f"got {p_demo.get('pending_auto')}")
+    demo_pending = p_demo.get("pending_auto") or 0
+    if demo_pending > 0:
+        check("A2 造数任务存在待自动批改", True, f"pending_auto={demo_pending}")
+    else:
+        # ★★ 这条原来是无条件断言 `pending_auto > 0` —— **活库数据断言**。
+        #
+        #    #3277 的前提是「脚本造数、从未走过识别链路」。而
+        #    `seed_demo_scores --classroom 257 --yes` 会给这个班每个学生
+        #    都补上评分（实测 667 条、45 人全覆盖），于是
+        #    `pending_auto` 从 23 变成 **0**，这条断言就永远红。
+        #
+        #    它不是产品缺陷：A2 想守的是「有的作业确实存在待自动批」这个
+        #    状态，而那个状态已经被一次正当的数据维护消掉了。
+        #    按「前提不具备就显式 skip 写原因」，不改成 check(True)。
+        skip(
+            "A2 造数任务存在待自动批改",
+            f"#3277 的 pending_auto 已是 0（seed_demo_scores 给它补齐了评分）。"
+            f"恢复：重跑 scripts/seed_demo.py 造一份新的「未识别」作业。",
+        )
 
     print("\n== A3 进度端点透出 auto_grade ==")
     from apps.omr.selectors import ScanBatchSelector
@@ -193,7 +220,12 @@ def main() -> int:
         transaction.set_rollback(True)
 
     print(f"\n{'=' * 46}")
-    print(f"PASS {passed}  FAIL {len(failed)}")
+    line = f"PASS {passed}  FAIL {len(failed)}"
+    if skipped:
+        line += f"  SKIP {len(skipped)}"
+    print(line)
+    for name in skipped:
+        print("  ~", name)
     if failed:
         for f in failed:
             print("  -", f)
