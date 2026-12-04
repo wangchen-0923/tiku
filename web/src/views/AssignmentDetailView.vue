@@ -17,6 +17,7 @@
  */
 import { ElMessage, ElMessageBox } from 'element-plus'
 import AssignmentProgress from '@/components/AssignmentProgress.vue'
+import PublishWizard from '@/components/assignment/PublishWizard.vue'
 import type { AssignmentProgress as ProgressData, AssignmentProgressStep } from '@/api/assignment'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -321,7 +322,7 @@ async function onProgressAction(key: AssignmentProgressStep['key']): Promise<voi
     return
   }
   if (key === 'publish') {
-    if (store.canPublish) void handlePublish()
+    if (store.canPublish) openPublish()
     return
   }
 }
@@ -473,19 +474,20 @@ async function toggleAutoGrade(value: string | number | boolean): Promise<void> 
   }
 }
 
-async function handlePublish(): Promise<void> {
-  const r = await store.publish()
-  if (r === 'ok') {
-    ElMessage.success('已发布，学生可以扫码进入答题')
-    await Promise.all([loadBinding(), loadScan(), loadRoster()])
-    return
-  }
-  if (r === 'need_bind') {
-    // ★ 这是「还差一步」：不弹红错，把差异/学号列在下方的提示里
-    ElMessage.warning('发布被阻断，请看下方提示')
-    return
-  }
-  ElMessage.error(store.error || '发布失败')
+/**
+ * 发布向导（2026-12-04）。
+ *
+ * ★ 原来的「发布」是一颗直接调接口的按钮：缺什么由后端 409 告诉你。
+ *   现在改为打开向导 —— 检查结果本身就是操作入口，不用先点错一次。
+ */
+const publishOpen = ref(false)
+
+function openPublish(): void {
+  publishOpen.value = true
+}
+
+async function onPublished(): Promise<void> {
+  await Promise.all([loadBinding(), loadScan(), loadRoster()])
 }
 
 async function handleClose(): Promise<void> {
@@ -582,8 +584,7 @@ function onHeaderCommand(command: string): void {
         <el-button
           v-if="store.canPublish"
           type="primary"
-          :loading="store.saving"
-          @click="handlePublish"
+          @click="openPublish"
         >
           发布
         </el-button>
@@ -1238,6 +1239,13 @@ function onHeaderCommand(command: string): void {
         <el-button @click="scanDialogVisible = false">关闭</el-button>
       </template>
     </el-dialog>
+
+    <PublishWizard
+      v-if="store.detail"
+      v-model="publishOpen"
+      :assignment-id="id"
+      @published="onPublished"
+    />
   </div>
 </template>
 
