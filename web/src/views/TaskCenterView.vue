@@ -4,6 +4,12 @@
  *
  * ★ 复用已有 `/tasks/` 契约，不另建任务体系。导入切题、知识库拆解、
  *   整卷校对、批量批改、练习生成都从这里找回，不再依赖「别关页面」。
+ *
+ * ★★ 默认视图是「需要处理」，不是「全部」。
+ *   老师打开这一页只问一件事：**有什么卡住了要我管**。全部成功的整班自动批改
+ *   是台账不是待办 —— 实测 770 条任务里 734 条是「整班自动批改 · 全部成功」，
+ *   默认全量展示时，真正要处理的那几条被埋在第 20 页以后。
+ *   判据在后端 `attention=1`（未结束 + 部分完成 + 失败），前端不拼状态集合。
  */
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, ref } from 'vue'
@@ -13,32 +19,31 @@ import * as T from '@/api/tasks'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
 
+type Scope = 'attention' | 'done' | 'all'
+
 const router = useRouter()
 const rows = ref<T.TaskRunBrief[]>([])
 const loading = ref(false)
 const error = ref('')
-const status = ref('')
-const activeOnly = ref(false)
+const scope = ref<Scope>('attention')
 const page = ref(1)
 const pageSize = ref(30)
 const total = ref(0)
-const counts = ref({ active: 0, partial: 0, failed: 0, all: 0 })
-const activeCount = computed(() => counts.value.active)
+const counts = ref({ attention: 0, all: 0 })
+const activeCount = ref(0)
+
+/** 已完成 = 全部 − 需要处理（含已取消），不另发一次请求去数。 */
+const doneCount = computed(() => Math.max(0, counts.value.all - counts.value.attention))
 
 async function loadSummary(): Promise<void> {
   try {
-    const [active, partial, failed, all] = await Promise.all([
-      T.listTaskRuns({ active: true, pageSize: 1 }),
-      T.listTaskRuns({ status: 'PARTIAL', pageSize: 1 }),
-      T.listTaskRuns({ status: 'FAILED', pageSize: 1 }),
+    const [attention, all, active] = await Promise.all([
+      T.listTaskRuns({ attention: true, pageSize: 1 }),
       T.listTaskRuns({ pageSize: 1 }),
+      T.listTaskRuns({ active: true, pageSize: 1 }),
     ])
-    counts.value = {
-      active: active.total,
-      partial: partial.total,
-      failed: failed.total,
-      all: all.total,
-    }
+    counts.value = { attention: attention.total, all: all.total }
+    activeCount.value = active.total
   } catch {
     // 概览失败不阻断列表
   }
@@ -49,8 +54,9 @@ async function load(): Promise<void> {
   error.value = ''
   try {
     const d = await T.listTaskRuns({
-      status: status.value || undefined,
-      active: activeOnly.value,
+      // ★ 「已完成」也走后端（attention=0 取补集），不在前端拉全量再筛 ——
+      //   本地筛只会筛到当前页，看着像「没有已完成的任务」。
+      attention: scope.value === 'all' ? undefined : scope.value === 'attention',
       page: page.value,
       pageSize: pageSize.value,
     })
@@ -65,9 +71,9 @@ async function load(): Promise<void> {
   }
 }
 
-function setStatus(value: string): void {
-  status.value = value
-  activeOnly.value = false
+function setScope(next: Scope): void {
+  if (next === scope.value) return
+  scope.value = next
   page.value = 1
   void load()
 }
@@ -86,6 +92,17 @@ const BIZ_ROUTE: Record<string, string> = {
   assignment: 'AssignmentDetail',
   paper: 'PaperCompose',
   question: 'QuestionList',
+}
+
+/** 列表页给老师看的业务名。`biz_type` 是内部枚举，印出来等于没给信息。 */
+const BIZ_LABEL: Record<string, string> = {
+  ingest_batch: '导入切题',
+  knowledge_node: '知识体系',
+  knowledge_document: '知识库',
+  exam_paper: '真题',
+  assignment: '作业',
+  paper: '试卷',
+  question: '题库',
 }
 
 /** 只有详情类路由吃 id；列表页多传 params 会产生无意义地址。 */
@@ -116,19 +133,10 @@ function statusToneClass(row: T.TaskRunBrief): string {
 }
 
 const emptyText = computed(() => {
-  if (activeOnly.value) return '现在没有正在处理的任务'
-  if (status.value === 'FAILED') return '没有失败任务'
-  if (status.value === 'PARTIAL') return '没有部分完成的任务'
-  if (status.value === 'RUNNING') return '没有正在处理的任务'
+  if (scope.value === 'attention') return '没有需要处理的任务'
+  if (scope.value === 'done') return '还没有已完成的任务'
   return '还没有后台任务。导入、AI 校对与批量批改跑起来后会出现在这里。'
 })
-
-function resetFilters(): void {
-  status.value = ''
-  activeOnly.value = false
-  page.value = 1
-  void load()
-}
 
 function durationText(ms: number | null): string {
   if (ms === null || ms === undefined) return '—'
@@ -158,9 +166,7 @@ onMounted(() => {
 <template>
   <div class="zf-stack tc">
     <PageHeader title="任务">
-      <template #desc>
-        后台处理进度与失败原因。离开页面不会中止任务。
-      </template>
+      <template #desc>离开页面不会中止任务。</template>
       <template #actions>
         <span v-if="activeCount" class="tc__live">
           <i aria-hidden="true" />{{ activeCount }} 项正在处理
@@ -181,75 +187,52 @@ onMounted(() => {
       </template>
     </el-alert>
 
-    <section class="tc__summary" aria-label="任务概览">
+    <!-- ★ 三个口径：需要处理 / 已完成 / 全部。
+         原来这里和下面的 tab 条是**同一份四态数据写两遍**（统计卡 + tab），
+         老师要自己把「全部 770 / 处理中 0 / 部分完成 92 / 失败 36」和
+         「全部 / 处理中 / 部分完成 / 失败」对上号。合并后只剩一处事实。 -->
+    <section class="tc__summary" aria-label="任务范围">
       <button
         type="button"
         class="tc__metric"
-        :class="{ 'is-active': !status && !activeOnly }"
-        :aria-pressed="!status && !activeOnly"
-        @click="setStatus('')"
+        :class="{ 'is-active': scope === 'attention' }"
+        :aria-pressed="scope === 'attention'"
+        @click="setScope('attention')"
       >
-        <span>全部任务</span>
+        <span>需要处理</span>
+        <b>{{ formatCount(counts.attention) }}</b>
+      </button>
+      <button
+        type="button"
+        class="tc__metric"
+        :class="{ 'is-active': scope === 'done' }"
+        :aria-pressed="scope === 'done'"
+        @click="setScope('done')"
+      >
+        <span>已完成</span>
+        <b>{{ formatCount(doneCount) }}</b>
+      </button>
+      <button
+        type="button"
+        class="tc__metric"
+        :class="{ 'is-active': scope === 'all' }"
+        :aria-pressed="scope === 'all'"
+        @click="setScope('all')"
+      >
+        <span>全部</span>
         <b>{{ formatCount(counts.all) }}</b>
-      </button>
-      <button
-        type="button"
-        class="tc__metric"
-        :class="{ 'is-active': activeOnly || status === 'RUNNING' }"
-        :aria-pressed="activeOnly || status === 'RUNNING'"
-        @click="activeOnly = true; status = ''; page = 1; load()"
-      >
-        <span>正在处理</span>
-        <b>{{ formatCount(counts.active) }}</b>
-      </button>
-      <button
-        type="button"
-        class="tc__metric tc__metric--warn"
-        :class="{ 'is-active': status === 'PARTIAL' }"
-        :aria-pressed="status === 'PARTIAL'"
-        @click="setStatus('PARTIAL')"
-      >
-        <span>部分完成</span>
-        <b>{{ formatCount(counts.partial) }}</b>
-      </button>
-      <button
-        type="button"
-        class="tc__metric tc__metric--danger"
-        :class="{ 'is-active': status === 'FAILED' }"
-        :aria-pressed="status === 'FAILED'"
-        @click="setStatus('FAILED')"
-      >
-        <span>失败</span>
-        <b>{{ formatCount(counts.failed) }}</b>
       </button>
     </section>
 
     <section class="zf-card tc__card">
       <div class="tc__bar">
-        <div class="tc__tabs" role="tablist" aria-label="任务状态">
-          <button
-            v-for="item in [
-              { value: '', label: '全部' },
-              { value: 'RUNNING', label: '处理中' },
-              { value: 'PARTIAL', label: '部分完成' },
-              { value: 'FAILED', label: '失败' },
-            ]"
-            :key="item.value"
-            type="button"
-            role="tab"
-            :aria-selected="status === item.value && !activeOnly"
-            :class="{ 'is-active': status === item.value && !activeOnly }"
-            @click="setStatus(item.value)"
-          >
-            {{ item.label }}
-          </button>
-        </div>
-        <div class="tc__barright">
-          <el-checkbox v-model="activeOnly" @change="page = 1; load()">
-            只看未结束
-          </el-checkbox>
-          <span class="tc__total">共 {{ formatCount(total) }} 项</span>
-        </div>
+        <span class="tc__scopelabel">
+          {{
+            scope === 'attention' ? '未结束、部分完成与失败的任务'
+              : scope === 'done' ? '全部成功的任务' : '所有任务'
+          }}
+        </span>
+        <span class="tc__total">共 {{ formatCount(total) }} 项</span>
       </div>
 
       <div v-loading="loading" class="tc__list">
@@ -270,9 +253,7 @@ onMounted(() => {
               </el-tag>
             </span>
             <span class="tc__meta">
-              #{{ row.id }}
-              <i aria-hidden="true">·</i>
-              {{ row.biz_type || '未关联业务' }}
+              {{ BIZ_LABEL[String(row.biz_type || '').toLowerCase()] || '未关联业务' }}
               <i aria-hidden="true">·</i>
               {{ whenText(row.created_at) }}
             </span>
@@ -295,8 +276,8 @@ onMounted(() => {
         <EmptyState
           v-if="!loading && !rows.length"
           :text="emptyText"
-          :action-text="status || activeOnly ? '查看全部任务' : ''"
-          @action="resetFilters"
+          :action-text="scope !== 'all' ? '查看全部任务' : ''"
+          @action="setScope('all')"
         />
       </div>
 
@@ -311,10 +292,6 @@ onMounted(() => {
         />
       </div>
     </section>
-
-    <p class="tc__note">
-      部分完成不是成功。失败明细在对应业务页，请逐项处理。
-    </p>
   </div>
 </template>
 
@@ -336,7 +313,7 @@ onMounted(() => {
 
 .tc__summary {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 1px;
   border: 1px solid var(--zf-border);
   border-radius: var(--zf-radius-lg);
@@ -371,8 +348,6 @@ onMounted(() => {
   line-height: 1;
   font-variant-numeric: tabular-nums;
 }
-.tc__metric--warn b { color: var(--zf-warning); }
-.tc__metric--danger b { color: var(--zf-danger); }
 
 .tc__card { overflow: hidden; }
 .tc__bar {
@@ -380,34 +355,11 @@ onMounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  min-height: 56px;
+  min-height: 48px;
   padding: 8px 20px;
   border-bottom: 1px solid var(--zf-border-subtle);
 }
-.tc__tabs { display: flex; align-items: center; gap: 4px; }
-.tc__tabs button {
-  position: relative;
-  padding: 8px 10px;
-  border: 0;
-  background: transparent;
-  color: var(--zf-text-tertiary);
-  font: inherit;
-  font-size: var(--zf-text-sm);
-  cursor: pointer;
-}
-.tc__tabs button:hover { color: var(--zf-text-primary); }
-.tc__tabs button.is-active { color: var(--zf-text-primary); font-weight: var(--zf-weight-medium); }
-.tc__tabs button.is-active::after {
-  content: "";
-  position: absolute;
-  right: 10px;
-  bottom: 2px;
-  left: 10px;
-  height: 2px;
-  border-radius: 2px;
-  background: var(--zf-brand);
-}
-.tc__barright { display: flex; align-items: center; gap: 16px; }
+.tc__scopelabel { color: var(--zf-text-secondary); font-size: var(--zf-text-sm); }
 .tc__total { color: var(--zf-text-tertiary); font-size: var(--zf-text-xs); font-variant-numeric: tabular-nums; }
 
 .tc__list { min-height: 220px; }
@@ -477,7 +429,6 @@ onMounted(() => {
 .tc__open svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.5; }
 .tc__mobileprogress { display: none; }
 .tc__pager { display: flex; justify-content: flex-end; padding: 12px 20px; border-top: 1px solid var(--zf-border-subtle); }
-.tc__note { margin: 0; color: var(--zf-text-tertiary); font-size: var(--zf-text-xs); }
 
 @keyframes tc-pulse {
   0%, 100% { opacity: 1; }
@@ -490,18 +441,13 @@ onMounted(() => {
 }
 
 @media (max-width: 900px) {
-  .tc__summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .tc__bar { align-items: flex-start; flex-direction: column; padding: 12px 16px; }
-  .tc__barright { width: 100%; justify-content: space-between; }
+  .tc__summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .tc__bar { padding: 10px 16px; }
 }
 
 @media (max-width: 720px) {
-  .tc__summary { gap: 1px; }
   .tc__metric { min-height: 60px; padding: 12px 14px; }
   .tc__metric b { font-size: 20px; }
-  .tc__tabs { width: 100%; overflow-x: auto; scrollbar-width: none; }
-  .tc__tabs::-webkit-scrollbar { display: none; }
-  .tc__tabs button { flex: none; min-height: 36px; }
   .tc__row {
     grid-template-columns: 3px minmax(0, 1fr) 20px;
     gap: 12px;

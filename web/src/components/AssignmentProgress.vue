@@ -118,9 +118,9 @@ const emit = defineEmits<{
 .ap__label {
   font-size: var(--zf-text-sm);
   color: var(--zf-text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  /* ★ 不许截断：七段等宽时「收卷 5/12 人」会被省略号吃掉后半句，
+     而被吃掉的那半句正是「还差几个人」—— 进度条存在的理由。 */
+  overflow-wrap: anywhere;
 }
 
 .ap__value {

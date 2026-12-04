@@ -1183,6 +1183,9 @@ function onHeaderCommand(command: string): void {
 }
 @media (max-width: 1100px) {
   .workspace { grid-template-columns: 1fr; }
+  /* 单列堆叠时没有「边滚边看」这回事，粘顶只会挡住下面的参数 */
+  .right { position: static; max-height: none; }
+  .right .preview-body { max-height: 78vh; }
 }
 .fill { flex: 1; }
 .unit { margin-left: 6px; color: var(--zf-text-secondary); font-size: 12px; }
@@ -1222,5 +1225,22 @@ function onHeaderCommand(command: string): void {
 .preview-body {
   max-height: 78vh; overflow: auto;
   display: flex; justify-content: center;
+}
+
+/* ★ 预览列粘顶并吃满视口高度：
+   左侧参数一屏放不完（页边距/字号/填空行距…），老师是**边滚参数边看卷面**的。
+   原来右列既不粘顶、高度又只给 78vh，于是滚到下面时预览整块滚走，
+   回到上面时预览下方还空着一截 —— 两种情况都在浪费唯一能看卷面的地方。 */
+.right {
+  position: sticky;
+  top: var(--zf-space-4);
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - var(--zf-space-4) * 2);
+}
+.right .preview-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
 }
 </style>

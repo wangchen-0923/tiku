@@ -377,12 +377,12 @@ async function onRenameNode(node: TreeNode): Promise<void> {
 .syl__dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
 .syl__badge { font-size: 11px; padding: 1px 5px; border-radius: 4px; background: var(--zf-muted-bg, #f3f4f6); color: var(--zf-muted-text, #6b7280); }
 .syl__badge--soft { background: var(--zf-info-bg, #eff6ff); color: var(--zf-info, #1d4ed8); }
-.syl__mini { border: none; background: transparent; color: var(--zf-primary, #2563eb); cursor: pointer; font-size: 12px; padding: 0 4px; }
+.syl__mini { border: none; background: transparent; color: var(--zf-brand); cursor: pointer; font-size: 12px; padding: 0 4px; }
 .syl__empty { color: var(--zf-muted-text, #9ca3af); font-size: 12px; padding: 16px 4px; }
 .syl__toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
 .syl__tree { flex: 1; overflow: auto; }
 .syl__tree-node { display: flex; align-items: center; gap: 8px; }
-.syl__count { font-size: 12px; font-weight: 400; color: var(--zf-primary, #2563eb); }
+.syl__count { font-size: 12px; font-weight: 400; color: var(--zf-brand); }
 .syl__members { flex: 1; overflow: auto; }
 .syl__member { display: flex; justify-content: space-between; align-items: center; padding: 5px 4px; font-size: 12px; border-bottom: 1px solid var(--zf-border, #f0f0f0); }
 .syl__actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }

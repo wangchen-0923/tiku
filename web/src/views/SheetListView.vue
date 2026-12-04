@@ -325,7 +325,7 @@ function onRowAction(key: string, row: S.SheetTemplateBrief): void {
   white-space: nowrap;
 }
 .link {
-  color: var(--zf-primary);
+  color: var(--zf-brand);
   cursor: pointer;
 }
 </style>

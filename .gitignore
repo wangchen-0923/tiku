@@ -122,6 +122,7 @@ web/dist.bak.*/
 # 验证用临时构建输出（`vite build --outDir .verify-dist`：沙箱里 `dist/` 清不掉时用它）
 # ★ 新一次验证请改用 `--outDir ../tmp/verify-dist`，tmp/ 已忽略，不必再落在这里
 web/.verify-dist/
+web/dist-verify/
 
 # 本地一次性调试探针（只对本机/当次排查有意义，不入库）
 scripts/_probe_*.py

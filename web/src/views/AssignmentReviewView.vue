@@ -3576,7 +3576,7 @@ onBeforeUnmount(() => {
 }
 .subs__sum b {
   font-size: var(--zf-text-lg);
-  color: var(--zf-primary);
+  color: var(--zf-brand);
 }
 .subs__tools {
   display: flex;
@@ -3998,7 +3998,7 @@ kbd {
   cursor: pointer;
   color: var(--zf-text-primary);
 }
-.cmember:hover { border-color: var(--zf-primary); color: var(--zf-primary); }
+.cmember:hover { border-color: var(--zf-brand); color: var(--zf-brand); }
 .cmember__score {
   margin-left: 4px;
   font-variant-numeric: tabular-nums;

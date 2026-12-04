@@ -57,6 +57,7 @@ import { figureAttachLabel } from '@/utils/figureLabel'
 import { joinAccepted, splitAccepted } from '@/utils/fillBlank'
 import { subAnswerText } from '@/utils/subAnswer'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 const file = ref<File | null>(null)
 
@@ -3719,21 +3720,12 @@ onBeforeUnmount(() => {
          ① 未导入：上传页
          ══════════════════════════════════════════════════════════ -->
     <section v-if="!batch" class="imp__landing">
-      <div class="imp__landing-head">
-        <div>
-          <!-- ★ C2（2026-11-04）：`eyebrow`「导入题目」删除，标题合并成「导入题库」。
-               原来「导入题目」+「把试卷导入题库」是同一件事说两遍，
-               而顶栏导航已经写着「题库」—— 副标题不再提供信息。
-               规则 1：不许补成 tooltip。 -->
-          <h1 class="imp__title">导入题库</h1>
-        </div>
-        <!-- ★ C3（2026-11-04）：三步条（① 上传切题 / ② 逐题确认 / ③ 入库）删除。
-               它是三个**静态** span（`is-active` 写死第一个），从不随状态变，
-               也不被任何逻辑读取 —— 删掉不丢状态。当前做到哪一步由
-               进度条与任务列表表达，**不许**把三步文字换个位置加回来。 -->
-      </div>
+      <!-- ★ 页头改用全站唯一实现：原来这里自绘 `h1.imp__title`，
+           字号、字重、间距都和别的页面差一截，而页面标题是老师判断
+           「我在哪一页」的第一眼。 -->
+      <PageHeader title="导入题库" />
 
-      <el-card shadow="never" class="imp__uploadcard">
+      <section class="zf-card imp__uploadcard">
         <div class="imp__uploadrow">
           <div class="imp__filestate">
             <span class="imp__label">选择文件</span>
@@ -3879,7 +3871,7 @@ onBeforeUnmount(() => {
                「AI 建议：答案 B」，那句话在指一个界面上不存在的东西。
                勾选框的 `hint` 逐个说明了各自范围，不需要再补一句总述。 -->
         </div>
-      </el-card>
+      </section>
 
       <!-- ★ 方案 A（2026-11-03 拍板）：切题训练入口从详情页页头挪到
            首页任务列表旁，训练从「要专门去的页面」变成「首页的一条待办」。
@@ -3901,10 +3893,10 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- 上次没做完的（E3 / C1）：没有任务时整块不出现 -->
-      <el-card v-if="unfinished.length || unfinishedTotal > 0 || unfinishedError"
-        shadow="never" class="imp__resumecard">
-        <div class="imp__resume-head">
-          <span class="imp__label">没做完的导入</span>
+      <section v-if="unfinished.length || unfinishedTotal > 0 || unfinishedError"
+        class="zf-card imp__resumecard">
+        <div class="zf-card__head">
+          <h2 class="zf-card__title">没做完的导入</h2>
           <span v-if="unfinishedTotal" class="imp__hint">
             共 {{ unfinishedTotal }} 批
           </span>
@@ -3913,80 +3905,89 @@ onBeforeUnmount(() => {
           读不到未完成列表：{{ unfinishedError }}
         </p>
         <template v-else>
-          <!-- ★ C1：规范列头。列与行用同一套 grid 模板，否则「状态」会
-               在表头和数据行之间错开半个字 —— 那种错位没人报 bug，
-               只会让老师觉得「这个表不可信」。 -->
-          <div class="imp__resumeth" aria-hidden="true">
-            <span>任务名称</span>
-            <span>创建时间</span>
-            <span>状态</span>
-            <span>进度</span>
-            <span>操作</span>
-          </div>
-          <ul class="imp__resumelist">
-            <li v-for="r in unfinished" :key="r.id" class="imp__resumeli">
-              <div class="imp__resumemain">
+          <!-- ★ 改用系统表格：原来这套自绘 grid 表（表头一排 + 行一排）
+               的列宽、行高、斑马纹都和别的列表页不是一套，
+               而它就在题库列表隔壁 —— 两张表并排看时最刺眼。 -->
+          <el-table :data="unfinished" size="small" style="width: 100%">
+            <el-table-column label="任务名称" min-width="280">
+              <template #default="{ row }">
                 <!-- 继续：★ F1 判据①落点 —— 进校对页定位到**第一道未完成题**，
                      不是第一题。`next_seq` 由后端算，前端不重算任务状态。 -->
                 <button type="button" class="imp__resumego-btn"
-                  @click="openBatch(r.id, r.next_seq ?? undefined)">
-                  <span class="imp__resumetitle">{{ r.title }}</span>
+                  @click="openBatch(row.id, row.next_seq ?? undefined)">
+                  <span class="imp__resumetitle">{{ row.title }}</span>
                   <span class="imp__resumego">
-                    {{ r.next_seq ? `从第 ${r.next_seq} 题继续` : '继续' }} →
+                    {{ row.next_seq ? `从第 ${row.next_seq} 题继续` : '继续' }} →
                   </span>
                 </button>
 
                 <!-- ★ F1 判据②：不只是「还差 3 道」，要点得开看是哪几道。
                      题号由后端 `missing_seqs` 给（截断时明说，不静默）。 -->
-                <p v-if="r.missing_in_db" class="imp__resumegap">
-                  有 {{ r.missing_in_db }} 题未入库<template
-                    v-if="r.missing_seqs?.length"
-                  >（第 {{ r.missing_seqs.join('、') }} 题<template
-                    v-if="r.missing_truncated">…</template>）</template>
+                <p v-if="row.missing_in_db" class="imp__resumegap">
+                  有 {{ row.missing_in_db }} 题未入库<template
+                    v-if="row.missing_seqs?.length"
+                  >（第 {{ row.missing_seqs.join('、') }} 题<template
+                    v-if="row.missing_truncated">…</template>）</template>
                   <button type="button" class="imp__resumelink"
-                    @click="openBatch(r.id, r.missing_seqs?.[0])">
+                    @click="openBatch(row.id, row.missing_seqs?.[0])">
                     去看
                   </button>
                 </p>
-              </div>
+              </template>
+            </el-table-column>
 
-              <!-- ★ C1：创建时间列（原来的时间读的是 `updated_at` = 最近活动，
-                   而列头写「创建时间」会名不副实；两列都放不下，按要求取创建） -->
-              <span class="imp__resumetime">{{ relativeTime(r.created_at) }}</span>
+            <!-- ★ C1：创建时间列（原来的时间读的是 `updated_at` = 最近活动，
+                 而列头写「创建时间」会名不副实；两列都放不下，按要求取创建） -->
+            <el-table-column label="创建时间" width="96">
+              <template #default="{ row }">
+                <span class="imp__resumetime">{{ relativeTime(row.created_at) }}</span>
+              </template>
+            </el-table-column>
 
-              <el-tag size="small" :type="reasonTag(r)" effect="plain">
-                {{ reasonOf(r).text }}
-              </el-tag>
+            <el-table-column label="状态" width="104">
+              <template #default="{ row }">
+                <el-tag size="small" :type="reasonTag(row)" effect="plain">
+                  {{ reasonOf(row).text }}
+                </el-tag>
+              </template>
+            </el-table-column>
 
-              <span class="imp__resumenum">
-                {{ r.done }} / {{ r.total }}
-                <template v-if="pendingOf(r)"> · 差 {{ pendingOf(r) }}</template>
-              </span>
+            <el-table-column label="进度" width="120">
+              <template #default="{ row }">
+                <span class="imp__resumenum">
+                  {{ row.done }} / {{ row.total }}
+                  <template v-if="pendingOf(row)"> · 差 {{ pendingOf(row) }}</template>
+                </span>
+              </template>
+            </el-table-column>
 
-              <!-- ★ F1 任务管理：两个破坏性动作都要二次确认（规则 1 允许
-                   后果说明）。「放弃剩余」让有缺口的批次不至于永远挂着。 -->
-              <div class="imp__resumeact">
-                <el-popconfirm :title="abandonTip(r)" width="260"
-                  confirm-button-text="放弃剩余" cancel-button-text="再想想"
-                  @confirm="abandonTask(r)">
-                  <template #reference>
-                    <el-button size="small" text type="warning">
-                      放弃剩余
-                    </el-button>
-                  </template>
-                </el-popconfirm>
-                <el-popconfirm :title="deleteTip(r)" width="260"
-                  confirm-button-text="删除任务" cancel-button-text="再想想"
-                  @confirm="removeTask(r)">
-                  <template #reference>
-                    <el-button size="small" text type="danger">
-                      删除任务
-                    </el-button>
-                  </template>
-                </el-popconfirm>
-              </div>
-            </li>
-          </ul>
+            <!-- ★ F1 任务管理：两个破坏性动作都要二次确认（规则 1 允许
+                 后果说明）。「放弃剩余」让有缺口的批次不至于永远挂着。 -->
+            <el-table-column label="操作" width="168" align="right">
+              <template #default="{ row }">
+                <div class="imp__resumeact">
+                  <el-popconfirm :title="abandonTip(row)" width="260"
+                    confirm-button-text="放弃剩余" cancel-button-text="再想想"
+                    @confirm="abandonTask(row)">
+                    <template #reference>
+                      <el-button size="small" text type="warning">
+                        放弃剩余
+                      </el-button>
+                    </template>
+                  </el-popconfirm>
+                  <el-popconfirm :title="deleteTip(row)" width="260"
+                    confirm-button-text="删除任务" cancel-button-text="再想想"
+                    @confirm="removeTask(row)">
+                    <template #reference>
+                      <el-button size="small" text type="danger">
+                        删除任务
+                      </el-button>
+                    </template>
+                  </el-popconfirm>
+                </div>
+              </template>
+            </el-table-column>
+          </el-table>
 
           <!-- ★ C1：后端分页。每页条数 / 上一页 / 下一页 / 总数。
                删除一条**不跳回第 1 页**（见 `loadUnfinished` 的退页逻辑）。 -->
@@ -4007,7 +4008,7 @@ onBeforeUnmount(() => {
               @click="gotoUnfinishedPage(unfinishedPage + 1)">下一页</el-button>
           </div>
         </template>
-      </el-card>
+      </section>
     </section>
 
     <!-- ══════════════════════════════════════════════════════════
@@ -5559,12 +5560,12 @@ onBeforeUnmount(() => {
    ① 上传页
    ══════════════════════════════════════════════════════════════ */
 .imp__landing {
-  max-width: 920px;
-  margin: 0 auto;
+  /* ★ 与其它页面同一条左基线：原来 `max-width: 920px; margin: 0 auto`
+     把整页居中，标题比别的页面右移 150 多像素，页头还多出 24px 顶部留白 ——
+     「这个页面和别的不一样」第一眼就来自这里。 */
   display: flex;
   flex-direction: column;
   gap: var(--zf-space-4);
-  padding-top: var(--zf-space-6);
 }
 .imp__landing-head {
   display: flex;
@@ -5573,7 +5574,9 @@ onBeforeUnmount(() => {
   align-items: flex-start;
 }
 /* ★ C3（2026-11-04）：`.imp__steps` 的样式随三步条一起删除（无调用方）。 */
-.imp__uploadcard { padding: var(--zf-space-5); }
+/* 上传卡片：内容是「一次上传」的一组控件，不该横跨 1400px ——
+   文件名与按钮被拉到两端时，中间那段空白什么都不说。 */
+.imp__uploadcard { padding: var(--zf-space-5); max-width: 880px; }
 /* ★ F2：切题全程进度条（数据来自 `parse-progress/`，不是定时器动画） */
 .imp__parseprog {
   margin-top: var(--zf-space-3);
@@ -5933,60 +5936,27 @@ onBeforeUnmount(() => {
 .imp__tool-link {
   display: inline-flex;
   align-items: center;
-  height: 24px;
-  padding: 0 8px;
+  height: 28px;
+  padding: 0 10px;
   font-size: var(--zf-text-sm);
-  color: var(--zf-text-regular, #606266);
+  color: var(--zf-text-secondary);
   text-decoration: none;
   border: 1px solid var(--zf-border);
-  border-radius: 4px;
+  border-radius: var(--zf-radius-sm);
   background: transparent;
 }
 .imp__tool-link:hover {
-  color: var(--zf-primary, #409eff);
-  border-color: var(--zf-primary, #409eff);
+  color: var(--zf-brand);
+  border-color: var(--zf-brand);
 }
-.imp__hometraining { display: flex; justify-content: flex-end; }
+/* ★ 左对齐：整页已经回到左基线，右对齐的孤零零一枚按钮会像贴错的标签 */
+.imp__hometraining { display: flex; gap: var(--zf-space-3); align-items: center; }
 
 /* ── 未完成导入（E3）：上传页顶部 ── */
-.imp__resumecard {
-  padding: var(--zf-space-4);
-  border-left: 3px solid var(--zf-warning);
-}
-.imp__resume-head {
-  display: flex;
-  align-items: baseline;
-  gap: var(--zf-space-2);
-  margin-bottom: var(--zf-space-2);
-}
-/* ★★ C1（2026-11-04）：表头与数据行共用**同一套** grid 模板。
-   分开写两套列宽，会在某个屏宽下错开半列 —— 那种错位没人报 bug，
-   只会让老师觉得「这个表不可信」。 */
-.imp__resumelist {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-.imp__resumeth,
-.imp__resumeli {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 92px 84px 112px 164px;
-  gap: var(--zf-space-2);
-  align-items: center;
-}
-.imp__resumeth {
-  padding: 6px 8px;
-  font-size: var(--zf-text-xs);
-  color: var(--zf-text-tertiary);
-  border-bottom: 1px solid var(--zf-border);
-}
-.imp__resumeli {
-  padding: 8px;
-  border-bottom: 1px solid var(--zf-border-subtle);
-}
-.imp__resumeli:last-child { border-bottom: 0; }
-.imp__resumeli:hover { background: var(--zf-bg-subtle); }
-.imp__resumemain { min-width: 0; }
+/* ★ 表格本体交给 `el-table`（与题库/试卷/作业列表同一套行高、列头、悬停），
+   这里只留单元格里的自绘元素。原来的 `.imp__resumeth` / `.imp__resumelist`
+   / `.imp__resumeli` / `.imp__resumemain` 已随自绘表格一起删除。 */
+.imp__resumecard { border-left: 3px solid var(--zf-warning); }
 .imp__resumego-btn {
   width: 100%;
   display: flex;
@@ -6014,7 +5984,7 @@ onBeforeUnmount(() => {
   padding: 0;
   border: 0;
   background: none;
-  color: var(--zf-primary);
+  color: var(--zf-brand);
   font-size: var(--zf-text-xs);
   cursor: pointer;
 }
@@ -6032,7 +6002,8 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: flex-end;
   gap: var(--zf-space-2);
-  margin-top: var(--zf-space-2);
+  padding: var(--zf-space-3) var(--zf-space-5);
+  border-top: 1px solid var(--zf-border-subtle);
 }
 .imp__resumetitle {
   flex: 1;
@@ -6048,13 +6019,18 @@ onBeforeUnmount(() => {
 }
 .imp__resumego {
   font-size: var(--zf-text-xs);
-  color: var(--zf-primary);
+  color: var(--zf-brand);
   white-space: nowrap;
 }
 .imp__resumeerr {
   margin: var(--zf-space-2) 0 0;
   font-size: var(--zf-text-xs);
   color: var(--zf-danger);
+}
+/* 卡片内的那一条要跟着卡片内边距走，不能贴着标题 */
+.imp__resumecard .imp__resumeerr {
+  margin: 0;
+  padding: var(--zf-space-4) var(--zf-space-5);
 }
 
 /* 入库结果 */
@@ -6385,7 +6361,7 @@ onBeforeUnmount(() => {
 /* AI 建议层：左侧一道竖线，和普通内容区隔开 —— 它是**临时**的，
    采纳或放弃后就消失，不能看起来像常驻的正文块。 */
 .imp__aisugsec {
-  border-left: 3px solid var(--zf-primary, #409eff);
+  border-left: 3px solid var(--zf-brand);
   padding-left: var(--zf-space-2);
 }
 .imp__field-grid {
@@ -6493,7 +6469,7 @@ onBeforeUnmount(() => {
   border-style: dashed;
   cursor: pointer;
 }
-.imp__notechip.is-clickable:hover { border-color: var(--zf-primary); }
+.imp__notechip.is-clickable:hover { border-color: var(--zf-brand); }
 .imp__notecount { opacity: 0.7; }
 .imp__kv {
   display: grid;
@@ -6816,8 +6792,8 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .imp__figmini.is-active {
-  border-color: var(--zf-primary, #2f6fed);
-  box-shadow: 0 0 0 1px var(--zf-primary, #2f6fed);
+  border-color: var(--zf-brand);
+  box-shadow: 0 0 0 1px var(--zf-brand);
 }
 .imp__figmini :deep(img) {
   width: 100%;

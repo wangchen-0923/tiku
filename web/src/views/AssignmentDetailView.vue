@@ -300,11 +300,17 @@ async function onProgressAction(key: AssignmentProgressStep['key']): Promise<voi
     return
   }
   if (key === 'collect') {
-    // 收交登记在班级画布上（那一层要的是空间位置）
+    // 收交登记在班级画布上（那一层要的是空间位置）。
+    // ★ 必须带上 `collect=1&task=<本作业>`：只带班级 id 时落点是班级首页，
+    //   老师还得自己点「登记收交」再选作业 —— 「去处理」等于把他送回起点。
     const cid = store.detail?.classroom_id
+    if (!cid) {
+      ElMessage.warning('这份作业没有绑定班级，无法在座位表上登记收交')
+      return
+    }
     void router.push({
       path: '/classrooms',
-      query: cid ? { c: String(cid), mode: 'overview' } : {},
+      query: { c: String(cid), mode: 'overview', collect: '1', task: String(id.value) },
     })
     return
   }
@@ -1311,10 +1317,10 @@ function onHeaderCommand(command: string): void {
   cursor: pointer;
   text-align: left;
 }
-.stat:hover { border-color: var(--zf-primary); }
+.stat:hover { border-color: var(--zf-brand); }
 .stat.active {
-  border-color: var(--zf-primary);
-  box-shadow: 0 0 0 1px var(--zf-primary) inset;
+  border-color: var(--zf-brand);
+  box-shadow: 0 0 0 1px var(--zf-brand) inset;
 }
 .list-pager {
   display: flex;

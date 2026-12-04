@@ -728,7 +728,7 @@ onBeforeUnmount(() => {
   cursor: ns-resize;
   z-index: 2;
 }
-.dock__resize:hover { background: var(--zf-primary, #2f6bd8); opacity: 0.35; }
+.dock__resize:hover { background: var(--zf-brand); opacity: 0.35; }
 
 .dock__head {
   display: flex;
@@ -807,7 +807,7 @@ onBeforeUnmount(() => {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: var(--zf-primary, #2f6bd8);
+  background: var(--zf-brand);
   animation: dock-pulse 1.2s ease-in-out infinite;
 }
 .dock__dot.is-paused {
@@ -911,7 +911,7 @@ onBeforeUnmount(() => {
    （老师滚动后第一行会离开视野）。 */
 .arow.is-focus {
   position: relative;
-  background: color-mix(in srgb, var(--zf-primary, #5b6cff) 7%, transparent);
+  background: color-mix(in srgb, var(--zf-brand) 7%, transparent);
 }
 .arow.is-focus::before {
   content: '';
@@ -921,7 +921,7 @@ onBeforeUnmount(() => {
   bottom: 2px;
   width: 2px;
   border-radius: 1px;
-  background: var(--zf-primary, #5b6cff);
+  background: var(--zf-brand);
 }
 .arow--failed {
   background: color-mix(in srgb, var(--zf-danger, #c45656) 8%, transparent);
@@ -988,7 +988,7 @@ onBeforeUnmount(() => {
   background: none;
   padding: 0;
   font-size: var(--zf-text-xs);
-  color: var(--zf-primary, #2f6bd8);
+  color: var(--zf-brand);
   cursor: pointer;
 }
 .arow__jump:disabled { color: var(--zf-text-tertiary); cursor: not-allowed; }
@@ -1019,7 +1019,7 @@ onBeforeUnmount(() => {
   width: 12px;
   height: 12px;
   border: 2px solid var(--zf-border);
-  border-top-color: var(--zf-primary, #2f6bd8);
+  border-top-color: var(--zf-brand);
   border-radius: 50%;
   animation: dock-spin 0.7s linear infinite;
 }

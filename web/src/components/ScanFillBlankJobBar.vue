@@ -280,8 +280,8 @@ defineExpose({ refresh: load, running })
   font-size: 11px;
   padding: 0 6px;
   border-radius: 999px;
-  color: var(--zf-primary);
-  border: 1px solid var(--zf-primary);
+  color: var(--zf-brand);
+  border: 1px solid var(--zf-brand);
 }
 .sfb__line {
   display: flex;

@@ -259,3 +259,56 @@ def test_other_org_never_visible(world):
     other_org = Org.objects.create(name="乙校", type=OrgType.SCHOOL)
     _run(other_org, created_by_id=world["teacher"].id)
     assert task_runs.scoped_queryset(user=world["teacher"]).count() == 0
+
+
+# ══════════════════════════════════════════════════════════════
+#  列表过滤：attention（任务中心默认视图）
+# ══════════════════════════════════════════════════════════════
+
+
+def _api(user):
+    from rest_framework.test import APIClient
+
+    c = APIClient()
+    c.force_authenticate(user=user)
+    return c
+
+
+def test_attention_partitions_every_run(world):
+    """★★ `attention=1` 与 `attention=0` 必须**恰好**把全部任务分成两半。
+
+    漏一类不会报错：任务中心默认视图会安静地少显示几条需要处理的，
+    或者把「全部成功」混进来把真正要处理的挤到第 20 页以后。
+    """
+    ok = _run(world["org"], created_by_id=world["teacher"].id)
+    task_runs.finish(ok.id, status=TaskRunStatus.SUCCESS)
+
+    partial = _run(world["org"], created_by_id=world["teacher"].id)
+    task_runs.bump(partial.id, ok=False)
+    task_runs.finish(partial.id, status=TaskRunStatus.SUCCESS)   # 自纠 PARTIAL
+
+    failed = _run(world["org"], created_by_id=world["teacher"].id)
+    task_runs.fail(failed.id, error="boom")
+
+    pending = _run(world["org"], created_by_id=world["teacher"].id)
+
+    c = _api(world["teacher"])
+    att = c.get("/api/v1/tasks/?attention=1&page_size=200").json()["data"]
+    done = c.get("/api/v1/tasks/?attention=0&page_size=200").json()["data"]
+    every = c.get("/api/v1/tasks/?page_size=200").json()["data"]
+
+    att_ids = {x["id"] for x in att["items"]}
+    done_ids = {x["id"] for x in done["items"]}
+
+    assert {partial.id, failed.id, pending.id} <= att_ids
+    assert ok.id not in att_ids
+    assert ok.id in done_ids
+    assert not (att_ids & done_ids)
+    assert att["total"] + done["total"] == every["total"]
+
+
+def test_attention_rejects_unknown_value(world):
+    """非法值必须 400：静默忽略等于「筛选没生效」，界面却在展示别的东西。"""
+    _run(world["org"], created_by_id=world["teacher"].id)
+    resp = _api(world["teacher"]).get("/api/v1/tasks/?attention=maybe")
+    assert resp.status_code == 400

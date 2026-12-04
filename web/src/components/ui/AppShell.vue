@@ -286,8 +286,19 @@ const initials = computed(() => (props.userName || '师').slice(0, 1))
 .zfs__nav {
   display: flex;
   flex-direction: column;
-  gap: var(--zf-space-5);
+  gap: var(--zf-space-4);
+  /* ★★ 矮屏（<800px 高）下导航比侧栏还高。原先只写 `min-height: 0`，
+     于是导航被 flex 压扁、它的**内容**溢出到下面的账号区上 ——
+     表现就是「设置」压在「平台管理员」上（截图实证）。
+     正确做法是让导航自己滚、账号区永不被压。 */
+  flex: 1 1 auto;
   min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  /* 滚动条出现时不挤动图标：右侧留出它的位置 */
+  padding-right: 2px;
+  margin-right: -2px;
 }
 
 .zfs__group {
@@ -371,6 +382,9 @@ const initials = computed(() => (props.userName || '师').slice(0, 1))
 }
 
 .zfs__account {
+  /* ★ 账号区不参与压缩：它被压扁时头像与「退出」会被裁掉一半，
+     而那是唯一能退出的地方。 */
+  flex: none;
   margin-top: auto;
   padding-top: var(--zf-space-4);
   border-top: 1px solid var(--zf-border);

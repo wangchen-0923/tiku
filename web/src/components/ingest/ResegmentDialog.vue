@@ -695,7 +695,7 @@ watch(() => props.modelValue, (v) => {
   padding: 4px var(--zf-space-2);
   cursor: pointer;
 }
-.rsg__region.is-active { border-color: var(--zf-primary); }
+.rsg__region.is-active { border-color: var(--zf-brand); }
 .rsg__region-head {
   display: flex;
   align-items: center;

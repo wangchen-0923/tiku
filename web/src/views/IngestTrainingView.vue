@@ -775,7 +775,7 @@ onMounted(bootstrap)
 
 .zf-trn__sample.is-active {
   background: var(--zf-bg-selected, #ecf5ff);
-  border-color: var(--zf-primary, #409eff);
+  border-color: var(--zf-brand);
 }
 
 .zf-trn__sample-name {
@@ -917,7 +917,7 @@ onMounted(bootstrap)
 .zf-trn__reasons button:hover { background: var(--zf-bg-hover, #f5f7fa); }
 
 .zf-trn__reasons button.is-on {
-  border-color: var(--zf-primary, #409eff);
+  border-color: var(--zf-brand);
   background: var(--zf-bg-selected, #ecf5ff);
 }
 

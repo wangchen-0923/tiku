@@ -106,7 +106,29 @@ async function load() {
 onMounted(() => {
   const m = String(route.query.mode || '')
   if (m === 'roster' || m === 'study' || m === 'overview') mode.value = m
-  void load()
+  /**
+   * ★ 从作业详情「收卷 · 去处理」跳进来时，要直接落在**这个班、这份作业**的
+   *   收交登记层。原来只带 `c` / `mode`，落点是班级首页 —— 老师看到的是
+   *   座位表和一堆计数，得自己再点「登记收交」再选作业，等于「去处理」
+   *   把他送回了起点。
+   */
+  const wantTask = Number(route.query.task) || null
+  const wantCollect = route.query.collect === '1'
+  void load().then(() => {
+    if (!wantCollect) return
+    if (wantTask && assignments.value.some((a) => a.id === wantTask)) {
+      collectId.value = wantTask
+    } else if (wantTask) {
+      // ★ 不静默换成第一份：换了老师会以为登记的是这份作业
+      ElMessage.warning('这份作业不在本班进行中的作业里，请在下方选择要登记的作业')
+    }
+    collectOpen.value = true
+    // 用完即清：刷新或后退不该再自动展开这一层
+    const q = { ...route.query }
+    delete q.collect
+    delete q.task
+    void router.replace({ query: q })
+  })
   void loadTeachers()
 })
 

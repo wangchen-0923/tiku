@@ -105,6 +105,13 @@ export async function listTaskRuns(params: {
   status?: string
   /** 只返回未结束的（页面刷新后恢复轮询用） */
   active?: boolean
+  /**
+   * 只返回**需要人处理**的（未结束 + 部分完成 + 失败）；传 `false` 取补集（已完成）。
+   *
+   * ★ 判据在后端（`TaskRunListView`）：前端不自己拼状态集合 ——
+   *   拼漏一类不会报错，只会安静地少显示几条。
+   */
+  attention?: boolean
   page?: number
   pageSize?: number
 } = {}): Promise<Paged<TaskRunBrief>> {
@@ -112,6 +119,7 @@ export async function listTaskRuns(params: {
     kind: params.kind,
     status: params.status,
     active: params.active ? '1' : undefined,
+    attention: params.attention === undefined ? undefined : (params.attention ? '1' : '0'),
     page: params.page,
     page_size: params.pageSize,
   })

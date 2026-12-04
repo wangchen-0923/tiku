@@ -122,6 +122,7 @@ class TaskRunListView(APIView):
       `kind`   任务类型（`AUTO_GRADE` / `AI_GENERATE`）
       `status` 状态
       `active=1` 只返回未结束的（前端页面刷新后恢复轮询用）
+      `attention=1` 只返回**需要人处理**的（未结束 + 部分完成 + 失败）
 
     ★ 非法 `kind` / `status` 必须 400：静默忽略会返回「全部任务」，
       让前端以为筛选生效了 —— 而它其实在展示别的东西。
@@ -158,6 +159,27 @@ class TaskRunListView(APIView):
             from apps.common.models import TERMINAL_STATUSES
 
             qs = qs.exclude(status__in=list(TERMINAL_STATUSES))
+
+        attention = (request.query_params.get("attention") or "").strip()
+        if attention:
+            # ★ 「需要人处理」= 还在跑 + 有一部分没成 + 全失败。
+            #   全部成功与已取消**不需要任何人做事**，它们是台账不是待办；
+            #   混在默认视图里时，700 多条自动批改会把真正要处理的挤到看不见。
+            #   判据只写在这一处，前端不自己拼状态集合（拼错就静默漏一类）。
+            #   `attention=0` 取补集（已完成），前端不靠「拉全量再本地筛」。
+            if attention in ("1", "true", "True"):
+                qs = qs.exclude(
+                    status__in=[TaskRunStatus.SUCCESS, TaskRunStatus.CANCELLED]
+                )
+            elif attention in ("0", "false", "False"):
+                qs = qs.filter(
+                    status__in=[TaskRunStatus.SUCCESS, TaskRunStatus.CANCELLED]
+                )
+            else:
+                raise ZfError(
+                    ErrorCode.COMMON_VALIDATION_ERROR,
+                    detail=f"attention 只能是 1 或 0，收到 {attention}",
+                )
 
         page = StandardPagination().paginate_queryset(qs, request, view=self)
         return ok({

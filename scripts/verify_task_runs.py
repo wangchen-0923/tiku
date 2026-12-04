@@ -297,6 +297,44 @@ try:
           running.id in ids and mine.id not in ids, f"ids={sorted(ids)[:5]}")
     TR.finish(running.id, status=TaskRunStatus.SUCCESS)
 
+    # ── attention：任务中心默认视图只留「需要人处理」的 ──
+    ok_run = _new_run(owner=teacher)
+    TR.finish(ok_run.id, status=TaskRunStatus.SUCCESS)
+    partial_run = _new_run(owner=teacher)
+    TR.bump(partial_run.id, ok=False)
+    TR.finish(partial_run.id, status=TaskRunStatus.SUCCESS)   # 自纠为 PARTIAL
+    failed_run = _new_run(owner=teacher)
+    TR.fail(failed_run.id, error="boom")
+    pending_run = _new_run(owner=teacher)
+
+    resp = c.get(f"{TASKS}/?attention=1&page_size=200")
+    body = _data(resp)
+    ids = {x["id"] for x in (body.get("items") or [])}
+    check("B18 attention=1 含未结束 / PARTIAL / FAILED，不含全部成功",
+          {partial_run.id, failed_run.id, pending_run.id} <= ids
+          and ok_run.id not in ids and mine.id not in ids,
+          f"ids={sorted(ids)[:8]}")
+    att_total = body.get("total")
+
+    resp = c.get(f"{TASKS}/?attention=0&page_size=200")
+    body0 = _data(resp)
+    ids0 = {x["id"] for x in (body0.get("items") or [])}
+    check("B19 attention=0 只含 SUCCESS / CANCELLED，且与 attention=1 不重叠",
+          ok_run.id in ids0 and mine.id in ids0
+          and not (ids0 & ids) and partial_run.id not in ids0,
+          f"ids0={sorted(ids0)[:8]}")
+
+    resp = c.get(f"{TASKS}/?page_size=1")
+    all_total = _data(resp).get("total")
+    check("B20 attention=1 与 attention=0 的 total 之和等于全量（没有第三类）",
+          isinstance(att_total, int) and isinstance(all_total, int)
+          and att_total + (body0.get("total") or 0) == all_total,
+          f"{att_total} + {body0.get('total')} vs {all_total}")
+
+    resp = c.get(f"{TASKS}/?attention=maybe")
+    check("B21 非法 attention → 400（不能静默返回全部）",
+          resp.status_code == 400, resp.status_code)
+
     # ══════════════════════════════════════════════════════════
     print("\n── C · 整班批改的两种形态 ──")
     # ══════════════════════════════════════════════════════════
