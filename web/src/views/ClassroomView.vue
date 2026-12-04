@@ -738,6 +738,31 @@ const collectId = ref<number | null>(null)
 const collectData = ref<AS.HandInPayload | null>(null)
 const collectBusy = ref(false)
 const handInTarget = ref<AS.HandInState>('HANDED')
+/**
+ * 框选到的学生（roster_id）。
+ *
+ * ★ 存 roster_id 而不是 student_id：座位表里空位、未绑账号的人也占座，
+ *   由座位面板按 occupant 过滤后只回传真人；这一层再换成 student_id 调接口。
+ */
+const pickedIds = ref<number[]>([])
+
+/**
+ * 框选中「在本次作业名单里」的人数。
+ *
+ * ★ 座位表是全班的（45 人），而一次作业可能只布置给 8 个人。
+ *   不给这个数，老师框完一整排点「标为已交」，结果只更新了 2 条 ——
+ *   剩下 6 条静默丢弃，正是最典型的「看起来成了」。
+ */
+const pickedInList = computed(() => {
+  let n = 0
+  for (const id of pickedIds.value) {
+    const row = roster.value.find((r) => r.id === id)
+    if (!row || row.student_id == null) continue
+    if (handInMap.value.get(row.student_id) !== 'NOT_IN_LIST') n += 1
+  }
+  return n
+})
+const pickedOutOfList = computed(() => pickedIds.value.length - pickedInList.value)
 
 /** `student_id → 收交状态`（座位表按它上色） */
 const handInMap = computed(() => {
@@ -793,6 +818,50 @@ async function toggleHandIn(rosterId: number): Promise<void> {
   } finally {
     collectBusy.value = false
   }
+}
+
+/**
+ * 对框选到的学生批量标记。
+ *
+ * ★★ 与单击共用同一个 `handInTarget`：老师在工具栏选「标为未交」，
+ *   然后在座位表上划一排 —— 划完**不立刻生效**，要点一下按钮。
+ *   原因：框选可能划过 20 个人，误划一次就改 20 条记录，
+ *   而单点改错了还能再点回来。
+ */
+async function applyPicked(status: AS.HandInState): Promise<void> {
+  const aid = collectId.value
+  if (aid == null || !pickedIds.value.length || collectBusy.value) return
+  const rows = roster.value.filter((r) => pickedIds.value.includes(r.id))
+  const students = rows.map((r) => r.student_id).filter((x): x is number => x != null)
+  const noAccount = rows.length - students.length
+  if (!students.length) {
+    ElMessage.warning('选中的人都没有绑定账号，无法登记')
+    return
+  }
+  collectBusy.value = true
+  try {
+    const r = await AS.setHandIn(aid, students, status)
+    collectData.value = await AS.getHandIn(aid)
+    const label = status === 'HANDED' ? '已交' : status === 'MISSING' ? '未交' : '未登记'
+    const extra: string[] = []
+    if (r.skipped) extra.push(`${r.skipped} 人已有系统记录，未改判`)
+    if (noAccount) extra.push(`${noAccount} 人未绑账号`)
+    if (extra.length) {
+      ElMessage.warning(`已标为${label} ${r.updated} 人；${extra.join('；')}`)
+    } else {
+      ElMessage.success(`已标为${label} ${r.updated} 人`)
+    }
+    clearPicked()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '登记失败')
+  } finally {
+    collectBusy.value = false
+  }
+}
+
+function clearPicked(): void {
+  pickedIds.value = []
+  overviewRef.value?.clearPicks()
 }
 
 /** 复制未交名单（学号 + 姓名，制表符分隔，粘进 Excel/微信都整齐） */
@@ -1042,11 +1111,44 @@ async function onSeatChanged(): Promise<void> {
                   </b>
                   · 未登记 {{ collectData.stats.unknown }}
                 </span>
-                <el-radio-group v-model="handInTarget" size="small">
-                  <el-radio-button value="HANDED">标为已交</el-radio-button>
-                  <el-radio-button value="MISSING">标为未交</el-radio-button>
-                  <el-radio-button value="UNKNOWN">清除登记</el-radio-button>
-                </el-radio-group>
+                <!-- ★ 两种手势、两个界面：
+                     没框选时是「目标状态 + 逐个点」，框选后是「对这批人执行」。
+                     同时显示两套会让老师不知道该点哪一边。 -->
+                <template v-if="!pickedIds.length">
+                  <el-radio-group v-model="handInTarget" size="small">
+                    <el-radio-button value="HANDED">标为已交</el-radio-button>
+                    <el-radio-button value="MISSING">标为未交</el-radio-button>
+                    <el-radio-button value="UNKNOWN">清除登记</el-radio-button>
+                  </el-radio-group>
+                  <span class="cls__collect-tip">点座位逐个登记，或按住划过去批量选</span>
+                </template>
+                <template v-else>
+                  <span class="cls__picked">
+                    已选 <b>{{ pickedIds.length }}</b> 人
+                  </span>
+                  <span v-if="pickedOutOfList" class="cls__picked-out">
+                    {{ pickedOutOfList }} 人不在本次名单
+                  </span>
+                  <el-button
+                    size="small" type="primary" :loading="collectBusy"
+                    @click="applyPicked('HANDED')"
+                  >
+                    标为已交
+                  </el-button>
+                  <el-button
+                    size="small" :loading="collectBusy"
+                    @click="applyPicked('MISSING')"
+                  >
+                    标为未交
+                  </el-button>
+                  <el-button
+                    size="small" :loading="collectBusy"
+                    @click="applyPicked('UNKNOWN')"
+                  >
+                    清除登记
+                  </el-button>
+                  <el-button size="small" text @click="clearPicked">取消选择</el-button>
+                </template>
                 <el-button
                   size="small" :disabled="!collectData.stats.missing"
                   @click="copyMissing"
@@ -1077,6 +1179,7 @@ async function onSeatChanged(): Promise<void> {
             :collect-mode="collectOpen"
             :hand-in="handInMap"
             @toggle-hand-in="toggleHandIn"
+            @pick-change="pickedIds = $event"
             @changed="onSeatChanged"
             @open-roster="setMode('roster')"
             @open-profile="openProfile"
@@ -1524,6 +1627,30 @@ async function onSeatChanged(): Promise<void> {
 }
 
 .cls__collect-warn { color: var(--zf-danger, #d9453d); }
+
+/* 提示只在「还没框选」时出现一次，不重复解释手势 */
+.cls__collect-tip {
+  color: var(--zf-text-tertiary);
+  font-size: var(--zf-text-xs);
+}
+
+.cls__picked {
+  padding: 2px 8px;
+  border-radius: var(--zf-radius-xs);
+  background: var(--zf-brand-subtle);
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-xs);
+}
+
+.cls__picked b {
+  color: var(--zf-brand);
+  font-variant-numeric: tabular-nums;
+}
+
+.cls__picked-out {
+  color: #a35b00;
+  font-size: var(--zf-text-xs);
+}
 
 /* ── 班级看板（抽屉内） ── */
 .board { display: flex; flex-direction: column; gap: var(--zf-space-2); }

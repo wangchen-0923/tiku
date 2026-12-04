@@ -42,6 +42,14 @@ const props = defineProps<{
    *   （64）让整排缩进可视区；放不下时依旧可滚，`fit-content` 保证左端不会被吃掉（V-136）。
    */
   seatMin?: number
+  /**
+   * 被框选中的座位 key（仅收交图层）。
+   * ★ 传 key 而不是 roster_id：同一名学生理论上只占一个座位，
+   *   但「空位」没有 roster_id，框选时要能连空位一起算（再统一过滤）。
+   */
+  picked?: Set<string>
+  /** 收交框选模式：关掉原生拖拽，把 pointer 手势留给框选 */
+  pickMode?: boolean
 }>()
 
 /** 该座位对应学生的收交状态；非收交图层或缺账号时返回 null。 */
@@ -95,6 +103,8 @@ const sideSlots = (side: 'L' | 'R') =>
           :hand-in="handInOf(occupant.get(s.key))"
           :source="occupant.get(s.key) ? sources.get(occupant.get(s.key)!.roster_id) : null"
           :conflict="conflicts.has(s.key) && !!occupant.get(s.key)"
+          :picked="picked?.has(s.key)"
+          :draggable-seat="!pickMode"
           small
           @drag-start="emit('drag-start', $event)"
           @drop-on="emit('drop-on', $event)"
@@ -116,6 +126,8 @@ const sideSlots = (side: 'L' | 'R') =>
           :hand-in="handInOf(occupant.get(s.key))"
           :source="occupant.get(s.key) ? sources.get(occupant.get(s.key)!.roster_id) : null"
           :conflict="conflicts.has(s.key) && !!occupant.get(s.key)"
+          :picked="picked?.has(s.key)"
+          :draggable-seat="!pickMode"
           small
           @drag-start="emit('drag-start', $event)"
           @drop-on="emit('drop-on', $event)"
@@ -151,6 +163,8 @@ const sideSlots = (side: 'L' | 'R') =>
                 ? sources.get(occupant.get(keyOf(row, g - 1, i - 1))!.roster_id) : null"
               :conflict="conflicts.has(keyOf(row, g - 1, i - 1))
                 && !!occupant.get(keyOf(row, g - 1, i - 1))"
+              :picked="picked?.has(keyOf(row, g - 1, i - 1))"
+              :draggable-seat="!pickMode"
               @drag-start="emit('drag-start', $event)"
               @drop-on="emit('drop-on', $event)"
               @click-cell="emit('click-cell', $event)"

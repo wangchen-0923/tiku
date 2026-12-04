@@ -56,9 +56,99 @@ const emit = defineEmits<{
   (e: 'toggle-hand-in', rosterId: number): void
   /** 座位表摘要回传给页头计数格 —— 避免同一次数据在页头再取一遍 */
   (e: 'summary', s: { unplaced: number; seated: number; capacity: number } | null): void
+  /** 框选结束：回传本次框到的学生（去重，按 roster_id） */
+  (e: 'pick-change', rosterIds: number[]): void
 }>()
 
 const sm = useSeatmap(computed(() => props.classroomId))
+
+/* ── 框选（收交图层，2026-12-04）──────────────────────────
+ *
+ * ★★ 为什么是「按住划过去」而不是「点一个选中、再点另一个加选」：
+ *   收交登记的真实动作是「这一排都交了」—— 一个班 45 人，逐个点 45 次
+ *   才能标一排；划过去一次就是 8 个人。而多选还有一个隐形代价：
+ *   选中状态没有任何提示时，老师以为在标状态，其实在攒选择。
+ *
+ * ★ 单击仍然保留原来的「立即标成目标状态」：划动才进入框选。
+ *   判据是**位移 4px**，不是「框到几个格子」—— 手抖 2px 不该把单击变成框选。
+ */
+const picked = ref<Set<string>>(new Set())
+const brush = ref<{ x: number; y: number; moved: boolean; base: Set<string> } | null>(null)
+/** 刚框选完的那一下 click 要吞掉：否则松手时会顺手把最后一个格子标了状态 */
+let suppressClickUntil = 0
+
+function seatUnder(x: number, y: number): HTMLElement | null {
+  const el = document.elementFromPoint(x, y)
+  return el instanceof HTMLElement ? el.closest<HTMLElement>('[data-seat]') : null
+}
+
+function onMapPointerDown(e: PointerEvent): void {
+  if (!props.collectMode) return
+  const seat = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-seat]')
+  if (!seat?.dataset.seat) return
+  // ★ 有拖拽中的学生时不要抢手势：那是换座，不是收交
+  if (dragging.value || selected.value) return
+  brush.value = {
+    x: e.clientX, y: e.clientY, moved: false,
+    base: e.shiftKey ? new Set(picked.value) : new Set(),
+  }
+  // ★ 捕获指针：划到座位表外面（比如划过侧栏）时仍能收到 move/up，
+  //   否则会出现「划一半就断了」。
+  ;(e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId)
+}
+
+function onMapPointerMove(e: PointerEvent): void {
+  const b = brush.value
+  if (!b) return
+  if (!b.moved) {
+    if (Math.hypot(e.clientX - b.x, e.clientY - b.y) < 4) return
+    b.moved = true
+    // 起步那一格也要算进来，否则从格子边缘划过时会漏掉第一个
+    const startKey = seatUnder(b.x, b.y)?.dataset.seat
+    const next = new Set(b.base)
+    if (startKey) next.add(startKey)
+    picked.value = next
+  }
+  const seat = seatUnder(e.clientX, e.clientY)
+  const key = seat?.dataset.seat
+  if (!key || picked.value.has(key)) return
+  const next = new Set(picked.value)
+  next.add(key)
+  picked.value = next
+}
+
+function onMapPointerUp(): void {
+  const b = brush.value
+  brush.value = null
+  if (!b?.moved) {
+    // 没划动 = 单击，交回 onClickCell 走原来的「立即标状态」
+    picked.value = new Set(b?.base ?? [])
+    return
+  }
+  suppressClickUntil = Date.now() + 250
+  emitPicked()
+}
+
+function emitPicked(): void {
+  const ids = new Set<number>()
+  for (const key of picked.value) {
+    const p = sm.occupant.value.get(key)
+    if (p) ids.add(p.roster_id)
+  }
+  emit('pick-change', [...ids])
+}
+
+/** 父级应用完批量标记后清空 */
+function clearPicks(): void {
+  picked.value = new Set()
+  emit('pick-change', [])
+}
+
+/** 退出收交图层时把框选一起清掉：留着会在下次进来时莫名高亮几个座位 */
+watch(() => props.collectMode, (on) => {
+  if (!on) clearPicks()
+  else onHoverLeave()
+})
 
 const dragging = ref<SeatPerson | null>(null)
 const selected = ref<SeatPerson | null>(null)
@@ -86,6 +176,9 @@ function onHoverEnter(detail: {
 }): void {
   // 拖拽过程中不弹卡片：手正忙着，卡片只会挡住落点
   if (dragging.value) return
+  // ★ 收交图层也不弹：这一层要看的是「谁没交」，而卡片讲的是掌握度、
+  //   学号、座号 —— 而且它正好盖住刚划过的几个座位。
+  if (props.collectMode) return
   clearTimeout(hoverTimer)
   hoverTimer = setTimeout(() => { hover.value = detail }, 240)
 }
@@ -100,11 +193,15 @@ onMounted(() => {
   // ★ 第三个参数 capture：`scroll` 不冒泡，而座位表内部有横向滚动容器。
   //   不加这句，滚动后卡片会停在原来的屏幕位置 —— 和它描述的人错位。
   window.addEventListener('scroll', onHoverLeave, true)
+  // ★ 挂在 window 上而不是容器：划到边缘再松手很常见，
+  //   容器收不到 pointerup 就会一直停在「正在框选」。
+  window.addEventListener('pointerup', onMapPointerUp)
 })
 
 onBeforeUnmount(() => {
   clearTimeout(hoverTimer)
   window.removeEventListener('scroll', onHoverLeave, true)
+  window.removeEventListener('pointerup', onMapPointerUp)
 })
 
 watch(() => sm.payload.value, (p) => {
@@ -189,6 +286,8 @@ function onDrop(slotKey: string): void {
  *    而且换座前不会有任何确认。
  */
 function onClickCell(slotKey: string): void {
+  // 刚划完的那一下 click 不算单击（详见 onMapPointerUp）
+  if (Date.now() < suppressClickUntil) return
   const picked = dragging.value ?? selected.value
   if (picked) {
     // 点他自己现在的位置 = 反悔，取消选中（否则会陷入「选了但没地方放」）
@@ -298,6 +397,8 @@ async function releaseLeftSeats(): Promise<void> {
 defineExpose({
   confirmDiscard: sm.confirmDiscard,
   reload: sm.load,
+  /** 批量标记完成后由父级清掉框选高亮 */
+  clearPicks,
 })
 
 const summary = computed(() => sm.payload.value?.summary ?? null)
@@ -429,7 +530,13 @@ const gap = computed(() => sm.capacityGap.value)
     </div>
 
     <!-- ══════ 座位表 ══════ -->
-    <div v-if="sm.layout.value" class="ov__map">
+    <div
+      v-if="sm.layout.value"
+      class="ov__map"
+      :class="{ 'ov__map--picking': collectMode }"
+      @pointerdown="onMapPointerDown"
+      @pointermove="onMapPointerMove"
+    >
       <SeatMap
         :layout="sm.layout.value"
         :slots="sm.payload.value?.slots ?? []"
@@ -439,6 +546,8 @@ const gap = computed(() => sm.capacityGap.value)
         :conflicts="conflictKeys"
         :sources="sources"
         :seat-min="dense ? 64 : undefined"
+        :picked="picked"
+        :pick-mode="collectMode"
         @drop-on="onDrop"
         :hand-in="collectMode ? handIn : undefined"
         @click-cell="onClickCell"

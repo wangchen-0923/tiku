@@ -173,6 +173,31 @@ const DIFFICULTY_BANDS = [
   { value: 'HARD', label: '难' },
 ]
 
+/**
+ * 当前筛选条件（不含分页）。
+ *
+ * ★ 抽出来是为了「选择全部 N 条」能复用**同一份**条件 ——
+ *   在另一处再拼一遍，早晚会漏掉某个筛选，表现成「全选后数量比列表多」。
+ */
+function queryOf(): Omit<Q.ListQuestionParams, 'page' | 'pageSize'> {
+  return {
+    keyword: filters.search || undefined,
+    type: filters.type || undefined,
+    status: filters.status || undefined,
+    difficultyBand: filters.difficultyBand || undefined,
+    cognitiveLevel: filters.cognitiveLevel || undefined,
+    hasFigure: filters.hasFigure === '' ? undefined : filters.hasFigure === 'true',
+    // ★ 公共 Tab 下这两个筛选没有意义（公共题不看配图待确认、也不能组卷），
+    //   一并置空，避免把私有 Tab 的状态带到公共查询里
+    figurePending: isPublic.value ? undefined : filters.figurePending,
+    unused: isPublic.value ? undefined : filters.unused,
+    onlyUsable: isPublic.value ? undefined : filters.onlyUsable,
+    nodeId: nodeId.value,
+    // 「我的共享」不走这个接口（上面已 return），这里只可能是两种
+    bank: isPublic.value ? 'public' : 'private',
+  }
+}
+
 async function load(): Promise<void> {
   // 「我的共享」走自己的接口（见 MySharesPanel），不查私库也不查公共库
   if (isShared.value) return
@@ -180,22 +205,9 @@ async function load(): Promise<void> {
   errorMsg.value = ''
   try {
     const data = await Q.listQuestions({
+      ...queryOf(),
       page: page.value,
       pageSize: pageSize.value,
-      keyword: filters.search || undefined,
-      type: filters.type || undefined,
-      status: filters.status || undefined,
-      difficultyBand: filters.difficultyBand || undefined,
-      cognitiveLevel: filters.cognitiveLevel || undefined,
-      hasFigure: filters.hasFigure === '' ? undefined : filters.hasFigure === 'true',
-      // ★ 公共 Tab 下这两个筛选没有意义（公共题不看配图待确认、也不能组卷），
-      //   一并置空，避免把私有 Tab 的状态带到公共查询里
-      figurePending: isPublic.value ? undefined : filters.figurePending,
-      unused: isPublic.value ? undefined : filters.unused,
-      onlyUsable: isPublic.value ? undefined : filters.onlyUsable,
-      nodeId: nodeId.value,
-      // 「我的共享」不走这个接口（上面已 return），这里只可能是两种
-      bank: isPublic.value ? 'public' : 'private',
     })
     rows.value = data.items
     total.value = data.total
@@ -741,6 +753,66 @@ function onSelectionChange(rows: QuestionBrief[]): void {
   selected.value = rows
 }
 
+/* ── 跨页选择（2026-12-04）────────────────────────────────
+ * ★★ 表格加了 `reserve-selection`：翻页/换页后勾选不丢（按 row-key 记）。
+ *   但「全选」默认只作用于当前页 —— 20 题一页、一共 268 题时，
+ *   老师以为全选了，实际只选了 20 题。这一步必须显式说清楚。
+ *
+ * ★ 「选择全部 N 条」需要每题的 status 才能算批量动作（通过只对草稿/待审），
+ *   所以按 200 一页把匹配项取回来，而不是只拿 id。
+ *   上限 600：再多就不该在界面上批量操作，应该用筛选把范围缩小。
+ */
+const SELECT_ALL_CAP = 600
+const selectingAll = ref(false)
+
+/** 本页是否已全选（决定要不要提示「选择全部」） */
+const pageAllSelected = computed(
+  () => rows.value.length > 0 && rows.value.every(
+    (r) => selected.value.some((x) => x.id === r.id),
+  ),
+)
+const canSelectAllMatching = computed(
+  () =>
+    !isPublic.value
+    && pageAllSelected.value
+    && total.value > rows.value.length
+    // 已经选到上限（或已全选）就别再给一个点了没变化的链接
+    && selected.value.length < Math.min(total.value, SELECT_ALL_CAP),
+)
+/** 选中里有多少不在当前页 */
+const offPageCount = computed(() => {
+  const ids = new Set(rows.value.map((r) => r.id))
+  return selected.value.filter((x) => !ids.has(x.id)).length
+})
+
+async function selectAllMatching(): Promise<void> {
+  if (selectingAll.value) return
+  selectingAll.value = true
+  try {
+    const size = 200
+    const collected: QuestionBrief[] = []
+    for (let p = 1; collected.length < Math.min(total.value, SELECT_ALL_CAP); p += 1) {
+      const d = await Q.listQuestions({ ...queryOf(), page: p, pageSize: size })
+      collected.push(...d.items)
+      if (d.items.length < size) break
+    }
+    const capped = collected.slice(0, SELECT_ALL_CAP)
+    for (const r of capped) tableRef.value?.toggleRowSelection(r, true)
+    selected.value = capped
+    if (total.value > SELECT_ALL_CAP) {
+      ElMessage.warning(
+        `已选中前 ${SELECT_ALL_CAP} 条（共 ${total.value} 条）。范围太大，建议先用筛选缩小。`,
+      )
+    } else {
+      ElMessage.success(`已选中全部 ${capped.length} 题`)
+    }
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '全选失败')
+  } finally {
+    selectingAll.value = false
+  }
+}
+
 /** 行点击：勾选框那一列不触发详情（否则「勾选」会连带打开抽屉） */
 function onRowClick(row: QuestionBrief, column: { type?: string }): void {
   if (column?.type === 'selection') return
@@ -753,8 +825,12 @@ function isSelected(row: QuestionBrief): boolean {
 
 function toggleCard(row: QuestionBrief): void {
   const i = selected.value.findIndex((x) => x.id === row.id)
-  if (i >= 0) selected.value.splice(i, 1)
-  else selected.value.push(row)
+  const on = i < 0
+  // ★ 卡片视图不渲染表格，但选中集合是同一份 —— 表格存在时同步过去，
+  //   否则切回列表视图时表格的勾选框与批量条对不上。
+  tableRef.value?.toggleRowSelection(row, on)
+  if (on) selected.value.push(row)
+  else selected.value.splice(i, 1)
 }
 
 function clearSelection(): void {
@@ -1221,7 +1297,28 @@ function onHeaderCommand(command: string): void {
         empty-hint="所选题目都已通过审核，没有可批量执行的动作"
         @clear="clearSelection"
         @action="onBatch"
-      />
+      >
+        <template #hint>
+          <button
+            v-if="canSelectAllMatching"
+            type="button"
+            class="qb-selall"
+            :disabled="selectingAll"
+            @click="selectAllMatching"
+          >
+            {{
+              selectingAll
+                ? '正在选中…'
+                : total > SELECT_ALL_CAP
+                  ? `选择前 ${SELECT_ALL_CAP} 条（共 ${total}）`
+                  : `选择全部 ${total} 条`
+            }}
+          </button>
+          <span v-else-if="offPageCount" class="qb-selall-note">
+            含其他页 {{ offPageCount }} 题
+          </span>
+        </template>
+      </SelectionBar>
 
       <el-table
         v-if="viewMode === 'list'"
@@ -1237,7 +1334,11 @@ function onHeaderCommand(command: string): void {
       >
         <!-- ★ 公共 Tab 不提供勾选：这里的题都不是本校的，
              批量操作一个都不该有 -->
-        <el-table-column v-if="!isPublic" type="selection" width="44" />
+        <!-- ★ reserve-selection：翻页后保留勾选（需 row-key） -->
+        <el-table-column
+          v-if="!isPublic" type="selection" width="44"
+          reserve-selection
+        />
         <el-table-column label="题号" width="76">
           <template #default="{ row }">
             <span class="qid">#{{ row.id }}</span>
@@ -2115,6 +2216,20 @@ function onHeaderCommand(command: string): void {
   padding: var(--zf-space-4) var(--zf-space-5);
   border-top: 1px solid var(--zf-border-subtle);
 }
+
+/* 跨页全选：与批量条同一行，做成链接而不是按钮 ——
+   它是「把范围扩大」的次级动作，不该和批量动作抢重量 */
+.qb-selall {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--zf-brand);
+  font-size: var(--zf-text-xs);
+  cursor: pointer;
+}
+.qb-selall:hover { text-decoration: underline; }
+.qb-selall:disabled { color: var(--zf-text-tertiary); cursor: default; text-decoration: none; }
+.qb-selall-note { color: var(--zf-text-tertiary); font-size: var(--zf-text-xs); }
 
 /* ════ 双轨 ════ */
 .bank-tabs {

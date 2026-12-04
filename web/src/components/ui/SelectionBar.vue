@@ -55,6 +55,8 @@ const emit = defineEmits<{
       <button type="button" class="selbar__clear" @click="emit('clear')">
         取消选择
       </button>
+      <!-- 页面自带的补充说明（如「选择全部 N 条」），与计数同行不另起一块 -->
+      <slot name="hint" />
       <span class="selbar__sp"></span>
       <!-- ★ 一个动作都没有时别留空条：老师会以为界面卡住了 -->
       <span v-if="!actions.length" class="selbar__none">{{ emptyHint }}</span>

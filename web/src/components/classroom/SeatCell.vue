@@ -33,6 +33,18 @@ const props = defineProps<{
    *   `UNKNOWN` 不染色（未登记就是未登记，别用灰色暗示「没交」）。
    */
   handIn?: 'HANDED' | 'MISSING' | 'UNKNOWN' | 'NOT_IN_LIST' | null
+  /**
+   * 是否被「框选」选中（仅收交图层）。
+   * ★ 用独立的高亮环，不改底色：底色已经是收交状态，再改就分不清
+   *   「选中的未交」和「选中的已交」。
+   */
+  picked?: boolean
+  /**
+   * 是否允许原生拖拽（默认允许）。
+   * ★ 收交图层的框选必须传 false：HTML5 拖拽一旦启动就会吞掉 pointermove，
+   *   划过去只会选中第一格 —— 表现成「框选坏了」，实际是两种手势打架。
+   */
+  draggableSeat?: boolean
 }>()
 
 const HAND_IN_TEXT: Record<string, string> = {
@@ -107,9 +119,12 @@ function onEnter(ev: MouseEvent): void {
       'seat--empty': !person,
       'seat--small': small,
       'seat--conflict': conflict,
+      'seat--picked': picked,
     }"
     :style="person ? { background: handInTint ?? toneTint(tone) } : undefined"
-    :draggable="!!person"
+    :draggable="!!person && draggableSeat"
+    :data-seat="slotKey"
+    :data-roster="person ? person.roster_id : ''"
     :title="person ? undefined : `空位 ${slotKey} —— 可把未排座的学生拖到这里`"
     :aria-label="person
       ? `座位 ${slotKey}：${person.display_name}`
@@ -227,6 +242,13 @@ function onEnter(ev: MouseEvent): void {
 .seat--conflict {
   border-color: var(--zf-danger);
   border-style: solid;
+}
+
+/* 框选中的格子：外环 + 内侧一圈白，保证在任何底色上都看得见 */
+.seat--picked {
+  border-color: var(--zf-brand);
+  box-shadow: 0 0 0 2px var(--zf-brand), inset 0 0 0 2px #fff;
+  z-index: 1;
 }
 
 .seat__x {
