@@ -766,13 +766,29 @@ export async function getReviewCrop(
 //  展示辅助
 // ══════════════════════════════════════════════════
 
+/**
+ * 评分记录状态（**题目维度**：一条作答 / 一道题）。
+ *
+ * ★★ 术语口径（2026-12-04 定稿，两张表一起改，别只改一处）：
+ *
+ *   | 维度 | 词 | 含义 |
+ *   |---|---|---|
+ *   | 学生（整份卷） | **待批改** | 已交卷且 `grading_state != DONE`；细分「待自动批改 / 待人工批改」 |
+ *   | 学生（整份卷） | 已批改 | `DONE`：该批的批了、该录的录了 |
+ *   | 题目（一条作答） | **待录分** | 机器判不了，必须老师逐题给分 |
+ *   | 题目（一条作答） | 待复核 | 机器判了但没把握，只要核一眼 |
+ *
+ *   这张表是**题目维度**，所以 `PENDING` 叫「未出分」而不是「待批改」——
+ *   两者一个是题、一个是卷，同名会让「待批改 4」到底是 4 人还是 4 题
+ *   永远说不清（实测老师会在两个页面上互相印证，然后发现对不上）。
+ */
 export const SCORE_STATE_LABEL: Record<string, string> = {
-  PENDING: '待批改',
-  AUTO_GRADED: '已自动批改',
-  NEEDS_REVIEW: '待人工确认',
-  MANUAL_ENTERED: '已人工录分',
-  TEACHER_CONFIRMED: '教师已确认',
-  TEACHER_MODIFIED: '教师已改分',
+  PENDING: '未出分',
+  AUTO_GRADED: '机器已判',
+  NEEDS_REVIEW: '待复核',
+  MANUAL_ENTERED: '已录分',
+  TEACHER_CONFIRMED: '已确认',
+  TEACHER_MODIFIED: '已改分',
   VOID: '已作废',
 }
 
@@ -782,11 +798,21 @@ export function scoreStateLabel(code: string | null | undefined): string {
   return SCORE_STATE_LABEL[code] ?? `未知状态（${code}）`
 }
 
-/** 规格 1.1：批改状态。 */
+/**
+ * 批改状态（规格 1.1，**学生维度**：一名学生的一整份卷）。
+ *
+ * ★ 「待人工录分」改「待人工批改」（2026-12-04）：与「待自动批改」并列时，
+ *   「录分」是题目维度的动作（一道一道给分），挂在整份卷上就变成了
+ *   第四个说法 —— 老师对不上「待录分 N 人」和「待批改 4」是不是一件事。
+ *   现在整份卷只用「批改」一个词根，题目维度只用「录分 / 复核」。
+ *
+ * ★ `待批改`（聚合）不在本表里：它是 PENDING_AUTO ∪ PENDING_MANUAL，
+ *   由后端 `counts.pending_grade` 直接给，前端不自己数（数漏一态不报错）。
+ */
 export const GRADING_STATE_LABEL: Record<string, string> = {
   NOT_SUBMITTED: '未交卷',
   PENDING_AUTO: '待自动批改',
-  PENDING_MANUAL: '待人工录分',
+  PENDING_MANUAL: '待人工批改',
   DONE: '已批改',
 }
 

@@ -248,8 +248,17 @@ const rosterNeedsReview = computed(
  *   只看「已批改 0」会以为机器什么都没做（实际 783 题都判完了）。
  */
 const autoDoneCount = computed(() => roster.value?.counts.auto_done ?? 0)
-const pendingManualCount = computed(
-  () => roster.value?.counts.pending_manual ?? 0,
+/**
+ * 待批改人数（**学生维度**的聚合口径）。
+ *
+ * ★★ 为什么用它而不是 `pending_manual`：整份卷的「待批改」= 待自动批改
+ *   ∪ 待人工批改。原来的状态条拿 `pending_manual` 出来写「待录分 N 人」，
+ *   既是题目维度的词、又漏掉了还没跑自动批改的人 —— 于是同一份卷在作业
+ *   详情叫「待批改」、在工作台叫「待录分」，两处数字还对不上。
+ *   判据用后端算好的 `pending_grade`，前端不自己加（加漏一态不会报错）。
+ */
+const pendingGradeCount = computed(
+  () => roster.value?.counts.pending_grade ?? 0,
 )
 const needsReviewStudents = computed(
   () => roster.value?.counts.needs_review_students ?? 0,
@@ -484,8 +493,11 @@ async function handleAutoGrade(): Promise<void> {
     (r) => r.submitted && r.student_id
       && r.grading_state === 'PENDING_AUTO')
   if (!targets.length) {
-    const tip = roster.value?.counts.pending_manual
-      ? `没有待自动批改的客观题；还有 ${roster.value.counts.pending_manual} 人待人工录分`
+    // ★ 用 pending_grade（学生维度总口径）而不是 pending_manual：
+    //   提示语说的是「还有几个人要批」，那是整份卷的事，不是「几道题待录分」。
+    const waiting = roster.value?.counts.pending_grade ?? 0
+    const tip = waiting
+      ? `没有待自动批改的客观题；还有 ${waiting} 人待批改`
       : '没有需要自动批改的学生'
     ElMessage.warning(tip)
     return
@@ -790,9 +802,13 @@ function onHeaderCommand(command: string): void {
           <span v-if="autoDoneCount" class="gw-chip is-ok">
             机器已判完 {{ autoDoneCount }} 人
           </span>
-          <span v-if="gradedCount" class="gw-chip is-ok">已批完 {{ gradedCount }}</span>
-          <span v-if="pendingManualCount" class="gw-chip is-warn">
-            待录分 {{ pendingManualCount }} 人
+          <span v-if="gradedCount" class="gw-chip is-ok">已批改 {{ gradedCount }} 人</span>
+          <!-- ★★ 「待批改」是**学生维度**（整份卷），后面跟「人」；
+               「待录分 / 待复核」是**题目维度**，后面跟「题」。
+               单位写错等于把两个维度的数字混成一个 —— 老师第一次看到
+               「待录分 4 人」会去找「哪 4 道题」，而它其实是 4 个人。 -->
+          <span v-if="pendingGradeCount" class="gw-chip is-warn">
+            待批改 {{ pendingGradeCount }} 人
           </span>
           <span v-if="rosterNeedsReview" class="gw-chip is-bad">
             待复核 {{ rosterNeedsReview }} 题
@@ -864,7 +880,7 @@ function onHeaderCommand(command: string): void {
                 待复核 {{ row.needs_review }}
               </span>
               <span v-if="row.remaining_manual" class="gw-card__fact is-bad">
-                待录分 {{ row.remaining_manual }}
+                待录分 {{ row.remaining_manual }} 题
               </span>
             </div>
             <div class="gw-card__foot">
@@ -900,7 +916,7 @@ function onHeaderCommand(command: string): void {
             </template>
           </el-table-column>
           <!-- ★ 状态与批改状态合并为一列：未交显示「未交」，已交显示批改状态。
-               两列并排时，「已交卷 / 待人工录分」看起来像两条互相矛盾的结论。
+               两列并排时，「已交卷 / 待人工批改」看起来像两条互相矛盾的结论。
                ★★ 四态模型保持不变（用户 2026-11-22 明确要求）：
                   「客观题批完了、等录分」不做成第五态，而是靠右侧
                   「机器判 x/y」+「待复核 n」两列把事实摆出来。 -->
@@ -930,7 +946,7 @@ function onHeaderCommand(command: string): void {
             </template>
           </el-table-column>
           <!-- ★★ 新增（2026-11-22）：该生有多少条「机器判不准」。
-               没有这一列，「待人工录分」和「待复核」在名单上长得一样，
+               没有这一列，「待录分」和「待复核」在名单上长得一样，
                而前者要老师逐题录分、后者只要核一眼 AI 认的字。 -->
           <el-table-column label="待复核" width="88">
             <template #default="{ row }">
@@ -945,9 +961,12 @@ function onHeaderCommand(command: string): void {
               <span v-else class="zf-dim">—</span>
             </template>
           </el-table-column>
-          <!-- ★ 「待人工」改名「待录分」（2026-11-22）：与状态条、状态词
-               「待人工录分」用同一个词。之前三处用了三种说法
-               （待人工 / 待录分 / 待批改），老师对不上它们是不是一回事。 -->
+          <!-- ★★ 术语口径（2026-12-04 定稿，全站只此一份）：
+                 · 学生维度（整份卷，单位「人」）：待批改 / 待自动批改 / 待人工批改 / 已批改
+                 · 题目维度（一条作答，单位「题」）：未出分 / 机器已判 / 待复核 / 待录分 / 已录分
+               本列是**题目维度**，所以叫「待录分」；状态条的「待批改」是
+               **学生维度**。两者不能互换：原来状态条写「待录分 N 人」，
+               词是题的、单位是人的，老师会去找「哪 N 道题」。 -->
           <el-table-column label="待录分" width="88">
             <template #default="{ row }">
               <span
@@ -1028,11 +1047,13 @@ function onHeaderCommand(command: string): void {
           </div>
           <div>
             <div class="n ok">{{ progress.done }}</div>
-            <div class="l">已批改</div>
+            <!-- ★ 这里是**条**口径（人×题），不是整份卷：写「已批改」会与
+                 名单状态里的「已批改 N 人」撞词，两个数字还差着人数倍。 -->
+            <div class="l">已出分</div>
           </div>
           <div>
             <div class="n warn">{{ progress.needs_review }}</div>
-            <div class="l">待人工确认</div>
+            <div class="l">待复核</div>
           </div>
           <div>
             <div class="n">{{ machineJudged }}</div>
@@ -1042,10 +1063,10 @@ function onHeaderCommand(command: string): void {
       </div>
     </section>
 
-    <!-- ── 待人工确认队列 ── -->
+    <!-- ── 待复核队列（题目维度：机器判不准、要人核一眼的题） ── -->
     <section v-if="queue && queue.count" class="zf-card gw-queue">
       <div class="zf-card__head">
-        <h2 class="zf-card__title">待人工确认</h2>
+        <h2 class="zf-card__title">待复核</h2>
         <el-tag v-if="queue.count" type="warning" size="small">
           {{ queue.count }} 条
         </el-tag>

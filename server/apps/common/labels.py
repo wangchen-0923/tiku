@@ -29,22 +29,31 @@ STUDENT_STATUS_LABELS: dict[str, str] = {
     "PARTIAL": "部分完成",
 }
 
-#: 批改状态（规格 1.1）
+#: 批改状态（规格 1.1，**学生维度**：一名学生的一整份卷）
+#:
+#: ★★ 与前端 `web/src/api/grading.ts` 的 `GRADING_STATE_LABEL` **必须逐字一致**
+#:   （`scripts/verify_grading_terms.py` 会比对两张表，漂移就失败）。
+#:   本来是两处各写一份，改一边忘另一边不会报任何错 —— 界面和导出对不上，
+#:   而「导出里写着待人工录分、界面写着待人工批改」没人会当成 bug。
+#:   「待批改」是 PENDING_AUTO ∪ PENDING_MANUAL 的聚合词，不在这张表里。
 GRADING_STATE_LABELS: dict[str, str] = {
     "NOT_SUBMITTED": "未交卷",
     "PENDING_AUTO": "待自动批改",
-    "PENDING_MANUAL": "待人工录分",
+    "PENDING_MANUAL": "待人工批改",
     "DONE": "已批改",
 }
 
-#: 评分记录状态
+#: 评分记录状态（**题目维度**：一条作答 / 一道题）
+#:
+#: ★ `PENDING` 叫「未出分」而不是「待批改」：题目维度与学生维度不能同名，
+#:   否则「待批改 4」到底是 4 人还是 4 题永远说不清。
 SCORE_STATE_LABELS: dict[str, str] = {
-    "PENDING": "待批改",
-    "AUTO_GRADED": "已自动批改",
-    "NEEDS_REVIEW": "待人工确认",
-    "MANUAL_ENTERED": "已人工录分",
-    "TEACHER_CONFIRMED": "教师已确认",
-    "TEACHER_MODIFIED": "教师已改分",
+    "PENDING": "未出分",
+    "AUTO_GRADED": "机器已判",
+    "NEEDS_REVIEW": "待复核",
+    "MANUAL_ENTERED": "已录分",
+    "TEACHER_CONFIRMED": "已确认",
+    "TEACHER_MODIFIED": "已改分",
     "VOID": "已作废",
 }
 

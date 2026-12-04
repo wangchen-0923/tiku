@@ -41,6 +41,11 @@ class FigureAssetSerializer(ContentPermissionMixin, serializers.ModelSerializer)
     )
     view_kind_display = serializers.CharField(source="get_view_kind_display", read_only=True)
     asset_id = serializers.IntegerField(source="file_id", read_only=True)
+    created_by_id = serializers.IntegerField(read_only=True, allow_null=True)
+    #: 上传人显示名。★ 用 SerializerMethodField 而不是
+    #: `source="created_by.name"`：迁移前的图 `created_by` 为 NULL，
+    #: 点号取值会在 None 上中断（老数据的名字得先判定再取）。
+    created_by_name = serializers.SerializerMethodField()
 
     # ★★ 尺寸与字节数必须跟着返回，否则前端只能等图片下载完才知道比例，
     #   一屏 30 张图会先跳一下再归位。`media.Asset` 上传时已解析宽高
@@ -49,6 +54,16 @@ class FigureAssetSerializer(ContentPermissionMixin, serializers.ModelSerializer)
     width = serializers.IntegerField(source="file.width", read_only=True, default=None)
     height = serializers.IntegerField(source="file.height", read_only=True, default=None)
     byte_size = serializers.IntegerField(source="file.byte_size", read_only=True, default=None)
+
+    def get_created_by_name(self, obj: FigureAsset) -> str:
+        """上传人显示名。空串表示「未标注归属」，由前端决定怎么称呼。
+
+        ★ 字段是 `real_name`，不是 `name`：`User` 上没有 `name` 这一列。
+          写成 `user.name` 会 `AttributeError` —— 而这个错误只在**有图**的
+          列表里出现（空列表不触发序列化），最容易被当成「图库偶尔 500」。
+        """
+        user = obj.created_by
+        return user.real_name if user is not None else ""
 
     class Meta:
         model = FigureAsset
@@ -59,7 +74,8 @@ class FigureAssetSerializer(ContentPermissionMixin, serializers.ModelSerializer)
             "tags", "question_types",
             "family", "family_name", "family_role", "defect_kind",
             "source_type", "copyright_note", "usable_publicly", "status",
-            "course_id", "created_at", "updated_at", "can_edit",
+            "course_id", "created_by_id", "created_by_name",
+            "created_at", "updated_at", "can_edit",
         ]
         read_only_fields = ["created_at", "updated_at"]
 

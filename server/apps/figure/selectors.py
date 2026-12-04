@@ -38,6 +38,14 @@ class FigureSearchInput:
     view_kind: str = ""
     complexity_max: int | None = None
     only_usable: bool = True
+    #: ★ 只看某位教师上传的图（`None` = 全机构）。
+    #:
+    #: ★★ 图库与题库的默认口径**不一样**，这是刻意的：
+    #:   题库默认只看自己（私有资产，看得见就该改得动）；图库的**读**本来就是
+    #:   机构内共享的（借用同事画好的图是主要用法），所以默认仍是「全部本校」，
+    #:   按人筛选是**可选的收窄**。写权限不受影响，仍只认创建者。
+    #:   两者的共同点是：列表必须能看出「这张是谁的」，否则混排时分不清。
+    owner_id: int | None = None
 
 
 class FigureLibrary:
@@ -51,15 +59,14 @@ class FigureLibrary:
           混进关键词模糊匹配后，「曲柄」既可能命中标签也可能命中标题，
           老师无法预期结果为什么多出几条。
         """
-        qs = FigureAsset.objects.for_org(org_id).select_related("file", "family")
-        if cond.only_usable:
-            qs = qs.filter(status=LifecycleStatus.ACTIVE)
+        qs = FigureLibrary._base_queryset(
+            org_id=org_id, course_id=cond.course_id, only_usable=cond.only_usable
+        ).select_related("file", "family", "created_by")
         if cond.keyword:
             qs = qs.filter(Q(title__icontains=cond.keyword))
         # ★ 课程是**必填**字段，检索却没这一维，多门课的学校会把所有图混在
         #   一个列表里——老师看到的是「明明筛了机械基础，怎么冒出制图的图」。
-        if cond.course_id:
-            qs = qs.filter(course_id=cond.course_id)
+        #   （课程条件已收进 `_base_queryset`，与「按人筛选」的计数同源。）
         for t in cond.tags:
             qs = qs.filter(tags__contains=[t])
         if cond.node_id:
@@ -72,7 +79,66 @@ class FigureLibrary:
             qs = qs.filter(view_kind=cond.view_kind)
         if cond.complexity_max:
             qs = qs.filter(complexity__lte=cond.complexity_max)
+        # ★ 归属过滤放在最后、且只加一条 —— 它是「收窄」不是「另开一路」，
+        #   上面所有条件照旧生效，避免「按人筛选时其它筛选悄悄失效」。
+        #   `owner_id=0` 表示「未标注归属」（迁移前上传、课程本身无归属人）：
+        #   这批图确实存在，下拉里不给入口就只能靠翻页找，而各人的张数加起来
+        #   又对不上「全部」—— 那种差额没人会去查，只会觉得表不可信。
+        if cond.owner_id is not None and cond.owner_id:
+            qs = qs.filter(created_by_id=cond.owner_id)
+        elif cond.owner_id == 0:
+            qs = qs.filter(created_by__isnull=True)
         return qs.distinct().order_by("-updated_at")
+
+    @staticmethod
+    def creator_counts(
+        *, org_id: int, course_id: int | None = None, only_usable: bool = True
+    ) -> list[dict[str, Any]]:
+        """谁上传了图 + 各多少张 —— 「按人筛选」下拉的数据源。
+
+        ★★ 计数与列表**必须同源**：这里用的三个条件（机构 / 课程 / 可用）
+          与 `search()` 完全一致，否则下拉写「张三 12 张」、点进去只有 9 张，
+          老师会以为图丢了。所以两边共用同一段收窄逻辑（见 `_base_queryset`）。
+
+        ★ 不做「按机构一次拉全部教师再在内存里数」：那会返回几十个 0 张的账号，
+          下拉里全是选了等于没筛的选项。
+        """
+        qs = FigureLibrary._base_queryset(
+            org_id=org_id, course_id=course_id, only_usable=only_usable
+        )
+        rows = (
+            # ★ `User` 的显示名字段是 `real_name`（没有 `name` 列）。
+            qs.values("created_by_id", "created_by__real_name")
+            .annotate(n=Count("id"))
+            .order_by("-n", "created_by__real_name")
+        )
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            # 未回填创建人的历史图（迁移前上传）单人成组，用 `id=0` 表示。
+            # ★ 不能把它们并进任何一位教师 —— 那会把别人的工作量算到他头上；
+            #   也不能直接丢掉 —— 否则各人张数之和与「全部」对不上，
+            #   那种安静的差额没人会去查，只会让老师觉得列表不靠谱。
+            if r["created_by_id"] is None:
+                out.append({"id": 0, "name": "", "count": r["n"]})
+                continue
+            out.append({
+                "id": r["created_by_id"],
+                "name": r["created_by__real_name"] or "",
+                "count": r["n"],
+            })
+        return out
+
+    @staticmethod
+    def _base_queryset(
+        *, org_id: int, course_id: int | None, only_usable: bool
+    ) -> QuerySet[FigureAsset]:
+        """`search()` 与 `creator_counts()` 共用的收窄（防止两处口径漂移）。"""
+        qs = FigureAsset.objects.for_org(org_id)
+        if only_usable:
+            qs = qs.filter(status=LifecycleStatus.ACTIVE)
+        if course_id:
+            qs = qs.filter(course_id=course_id)
+        return qs
 
     @staticmethod
     def family_candidates(*, org_id: int, node_id: int | None = None) -> list[dict[str, Any]]:

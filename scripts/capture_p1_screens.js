@@ -271,7 +271,7 @@ async function panelState(c) {
 async function atFinalState(c) {
   return await evaluate(c, `(() => {
     const t = (document.querySelector('.panel--right') || {}).innerText || '';
-    return /已人工录分|教师已确认|教师已改分|已自动批改/.test(t);
+    return /已录分|已确认|已改分|机器已判/.test(t);
   })()`);
 }
 
@@ -329,7 +329,7 @@ async function main() {
   const landed = await evaluate(c, `(() => {
     const h = (document.querySelector('.panel--right') || {}).innerText || '';
     return {
-      graded: /已人工录分|教师已确认|教师已改分/.test(h),
+      graded: /已录分|已确认|已改分/.test(h),
       student: (document.querySelector('.panel--mid .panel__head') || {})
         .innerText?.split('\\n')[0] || '',
     };
@@ -365,16 +365,16 @@ async function main() {
     const t = document.body.innerText || '';
     return {
       savedMsg: (window.__zfMsgs || []).map(m => m.text),
-      state: (t.match(/已人工录分|教师已确认|教师已改分/) || [])[0] || '',
-      manualCount: (t.match(/已人工录分/) || []).length,
+      state: (t.match(/已录分|已确认|已改分/) || [])[0] || '',
+      manualCount: (t.match(/已录分/) || []).length,
     };
   })()`);
   console.log('[INFO] 保存后:', JSON.stringify(afterSave));
-  await shot(c, '04-保存后-已人工录分.png', 600);
+  await shot(c, '04-保存后-已录分.png', 600);
 
   // ④ 双评：开开关，换到一位**还没批过**的学生，再取建议
   //
-  // ★ 为什么要循环找：演示数据里前 8 人中有 3 人是「已人工录分」的。
+  // ★ 为什么要循环找：演示数据里前 8 人中有 3 人是「已录分」的。
   //   上一位刚保存完，按一次「下一份」很可能正好落在已定稿的那份上，
   //   后端会**正确地**拒绝覆盖并回「这一份已定稿，未覆盖教师结论」——
   //   于是第 06 张截图拍到的是拒绝提示而不是双评结果。

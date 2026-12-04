@@ -152,7 +152,7 @@ def _render_status_board(roster: dict) -> None:
             draw.text((hx, y + 14), str(val), font=small, fill=color)
         y += 52
     draw.text((48, y + 18),
-              "说明：含填空题的扫描卷客观题批完后为「待人工录分」；"
+              "说明：含填空题的扫描卷客观题批完后为「待人工批改」；"
               "counts.pending_grade 只算未批改完的已交卷学生。",
               font=small, fill=(100, 108, 120))
     img.save(OUT / "grading_states.png")

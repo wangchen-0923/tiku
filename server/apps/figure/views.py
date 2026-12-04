@@ -25,6 +25,7 @@ from apps.common.exceptions import ErrorCode, ZfError
 from apps.common.pagination import StandardPagination
 from apps.common.permissions import IsTeacherAccount
 from apps.common.responses import created, ok
+from apps.common.scoping import assert_content_writable
 
 from .models import FigureAsset, FigureFamily, FigureOptionSet, LifecycleStatus
 from .selectors import FigureLibrary, FigureSearchInput
@@ -67,6 +68,24 @@ def _int(q: dict, key: str) -> int | None:
         raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR, detail=f"参数 {key} 必须是整数")
 
 
+def _writable(request: Request, obj, what: str) -> None:
+    """图库写入口的统一判据：**只认创建者**（管理员也只读）。
+
+    ★★ 为什么必须补这一道（2026-12-04 回归时抓到）：
+      图库的读是机构内共享的 —— 老师看得见同事的图，界面也早就把别人的图
+      以只读抽屉打开（`can_edit=false`）。但**接口没拦**：实测拿别人的图 id
+      直接 PATCH 返回 200，改成功了。
+
+      这正是最糟的一类：界面上「只读」是真的、点上按钮也确实不能编辑，
+      于是没人会去试接口 —— 直到有人用 curl 或前端 bug 改掉了别人的图。
+      `can_edit` 与真正放行必须是**同一个判据**（`can_write_content`），
+      否则「只读」只是控件上的一个 `disabled`。
+
+    ★ 无主历史图（`created_by` 为空）按 `can_write_content` 的既有口径
+      放开给本校管理员接管，教师仍不行 —— 那条判据只写在这一处。
+    """
+    assert_content_writable(request.user, obj, what=what)
+
 # ══════════════════════════════════════════════════════════════
 #  底图
 # ══════════════════════════════════════════════════════════════
@@ -91,6 +110,9 @@ class FigureAssetListCreateView(APIView):
             view_kind=q.get("view_kind") or "",
             complexity_max=_int(q, "complexity_max"),
             only_usable=(q.get("all") != "1"),
+            # ★ 按人筛选（2026-12-04）：`owner_id=0` 是「未标注归属」，
+            #   与下拉里那一项同值，所以这里只校验整数、不改写语义。
+            owner_id=_int(q, "owner_id"),
         )
         qs = FigureLibrary.search(org_id=org_id, cond=cond)
         paginator = StandardPagination()
@@ -128,6 +150,42 @@ class FigureAssetListCreateView(APIView):
         )
 
 
+class FigureCreatorListView(APIView):
+    """`/api/v1/figures/creators/` 谁上传了图（按人筛选下拉的数据源）。
+
+    ★★ 为什么单独一个接口，而不是把 `creators` 塞进列表响应：
+      列表响应由 `StandardPagination` 统一包装（`items/total/next/previous`），
+      往里加字段要在每个分页视图各改一遍；而这份数据只在**筛选条**用，
+      与当前页无关，翻页时不该重复下发。
+
+    ★ 计数口径与列表同源（同一个 `_base_queryset`），所以下拉里的
+      「张三 12 张」点进去一定是 12 张 —— 两处各数一遍迟早漂移，
+      而漂移的表现只是「数字对不上」，没人会报这个 bug。
+
+    ★ 只返回**有图的人**（外加 `id=0` 的「未标注归属」那一组）：
+      把机构里几十个 0 张的账号列进下拉，等于给一堆「选了没反应」的选项。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request) -> Response:
+        # 机构判据与列表同一个（`_org_id`）：平台管理员没有机构，
+        # 这条与 `/figures/assets/` 的行为保持一致 —— 同一页上的两个请求
+        # 不该一个 403 一个 200，否则前端只能显示半页。
+        q = request.query_params
+        rows = FigureLibrary.creator_counts(
+            org_id=_org_id(request),
+            course_id=_int(q, "course_id"),
+            only_usable=(q.get("all") != "1"),
+        )
+        # `is_me` 由后端标：前端拿 id 跟登录用户比也行，但那样「我」这个标签
+        # 就依赖前端会话状态；后端标一次，下拉文案不必自己判断。
+        me = request.user.pk
+        for r in rows:
+            r["is_me"] = r["id"] == me
+        return ok({"items": rows})
+
+
 class FigureAssetDetailView(APIView):
     """`/api/v1/figures/assets/{id}/` 详情 / 改 / 软删。"""
 
@@ -149,6 +207,7 @@ class FigureAssetDetailView(APIView):
 
     def patch(self, request: Request, pk: int) -> Response:
         obj = self._get(request, pk)
+        _writable(request, obj, "图片")
         s = FigureAssetUpdateSerializer(data=request.data, partial=True)
         s.is_valid(raise_exception=True)
         for k, v in dict(s.validated_data).items():
@@ -168,6 +227,7 @@ class FigureAssetDetailView(APIView):
           而正在用它的老师只会看到「选项少了一个」。
         """
         obj = self._get(request, pk)
+        _writable(request, obj, "图片")
         if obj.family_id:
             raise ZfError(
                 ErrorCode.COMMON_VALIDATION_ERROR,
@@ -220,6 +280,7 @@ class FigureAssetNodeView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         obj = self._get(request, pk)
+        _writable(request, obj, "图片")
         node_id = request.data.get("node_id")
         if not isinstance(node_id, int):
             raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR, detail="node_id 必须是整数")
@@ -228,6 +289,7 @@ class FigureAssetNodeView(APIView):
 
     def delete(self, request: Request, pk: int) -> Response:
         obj = self._get(request, pk)
+        _writable(request, obj, "图片")
         node_id = _int(request.query_params.dict(), "node_id")
         if not node_id:
             raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR, detail="缺少 node_id")
@@ -253,6 +315,7 @@ class FigureAnnotationView(APIView):
         obj = FigureAsset.objects.for_org(org_id).filter(pk=pk).first()
         if obj is None:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="图片不存在")
+        _writable(request, obj, "图片")
         s = FigureAnnotationUpsertSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         v = dict(s.validated_data)
@@ -326,6 +389,11 @@ class FigureFamilyListCreateView(APIView):
             knowledge_node_id=v.get("knowledge_node_id"),
             status=v.get("status") or LifecycleStatus.DRAFT,
             note=v.get("note") or "",
+            # ★★ 归属必须在这里写（2026-12-04）：`created_by` 是图库写权限的
+            #   唯一依据，漏写就是一条谁都改不了的族（除了管理员）。
+            #   「新建时忘了写归属」不会报任何错，只会在下次编辑时变成 403 ——
+            #   而那时老师已经把它当成「系统不让我改我自己的族」了。
+            created_by_id=request.user.pk,
         )
         fam.full_clean()
         fam.save()
@@ -354,6 +422,7 @@ class FigureFamilyDetailView(APIView):
         )
         if fam is None:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="图族不存在")
+        _writable(request, fam, "图族")
         if "view_kind" in request.data and request.data["view_kind"] != fam.view_kind:
             raise ZfError(
                 ErrorCode.FIGURE_FAMILY_MISMATCH,
@@ -396,6 +465,7 @@ class FigureFamilyDetailView(APIView):
         )
         if fam is None:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="图族不存在")
+        _writable(request, fam, "图族")
         n = FigureFamilyService.delete(family=fam)
         return ok(
             {"id": pk, "released_members": n},
@@ -430,10 +500,14 @@ class FigureFamilyMemberView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         fam = self._family(request, pk)
+        _writable(request, fam, "图族")
         s = FamilyMemberAddSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         v = dict(s.validated_data)
         asset = self._asset(request, v["asset_id"])
+        # ★ 入族写的是**这张图**的 `family_id` / `family_role`，
+        #   所以别人的图也不能被塞进我的族 —— 那是在改别人的资产。
+        _writable(request, asset, "图片")
         FigureFamilyService.add_member(
             family=fam, asset=asset, role=v["role"], defect_kind=v.get("defect_kind") or ""
         )
@@ -455,10 +529,12 @@ class FigureFamilyMemberView(APIView):
           `FIGURE.FAMILY_INCOMPLETE`。
         """
         fam = self._family(request, pk)
+        _writable(request, fam, "图族")
         s = FamilyMemberPatchSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         v = dict(s.validated_data)
         asset = self._asset(request, v["asset_id"])
+        _writable(request, asset, "图片")
         FigureFamilyService.update_member(
             family=fam,
             asset=asset,
@@ -478,12 +554,14 @@ class FigureFamilyMemberView(APIView):
 
     def delete(self, request: Request, pk: int) -> Response:
         fam = self._family(request, pk)
+        _writable(request, fam, "图族")
         asset_id = _int(request.query_params.dict(), "asset_id")
         if not asset_id:
             raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR, detail="缺少 asset_id")
         asset = FigureAsset.objects.for_org(_org_id(request)).filter(pk=asset_id).first()
         if asset is None or asset.family_id != fam.pk:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="该图不在这个族里")
+        _writable(request, asset, "图片")
         FigureFamilyService.remove_member(asset=asset)
         return ok(
             {"family_id": fam.pk, "completeness": FigureFamilyService.completeness(family=fam)},
@@ -513,6 +591,9 @@ class FigureOptionSetCreateView(APIView):
         )
         if fam is None:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="图族不存在")
+        # 选项组只是从族里取 4 张图排出来，不改族本身；但它是「我的族」的
+        # 产物，别人的族不该被拿来出题（选项组会记 family_id，事后分不清谁的）。
+        _writable(request, fam, "图族")
         # ★ 绑定题目时先确认题目属于本机构：否则要么在 service 里抛成 500，
         #   要么更糟——把 A 校的题目 id 绑进 B 校的选项组。
         qid = v.get("question_id")

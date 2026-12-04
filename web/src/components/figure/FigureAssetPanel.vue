@@ -48,6 +48,19 @@ const figureType = ref('')
 const viewKind = ref('')
 /** ★ 默认**只看启用**：草稿是「传了还没打标」的半成品，混在列表里会让人以为题库脏 */
 const onlyUsable = ref(true)
+/**
+ * 上传人筛选（2026-12-04）。
+ *
+ * ★★ 默认「全部人」而不是「我」：图库的**读**是机构内共享的
+ *   （借用同事画好的图是主要用法），默认收窄到自己会让库里突然只剩几张。
+ *   这与题库「默认只看自己」的差别是有意的 —— 题库是私有资产，
+ *   图库是共享素材；两者共同的底线是**列表必须看得出这张是谁的**。
+ *
+ * ★ `undefined` = 全部；`0` = 未标注归属（历史图）。不要用 `null`：
+ *   el-select 的 clearable 会把它清成 `undefined`，两套空值会漏同步。
+ */
+const ownerId = ref<number | undefined>(undefined)
+const creators = ref<F.FigureCreator[]>([])
 const uploading = ref(false)
 
 const fileInput = ref<HTMLInputElement | null>(null)
@@ -71,6 +84,7 @@ async function load(): Promise<void> {
       q: keyword.value.trim() || undefined,
       figure_type: figureType.value || undefined,
       view_kind: viewKind.value || undefined,
+      owner_id: ownerId.value,
       all: onlyUsable.value ? undefined : 1,
       page: page.value,
       page_size: PAGE_SIZE,
@@ -84,29 +98,89 @@ async function load(): Promise<void> {
   }
 }
 
+/**
+ * 拉「上传人」下拉的选项。
+ *
+ * ★ 与列表同时机（课程/可用态变化时）刷新：计数口径里包含课程与可用态，
+ *   只拉一次会让「勾了只看可用」之后下拉的数字对不上列表。
+ * ★ 失败不弹错、只留空下拉：筛选项拉不到不该把整页变成错误页，
+ *   列表本身还是能用的。
+ */
+async function loadCreators(): Promise<void> {
+  if (!props.courseId) {
+    creators.value = []
+    return
+  }
+  try {
+    const res = await F.listFigureCreators({
+      course_id: props.courseId,
+      all: onlyUsable.value ? undefined : 1,
+    })
+    creators.value = res.items
+    // ★ 当前选中的那位已经一张图都没有了（刚被删/改了状态）时要把筛选清掉，
+    //   否则列表显示空、下拉里也找不到这个人，老师会以为图全没了。
+    if (
+      ownerId.value !== undefined
+      && ownerId.value !== 0
+      && !res.items.some((c) => c.id === ownerId.value)
+    ) {
+      ownerId.value = undefined
+    }
+  } catch {
+    creators.value = []
+  }
+}
+
+function creatorLabel(c: F.FigureCreator): string {
+  const who = c.id === 0 ? '未标注归属' : (c.is_me ? `我（${c.name}）` : c.name)
+  return `${who} · ${c.count}`
+}
+
+/**
+ * 上传人变化。
+ *
+ * ★ 清空时 el-select 在不同版本里可能给 `''`、`null` 或 `undefined`。
+ *   只把 `undefined` 当「全部」，另外两种会让接口收到 `?owner_id=`（空串），
+ *   而 `hasFilters` 又会一直显示「清除筛选」—— 界面上看不出任何区别，
+ *   只是筛选条永远清不干净。所以在这里统一收回 `undefined`。
+ */
+function onOwnerChange(v: unknown): void {
+  if (v === '' || v === null) ownerId.value = undefined
+  applyFilters()
+}
+
 watch(() => props.courseId, () => {
   page.value = 1
   void load()
+  void loadCreators()
 }, { immediate: true })
 
 /** 筛选项变了回第一页 —— 否则「第 3 页 + 新条件只有 1 页」会显示空列表。 */
 function applyFilters(): void {
   page.value = 1
   void load()
+  // ★ 可用态参与计数口径（下拉里的张数），必须跟列表一起刷新。
+  void loadCreators()
 }
 
 function clearFilters(): void {
   keyword.value = ''
   figureType.value = ''
   viewKind.value = ''
+  ownerId.value = undefined
   onlyUsable.value = true
   applyFilters()
 }
 
 const hasFilters = computed(
   () =>
-    Boolean(keyword.value || figureType.value || viewKind.value) ||
-    !onlyUsable.value,
+    Boolean(
+      keyword.value
+      || figureType.value
+      || viewKind.value
+      || ownerId.value !== undefined,
+    )
+    || !onlyUsable.value,
 )
 
 function pickFiles(): void {
@@ -194,6 +268,22 @@ defineExpose({ reload: load })
           :value="o.value"
         />
       </el-select>
+      <!-- 上传人（2026-12-04）：本校所有图混排时唯一能把「谁的」分开的入口。
+           值为 0 的那一项是历史图（迁移前上传、没有归属人）。 -->
+      <el-select
+        v-model="ownerId"
+        placeholder="上传人"
+        clearable
+        class="fp__sel fp__sel--who"
+        @change="onOwnerChange"
+      >
+        <el-option
+          v-for="c in creators"
+          :key="c.id"
+          :label="creatorLabel(c)"
+          :value="c.id"
+        />
+      </el-select>
       <el-checkbox v-model="onlyUsable" @change="applyFilters">
         只看可用
       </el-checkbox>
@@ -253,6 +343,11 @@ defineExpose({ reload: load })
               <span v-if="a.can_edit === false" class="fcard__ro">只读</span>
             </div>
             <div class="fcard__meta">{{ metaLine(a) }}</div>
+            <!-- 上传人：别人的图才显示 —— 自己的图写「我」是噪音，
+                 而别人的图不写名字，老师就不知道该找谁改。 -->
+            <div v-if="a.can_edit === false" class="fcard__who">
+              {{ a.created_by_name || '未标注归属' }}
+            </div>
             <div v-if="a.family_name" class="fcard__family">
               {{ a.family_name }}
               <span class="zf-dim">· 族内 {{ a.family_role === 'CORRECT' ? '正确' : a.family_role === 'DISTRACTOR' ? '干扰' : '无关' }}</span>
@@ -309,6 +404,10 @@ defineExpose({ reload: load })
 
 .fp__sel--sm {
   width: 104px;
+}
+
+.fp__sel--who {
+  width: 168px;
 }
 
 .fp__spacer {
@@ -403,6 +502,15 @@ defineExpose({ reload: load })
 .fcard__family {
   font-size: 12px;
   color: var(--zf-text-secondary);
+}
+
+/* 上传人：比正文弱一档 —— 它是「找谁改」的线索，不是主角 */
+.fcard__who {
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--zf-text-tertiary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .fcard__tags {

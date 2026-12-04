@@ -76,6 +76,14 @@ export interface FigureAsset {
   usable_publicly: boolean
   status: LifecycleStatus
   course_id: number
+  /** 上传人（`0`/`null` = 未标注归属的历史图） */
+  created_by_id: number | null
+  /**
+   * 上传人显示名。空串表示「未标注归属」。
+   * ★ 图库的读是机构内共享的，列表默认混排所有人 —— 卡片上不写是谁的，
+   *   老师就没法判断「这张能不能改、找谁改」。
+   */
+  created_by_name: string
   created_at: string
   updated_at: string
   /**
@@ -154,6 +162,12 @@ export function listFigures(params: {
   figure_type?: string
   view_kind?: string
   complexity_max?: number
+  /**
+   * 只看某位教师上传的图。
+   * ★ `0` 是「未标注归属」（迁移前上传的历史图），与 `listFigureCreators()`
+   *   里那一项的 `id` 同值 —— 不要把它当「没传」丢掉，否则那一批图没有任何入口。
+   */
+  owner_id?: number
   /** 传 1 连草稿/归档一起看 */
   all?: 1
   page?: number
@@ -163,6 +177,29 @@ export function listFigures(params: {
     ...params,
     tags: params.tags?.length ? params.tags.join(',') : undefined,
   })
+}
+
+/** 「按人筛选」下拉的一项。 */
+export interface FigureCreator {
+  /** `0` = 未标注归属（历史图） */
+  id: number
+  /** 显示名；`id=0` 时为空串 */
+  name: string
+  count: number
+  is_me: boolean
+}
+
+/**
+ * 谁上传了图（下拉选项）。
+ *
+ * ★ 计数与列表同源（后端同一个收窄），所以「张三 12 张」点进去就是 12 张。
+ * ★ 只返回有图的人 —— 几十个 0 张的账号只会让下拉变长、选了没反应。
+ */
+export function listFigureCreators(params: {
+  course_id?: number
+  all?: 1
+} = {}) {
+  return http.get<{ items: FigureCreator[] }>('/api/v1/figures/creators/', params)
 }
 
 export function getFigure(id: number) {

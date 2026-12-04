@@ -14,6 +14,7 @@ from .views import (
     FigureAssetDetailView,
     FigureAssetListCreateView,
     FigureAssetNodeView,
+    FigureCreatorListView,
     FigureFamilyDetailView,
     FigureFamilyListCreateView,
     FigureFamilyMemberView,
@@ -24,6 +25,9 @@ from .views import (
 urlpatterns = [
     # 底图
     path("assets/", FigureAssetListCreateView.as_view(), name="figure-assets"),
+    # ★ 「谁上传了图」放在 `assets/` **之后**、成员路由之前：
+    #   它是筛选条的选项来源，不是某张图的子资源。
+    path("creators/", FigureCreatorListView.as_view(), name="figure-creators"),
     path("assets/<int:pk>/", FigureAssetDetailView.as_view(), name="figure-asset-detail"),
     path("assets/<int:pk>/nodes/", FigureAssetNodeView.as_view(), name="figure-asset-nodes"),
     path(
