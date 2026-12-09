@@ -133,32 +133,33 @@ const router = createRouter({
       meta: { title: '真题录入' },
     },
     {
+      // ★ 2026-12-06（方案 51）：知识体系与知识库合并为一个「知识库」。
+      //   结构页：可拖宽的树（第五层是卡）+ 卡详情。
       path: '/knowledge',
       name: 'Knowledge',
-      component: () => import('@/views/KnowledgeView.vue'),
-      meta: { title: '知识体系' },
+      component: () => import('@/views/KnowledgeHubView.vue'),
+      meta: { title: '知识库' },
     },
     {
-      // ★★ 知识体系**管理**（计划 U10，2026-10-21）。
-      //
-      //   与 `/knowledge` 分开的理由不是「页面太长」，而是**动作性质不同**：
-      //   浏览页是天天打开的运营台，管理页一学期动几次。
-      //   把「删除知识点」放在天天看的那一页上，迟早误点。
-      //
-      //   ★★ 2026-11-22（批次 B）口径变了：**minLevel 从 SCHOOL 降到 TEACHER**。
-      //
-      //   旧理由「课程是全校共用资产，教师在它下面增删会让编号被随手改掉」
-      //   成立的前提是「全校只有一棵树」。现在每位教师有自己的树
-      //   （D6：教师账号一开始就是干净的），他改自己的编号不影响任何人。
-      //   而如果这一页仍然只有管理员能进，教师就**没法建自己的课**，
-      //   也就没法挂载公共课程 —— 整个批次 B 对他等于不存在。
-      // ★ 独立知识库板块（方案第七/八节）：资料 → 原文块 → 知识卡 → 题目引文。
-      //   与「知识体系」（课程树/知识点）分开：前者是上传的教材资料，
-      //   后者是结构化的知识点树，两种数据、两种动作，不混在一页。
+      // ★ 2026-12-06（方案 51 §7.3）：资料页只留「资料 / 知识点段 / 候选动作」。
+      //   块列表、块质量、语义回挂、重切块五个入口随块一起删除；
+      //   旧页 `KnowledgeBaseView.vue` 已删——留着就是同一份数据的第二套实现。
+      path: '/knowledge/sources',
+      name: 'KnowledgeSources',
+      component: () => import('@/views/KnowledgeSourcesView.vue'),
+      meta: { title: '资料', minLevel: LEVEL.TEACHER },
+    },
+    {
+      // 审核：新卡与重构候选同队列，采纳在此发生。
+      path: '/knowledge/reviews',
+      name: 'KnowledgeReviews',
+      component: () => import('@/views/KnowledgeReviewsView.vue'),
+      meta: { title: '审核', minLevel: LEVEL.TEACHER },
+    },
+    {
+      // 旧地址重定向：外部收藏的 /knowledge/base 不能 404。
       path: '/knowledge/base',
-      name: 'KnowledgeBase',
-      component: () => import('@/views/KnowledgeBaseView.vue'),
-      meta: { title: '知识库', minLevel: LEVEL.TEACHER },
+      redirect: { name: 'KnowledgeSources' },
     },
     {
       path: '/knowledge/manage',

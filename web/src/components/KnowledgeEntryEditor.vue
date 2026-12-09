@@ -397,9 +397,12 @@ async function remove(row: KnowledgeEntry): Promise<void> {
       <article v-for="row in entries" :key="row.id" class="ke__row">
         <div class="ke__main">
           <div class="ke__line1">
-            <el-tag size="small" effect="plain">
-              {{ K.ENTRY_TYPE_LABEL[row.entry_type] ?? row.entry_type }}
-            </el-tag>
+            <!-- ★ 徽标只表达 AI 生题白名单语义；8 类中文名在编辑器下拉里看。 -->
+            <el-tag
+              size="small" effect="plain"
+              :type="K.isCoreEntryType(row.entry_type) ? undefined : 'info'"
+              :title="`条目类型：${K.ENTRY_TYPE_LABEL[row.entry_type] ?? row.entry_type}`"
+            >{{ K.entryTypeBadge(row.entry_type) }}</el-tag>
             <span class="ke__rowtitle">{{ row.title || '（无标题）' }}</span>
             <el-tag size="small" effect="plain" type="info">
               v{{ row.current_version_no ?? 1 }}
@@ -505,6 +508,9 @@ async function remove(row: KnowledgeEntry): Promise<void> {
                       :label="label" :value="key"
                     />
                   </el-select>
+                  <p class="ke__type-tip">
+                    只有「概念」「定理·公式」进入 AI LIMITED 生题白名单；其他类型不影响证据链、组卷与掌握度。
+                  </p>
                 </el-form-item>
                 <el-form-item label="标题">
                   <el-input
@@ -702,6 +708,7 @@ async function remove(row: KnowledgeEntry): Promise<void> {
 .ke__edit { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; }
 .ke__pane { min-width: 0; }
 .ke__pane :deep(.el-form-item__label) { white-space: nowrap; }
+.ke__type-tip { margin: 2px 0 0; font-size: 12px; line-height: 1.5; color: var(--zf-text-secondary, #6b7280); }
 .ke__pane--src { border-left: 1px solid var(--zf-border, #e5e7eb); padding-left: 18px; max-height: 62vh; overflow-y: auto; }
 .ke__srchead { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .ke__srctitle { font-size: 13px; font-weight: 600; display: flex; align-items: baseline; gap: 6px; }

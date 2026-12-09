@@ -25,6 +25,7 @@ import { computed, reactive, ref, watch } from 'vue'
 
 import * as Q from '@/api/questionbank'
 import type { OptionInput, QuestionDetail } from '@/api/questionbank'
+import * as K from '@/api/knowledge'
 import {
   listQuestionEvidences,
   type QuestionEvidenceItem,
@@ -91,6 +92,70 @@ const evidencesLoaded = ref(false)
 const evidencesLoading = ref(false)
 const evidencesError = ref('')
 let evidenceSeq = 0  // 切换题目时丢弃过期响应，避免旧题依据串到新题
+
+// ── 依据卡（方案 51 §S5）：显式绑卡 + 绑知识点覆盖的卡 ──
+// ★ 与上面的「依据」区不是一件事：那边是**引文证据**（某条引文在原文哪里），
+//   这里是**依据了哪几张卡**。两个都要，因为绑卡决定"该用哪些卡"，
+//   引文证据决定"引的那句话真的在教材里"。
+const cardRefs = ref<Array<{ id: number; entry_id: number; title: string; version_no: number; source: string }>>([])
+const cardScope = ref<K.CardScope | null>(null)
+const cardLoading = ref(false)
+const cardPickOpen = ref(false)
+const cardPickQ = ref('')
+/** 当前题目 id（`load(id)` 写入）：绑/解绑要用它，不能从 props 直接读 */
+const currentId = ref<number | null>(null)
+let cardSeq = 0
+
+const pickableCards = computed(() => {
+  const bound = new Set(cardRefs.value.map((r) => r.entry_id))
+  const q = cardPickQ.value.trim()
+  return (cardScope.value?.cards ?? [])
+    .filter((c) => !bound.has(c.id))
+    .filter((c) => !q || c.title.includes(q))
+    .slice(0, 40)
+})
+
+async function loadCardScope(id: number): Promise<void> {
+  const seq = ++cardSeq
+  cardLoading.value = true
+  try {
+    const [refs, scope] = await Promise.all([
+      K.listQuestionEntryRefs(id), K.getQuestionCardScope(id),
+    ])
+    if (seq !== cardSeq) return
+    cardRefs.value = refs
+    cardScope.value = scope
+  } catch {
+    if (seq !== cardSeq) return
+    // 依据卡是增强信息，失败不打断详情
+    cardRefs.value = []
+    cardScope.value = null
+  } finally {
+    if (seq === cardSeq) cardLoading.value = false
+  }
+}
+
+async function bindCard(entryId: number): Promise<void> {
+  if (!currentId.value) return
+  try {
+    await K.bindQuestionEntry(currentId.value, entryId)
+    cardPickOpen.value = false
+    cardPickQ.value = ''
+    await loadCardScope(currentId.value)
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '绑定失败')
+  }
+}
+
+async function unbindCard(refId: number): Promise<void> {
+  if (!currentId.value) return
+  try {
+    await K.unbindQuestionEntry(currentId.value, refId)
+    await loadCardScope(currentId.value)
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '解绑失败')
+  }
+}
 
 /** 逐条引文的校验态文案（★ 不写「内容已被教材背书」——只是引文核对）。 */
 function verifyLabel(state: QuestionEvidenceItem['verify_state']): string {
@@ -561,6 +626,7 @@ function loadIntoForm(d: QuestionDetail): void {
 }
 
 async function load(id: number): Promise<void> {
+  currentId.value = id
   loading.value = true
   error.value = ''
   // ★ 竞态修复：在 await 之前就清掉旧题依据，避免旧题响应晚到串到新题。
@@ -570,6 +636,10 @@ async function load(id: number): Promise<void> {
   evidencesError.value = ''
   evidences.value = []
   evidencesDoc.value = []
+  cardSeq += 1
+  cardRefs.value = []
+  cardScope.value = null
+  cardPickOpen.value = false
   try {
     const d = await Q.getQuestion(id)
     detail.value = d
@@ -577,6 +647,7 @@ async function load(id: number): Promise<void> {
     mode.value = 'view'
     // ★ 依据区按需加载，与题目主体并行；失败只在区内说明，不影响题干/选项。
     void loadEvidences(id)
+    void loadCardScope(id)
     // ★ 从这里开始算「老师盯着配图看了多久」：批量确认要用它算
     //   `per_figure_seconds`。放在加载完成之后、渲染之前，
     //   比「抽屉打开」更准一点（打开时还在转圈）。
@@ -1115,6 +1186,49 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
           </div>
         </section>
 
+        <!-- ── 依据卡（方案 51）：这张题依据了哪几张卡 ── -->
+        <section v-if="cardScope" class="qd__sec">
+          <h4 class="qd__h">
+            依据卡
+            <span class="zf-dim">
+              显式 {{ cardRefs.length }} 张
+              <template v-if="cardScope.from_nodes.length">
+                · 绑知识点覆盖 {{ cardScope.from_nodes.length }} 张
+              </template>
+              · 实际依据 {{ cardScope.all.length }} 张
+            </span>
+          </h4>
+          <div v-if="cardLoading" class="zf-dim">读取中…</div>
+          <template v-else>
+            <div v-if="cardRefs.length" class="qd__cards">
+              <div v-for="r in cardRefs" :key="r.id" class="qd__card">
+                <span class="qd__card-t">{{ r.title || `卡 ${r.entry_id}` }}</span>
+                <span class="zf-dim">v{{ r.version_no }} · {{ r.source === 'AI' ? 'AI 引用' : '手工绑定' }}</span>
+                <el-button link size="small" type="danger" @click="unbindCard(r.id)">解绑</el-button>
+              </div>
+            </div>
+            <p v-else class="zf-dim">
+              这道题还没显式绑卡{{ cardScope.from_nodes.length
+                ? `；它绑的知识点覆盖 ${cardScope.from_nodes.length} 张卡，那 ${cardScope.from_nodes.length} 张都会作为依据`
+                : '，也没有绑知识点' }}
+            </p>
+            <div class="qd__cardpick">
+              <el-button link size="small" @click="cardPickOpen = !cardPickOpen">
+                {{ cardPickOpen ? '收起' : '绑定卡' }}
+              </el-button>
+              <template v-if="cardPickOpen">
+                <el-input v-model="cardPickQ" size="small" placeholder="按标题筛选" style="width: 180px" />
+                <div v-if="pickableCards.length" class="qd__cardlist">
+                  <button v-for="c in pickableCards" :key="c.id" class="qd__cardopt" @click="bindCard(c.id)">
+                    {{ c.title || `卡 ${c.id}` }}
+                  </button>
+                </div>
+                <span v-else class="zf-dim">该题绑定的知识点下没有可绑的卡</span>
+              </template>
+            </div>
+          </template>
+        </section>
+
         <!-- ── 依据（P3：逐条 QuestionEvidenceRef → 原文块） ── -->
         <!-- ★ 文案只说「引文核实存在于原文」，不写「内容已被教材背书」；
              FLAGGED / DEPRECATED 块带警示，历史标记注明来自旧 revision。 -->
@@ -1607,6 +1721,13 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
   font-size: var(--zf-text-xs);
 }
 /* ── P3 依据区：引文 → 原文块 + 上下文 + 校验态 ── */
+.qd__cards { display: flex; flex-direction: column; gap: 4px; }
+.qd__card { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
+.qd__card-t { flex: 1; }
+.qd__cardpick { display: flex; align-items: center; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
+.qd__cardlist { display: flex; flex-wrap: wrap; gap: 6px; max-height: 140px; overflow: auto; }
+.qd__cardopt { font-size: 11.5px; padding: 3px 8px; border: 1px solid var(--zf-border-strong); border-radius: 999px; background: #fff; cursor: pointer; }
+.qd__cardopt:hover { border-color: var(--zf-accent); color: var(--zf-accent); }
 .qd__evidence {
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 6px;

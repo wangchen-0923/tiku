@@ -534,6 +534,8 @@ export interface KnowledgeEntry {
   node_ids: number[]
   status: string
   adopted_count: number
+  /** 被 AI 生成引用的次数（后端 `cited_count`；老接口可能不返回） */
+  cited_count?: number
   created_at: string
   updated_at: string
   /** 归属老师；`null` = 学校统一导入的公共条目 */
@@ -903,16 +905,30 @@ export async function reviewTag(
 //  展示辅助
 // ══════════════════════════════════════════════════
 
-/** 知识库条目的 8 种类型（设计文档 2.5）。 */
+/** 知识条目的 8 种类型。★ 与后端 `KnowledgeEntryType` 一一对应，
+ *  不保留前端旧枚举（PRINCIPLE/PROCEDURE/PARAMETER/FORMULA/SAFETY）：
+ *  那些值后端不认，会在 parse 阶段回落 CONCEPT、commit 阶段直接 400。 */
 export const ENTRY_TYPE_LABEL: Record<string, string> = {
-  CONCEPT: '概念定义',
-  PRINCIPLE: '原理规律',
-  PROCEDURE: '操作步骤',
-  PARAMETER: '参数标准',
-  FORMULA: '公式',
+  CONCEPT: '概念',
+  THEOREM: '定理·公式',
+  METHOD: '方法',
   EXAMPLE: '例题',
-  SAFETY: '安全规程',
   COMMON_ERROR: '常见错误',
+  SYLLABUS: '考纲要求',
+  EXPERIMENT: '实验·实训',
+  REFERENCE: '参考资料',
+}
+
+/** AI 生题 LIMITED 模式的依据白名单（后端 `core_covered_nodes()` 只认这两类）。 */
+export const CORE_ENTRY_TYPES: readonly string[] = ['CONCEPT', 'THEOREM']
+
+export function isCoreEntryType(entryType: string): boolean {
+  return CORE_ENTRY_TYPES.includes(entryType)
+}
+
+/** 列表徽标只表达「能否作为 AI 生题依据」，不再把 8 类当内容类别标签展示。 */
+export function entryTypeBadge(entryType: string): string {
+  return isCoreEntryType(entryType) ? '核心依据' : '辅助材料'
 }
 
 export const ENTRY_SOURCE_LABEL: Record<string, string> = {
@@ -1153,6 +1169,9 @@ export interface KnowledgeDocumentItem {
   course_name: string
   source_filename: string
   parse_status: DocumentParseStatus
+  /** ★ 2026-12-05：切块前的 AI 原文整理状态。 */
+  normalize_status?: 'PENDING' | 'RUNNING' | 'DONE' | 'FAILED' | 'SKIPPED'
+  normalized_at?: string | null
   visibility: KnowledgeVisibility
   page_count: number
   char_count: number
@@ -1353,7 +1372,16 @@ export async function uploadKnowledgeDocument(
   file: File, title: string, visibility: KnowledgeVisibility, courseId: number,
 ): Promise<KnowledgeDocumentItem & {
   warnings: string[]
-  extract: { document_id: number; block_count: number; created_blocks: number; full_text_sha256: string; parse_status: string }
+  /** ★ 2026-12-05：上传后先 AI 整理，返回该字段供前端轮询详情。 */
+  normalize_run_id?: number
+  extract: {
+    document_id: number
+    block_count: number
+    normalize_run_id?: number
+    created_blocks?: number
+    full_text_sha256?: string
+    parse_status?: string
+  }
 }> {
   const fd = new FormData()
   fd.append('file', file)
@@ -1569,4 +1597,380 @@ export async function collectEvidence(nodeIds: number[]): Promise<{
   return http.get('/api/v1/knowledge/evidence/collect/', {
     node_ids: nodeIds.join(','),
   })
+}
+
+// ══════════════════════════════════════════════════════════════
+//  块质量治理（2026-12-06，方案 49 §B3）
+// ══════════════════════════════════════════════════════════════
+
+/** 块质量总览 + 缺陷清单。★ 老师据此判断"依据不足"是模型问题还是块问题。 */
+export interface BlockQualityOverview {
+  document_id: number
+  revision: number
+  blocks: number
+  grade_dist: Record<string, number>
+  /** 有缺陷标记的块（含 TAIL 这种零宽信息标记） */
+  defect_blocks: number
+  /** 真的降级了的块（B/C）—— 与上面分开报，避免"189 个块有问题"的误读 */
+  degraded_blocks: number
+  /** 只有 TAIL 标记的块：块尾是图注/表格/公式，教材常态，不影响判定 */
+  info_blocks: number
+  items: Array<{
+    block_id: number
+    seq: number
+    page_no: number | null
+    grade: string
+    defects: Array<{ code: string; start: number; end: number; text: string }>
+  }>
+}
+
+export async function getBlockQuality(
+  id: number,
+): Promise<BlockQualityOverview> {
+  return http.get<BlockQualityOverview>(
+    `/api/v1/knowledge/documents/${id}/quality/`)
+}
+
+/** AI 修订建议（只出建议，不写库）。 */
+export type BlockReviseResult = {
+  document_id: number
+  candidates: number
+  accepted: number
+  items: Array<{
+    block_id: number
+    seq: number
+    page_no: number | null
+    grade: string
+    accepted: boolean
+    /** 整块校验没过、按单条落地了若干条 */
+    partial: boolean
+    changes: Array<{ before: string; after: string; basis: string }>
+    rejected: Array<{ reason: string; preview: string }>
+    uncertain: string[]
+    before: string
+    after: string
+    status: string | null
+  }>
+}
+
+export async function reviseDocumentBlocks(
+  id: number, body?: { limit?: number },
+): Promise<BlockReviseResult> {
+  return http.post(`/api/v1/knowledge/documents/${id}/revise/`, body || {})
+}
+
+/** AI 语义回挂（只写 SUPPORT 且证据可反查的）。 */
+export type SemanticMountResult = {
+  document_id: number
+  pending: number
+  supported: number
+  errors: number
+  written: number
+  dry_run: boolean
+  results: Array<{
+    entry_id: number
+    verdict: string
+    block_ids: number[]
+    reason?: string
+  }>
+}
+
+export async function mountDocumentSemantic(
+  id: number, body?: { limit?: number; dry_run?: boolean },
+): Promise<SemanticMountResult> {
+  return http.post(
+    `/api/v1/knowledge/documents/${id}/mount-semantic/`, body || {})
+}
+
+// ══════════════════════════════════════════════════════════════
+//  方案 51：出处 / 重构候选 / 审核队列 / 题绑卡
+// ══════════════════════════════════════════════════════════════
+
+export interface EntrySourceSpan {
+  id: number
+  document_id: number
+  document_title: string
+  start: number
+  end: number
+  heading_path: string
+  quote: string
+  primary: boolean
+  verify_state: 'EXACT' | 'ANCHORED' | 'UNRESOLVED'
+  method: string
+  verified_at: string | null
+}
+
+export interface EntryRewrite {
+  id: number
+  status: 'PENDING' | 'ACCEPTED' | 'REJECTED' | 'STALE'
+  base_version_no: number
+  title_before: string
+  title_after: string
+  content_before: string
+  content_after: string
+  entry_type_after: string
+  spans: Array<Record<string, unknown>>
+  warnings: string[]
+  reason: string
+  created_at: string | null
+  decided_at: string | null
+}
+
+export interface ReviewItem {
+  kind: 'NEW' | 'REWRITE'
+  id: number
+  entry_id: number
+  title: string
+  base_version_no: number
+  target_version_no: number
+  warnings: string[]
+  stale?: boolean
+  nodes?: number[]
+  spans?: number
+  created_at: string | null
+}
+
+export async function listEntrySpans(entryId: number): Promise<EntrySourceSpan[]> {
+  return http.get<EntrySourceSpan[]>(`/api/v1/knowledge/entries/${entryId}/spans/`)
+}
+
+export async function setEntrySpans(
+  entryId: number,
+  spans: Array<{ document_id: number; start: number; end: number; heading_path?: string; quote: string; primary?: boolean }>,
+): Promise<EntrySourceSpan[]> {
+  return http.post<EntrySourceSpan[]>(`/api/v1/knowledge/entries/${entryId}/spans/`, { spans })
+}
+
+export async function listEntryRewrites(entryId: number): Promise<EntryRewrite[]> {
+  return http.get<EntryRewrite[]>(`/api/v1/knowledge/entries/${entryId}/rewrites/`)
+}
+
+export async function triggerReforge(entryId: number, force = false): Promise<{ rewrite_id: number; reused?: boolean; warnings?: string[] }> {
+  return http.post(`/api/v1/knowledge/entries/${entryId}/rewrites/`, { force })
+}
+
+export async function acceptRewrite(entryId: number, rewriteId: number): Promise<{ entry_id: number; version_no: number }> {
+  return http.post(`/api/v1/knowledge/entries/${entryId}/rewrites/${rewriteId}/accept/`)
+}
+
+export async function rejectRewrite(entryId: number, rewriteId: number, reason: string): Promise<{ rewrite_id: number }> {
+  return http.post(`/api/v1/knowledge/entries/${entryId}/rewrites/${rewriteId}/reject/`, { reason })
+}
+
+export async function publishEntry(entryId: number): Promise<{ entry_id: number; status: string }> {
+  return http.post(`/api/v1/knowledge/entries/${entryId}/publish/`)
+}
+
+export async function listReviews(kind: 'all' | 'new' | 'rewrite' = 'all'): Promise<{
+  items: ReviewItem[]
+  counts: { all: number; new: number; rewrite: number }
+  total: number
+}> {
+  return http.get(`/api/v1/knowledge/reviews/`, { kind })
+}
+
+export async function batchAcceptReviews(payload: { rewrite_ids?: number[]; entry_ids?: number[] }): Promise<{
+  accepted: Array<Record<string, unknown>>
+  failed: Array<{ id: number; code: string; message: string }>
+}> {
+  return http.post(`/api/v1/knowledge/reviews/accept-batch/`, payload)
+}
+
+export interface CardScope {
+  /** 显式绑定的卡 id */
+  explicit: number[]
+  /** 绑定的知识点覆盖的卡 id（含子树） */
+  from_nodes: number[]
+  /** 实际依据 = 显式 ∪ 绑点覆盖 */
+  all: number[]
+  node_ids: number[]
+  cards: Array<{ id: number; title: string }>
+}
+
+export async function getQuestionCardScope(questionId: number): Promise<CardScope> {
+  return http.get(`/api/v1/knowledge/questions/${questionId}/card-scope/`)
+}
+
+/** 题目当前显式绑定的知识卡（`is_current=True`）。 */
+export async function listQuestionEntryRefs(questionId: number): Promise<Array<{
+  id: number
+  entry_id: number
+  title: string
+  version_no: number
+  source: string
+}>> {
+  return http.get(`/api/v1/knowledge/questions/${questionId}/entry-refs/`)
+}
+
+export async function bindQuestionEntry(questionId: number, entryId: number): Promise<{ id: number }> {
+  return http.post(`/api/v1/knowledge/questions/${questionId}/entry-refs/`, { entry_id: entryId })
+}
+
+export async function unbindQuestionEntry(questionId: number, refId: number): Promise<{ id: number }> {
+  return http.del(`/api/v1/knowledge/questions/${questionId}/entry-refs/${refId}/`)
+}
+
+// ══════════════════════════════════════════════════════════════
+//  ⚠ 块（KnowledgeSourceBlock）相关接口：**已无任何视图调用**
+//
+//  本文件下方仍保留 `getKnowledgeBlock` / `markSegmentError` /
+//  `listBlockQuestions` / `getBlockQuality` / `reviseDocumentBlocks` /
+//  `mountDocumentSemantic` 六个函数，是因为**后端端点还没下线**
+//  （方案 51 §S6 要求 S3 观察期 ≥5 个工作日后，与删表同批）。
+//  在 S6 之前删前端函数只会让"谁还在调"变得不可查；保留 + 本注释更安全。
+//
+//  ★ 判据（可 grep）：`grep -rn "getBlockQuality\|reviseDocumentBlocks\
+//    \|mountDocumentSemantic" web/src --include=*.vue` 应无结果。
+//  ★ S6 执行时：这六个函数与后端 `blocks/*`、
+//    `documents/{id}/quality|revise|mount-semantic` 一并删除。
+// ══════════════════════════════════════════════════════════════
+
+// ══════════════════════════════════════════════════════════════
+//  方案 51 §7.3 资料页：知识点段（块退场后的唯一粒度）
+// ══════════════════════════════════════════════════════════════
+
+export type SegmentAction = 'PENDING' | 'NEW' | 'UPDATE' | 'SKIP'
+
+export interface KnowledgeSegmentItem {
+  id: number
+  document_id: number
+  revision: number
+  ordinal: number
+  heading_path: string
+  text: string
+  char_start: number
+  char_end: number
+  char_count: number
+  status: 'PENDING' | 'PARSED' | 'FAILED'
+  action: SegmentAction
+  matched_entry_id: number | null
+  matched_entry_title: string
+  confidence: number
+  node_ids: number[]
+  candidate_count: number
+  warnings: string[]
+  parsed_at: string | null
+  /** 动作已被执行（生成过卡 / 候选）的时间；为空表示还没执行 */
+  applied_at: string | null
+  applied_result: {
+    kind?: 'created' | 'rewrite' | 'skipped'
+    entry_id?: number | null
+    rewrite_id?: number | null
+    title?: string
+    reason?: string
+  }
+}
+
+export interface DocumentSegments {
+  document_id: number
+  revision: number
+  total: number
+  actions: Record<string, number>
+  candidates: number
+  page: number
+  page_size: number
+  items: KnowledgeSegmentItem[]
+}
+
+/** 资料的知识点段（首次访问会自动切段）。 */
+export async function listDocumentSegments(
+  id: number, params?: { page?: number; page_size?: number },
+): Promise<DocumentSegments> {
+  return http.get<DocumentSegments>(
+    `/api/v1/knowledge/documents/${id}/segments/`, params)
+}
+
+/** 就地改判一段：NEW 新建卡 / UPDATE 更新指定卡 / SKIP 跳过。 */
+export async function setSegmentAction(
+  segmentId: number,
+  body: { action: SegmentAction; entry_id?: number },
+): Promise<KnowledgeSegmentItem> {
+  return http.patch<KnowledgeSegmentItem>(
+    `/api/v1/knowledge/segments/${segmentId}/`, body)
+}
+
+export interface EntryMasteryTask {
+  task_id: number
+  task_name: string
+  mastery_task: number | null
+  evidence_weight: number
+  students: number
+  node_count: number
+}
+
+export interface EntryMastery {
+  entry_id: number
+  nodes: Array<{ node_id: number; name: string }>
+  tasks: EntryMasteryTask[]
+  question_accuracy: {
+    explicit_questions: number
+    answered: number
+    correct_rate: number | null
+  }
+  basis: Record<string, string>
+}
+
+/** 卡的使用情况：任务级掌握度 + 引用本卡的题通过率（不产出卡级掌握度）。 */
+export async function getEntryMastery(id: number): Promise<EntryMastery> {
+  return http.get<EntryMastery>(`/api/v1/knowledge/entries/${id}/mastery/`)
+}
+
+// ══════════════════════════════════════════════════════════════
+//  方案 51 §S4：按段落动作生成（NEW → 草稿卡 / UPDATE → 重构候选）
+// ══════════════════════════════════════════════════════════════
+
+export interface ApplyCreated {
+  segment_id: number
+  ordinal: number
+  kind: 'created'
+  entry_id: number
+  title: string
+  nodes: number[]
+  spans: number
+  warnings?: string[]
+}
+
+export interface ApplyRewrite {
+  segment_id: number
+  ordinal: number
+  kind: 'rewrite'
+  entry_id: number
+  rewrite_id: number
+  title: string
+  content_chars?: number
+  warnings?: string[]
+}
+
+export interface ApplySkipped {
+  segment_id: number
+  ordinal: number
+  kind: 'skipped'
+  reason: string
+  entry_id?: number
+}
+
+export interface ApplyFailed {
+  segment_id: number
+  ordinal: number
+  action: string
+  reason: string
+}
+
+export interface ApplyResult {
+  document_id: number
+  requested: number
+  created: ApplyCreated[]
+  rewrites: ApplyRewrite[]
+  skipped: ApplySkipped[]
+  failed: ApplyFailed[]
+  remaining: number
+  done: number
+}
+
+/** 执行一批段落动作（≤limit 段）；`remaining` 为 0 表示全部处理完。 */
+export async function applyDocumentSegments(
+  id: number,
+  body?: { segment_ids?: number[]; limit?: number },
+): Promise<ApplyResult> {
+  return http.post<ApplyResult>(`/api/v1/knowledge/documents/${id}/apply/`, body || {})
 }

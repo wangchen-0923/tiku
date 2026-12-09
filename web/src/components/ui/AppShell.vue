@@ -66,16 +66,12 @@ const groups = computed<NavGroup[]>(() => {
           icon: 'M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5zM4 5.5v16M8 7h8M8 11h6',
         },
         {
-          label: '知识体系',
-          name: 'Knowledge',
-          prefixes: ['/knowledge', '/knowledge/manage', '/knowledge/syllabus'],
-          icon: 'M12 3v6M12 9 6 13M12 9l6 4M6 13v6M18 13v6M6 19h12',
-        },
-        {
+          // ★ 2026-12-06（方案 51）：知识体系 / 知识库合并为一个入口。
+          //   结构、资料、审核、结构维护、考纲都在 /knowledge 下。
           label: '知识库',
-          name: 'KnowledgeBase',
-          prefixes: ['/knowledge/base'],
-          icon: 'M4 5.5A2.5 2.5 0 0 1 6.5 3H20v18H6.5A2.5 2.5 0 0 1 4 18.5zM4 18.5A2.5 2.5 0 0 1 6.5 16H20',
+          name: 'Knowledge',
+          prefixes: ['/knowledge'],
+          icon: 'M12 3v6M12 9 6 13M12 9l6 4M6 13v6M18 13v6M6 19h12',
         },
         {
           label: '真题',
@@ -140,10 +136,7 @@ const groups = computed<NavGroup[]>(() => {
 
 function isActive(item: NavItem): boolean {
   if (item.name === 'Home') return route.path === '/'
-  if (item.name === 'Knowledge') {
-    return route.path.startsWith('/knowledge') &&
-      !route.path.startsWith('/knowledge/base')
-  }
+  if (item.name === 'Knowledge') return route.path.startsWith('/knowledge')
   return item.prefixes.some(
     (p) => route.path === p || route.path.startsWith(`${p}/`),
   )
