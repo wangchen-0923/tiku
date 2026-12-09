@@ -1,0 +1,2700 @@
+{
+ "course": "JXJC",
+ "course_id": 1,
+ "course_name": "机械基础",
+ "document_id": 322,
+ "revision": 4,
+ "avg_pages": 7.5,
+ "task_count": 22,
+ "node_total": 262,
+ "tasks": [
+  {
+   "chapter_seq": 1,
+   "task_seq": 1,
+   "code": "JXJC-C01-T01",
+   "name": "分析二级齿轮减速器中轴的力学性能——金属材料的性能",
+   "page_span": [
+    1,
+    5
+   ],
+   "pages": 5,
+   "weight": 0.67,
+   "node_count": 9,
+   "nodes": [
+    {
+     "id": 1,
+     "code": "JXJC-C01-T01-K01",
+     "name": "金属材料性能的两大类别",
+     "exam_weight": 0.67,
+     "seq_in_task": 1,
+     "entries": 0,
+     "entries_with_evidence": 0
+    },
+    {
+     "id": 2,
+     "code": "JXJC-C01-T01-K02",
+     "name": "物理性能与化学性能",
+     "exam_weight": 0.67,
+     "seq_in_task": 2,
+     "entries": 3,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2834,
+     "code": "JXJC-C01-T01-K03",
+     "name": "强度的定义与常用指标",
+     "exam_weight": 0.67,
+     "seq_in_task": 3,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2835,
+     "code": "JXJC-C01-T01-K04",
+     "name": "塑性的定义与指标",
+     "exam_weight": 0.67,
+     "seq_in_task": 4,
+     "entries": 4,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2836,
+     "code": "JXJC-C01-T01-K05",
+     "name": "硬度及三种硬度试验的适用场合",
+     "exam_weight": 0.67,
+     "seq_in_task": 5,
+     "entries": 6,
+     "entries_with_evidence": 6
+    },
+    {
+     "id": 2837,
+     "code": "JXJC-C01-T01-K06",
+     "name": "韧性及冲击吸收能量",
+     "exam_weight": 0.67,
+     "seq_in_task": 6,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2838,
+     "code": "JXJC-C01-T01-K07",
+     "name": "疲劳强度与提高途径",
+     "exam_weight": 0.67,
+     "seq_in_task": 7,
+     "entries": 4,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2839,
+     "code": "JXJC-C01-T01-K08",
+     "name": "工艺性能的四个方面",
+     "exam_weight": 0.67,
+     "seq_in_task": 8,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2840,
+     "code": "JXJC-C01-T01-K09",
+     "name": "减速器轴各部位的力学性能要求",
+     "exam_weight": 0.67,
+     "seq_in_task": 9,
+     "entries": 5,
+     "entries_with_evidence": 0
+    }
+   ]
+  },
+  {
+   "chapter_seq": 1,
+   "task_seq": 2,
+   "code": "JXJC-C01-T02",
+   "name": "识别数控加工用工具及零部件的材料——非合金钢",
+   "page_span": [
+    5,
+    11
+   ],
+   "pages": 7,
+   "weight": 0.93,
+   "node_count": 9,
+   "nodes": [
+    {
+     "id": 3,
+     "code": "JXJC-C01-T02-K01",
+     "name": "钢与铸铁的含碳量分界",
+     "exam_weight": 0.93,
+     "seq_in_task": 1,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 4,
+     "code": "JXJC-C01-T02-K02",
+     "name": "非合金钢的常存元素及其影响",
+     "exam_weight": 0.93,
+     "seq_in_task": 2,
+     "entries": 4,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2841,
+     "code": "JXJC-C01-T02-K03",
+     "name": "非合金钢的四种分类方法",
+     "exam_weight": 0.93,
+     "seq_in_task": 3,
+     "entries": 3,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2842,
+     "code": "JXJC-C01-T02-K04",
+     "name": "碳素结构钢的牌号构成",
+     "exam_weight": 0.93,
+     "seq_in_task": 4,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2843,
+     "code": "JXJC-C01-T02-K05",
+     "name": "碳素结构钢的选用",
+     "exam_weight": 0.93,
+     "seq_in_task": 5,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2844,
+     "code": "JXJC-C01-T02-K06",
+     "name": "优质碳素结构钢的牌号与用途",
+     "exam_weight": 0.93,
+     "seq_in_task": 6,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2845,
+     "code": "JXJC-C01-T02-K07",
+     "name": "非合金工具钢的牌号与特性",
+     "exam_weight": 0.93,
+     "seq_in_task": 7,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2846,
+     "code": "JXJC-C01-T02-K08",
+     "name": "铸钢的牌号与用途",
+     "exam_weight": 0.93,
+     "seq_in_task": 8,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2847,
+     "code": "JXJC-C01-T02-K09",
+     "name": "数控加工常用件的非合金钢选材",
+     "exam_weight": 0.93,
+     "seq_in_task": 9,
+     "entries": 4,
+     "entries_with_evidence": 0
+    }
+   ]
+  },
+  {
+   "chapter_seq": 1,
+   "task_seq": 3,
+   "code": "JXJC-C01-T03",
+   "name": "选择数控加工用刀具、工量具的材料——低合金钢、合金钢",
+   "page_span": [
+    11,
+    18
+   ],
+   "pages": 8,
+   "weight": 1.07,
+   "node_count": 14,
+   "nodes": [
+    {
+     "id": 5,
+     "code": "JXJC-C01-T03-K01",
+     "name": "合金钢的由来与常用合金元素",
+     "exam_weight": 1.07,
+     "seq_in_task": 1,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2848,
+     "code": "JXJC-C01-T03-K02",
+     "name": "低合金钢与合金钢的界定与分类",
+     "exam_weight": 1.07,
+     "seq_in_task": 2,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2849,
+     "code": "JXJC-C01-T03-K03",
+     "name": "低合金高强度结构钢",
+     "exam_weight": 1.07,
+     "seq_in_task": 3,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2850,
+     "code": "JXJC-C01-T03-K04",
+     "name": "高锰耐磨钢",
+     "exam_weight": 1.07,
+     "seq_in_task": 4,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2851,
+     "code": "JXJC-C01-T03-K05",
+     "name": "机械结构用合金钢的牌号表示法",
+     "exam_weight": 1.07,
+     "seq_in_task": 5,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2852,
+     "code": "JXJC-C01-T03-K06",
+     "name": "合金渗碳钢",
+     "exam_weight": 1.07,
+     "seq_in_task": 6,
+     "entries": 3,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 2853,
+     "code": "JXJC-C01-T03-K07",
+     "name": "合金调质钢",
+     "exam_weight": 1.07,
+     "seq_in_task": 7,
+     "entries": 3,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2854,
+     "code": "JXJC-C01-T03-K08",
+     "name": "弹簧钢",
+     "exam_weight": 1.07,
+     "seq_in_task": 8,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2855,
+     "code": "JXJC-C01-T03-K09",
+     "name": "轴承钢 GCr15 及其选用",
+     "exam_weight": 1.07,
+     "seq_in_task": 9,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2856,
+     "code": "JXJC-C01-T03-K10",
+     "name": "工模具钢的分类与牌号",
+     "exam_weight": 1.07,
+     "seq_in_task": 10,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2857,
+     "code": "JXJC-C01-T03-K11",
+     "name": "高速工具钢与红硬性",
+     "exam_weight": 1.07,
+     "seq_in_task": 11,
+     "entries": 4,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2858,
+     "code": "JXJC-C01-T03-K12",
+     "name": "不锈钢的耐蚀条件与两类钢种",
+     "exam_weight": 1.07,
+     "seq_in_task": 12,
+     "entries": 6,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2859,
+     "code": "JXJC-C01-T03-K13",
+     "name": "耐热钢：抗氧化钢与热强钢",
+     "exam_weight": 1.07,
+     "seq_in_task": 13,
+     "entries": 5,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2860,
+     "code": "JXJC-C01-T03-K14",
+     "name": "数控加工刀具与工量具的选材",
+     "exam_weight": 1.07,
+     "seq_in_task": 14,
+     "entries": 4,
+     "entries_with_evidence": 1
+    }
+   ]
+  },
+  {
+   "chapter_seq": 1,
+   "task_seq": 4,
+   "code": "JXJC-C01-T04",
+   "name": "判别数控加工用工具、零部件的材料——铸铁",
+   "page_span": [
+    19,
+    24
+   ],
+   "pages": 6,
+   "weight": 0.8,
+   "node_count": 10,
+   "nodes": [
+    {
+     "id": 6,
+     "code": "JXJC-C01-T04-K01",
+     "name": "铸铁的界定与成分特点",
+     "exam_weight": 0.8,
+     "seq_in_task": 1,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2861,
+     "code": "JXJC-C01-T04-K02",
+     "name": "铸铁的性能特点与适用场合",
+     "exam_weight": 0.8,
+     "seq_in_task": 2,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2862,
+     "code": "JXJC-C01-T04-K03",
+     "name": "铸铁按碳存在形式的分类",
+     "exam_weight": 0.8,
+     "seq_in_task": 3,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2863,
+     "code": "JXJC-C01-T04-K04",
+     "name": "白口铸铁",
+     "exam_weight": 0.8,
+     "seq_in_task": 4,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2864,
+     "code": "JXJC-C01-T04-K05",
+     "name": "灰铸铁的组织与性能",
+     "exam_weight": 0.8,
+     "seq_in_task": 5,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2865,
+     "code": "JXJC-C01-T04-K06",
+     "name": "灰铸铁的牌号与选用",
+     "exam_weight": 0.8,
+     "seq_in_task": 6,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2866,
+     "code": "JXJC-C01-T04-K07",
+     "name": "可锻铸铁",
+     "exam_weight": 0.8,
+     "seq_in_task": 7,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2867,
+     "code": "JXJC-C01-T04-K08",
+     "name": "球墨铸铁",
+     "exam_weight": 0.8,
+     "seq_in_task": 8,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2868,
+     "code": "JXJC-C01-T04-K09",
+     "name": "蠕墨铸铁",
+     "exam_weight": 0.8,
+     "seq_in_task": 9,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2869,
+     "code": "JXJC-C01-T04-K10",
+     "name": "数控加工典型件的铸铁选材",
+     "exam_weight": 0.8,
+     "seq_in_task": 10,
+     "entries": 4,
+     "entries_with_evidence": 4
+    }
+   ]
+  },
+  {
+   "chapter_seq": 1,
+   "task_seq": 5,
+   "code": "JXJC-C01-T05",
+   "name": "识别数控加工用工具、零部件的材料——非铁金属",
+   "page_span": [
+    24,
+    32
+   ],
+   "pages": 9,
+   "weight": 1.2,
+   "node_count": 14,
+   "nodes": [
+    {
+     "id": 7,
+     "code": "JXJC-C01-T05-K01",
+     "name": "非铁金属的定义与常用种类",
+     "exam_weight": 1.2,
+     "seq_in_task": 1,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 8,
+     "code": "JXJC-C01-T05-K02",
+     "name": "铜及铜合金的性能与分类",
+     "exam_weight": 1.2,
+     "seq_in_task": 2,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2870,
+     "code": "JXJC-C01-T05-K03",
+     "name": "纯铜的性能、牌号与用途",
+     "exam_weight": 1.2,
+     "seq_in_task": 3,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2871,
+     "code": "JXJC-C01-T05-K04",
+     "name": "普通黄铜的牌号与性能",
+     "exam_weight": 1.2,
+     "seq_in_task": 4,
+     "entries": 5,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2872,
+     "code": "JXJC-C01-T05-K05",
+     "name": "复杂黄铜及其牌号",
+     "exam_weight": 1.2,
+     "seq_in_task": 5,
+     "entries": 5,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2873,
+     "code": "JXJC-C01-T05-K06",
+     "name": "白铜",
+     "exam_weight": 1.2,
+     "seq_in_task": 6,
+     "entries": 2,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 2874,
+     "code": "JXJC-C01-T05-K07",
+     "name": "锡青铜的性能与牌号",
+     "exam_weight": 1.2,
+     "seq_in_task": 7,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2875,
+     "code": "JXJC-C01-T05-K08",
+     "name": "复杂青铜的品种与应用",
+     "exam_weight": 1.2,
+     "seq_in_task": 8,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2876,
+     "code": "JXJC-C01-T05-K09",
+     "name": "纯铝的性能与牌号",
+     "exam_weight": 1.2,
+     "seq_in_task": 9,
+     "entries": 7,
+     "entries_with_evidence": 7
+    },
+    {
+     "id": 2877,
+     "code": "JXJC-C01-T05-K10",
+     "name": "铸造铝合金的牌号与各系特点",
+     "exam_weight": 1.2,
+     "seq_in_task": 10,
+     "entries": 7,
+     "entries_with_evidence": 7
+    },
+    {
+     "id": 2878,
+     "code": "JXJC-C01-T05-K11",
+     "name": "变形铝合金的四类品种",
+     "exam_weight": 1.2,
+     "seq_in_task": 11,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2879,
+     "code": "JXJC-C01-T05-K12",
+     "name": "滑动轴承合金的性能要求",
+     "exam_weight": 1.2,
+     "seq_in_task": 12,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2880,
+     "code": "JXJC-C01-T05-K13",
+     "name": "锡基与铅基滑动轴承合金",
+     "exam_weight": 1.2,
+     "seq_in_task": 13,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2881,
+     "code": "JXJC-C01-T05-K14",
+     "name": "铝基轴承合金与数控件选材",
+     "exam_weight": 1.2,
+     "seq_in_task": 14,
+     "entries": 4,
+     "entries_with_evidence": 4
+    }
+   ]
+  },
+  {
+   "chapter_seq": 1,
+   "task_seq": 6,
+   "code": "JXJC-C01-T06",
+   "name": "选用减速器中轴的热处理——常见热处理",
+   "page_span": [
+    32,
+    41
+   ],
+   "pages": 10,
+   "weight": 1.33,
+   "node_count": 14,
+   "nodes": [
+    {
+     "id": 9,
+     "code": "JXJC-C01-T06-K01",
+     "name": "热处理的作用与分类",
+     "exam_weight": 1.33,
+     "seq_in_task": 1,
+     "entries": 6,
+     "entries_with_evidence": 6
+    },
+    {
+     "id": 10,
+     "code": "JXJC-C01-T06-K02",
+     "name": "退火的目的与种类",
+     "exam_weight": 1.33,
+     "seq_in_task": 2,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2882,
+     "code": "JXJC-C01-T06-K03",
+     "name": "三种常用退火的应用",
+     "exam_weight": 1.33,
+     "seq_in_task": 3,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2883,
+     "code": "JXJC-C01-T06-K04",
+     "name": "正火及其与退火的比较",
+     "exam_weight": 1.33,
+     "seq_in_task": 4,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2884,
+     "code": "JXJC-C01-T06-K05",
+     "name": "淬火的工艺与冷却介质",
+     "exam_weight": 1.33,
+     "seq_in_task": 5,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2885,
+     "code": "JXJC-C01-T06-K06",
+     "name": "淬火与回火的三大作用",
+     "exam_weight": 1.33,
+     "seq_in_task": 6,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2886,
+     "code": "JXJC-C01-T06-K07",
+     "name": "淬硬性与淬透性",
+     "exam_weight": 1.33,
+     "seq_in_task": 7,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2887,
+     "code": "JXJC-C01-T06-K08",
+     "name": "回火的目的与温度分档",
+     "exam_weight": 1.33,
+     "seq_in_task": 8,
+     "entries": 6,
+     "entries_with_evidence": 6
+    },
+    {
+     "id": 2888,
+     "code": "JXJC-C01-T06-K09",
+     "name": "表面热处理与表面淬火",
+     "exam_weight": 1.33,
+     "seq_in_task": 9,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2889,
+     "code": "JXJC-C01-T06-K10",
+     "name": "火焰加热与感应加热表面淬火",
+     "exam_weight": 1.33,
+     "seq_in_task": 10,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2890,
+     "code": "JXJC-C01-T06-K11",
+     "name": "化学热处理与渗碳",
+     "exam_weight": 1.33,
+     "seq_in_task": 11,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2891,
+     "code": "JXJC-C01-T06-K12",
+     "name": "渗氮",
+     "exam_weight": 1.33,
+     "seq_in_task": 12,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2892,
+     "code": "JXJC-C01-T06-K13",
+     "name": "热处理工序位置的安排",
+     "exam_weight": 1.33,
+     "seq_in_task": 13,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2893,
+     "code": "JXJC-C01-T06-K14",
+     "name": "减速器传动轴的热处理工艺分析",
+     "exam_weight": 1.33,
+     "seq_in_task": 14,
+     "entries": 3,
+     "entries_with_evidence": 1
+    }
+   ]
+  },
+  {
+   "chapter_seq": 1,
+   "task_seq": 7,
+   "code": "JXJC-C01-T07",
+   "name": "选择数控加工用工具、零部件的材料——常见非金属材料",
+   "page_span": [
+    41,
+    45
+   ],
+   "pages": 5,
+   "weight": 0.67,
+   "node_count": 9,
+   "nodes": [
+    {
+     "id": 11,
+     "code": "JXJC-C01-T07-K01",
+     "name": "非金属材料的特点与分类",
+     "exam_weight": 0.67,
+     "seq_in_task": 1,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 12,
+     "code": "JXJC-C01-T07-K02",
+     "name": "高分子材料的概念与分类",
+     "exam_weight": 0.67,
+     "seq_in_task": 2,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2894,
+     "code": "JXJC-C01-T07-K03",
+     "name": "塑料的组成与分类",
+     "exam_weight": 0.67,
+     "seq_in_task": 3,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2895,
+     "code": "JXJC-C01-T07-K04",
+     "name": "塑料的性能与应用",
+     "exam_weight": 0.67,
+     "seq_in_task": 4,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2896,
+     "code": "JXJC-C01-T07-K05",
+     "name": "橡胶的组成、性能与品种",
+     "exam_weight": 0.67,
+     "seq_in_task": 5,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2897,
+     "code": "JXJC-C01-T07-K06",
+     "name": "陶瓷的性能与分类",
+     "exam_weight": 0.67,
+     "seq_in_task": 6,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2898,
+     "code": "JXJC-C01-T07-K07",
+     "name": "复合材料的概念与实例",
+     "exam_weight": 0.67,
+     "seq_in_task": 7,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2899,
+     "code": "JXJC-C01-T07-K08",
+     "name": "复合材料的特性与分类",
+     "exam_weight": 0.67,
+     "seq_in_task": 8,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2900,
+     "code": "JXJC-C01-T07-K09",
+     "name": "数控件非金属材料选用",
+     "exam_weight": 0.67,
+     "seq_in_task": 9,
+     "entries": 2,
+     "entries_with_evidence": 2
+    }
+   ]
+  },
+  {
+   "chapter_seq": 2,
+   "task_seq": 1,
+   "code": "JXJC-C02-T01",
+   "name": "拆装斯特林发动机传动机构——平面连杆机构",
+   "page_span": [
+    46,
+    53
+   ],
+   "pages": 8,
+   "weight": 1.07,
+   "node_count": 14,
+   "nodes": [
+    {
+     "id": 13,
+     "code": "JXJC-C02-T01-K01",
+     "name": "运动副与平面连杆机构",
+     "exam_weight": 1.07,
+     "seq_in_task": 1,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 14,
+     "code": "JXJC-C02-T01-K02",
+     "name": "低副",
+     "exam_weight": 1.07,
+     "seq_in_task": 2,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 15,
+     "code": "JXJC-C02-T01-K03",
+     "name": "高副",
+     "exam_weight": 1.07,
+     "seq_in_task": 3,
+     "entries": 3,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2901,
+     "code": "JXJC-C02-T01-K04",
+     "name": "铰链四杆机构的组成",
+     "exam_weight": 1.07,
+     "seq_in_task": 4,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2902,
+     "code": "JXJC-C02-T01-K05",
+     "name": "三种基本类型与曲柄摇杆机构",
+     "exam_weight": 1.07,
+     "seq_in_task": 5,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2903,
+     "code": "JXJC-C02-T01-K06",
+     "name": "双曲柄机构",
+     "exam_weight": 1.07,
+     "seq_in_task": 6,
+     "entries": 7,
+     "entries_with_evidence": 7
+    },
+    {
+     "id": 2904,
+     "code": "JXJC-C02-T01-K07",
+     "name": "双摇杆机构",
+     "exam_weight": 1.07,
+     "seq_in_task": 7,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2905,
+     "code": "JXJC-C02-T01-K08",
+     "name": "曲柄存在条件",
+     "exam_weight": 1.07,
+     "seq_in_task": 8,
+     "entries": 6,
+     "entries_with_evidence": 6
+    },
+    {
+     "id": 2906,
+     "code": "JXJC-C02-T01-K09",
+     "name": "急回运动特性",
+     "exam_weight": 1.07,
+     "seq_in_task": 9,
+     "entries": 6,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2907,
+     "code": "JXJC-C02-T01-K10",
+     "name": "机构的死点位置",
+     "exam_weight": 1.07,
+     "seq_in_task": 10,
+     "entries": 8,
+     "entries_with_evidence": 7
+    },
+    {
+     "id": 2908,
+     "code": "JXJC-C02-T01-K11",
+     "name": "曲柄滑块机构",
+     "exam_weight": 1.07,
+     "seq_in_task": 11,
+     "entries": 4,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2909,
+     "code": "JXJC-C02-T01-K12",
+     "name": "曲柄摇块与固定滑块机构",
+     "exam_weight": 1.07,
+     "seq_in_task": 12,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2910,
+     "code": "JXJC-C02-T01-K13",
+     "name": "偏心轮机构",
+     "exam_weight": 1.07,
+     "seq_in_task": 13,
+     "entries": 3,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2911,
+     "code": "JXJC-C02-T01-K14",
+     "name": "斯特林发动机传动机构的拆装",
+     "exam_weight": 1.07,
+     "seq_in_task": 14,
+     "entries": 7,
+     "entries_with_evidence": 1
+    }
+   ]
+  },
+  {
+   "chapter_seq": 2,
+   "task_seq": 2,
+   "code": "JXJC-C02-T02",
+   "name": "调节 CA6140 普通车床主轴转速——凸轮机构",
+   "page_span": [
+    54,
+    59
+   ],
+   "pages": 6,
+   "weight": 0.8,
+   "node_count": 10,
+   "nodes": [
+    {
+     "id": 16,
+     "code": "JXJC-C02-T02-K01",
+     "name": "凸轮机构的组成与工作原理",
+     "exam_weight": 0.8,
+     "seq_in_task": 1,
+     "entries": 5,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 17,
+     "code": "JXJC-C02-T02-K02",
+     "name": "按凸轮形状分类",
+     "exam_weight": 0.8,
+     "seq_in_task": 2,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2912,
+     "code": "JXJC-C02-T02-K03",
+     "name": "盘形凸轮机构",
+     "exam_weight": 0.8,
+     "seq_in_task": 3,
+     "entries": 4,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2913,
+     "code": "JXJC-C02-T02-K04",
+     "name": "移动凸轮机构",
+     "exam_weight": 0.8,
+     "seq_in_task": 4,
+     "entries": 3,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2914,
+     "code": "JXJC-C02-T02-K05",
+     "name": "圆柱凸轮机构",
+     "exam_weight": 0.8,
+     "seq_in_task": 5,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2915,
+     "code": "JXJC-C02-T02-K06",
+     "name": "从动件的形状与运动形式分类",
+     "exam_weight": 0.8,
+     "seq_in_task": 6,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2916,
+     "code": "JXJC-C02-T02-K07",
+     "name": "凸轮机构的特点",
+     "exam_weight": 0.8,
+     "seq_in_task": 7,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2917,
+     "code": "JXJC-C02-T02-K08",
+     "name": "凸轮机构的工作过程",
+     "exam_weight": 0.8,
+     "seq_in_task": 8,
+     "entries": 5,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2918,
+     "code": "JXJC-C02-T02-K09",
+     "name": "CA6140 主轴转速调节与凸轮",
+     "exam_weight": 0.8,
+     "seq_in_task": 9,
+     "entries": 6,
+     "entries_with_evidence": 6
+    },
+    {
+     "id": 2919,
+     "code": "JXJC-C02-T02-K10",
+     "name": "凸轮式间歇运动机构",
+     "exam_weight": 0.8,
+     "seq_in_task": 10,
+     "entries": 4,
+     "entries_with_evidence": 3
+    }
+   ]
+  },
+  {
+   "chapter_seq": 2,
+   "task_seq": 3,
+   "code": "JXJC-C02-T03",
+   "name": "拆装外径千分尺——常用间歇机构",
+   "page_span": [
+    59,
+    64
+   ],
+   "pages": 6,
+   "weight": 0.8,
+   "node_count": 13,
+   "nodes": [
+    {
+     "id": 18,
+     "code": "JXJC-C02-T03-K01",
+     "name": "间歇机构的定义与作用",
+     "exam_weight": 0.8,
+     "seq_in_task": 1,
+     "entries": 4,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 19,
+     "code": "JXJC-C02-T03-K02",
+     "name": "棘轮机构的组成与工作原理",
+     "exam_weight": 0.8,
+     "seq_in_task": 2,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2920,
+     "code": "JXJC-C02-T03-K03",
+     "name": "齿啮式棘轮机构的特点",
+     "exam_weight": 0.8,
+     "seq_in_task": 3,
+     "entries": 3,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2921,
+     "code": "JXJC-C02-T03-K04",
+     "name": "摩擦式棘轮机构",
+     "exam_weight": 0.8,
+     "seq_in_task": 4,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2922,
+     "code": "JXJC-C02-T03-K05",
+     "name": "棘轮转角的调节方式",
+     "exam_weight": 0.8,
+     "seq_in_task": 5,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2923,
+     "code": "JXJC-C02-T03-K06",
+     "name": "双动式与双向式棘轮机构",
+     "exam_weight": 0.8,
+     "seq_in_task": 6,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2924,
+     "code": "JXJC-C02-T03-K07",
+     "name": "防逆转式棘轮机构",
+     "exam_weight": 0.8,
+     "seq_in_task": 7,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2925,
+     "code": "JXJC-C02-T03-K08",
+     "name": "槽轮机构的组成与工作原理",
+     "exam_weight": 0.8,
+     "seq_in_task": 8,
+     "entries": 3,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2926,
+     "code": "JXJC-C02-T03-K09",
+     "name": "槽轮机构的特点",
+     "exam_weight": 0.8,
+     "seq_in_task": 9,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2927,
+     "code": "JXJC-C02-T03-K10",
+     "name": "槽轮机构的类型",
+     "exam_weight": 0.8,
+     "seq_in_task": 10,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2928,
+     "code": "JXJC-C02-T03-K11",
+     "name": "槽轮机构的应用",
+     "exam_weight": 0.8,
+     "seq_in_task": 11,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2929,
+     "code": "JXJC-C02-T03-K12",
+     "name": "不完全齿轮机构",
+     "exam_weight": 0.8,
+     "seq_in_task": 12,
+     "entries": 4,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2930,
+     "code": "JXJC-C02-T03-K13",
+     "name": "外径千分尺的端面棘轮",
+     "exam_weight": 0.8,
+     "seq_in_task": 13,
+     "entries": 5,
+     "entries_with_evidence": 4
+    }
+   ]
+  },
+  {
+   "chapter_seq": 3,
+   "task_seq": 1,
+   "code": "JXJC-C03-T01",
+   "name": "拆装一级齿轮减速器——销、螺纹、键连接",
+   "page_span": [
+    65,
+    74
+   ],
+   "pages": 10,
+   "weight": 1.33,
+   "node_count": 14,
+   "nodes": [
+    {
+     "id": 20,
+     "code": "JXJC-C03-T01-K01",
+     "name": "常用连接件与销连接的作用",
+     "exam_weight": 1.33,
+     "seq_in_task": 1,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 21,
+     "code": "JXJC-C03-T01-K02",
+     "name": "销的类型、材料与标记",
+     "exam_weight": 1.33,
+     "seq_in_task": 2,
+     "entries": 17,
+     "entries_with_evidence": 16
+    },
+    {
+     "id": 2931,
+     "code": "JXJC-C03-T01-K03",
+     "name": "普通螺纹的主要参数",
+     "exam_weight": 1.33,
+     "seq_in_task": 3,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2932,
+     "code": "JXJC-C03-T01-K04",
+     "name": "螺纹的旋向、线数与导程",
+     "exam_weight": 1.33,
+     "seq_in_task": 4,
+     "entries": 7,
+     "entries_with_evidence": 7
+    },
+    {
+     "id": 2933,
+     "code": "JXJC-C03-T01-K05",
+     "name": "常用螺纹的类型与应用",
+     "exam_weight": 1.33,
+     "seq_in_task": 5,
+     "entries": 8,
+     "entries_with_evidence": 7
+    },
+    {
+     "id": 3055,
+     "code": "JXJC-C03-T01-K06",
+     "name": "螺纹的加工方法",
+     "exam_weight": 1.33,
+     "seq_in_task": 6,
+     "entries": 9,
+     "entries_with_evidence": 0
+    },
+    {
+     "id": 2934,
+     "code": "JXJC-C03-T01-K07",
+     "name": "单线普通螺纹的标记",
+     "exam_weight": 1.33,
+     "seq_in_task": 7,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2935,
+     "code": "JXJC-C03-T01-K08",
+     "name": "常用螺纹紧固件",
+     "exam_weight": 1.33,
+     "seq_in_task": 8,
+     "entries": 7,
+     "entries_with_evidence": 7
+    },
+    {
+     "id": 2936,
+     "code": "JXJC-C03-T01-K09",
+     "name": "螺纹连接的基本类型",
+     "exam_weight": 1.33,
+     "seq_in_task": 9,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2937,
+     "code": "JXJC-C03-T01-K10",
+     "name": "螺纹连接的预紧与防松",
+     "exam_weight": 1.33,
+     "seq_in_task": 10,
+     "entries": 10,
+     "entries_with_evidence": 10
+    },
+    {
+     "id": 2938,
+     "code": "JXJC-C03-T01-K11",
+     "name": "螺纹连接的拆装工具",
+     "exam_weight": 1.33,
+     "seq_in_task": 11,
+     "entries": 4,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 2939,
+     "code": "JXJC-C03-T01-K12",
+     "name": "平键连接",
+     "exam_weight": 1.33,
+     "seq_in_task": 12,
+     "entries": 7,
+     "entries_with_evidence": 7
+    },
+    {
+     "id": 2940,
+     "code": "JXJC-C03-T01-K13",
+     "name": "半圆键、楔键与花键连接",
+     "exam_weight": 1.33,
+     "seq_in_task": 13,
+     "entries": 6,
+     "entries_with_evidence": 6
+    },
+    {
+     "id": 2941,
+     "code": "JXJC-C03-T01-K14",
+     "name": "减速器的拆装与维护",
+     "exam_weight": 1.33,
+     "seq_in_task": 14,
+     "entries": 5,
+     "entries_with_evidence": 5
+    }
+   ]
+  },
+  {
+   "chapter_seq": 3,
+   "task_seq": 2,
+   "code": "JXJC-C03-T02",
+   "name": "拆卸数控车床中滑板联轴器——联轴器、离合器",
+   "page_span": [
+    74,
+    81
+   ],
+   "pages": 8,
+   "weight": 1.07,
+   "node_count": 14,
+   "nodes": [
+    {
+     "id": 23,
+     "code": "JXJC-C03-T02-K01",
+     "name": "联轴器与离合器的功用和区别",
+     "exam_weight": 1.07,
+     "seq_in_task": 1,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 24,
+     "code": "JXJC-C03-T02-K02",
+     "name": "联轴器的分类",
+     "exam_weight": 1.07,
+     "seq_in_task": 2,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2942,
+     "code": "JXJC-C03-T02-K03",
+     "name": "刚性联轴器",
+     "exam_weight": 1.07,
+     "seq_in_task": 3,
+     "entries": 10,
+     "entries_with_evidence": 10
+    },
+    {
+     "id": 2943,
+     "code": "JXJC-C03-T02-K04",
+     "name": "无弹性元件挠性联轴器",
+     "exam_weight": 1.07,
+     "seq_in_task": 4,
+     "entries": 8,
+     "entries_with_evidence": 8
+    },
+    {
+     "id": 2944,
+     "code": "JXJC-C03-T02-K05",
+     "name": "有弹性元件挠性联轴器的特点",
+     "exam_weight": 1.07,
+     "seq_in_task": 5,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2945,
+     "code": "JXJC-C03-T02-K06",
+     "name": "常用有弹性元件挠性联轴器",
+     "exam_weight": 1.07,
+     "seq_in_task": 6,
+     "entries": 11,
+     "entries_with_evidence": 11
+    },
+    {
+     "id": 2946,
+     "code": "JXJC-C03-T02-K07",
+     "name": "安全联轴器",
+     "exam_weight": 1.07,
+     "seq_in_task": 7,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2947,
+     "code": "JXJC-C03-T02-K08",
+     "name": "联轴器的选用",
+     "exam_weight": 1.07,
+     "seq_in_task": 8,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2948,
+     "code": "JXJC-C03-T02-K09",
+     "name": "离合器的功用与工作要求",
+     "exam_weight": 1.07,
+     "seq_in_task": 9,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2949,
+     "code": "JXJC-C03-T02-K10",
+     "name": "牙嵌式离合器",
+     "exam_weight": 1.07,
+     "seq_in_task": 10,
+     "entries": 7,
+     "entries_with_evidence": 7
+    },
+    {
+     "id": 2950,
+     "code": "JXJC-C03-T02-K11",
+     "name": "摩擦式离合器",
+     "exam_weight": 1.07,
+     "seq_in_task": 11,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2951,
+     "code": "JXJC-C03-T02-K12",
+     "name": "超越离合器",
+     "exam_weight": 1.07,
+     "seq_in_task": 12,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 3056,
+     "code": "JXJC-C03-T02-K13",
+     "name": "制动器",
+     "exam_weight": 1.07,
+     "seq_in_task": 13,
+     "entries": 8,
+     "entries_with_evidence": 0
+    },
+    {
+     "id": 2952,
+     "code": "JXJC-C03-T02-K14",
+     "name": "联轴器的拆卸",
+     "exam_weight": 1.07,
+     "seq_in_task": 14,
+     "entries": 4,
+     "entries_with_evidence": 3
+    }
+   ]
+  },
+  {
+   "chapter_seq": 3,
+   "task_seq": 3,
+   "code": "JXJC-C03-T03",
+   "name": "拆卸食品包装机械同步带轮——胀紧连接",
+   "page_span": [
+    81,
+    85
+   ],
+   "pages": 5,
+   "weight": 0.67,
+   "node_count": 7,
+   "nodes": [
+    {
+     "id": 25,
+     "code": "JXJC-C03-T03-K01",
+     "name": "胀紧连接的工作原理",
+     "exam_weight": 0.67,
+     "seq_in_task": 1,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2953,
+     "code": "JXJC-C03-T03-K02",
+     "name": "胀紧联结套的类型",
+     "exam_weight": 0.67,
+     "seq_in_task": 2,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2954,
+     "code": "JXJC-C03-T03-K03",
+     "name": "ZJ1、ZJ2 型胀紧联结套",
+     "exam_weight": 0.67,
+     "seq_in_task": 3,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2955,
+     "code": "JXJC-C03-T03-K04",
+     "name": "ZJ3～ZJ5 型胀紧联结套",
+     "exam_weight": 0.67,
+     "seq_in_task": 4,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2956,
+     "code": "JXJC-C03-T03-K05",
+     "name": "胀紧连接的优点",
+     "exam_weight": 0.67,
+     "seq_in_task": 5,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2957,
+     "code": "JXJC-C03-T03-K06",
+     "name": "胀紧连接的缺点与安装要求",
+     "exam_weight": 0.67,
+     "seq_in_task": 6,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2958,
+     "code": "JXJC-C03-T03-K07",
+     "name": "胀紧联结套的拆卸",
+     "exam_weight": 0.67,
+     "seq_in_task": 7,
+     "entries": 3,
+     "entries_with_evidence": 2
+    }
+   ]
+  },
+  {
+   "chapter_seq": 4,
+   "task_seq": 1,
+   "code": "JXJC-C04-T01",
+   "name": "拆装一级齿轮减速器——轴承的分类及应用",
+   "page_span": [
+    85,
+    92
+   ],
+   "pages": 8,
+   "weight": 1.07,
+   "node_count": 14,
+   "nodes": [
+    {
+     "id": 26,
+     "code": "JXJC-C04-T01-K01",
+     "name": "轴承的分类与特点",
+     "exam_weight": 1.07,
+     "seq_in_task": 1,
+     "entries": 6,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 27,
+     "code": "JXJC-C04-T01-K02",
+     "name": "滚动轴承的结构与滚动体",
+     "exam_weight": 1.07,
+     "seq_in_task": 2,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2959,
+     "code": "JXJC-C04-T01-K03",
+     "name": "滑动轴承的结构与轴瓦材料",
+     "exam_weight": 1.07,
+     "seq_in_task": 3,
+     "entries": 5,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2960,
+     "code": "JXJC-C04-T01-K04",
+     "name": "滚动轴承的主要类型",
+     "exam_weight": 1.07,
+     "seq_in_task": 4,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2961,
+     "code": "JXJC-C04-T01-K05",
+     "name": "滑动轴承的类型",
+     "exam_weight": 1.07,
+     "seq_in_task": 5,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2962,
+     "code": "JXJC-C04-T01-K06",
+     "name": "滚动轴承代号的组成",
+     "exam_weight": 1.07,
+     "seq_in_task": 6,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2963,
+     "code": "JXJC-C04-T01-K07",
+     "name": "轴承类型代号",
+     "exam_weight": 1.07,
+     "seq_in_task": 7,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2964,
+     "code": "JXJC-C04-T01-K08",
+     "name": "尺寸系列代号",
+     "exam_weight": 1.07,
+     "seq_in_task": 8,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2965,
+     "code": "JXJC-C04-T01-K09",
+     "name": "内径代号",
+     "exam_weight": 1.07,
+     "seq_in_task": 9,
+     "entries": 5,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2966,
+     "code": "JXJC-C04-T01-K10",
+     "name": "滚动轴承内圈的固定",
+     "exam_weight": 1.07,
+     "seq_in_task": 10,
+     "entries": 7,
+     "entries_with_evidence": 7
+    },
+    {
+     "id": 2967,
+     "code": "JXJC-C04-T01-K11",
+     "name": "滚动轴承外圈的固定",
+     "exam_weight": 1.07,
+     "seq_in_task": 11,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2968,
+     "code": "JXJC-C04-T01-K12",
+     "name": "滚动轴承的装卸",
+     "exam_weight": 1.07,
+     "seq_in_task": 12,
+     "entries": 6,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2969,
+     "code": "JXJC-C04-T01-K13",
+     "name": "滑动轴承的安装与维护",
+     "exam_weight": 1.07,
+     "seq_in_task": 13,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2970,
+     "code": "JXJC-C04-T01-K14",
+     "name": "减速器轴承的拆装",
+     "exam_weight": 1.07,
+     "seq_in_task": 14,
+     "entries": 5,
+     "entries_with_evidence": 5
+    }
+   ]
+  },
+  {
+   "chapter_seq": 4,
+   "task_seq": 2,
+   "code": "JXJC-C04-T02",
+   "name": "拆装一级齿轮减速器——轴及轴上零部件的固定方式",
+   "page_span": [
+    93,
+    99
+   ],
+   "pages": 7,
+   "weight": 0.93,
+   "node_count": 14,
+   "nodes": [
+    {
+     "id": 28,
+     "code": "JXJC-C04-T02-K01",
+     "name": "轴的作用与分类",
+     "exam_weight": 0.93,
+     "seq_in_task": 1,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 29,
+     "code": "JXJC-C04-T02-K02",
+     "name": "直轴按外形与结构分类",
+     "exam_weight": 0.93,
+     "seq_in_task": 2,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2971,
+     "code": "JXJC-C04-T02-K03",
+     "name": "直轴按载荷分类",
+     "exam_weight": 0.93,
+     "seq_in_task": 3,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2972,
+     "code": "JXJC-C04-T02-K04",
+     "name": "轴的结构要求",
+     "exam_weight": 0.93,
+     "seq_in_task": 4,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2973,
+     "code": "JXJC-C04-T02-K05",
+     "name": "轴各部分的名称",
+     "exam_weight": 0.93,
+     "seq_in_task": 5,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2974,
+     "code": "JXJC-C04-T02-K06",
+     "name": "轴的加工工艺性",
+     "exam_weight": 0.93,
+     "seq_in_task": 6,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2975,
+     "code": "JXJC-C04-T02-K07",
+     "name": "轴的装配工艺性",
+     "exam_weight": 0.93,
+     "seq_in_task": 7,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2976,
+     "code": "JXJC-C04-T02-K08",
+     "name": "轴向固定——轴肩、轴环与套筒",
+     "exam_weight": 0.93,
+     "seq_in_task": 8,
+     "entries": 5,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2977,
+     "code": "JXJC-C04-T02-K09",
+     "name": "轴向固定——圆螺母、止动垫片与弹性挡圈",
+     "exam_weight": 0.93,
+     "seq_in_task": 9,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2978,
+     "code": "JXJC-C04-T02-K10",
+     "name": "轴向固定——圆锥面、轴端挡圈与轴端挡板",
+     "exam_weight": 0.93,
+     "seq_in_task": 10,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2979,
+     "code": "JXJC-C04-T02-K11",
+     "name": "周向固定——平键与花键",
+     "exam_weight": 0.93,
+     "seq_in_task": 11,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2980,
+     "code": "JXJC-C04-T02-K12",
+     "name": "周向固定——过盈配合",
+     "exam_weight": 0.93,
+     "seq_in_task": 12,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2981,
+     "code": "JXJC-C04-T02-K13",
+     "name": "周向固定——圆柱销与圆锥销",
+     "exam_weight": 0.93,
+     "seq_in_task": 13,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2982,
+     "code": "JXJC-C04-T02-K14",
+     "name": "减速器轴及轴上零件的拆装",
+     "exam_weight": 0.93,
+     "seq_in_task": 14,
+     "entries": 4,
+     "entries_with_evidence": 4
+    }
+   ]
+  },
+  {
+   "chapter_seq": 4,
+   "task_seq": 3,
+   "code": "JXJC-C04-T03",
+   "name": "拆装一级齿轮减速器的箱盖——润滑与密封",
+   "page_span": [
+    99,
+    104
+   ],
+   "pages": 6,
+   "weight": 0.8,
+   "node_count": 10,
+   "nodes": [
+    {
+     "id": 2983,
+     "code": "JXJC-C04-T03-K01",
+     "name": "润滑的目的与润滑剂",
+     "exam_weight": 0.8,
+     "seq_in_task": 1,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2984,
+     "code": "JXJC-C04-T03-K02",
+     "name": "间歇式润滑装置",
+     "exam_weight": 0.8,
+     "seq_in_task": 2,
+     "entries": 6,
+     "entries_with_evidence": 6
+    },
+    {
+     "id": 2985,
+     "code": "JXJC-C04-T03-K03",
+     "name": "连续式润滑装置",
+     "exam_weight": 0.8,
+     "seq_in_task": 3,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2986,
+     "code": "JXJC-C04-T03-K04",
+     "name": "滚动轴承的润滑",
+     "exam_weight": 0.8,
+     "seq_in_task": 4,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2987,
+     "code": "JXJC-C04-T03-K05",
+     "name": "滑动轴承的润滑",
+     "exam_weight": 0.8,
+     "seq_in_task": 5,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2988,
+     "code": "JXJC-C04-T03-K06",
+     "name": "密封的目的与分类",
+     "exam_weight": 0.8,
+     "seq_in_task": 6,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2989,
+     "code": "JXJC-C04-T03-K07",
+     "name": "接触式密封",
+     "exam_weight": 0.8,
+     "seq_in_task": 7,
+     "entries": 2,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 2990,
+     "code": "JXJC-C04-T03-K08",
+     "name": "非接触式密封",
+     "exam_weight": 0.8,
+     "seq_in_task": 8,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2991,
+     "code": "JXJC-C04-T03-K09",
+     "name": "减速器箱盖的拆卸与漏油维护",
+     "exam_weight": 0.8,
+     "seq_in_task": 9,
+     "entries": 4,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2992,
+     "code": "JXJC-C04-T03-K10",
+     "name": "润滑油的性能指标",
+     "exam_weight": 0.8,
+     "seq_in_task": 10,
+     "entries": 6,
+     "entries_with_evidence": 6
+    }
+   ]
+  },
+  {
+   "chapter_seq": 5,
+   "task_seq": 1,
+   "code": "JXJC-C05-T01",
+   "name": "调整台式钻床的转速——带传动",
+   "page_span": [
+    105,
+    113
+   ],
+   "pages": 9,
+   "weight": 1.2,
+   "node_count": 12,
+   "nodes": [
+    {
+     "id": 30,
+     "code": "JXJC-C05-T01-K01",
+     "name": "带传动的组成与工作原理",
+     "exam_weight": 1.2,
+     "seq_in_task": 1,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 31,
+     "code": "JXJC-C05-T01-K02",
+     "name": "摩擦型带传动的类型与特点",
+     "exam_weight": 1.2,
+     "seq_in_task": 2,
+     "entries": 8,
+     "entries_with_evidence": 6
+    },
+    {
+     "id": 32,
+     "code": "JXJC-C05-T01-K03",
+     "name": "同步带传动",
+     "exam_weight": 1.2,
+     "seq_in_task": 3,
+     "entries": 6,
+     "entries_with_evidence": 6
+    },
+    {
+     "id": 2993,
+     "code": "JXJC-C05-T01-K04",
+     "name": "普通V带的结构与型号",
+     "exam_weight": 1.2,
+     "seq_in_task": 4,
+     "entries": 6,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2994,
+     "code": "JXJC-C05-T01-K05",
+     "name": "V带轮的结构与形式",
+     "exam_weight": 1.2,
+     "seq_in_task": 5,
+     "entries": 5,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2995,
+     "code": "JXJC-C05-T01-K06",
+     "name": "打滑与弹性滑动",
+     "exam_weight": 1.2,
+     "seq_in_task": 6,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2996,
+     "code": "JXJC-C05-T01-K07",
+     "name": "带传动的传动比",
+     "exam_weight": 1.2,
+     "seq_in_task": 7,
+     "entries": 5,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2997,
+     "code": "JXJC-C05-T01-K08",
+     "name": "带传动的安装",
+     "exam_weight": 1.2,
+     "seq_in_task": 8,
+     "entries": 7,
+     "entries_with_evidence": 7
+    },
+    {
+     "id": 2998,
+     "code": "JXJC-C05-T01-K09",
+     "name": "带传动的维护",
+     "exam_weight": 1.2,
+     "seq_in_task": 9,
+     "entries": 6,
+     "entries_with_evidence": 6
+    },
+    {
+     "id": 2999,
+     "code": "JXJC-C05-T01-K10",
+     "name": "带传动的张紧",
+     "exam_weight": 1.2,
+     "seq_in_task": 10,
+     "entries": 5,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 3000,
+     "code": "JXJC-C05-T01-K11",
+     "name": "台式钻床转速的调节",
+     "exam_weight": 1.2,
+     "seq_in_task": 11,
+     "entries": 6,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 3001,
+     "code": "JXJC-C05-T01-K12",
+     "name": "带轮材料的选用",
+     "exam_weight": 1.2,
+     "seq_in_task": 12,
+     "entries": 5,
+     "entries_with_evidence": 5
+    }
+   ]
+  },
+  {
+   "chapter_seq": 5,
+   "task_seq": 2,
+   "code": "JXJC-C05-T02",
+   "name": "检修与维护数控车床的链条——链传动",
+   "page_span": [
+    113,
+    121
+   ],
+   "pages": 9,
+   "weight": 1.2,
+   "node_count": 13,
+   "nodes": [
+    {
+     "id": 33,
+     "code": "JXJC-C05-T02-K01",
+     "name": "链传动的组成与工作原理",
+     "exam_weight": 1.2,
+     "seq_in_task": 1,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 34,
+     "code": "JXJC-C05-T02-K02",
+     "name": "链传动的特点",
+     "exam_weight": 1.2,
+     "seq_in_task": 2,
+     "entries": 9,
+     "entries_with_evidence": 8
+    },
+    {
+     "id": 3002,
+     "code": "JXJC-C05-T02-K03",
+     "name": "链传动的传动比",
+     "exam_weight": 1.2,
+     "seq_in_task": 3,
+     "entries": 4,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 3003,
+     "code": "JXJC-C05-T02-K04",
+     "name": "链条的类型",
+     "exam_weight": 1.2,
+     "seq_in_task": 4,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 3004,
+     "code": "JXJC-C05-T02-K05",
+     "name": "套筒滚子链的结构",
+     "exam_weight": 1.2,
+     "seq_in_task": 5,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 3005,
+     "code": "JXJC-C05-T02-K06",
+     "name": "套筒滚子链的参数",
+     "exam_weight": 1.2,
+     "seq_in_task": 6,
+     "entries": 8,
+     "entries_with_evidence": 7
+    },
+    {
+     "id": 3006,
+     "code": "JXJC-C05-T02-K07",
+     "name": "套筒滚子链的标记",
+     "exam_weight": 1.2,
+     "seq_in_task": 7,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 3007,
+     "code": "JXJC-C05-T02-K08",
+     "name": "齿形链",
+     "exam_weight": 1.2,
+     "seq_in_task": 8,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 3008,
+     "code": "JXJC-C05-T02-K09",
+     "name": "链传动的布置",
+     "exam_weight": 1.2,
+     "seq_in_task": 9,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 3009,
+     "code": "JXJC-C05-T02-K10",
+     "name": "链传动的张紧",
+     "exam_weight": 1.2,
+     "seq_in_task": 10,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 3010,
+     "code": "JXJC-C05-T02-K11",
+     "name": "链传动的润滑与维护",
+     "exam_weight": 1.2,
+     "seq_in_task": 11,
+     "entries": 7,
+     "entries_with_evidence": 7
+    },
+    {
+     "id": 3011,
+     "code": "JXJC-C05-T02-K12",
+     "name": "数控车床套筒滚子链的安装与维护",
+     "exam_weight": 1.2,
+     "seq_in_task": 12,
+     "entries": 7,
+     "entries_with_evidence": 7
+    },
+    {
+     "id": 3012,
+     "code": "JXJC-C05-T02-K13",
+     "name": "链轮的结构与材料",
+     "exam_weight": 1.2,
+     "seq_in_task": 13,
+     "entries": 5,
+     "entries_with_evidence": 5
+    }
+   ]
+  },
+  {
+   "chapter_seq": 5,
+   "task_seq": 3,
+   "code": "JXJC-C05-T03",
+   "name": "拆卸台虎钳——螺旋传动",
+   "page_span": [
+    121,
+    130
+   ],
+   "pages": 10,
+   "weight": 1.33,
+   "node_count": 12,
+   "nodes": [
+    {
+     "id": 35,
+     "code": "JXJC-C05-T03-K01",
+     "name": "螺旋传动的组成与工作原理",
+     "exam_weight": 1.33,
+     "seq_in_task": 1,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 36,
+     "code": "JXJC-C05-T03-K02",
+     "name": "滑动螺旋传动的特点",
+     "exam_weight": 1.33,
+     "seq_in_task": 2,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 37,
+     "code": "JXJC-C05-T03-K03",
+     "name": "滚动螺旋传动的特点",
+     "exam_weight": 1.33,
+     "seq_in_task": 3,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 3013,
+     "code": "JXJC-C05-T03-K04",
+     "name": "普通螺旋传动的运动形式",
+     "exam_weight": 1.33,
+     "seq_in_task": 4,
+     "entries": 7,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 3014,
+     "code": "JXJC-C05-T03-K05",
+     "name": "滚动螺旋传动的循环方式",
+     "exam_weight": 1.33,
+     "seq_in_task": 5,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 3015,
+     "code": "JXJC-C05-T03-K06",
+     "name": "滚珠丝杠的材料与类型",
+     "exam_weight": 1.33,
+     "seq_in_task": 6,
+     "entries": 6,
+     "entries_with_evidence": 6
+    },
+    {
+     "id": 3016,
+     "code": "JXJC-C05-T03-K07",
+     "name": "滚珠丝杠传动间隙的调整",
+     "exam_weight": 1.33,
+     "seq_in_task": 7,
+     "entries": 6,
+     "entries_with_evidence": 6
+    },
+    {
+     "id": 3017,
+     "code": "JXJC-C05-T03-K08",
+     "name": "普通螺旋传动的计算",
+     "exam_weight": 1.33,
+     "seq_in_task": 8,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 3018,
+     "code": "JXJC-C05-T03-K09",
+     "name": "差动螺旋传动的计算",
+     "exam_weight": 1.33,
+     "seq_in_task": 9,
+     "entries": 6,
+     "entries_with_evidence": 6
+    },
+    {
+     "id": 3019,
+     "code": "JXJC-C05-T03-K10",
+     "name": "普通螺旋传动移动方向的判定",
+     "exam_weight": 1.33,
+     "seq_in_task": 10,
+     "entries": 4,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 3020,
+     "code": "JXJC-C05-T03-K11",
+     "name": "差动螺旋传动移动方向的判定",
+     "exam_weight": 1.33,
+     "seq_in_task": 11,
+     "entries": 5,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 3021,
+     "code": "JXJC-C05-T03-K12",
+     "name": "台虎钳的拆卸与装配",
+     "exam_weight": 1.33,
+     "seq_in_task": 12,
+     "entries": 6,
+     "entries_with_evidence": 4
+    }
+   ]
+  },
+  {
+   "chapter_seq": 5,
+   "task_seq": 4,
+   "code": "JXJC-C05-T04",
+   "name": "更换一级齿轮减速器的齿轮——齿轮传动",
+   "page_span": [
+    130,
+    139
+   ],
+   "pages": 10,
+   "weight": 1.33,
+   "node_count": 14,
+   "nodes": [
+    {
+     "id": 38,
+     "code": "JXJC-C05-T04-K01",
+     "name": "齿轮传动的组成与特点",
+     "exam_weight": 1.33,
+     "seq_in_task": 1,
+     "entries": 5,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 39,
+     "code": "JXJC-C05-T04-K02",
+     "name": "齿轮传动的类型",
+     "exam_weight": 1.33,
+     "seq_in_task": 2,
+     "entries": 6,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 3022,
+     "code": "JXJC-C05-T04-K03",
+     "name": "开式与闭式齿轮传动",
+     "exam_weight": 1.33,
+     "seq_in_task": 3,
+     "entries": 4,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 3023,
+     "code": "JXJC-C05-T04-K04",
+     "name": "常用齿轮材料",
+     "exam_weight": 1.33,
+     "seq_in_task": 4,
+     "entries": 7,
+     "entries_with_evidence": 6
+    },
+    {
+     "id": 3024,
+     "code": "JXJC-C05-T04-K05",
+     "name": "圆柱齿轮的结构形式",
+     "exam_weight": 1.33,
+     "seq_in_task": 5,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 3025,
+     "code": "JXJC-C05-T04-K06",
+     "name": "渐开线齿廓",
+     "exam_weight": 1.33,
+     "seq_in_task": 6,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 3026,
+     "code": "JXJC-C05-T04-K07",
+     "name": "齿数与模数",
+     "exam_weight": 1.33,
+     "seq_in_task": 7,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 3027,
+     "code": "JXJC-C05-T04-K08",
+     "name": "分度圆压力角",
+     "exam_weight": 1.33,
+     "seq_in_task": 8,
+     "entries": 6,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 3028,
+     "code": "JXJC-C05-T04-K09",
+     "name": "标准直齿圆柱齿轮的几何尺寸计算",
+     "exam_weight": 1.33,
+     "seq_in_task": 9,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 3029,
+     "code": "JXJC-C05-T04-K10",
+     "name": "渐开线齿轮的正确啮合条件",
+     "exam_weight": 1.33,
+     "seq_in_task": 10,
+     "entries": 3,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 3030,
+     "code": "JXJC-C05-T04-K11",
+     "name": "齿轮传动的传动比",
+     "exam_weight": 1.33,
+     "seq_in_task": 11,
+     "entries": 4,
+     "entries_with_evidence": 0
+    },
+    {
+     "id": 3031,
+     "code": "JXJC-C05-T04-K12",
+     "name": "减速器齿轮的选配",
+     "exam_weight": 1.33,
+     "seq_in_task": 12,
+     "entries": 7,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 3032,
+     "code": "JXJC-C05-T04-K13",
+     "name": "齿轮的加工方法",
+     "exam_weight": 1.33,
+     "seq_in_task": 13,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 3033,
+     "code": "JXJC-C05-T04-K14",
+     "name": "齿轮的失效形式",
+     "exam_weight": 1.33,
+     "seq_in_task": 14,
+     "entries": 6,
+     "entries_with_evidence": 6
+    }
+   ]
+  },
+  {
+   "chapter_seq": 5,
+   "task_seq": 5,
+   "code": "JXJC-C05-T05",
+   "name": "选配蜗杆减速器——蜗杆传动",
+   "page_span": [
+    139,
+    144
+   ],
+   "pages": 6,
+   "weight": 0.8,
+   "node_count": 14,
+   "nodes": [
+    {
+     "id": 40,
+     "code": "JXJC-C05-T05-K01",
+     "name": "蜗杆的结构与类型",
+     "exam_weight": 0.8,
+     "seq_in_task": 1,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 41,
+     "code": "JXJC-C05-T05-K02",
+     "name": "蜗轮的结构与特点",
+     "exam_weight": 0.8,
+     "seq_in_task": 2,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 3034,
+     "code": "JXJC-C05-T05-K03",
+     "name": "蜗杆传动的组成与类型",
+     "exam_weight": 0.8,
+     "seq_in_task": 3,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 3035,
+     "code": "JXJC-C05-T05-K04",
+     "name": "蜗杆传动的特点和应用",
+     "exam_weight": 0.8,
+     "seq_in_task": 4,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 3036,
+     "code": "JXJC-C05-T05-K05",
+     "name": "蜗杆传动的中间平面",
+     "exam_weight": 0.8,
+     "seq_in_task": 5,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 3037,
+     "code": "JXJC-C05-T05-K06",
+     "name": "蜗杆传动的模数与压力角",
+     "exam_weight": 0.8,
+     "seq_in_task": 6,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 3038,
+     "code": "JXJC-C05-T05-K07",
+     "name": "蜗杆头数与蜗轮齿数",
+     "exam_weight": 0.8,
+     "seq_in_task": 7,
+     "entries": 5,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 3039,
+     "code": "JXJC-C05-T05-K08",
+     "name": "蜗杆分度圆直径、直径系数与导程角",
+     "exam_weight": 0.8,
+     "seq_in_task": 8,
+     "entries": 6,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 3040,
+     "code": "JXJC-C05-T05-K09",
+     "name": "蜗杆传动的正确啮合条件",
+     "exam_weight": 0.8,
+     "seq_in_task": 9,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 3041,
+     "code": "JXJC-C05-T05-K10",
+     "name": "蜗杆传动的传动比",
+     "exam_weight": 0.8,
+     "seq_in_task": 10,
+     "entries": 4,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 3042,
+     "code": "JXJC-C05-T05-K11",
+     "name": "蜗杆、蜗轮旋向的判定",
+     "exam_weight": 0.8,
+     "seq_in_task": 11,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 3043,
+     "code": "JXJC-C05-T05-K12",
+     "name": "蜗轮旋转方向的判定",
+     "exam_weight": 0.8,
+     "seq_in_task": 12,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 3044,
+     "code": "JXJC-C05-T05-K13",
+     "name": "蜗杆减速器的选配",
+     "exam_weight": 0.8,
+     "seq_in_task": 13,
+     "entries": 6,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 3045,
+     "code": "JXJC-C05-T05-K14",
+     "name": "蜗杆、蜗轮的结构形式与材料",
+     "exam_weight": 0.8,
+     "seq_in_task": 14,
+     "entries": 5,
+     "entries_with_evidence": 5
+    }
+   ]
+  },
+  {
+   "chapter_seq": 5,
+   "task_seq": 6,
+   "code": "JXJC-C05-T06",
+   "name": "确定三级齿轮减速器主要参数——齿轮系传动",
+   "page_span": [
+    144,
+    150
+   ],
+   "pages": 7,
+   "weight": 0.93,
+   "node_count": 8,
+   "nodes": [
+    {
+     "id": 42,
+     "code": "JXJC-C05-T06-K01",
+     "name": "齿轮系的作用与组成",
+     "exam_weight": 0.93,
+     "seq_in_task": 1,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 3046,
+     "code": "JXJC-C05-T06-K02",
+     "name": "定轴齿轮系",
+     "exam_weight": 0.93,
+     "seq_in_task": 2,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 3047,
+     "code": "JXJC-C05-T06-K03",
+     "name": "周转齿轮系",
+     "exam_weight": 0.93,
+     "seq_in_task": 3,
+     "entries": 6,
+     "entries_with_evidence": 6
+    },
+    {
+     "id": 3048,
+     "code": "JXJC-C05-T06-K04",
+     "name": "定轴齿轮系传动比的计算",
+     "exam_weight": 0.93,
+     "seq_in_task": 4,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 3049,
+     "code": "JXJC-C05-T06-K05",
+     "name": "惰轮的作用",
+     "exam_weight": 0.93,
+     "seq_in_task": 5,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 3050,
+     "code": "JXJC-C05-T06-K06",
+     "name": "齿轮转向的表示与一对齿轮的转向判定",
+     "exam_weight": 0.93,
+     "seq_in_task": 6,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 3051,
+     "code": "JXJC-C05-T06-K07",
+     "name": "末轮转速与末端线速度",
+     "exam_weight": 0.93,
+     "seq_in_task": 7,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 3052,
+     "code": "JXJC-C05-T06-K08",
+     "name": "三级齿轮减速器主要参数的确定",
+     "exam_weight": 0.93,
+     "seq_in_task": 8,
+     "entries": 6,
+     "entries_with_evidence": 5
+    }
+   ]
+  }
+ ]
+}

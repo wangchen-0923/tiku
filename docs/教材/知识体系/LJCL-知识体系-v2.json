@@ -1,0 +1,2169 @@
+{
+ "course": "LJCL",
+ "course_id": 764,
+ "course_name": "零件测量",
+ "document_id": 323,
+ "revision": 3,
+ "avg_pages": 6.91,
+ "task_count": 22,
+ "node_total": 203,
+ "tasks": [
+  {
+   "chapter_seq": 1,
+   "task_seq": 1,
+   "code": "LJCL-C01-T01",
+   "name": "认识互换性",
+   "page_span": [
+    1,
+    5
+   ],
+   "pages": 5,
+   "weight": 0.72,
+   "node_count": 8,
+   "nodes": [
+    {
+     "id": 2631,
+     "code": "LJCL-C01-T01-K01",
+     "name": "标准的概念",
+     "exam_weight": 0.72,
+     "seq_in_task": 1,
+     "entries": 5,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2632,
+     "code": "LJCL-C01-T01-K02",
+     "name": "标准化的概念",
+     "exam_weight": 0.72,
+     "seq_in_task": 2,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2633,
+     "code": "LJCL-C01-T01-K03",
+     "name": "我国标准的五个层级及效力关系",
+     "exam_weight": 0.72,
+     "seq_in_task": 3,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2634,
+     "code": "LJCL-C01-T01-K04",
+     "name": "标准化与互换性的关系",
+     "exam_weight": 0.72,
+     "seq_in_task": 4,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2635,
+     "code": "LJCL-C01-T01-K05",
+     "name": "互换性的概念",
+     "exam_weight": 0.72,
+     "seq_in_task": 5,
+     "entries": 7,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2636,
+     "code": "LJCL-C01-T01-K06",
+     "name": "互换性的分类",
+     "exam_weight": 0.72,
+     "seq_in_task": 6,
+     "entries": 7,
+     "entries_with_evidence": 6
+    },
+    {
+     "id": 2637,
+     "code": "LJCL-C01-T01-K07",
+     "name": "标准件的内互换与外互换",
+     "exam_weight": 0.72,
+     "seq_in_task": 7,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2638,
+     "code": "LJCL-C01-T01-K08",
+     "name": "互换性的作用与实现手段",
+     "exam_weight": 0.72,
+     "seq_in_task": 8,
+     "entries": 10,
+     "entries_with_evidence": 8
+    }
+   ]
+  },
+  {
+   "chapter_seq": 1,
+   "task_seq": 2,
+   "code": "LJCL-C01-T02",
+   "name": "认识尺寸公差",
+   "page_span": [
+    5,
+    10
+   ],
+   "pages": 6,
+   "weight": 0.87,
+   "node_count": 9,
+   "nodes": [
+    {
+     "id": 2639,
+     "code": "LJCL-C01-T02-K01",
+     "name": "尺寸与公称尺寸",
+     "exam_weight": 0.87,
+     "seq_in_task": 1,
+     "entries": 8,
+     "entries_with_evidence": 6
+    },
+    {
+     "id": 2640,
+     "code": "LJCL-C01-T02-K02",
+     "name": "上极限尺寸与下极限尺寸",
+     "exam_weight": 0.87,
+     "seq_in_task": 2,
+     "entries": 7,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2641,
+     "code": "LJCL-C01-T02-K03",
+     "name": "实际尺寸",
+     "exam_weight": 0.87,
+     "seq_in_task": 3,
+     "entries": 5,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2642,
+     "code": "LJCL-C01-T02-K04",
+     "name": "上极限偏差与下极限偏差",
+     "exam_weight": 0.87,
+     "seq_in_task": 4,
+     "entries": 7,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2643,
+     "code": "LJCL-C01-T02-K05",
+     "name": "实际偏差",
+     "exam_weight": 0.87,
+     "seq_in_task": 5,
+     "entries": 4,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2644,
+     "code": "LJCL-C01-T02-K06",
+     "name": "尺寸公差及其计算",
+     "exam_weight": 0.87,
+     "seq_in_task": 6,
+     "entries": 12,
+     "entries_with_evidence": 7
+    },
+    {
+     "id": 2645,
+     "code": "LJCL-C01-T02-K07",
+     "name": "公差带与公差带图",
+     "exam_weight": 0.87,
+     "seq_in_task": 7,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2646,
+     "code": "LJCL-C01-T02-K08",
+     "name": "公差带代号与图样标注",
+     "exam_weight": 0.87,
+     "seq_in_task": 8,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2647,
+     "code": "LJCL-C01-T02-K09",
+     "name": "标准公差与基本偏差",
+     "exam_weight": 0.87,
+     "seq_in_task": 9,
+     "entries": 4,
+     "entries_with_evidence": 4
+    }
+   ]
+  },
+  {
+   "chapter_seq": 1,
+   "task_seq": 3,
+   "code": "LJCL-C01-T03",
+   "name": "认识配合与配合制",
+   "page_span": [
+    11,
+    15
+   ],
+   "pages": 5,
+   "weight": 0.72,
+   "node_count": 10,
+   "nodes": [
+    {
+     "id": 2648,
+     "code": "LJCL-C01-T03-K01",
+     "name": "ISO 配合制与两种基准制",
+     "exam_weight": 0.72,
+     "seq_in_task": 1,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2649,
+     "code": "LJCL-C01-T03-K02",
+     "name": "基孔制配合",
+     "exam_weight": 0.72,
+     "seq_in_task": 2,
+     "entries": 6,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2650,
+     "code": "LJCL-C01-T03-K03",
+     "name": "基轴制配合",
+     "exam_weight": 0.72,
+     "seq_in_task": 3,
+     "entries": 6,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2651,
+     "code": "LJCL-C01-T03-K04",
+     "name": "配合制的选用",
+     "exam_weight": 0.72,
+     "seq_in_task": 4,
+     "entries": 10,
+     "entries_with_evidence": 8
+    },
+    {
+     "id": 2652,
+     "code": "LJCL-C01-T03-K05",
+     "name": "间隙配合与极限间隙",
+     "exam_weight": 0.72,
+     "seq_in_task": 5,
+     "entries": 10,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2653,
+     "code": "LJCL-C01-T03-K06",
+     "name": "过盈配合与极限过盈",
+     "exam_weight": 0.72,
+     "seq_in_task": 6,
+     "entries": 7,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2654,
+     "code": "LJCL-C01-T03-K07",
+     "name": "过渡配合",
+     "exam_weight": 0.72,
+     "seq_in_task": 7,
+     "entries": 9,
+     "entries_with_evidence": 7
+    },
+    {
+     "id": 2655,
+     "code": "LJCL-C01-T03-K08",
+     "name": "配合代号",
+     "exam_weight": 0.72,
+     "seq_in_task": 8,
+     "entries": 5,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2656,
+     "code": "LJCL-C01-T03-K09",
+     "name": "配合性质与基准件的识读",
+     "exam_weight": 0.72,
+     "seq_in_task": 9,
+     "entries": 5,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2657,
+     "code": "LJCL-C01-T03-K10",
+     "name": "工艺等价原则",
+     "exam_weight": 0.72,
+     "seq_in_task": 10,
+     "entries": 3,
+     "entries_with_evidence": 3
+    }
+   ]
+  },
+  {
+   "chapter_seq": 1,
+   "task_seq": 4,
+   "code": "LJCL-C01-T04",
+   "name": "认识测量技术",
+   "page_span": [
+    15,
+    20
+   ],
+   "pages": 6,
+   "weight": 0.87,
+   "node_count": 8,
+   "nodes": [
+    {
+     "id": 2658,
+     "code": "LJCL-C01-T04-K01",
+     "name": "测量、测试与检验",
+     "exam_weight": 0.87,
+     "seq_in_task": 1,
+     "entries": 9,
+     "entries_with_evidence": 7
+    },
+    {
+     "id": 2659,
+     "code": "LJCL-C01-T04-K02",
+     "name": "测量过程的四个要素",
+     "exam_weight": 0.87,
+     "seq_in_task": 2,
+     "entries": 4,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2660,
+     "code": "LJCL-C01-T04-K03",
+     "name": "量具",
+     "exam_weight": 0.87,
+     "seq_in_task": 3,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2661,
+     "code": "LJCL-C01-T04-K04",
+     "name": "量规",
+     "exam_weight": 0.87,
+     "seq_in_task": 4,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2662,
+     "code": "LJCL-C01-T04-K05",
+     "name": "测量仪器与测量装置",
+     "exam_weight": 0.87,
+     "seq_in_task": 5,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2663,
+     "code": "LJCL-C01-T04-K06",
+     "name": "加工误差及其产生原因",
+     "exam_weight": 0.87,
+     "seq_in_task": 6,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2664,
+     "code": "LJCL-C01-T04-K07",
+     "name": "加工误差的分类",
+     "exam_weight": 0.87,
+     "seq_in_task": 7,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2665,
+     "code": "LJCL-C01-T04-K08",
+     "name": "加工误差数据处理与合格判定",
+     "exam_weight": 0.87,
+     "seq_in_task": 8,
+     "entries": 3,
+     "entries_with_evidence": 2
+    }
+   ]
+  },
+  {
+   "chapter_seq": 2,
+   "task_seq": 1,
+   "code": "LJCL-C02-T01",
+   "name": "外圆和长度尺寸的测量",
+   "page_span": [
+    20,
+    28
+   ],
+   "pages": 9,
+   "weight": 1.3,
+   "node_count": 13,
+   "nodes": [
+    {
+     "id": 2666,
+     "code": "LJCL-C02-T01-K01",
+     "name": "游标卡尺的结构与规格",
+     "exam_weight": 1.3,
+     "seq_in_task": 1,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2667,
+     "code": "LJCL-C02-T01-K02",
+     "name": "游标卡尺的刻线原理",
+     "exam_weight": 1.3,
+     "seq_in_task": 2,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2668,
+     "code": "LJCL-C02-T01-K03",
+     "name": "游标卡尺的读数方法",
+     "exam_weight": 1.3,
+     "seq_in_task": 3,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2669,
+     "code": "LJCL-C02-T01-K04",
+     "name": "游标卡尺的示值误差与零位校对",
+     "exam_weight": 1.3,
+     "seq_in_task": 4,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2670,
+     "code": "LJCL-C02-T01-K05",
+     "name": "游标卡尺的测量步骤与使用注意事项",
+     "exam_weight": 1.3,
+     "seq_in_task": 5,
+     "entries": 5,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2671,
+     "code": "LJCL-C02-T01-K06",
+     "name": "外径千分尺的结构与规格",
+     "exam_weight": 1.3,
+     "seq_in_task": 6,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2672,
+     "code": "LJCL-C02-T01-K07",
+     "name": "外径千分尺的刻线原理",
+     "exam_weight": 1.3,
+     "seq_in_task": 7,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2673,
+     "code": "LJCL-C02-T01-K08",
+     "name": "外径千分尺的读数方法",
+     "exam_weight": 1.3,
+     "seq_in_task": 8,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2674,
+     "code": "LJCL-C02-T01-K09",
+     "name": "外径千分尺的零位校对与测量步骤",
+     "exam_weight": 1.3,
+     "seq_in_task": 9,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2675,
+     "code": "LJCL-C02-T01-K10",
+     "name": "外径千分尺的使用注意事项",
+     "exam_weight": 1.3,
+     "seq_in_task": 10,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2676,
+     "code": "LJCL-C02-T01-K11",
+     "name": "深度游标卡尺的结构与读数方法",
+     "exam_weight": 1.3,
+     "seq_in_task": 11,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2677,
+     "code": "LJCL-C02-T01-K12",
+     "name": "深度游标卡尺的测量步骤与使用注意事项",
+     "exam_weight": 1.3,
+     "seq_in_task": 12,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2678,
+     "code": "LJCL-C02-T01-K13",
+     "name": "数显游标卡尺",
+     "exam_weight": 1.3,
+     "seq_in_task": 13,
+     "entries": 5,
+     "entries_with_evidence": 5
+    }
+   ]
+  },
+  {
+   "chapter_seq": 2,
+   "task_seq": 2,
+   "code": "LJCL-C02-T02",
+   "name": "内孔的测量",
+   "page_span": [
+    28,
+    34
+   ],
+   "pages": 7,
+   "weight": 1.01,
+   "node_count": 9,
+   "nodes": [
+    {
+     "id": 2679,
+     "code": "LJCL-C02-T02-K01",
+     "name": "内径百分表的结构与规格",
+     "exam_weight": 1.01,
+     "seq_in_task": 1,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2680,
+     "code": "LJCL-C02-T02-K02",
+     "name": "内径百分表的测量原理与零位校对",
+     "exam_weight": 1.01,
+     "seq_in_task": 2,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2681,
+     "code": "LJCL-C02-T02-K03",
+     "name": "内径百分表的测量步骤与使用注意事项",
+     "exam_weight": 1.01,
+     "seq_in_task": 3,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2682,
+     "code": "LJCL-C02-T02-K04",
+     "name": "内径千分尺的结构与规格",
+     "exam_weight": 1.01,
+     "seq_in_task": 4,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2683,
+     "code": "LJCL-C02-T02-K05",
+     "name": "内径千分尺的读数方法与调零",
+     "exam_weight": 1.01,
+     "seq_in_task": 5,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2684,
+     "code": "LJCL-C02-T02-K06",
+     "name": "内径千分尺的接长杆与测量步骤",
+     "exam_weight": 1.01,
+     "seq_in_task": 6,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2685,
+     "code": "LJCL-C02-T02-K07",
+     "name": "杠杆百分表的结构原理与角度修正",
+     "exam_weight": 1.01,
+     "seq_in_task": 7,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2686,
+     "code": "LJCL-C02-T02-K08",
+     "name": "塞规的结构与合格判定",
+     "exam_weight": 1.01,
+     "seq_in_task": 8,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2687,
+     "code": "LJCL-C02-T02-K09",
+     "name": "三坐标测量孔径的三种评价方法",
+     "exam_weight": 1.01,
+     "seq_in_task": 9,
+     "entries": 3,
+     "entries_with_evidence": 0
+    }
+   ]
+  },
+  {
+   "chapter_seq": 2,
+   "task_seq": 3,
+   "code": "LJCL-C02-T03",
+   "name": "角度和锥度的测量",
+   "page_span": [
+    34,
+    40
+   ],
+   "pages": 7,
+   "weight": 1.01,
+   "node_count": 10,
+   "nodes": [
+    {
+     "id": 2688,
+     "code": "LJCL-C02-T03-K01",
+     "name": "万能角度尺的结构与测量范围",
+     "exam_weight": 1.01,
+     "seq_in_task": 1,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2689,
+     "code": "LJCL-C02-T03-K02",
+     "name": "万能角度尺的刻线原理",
+     "exam_weight": 1.01,
+     "seq_in_task": 2,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2690,
+     "code": "LJCL-C02-T03-K03",
+     "name": "万能角度尺的读数方法",
+     "exam_weight": 1.01,
+     "seq_in_task": 3,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2691,
+     "code": "LJCL-C02-T03-K04",
+     "name": "万能角度尺的组合方式与测量步骤",
+     "exam_weight": 1.01,
+     "seq_in_task": 4,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2692,
+     "code": "LJCL-C02-T03-K05",
+     "name": "正弦规的结构与测量原理",
+     "exam_weight": 1.01,
+     "seq_in_task": 5,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2693,
+     "code": "LJCL-C02-T03-K06",
+     "name": "正弦规的测量步骤",
+     "exam_weight": 1.01,
+     "seq_in_task": 6,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2694,
+     "code": "LJCL-C02-T03-K07",
+     "name": "正弦规的技术要求与使用注意事项",
+     "exam_weight": 1.01,
+     "seq_in_task": 7,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2695,
+     "code": "LJCL-C02-T03-K08",
+     "name": "角度样板、角尺与角度量块",
+     "exam_weight": 1.01,
+     "seq_in_task": 8,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2696,
+     "code": "LJCL-C02-T03-K09",
+     "name": "锥度量规的使用与合格判定",
+     "exam_weight": 1.01,
+     "seq_in_task": 9,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2697,
+     "code": "LJCL-C02-T03-K10",
+     "name": "数显万能角度尺",
+     "exam_weight": 1.01,
+     "seq_in_task": 10,
+     "entries": 4,
+     "entries_with_evidence": 1
+    }
+   ]
+  },
+  {
+   "chapter_seq": 3,
+   "task_seq": 1,
+   "code": "LJCL-C03-T01",
+   "name": "识读几何公差",
+   "page_span": [
+    41,
+    47
+   ],
+   "pages": 7,
+   "weight": 1.01,
+   "node_count": 9,
+   "nodes": [
+    {
+     "id": 2698,
+     "code": "LJCL-C03-T01-K01",
+     "name": "几何公差与几何误差的概念",
+     "exam_weight": 1.01,
+     "seq_in_task": 1,
+     "entries": 5,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2699,
+     "code": "LJCL-C03-T01-K02",
+     "name": "被测要素与基准要素",
+     "exam_weight": 1.01,
+     "seq_in_task": 2,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2700,
+     "code": "LJCL-C03-T01-K03",
+     "name": "单一要素与关联要素",
+     "exam_weight": 1.01,
+     "seq_in_task": 3,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2701,
+     "code": "LJCL-C03-T01-K04",
+     "name": "实际要素与公称要素",
+     "exam_weight": 1.01,
+     "seq_in_task": 4,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2702,
+     "code": "LJCL-C03-T01-K05",
+     "name": "组成要素与导出要素",
+     "exam_weight": 1.01,
+     "seq_in_task": 5,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2703,
+     "code": "LJCL-C03-T01-K06",
+     "name": "几何公差的类型与符号",
+     "exam_weight": 1.01,
+     "seq_in_task": 6,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2704,
+     "code": "LJCL-C03-T01-K07",
+     "name": "基准符号与公差框格标注",
+     "exam_weight": 1.01,
+     "seq_in_task": 7,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2705,
+     "code": "LJCL-C03-T01-K08",
+     "name": "几何公差的限定性规定",
+     "exam_weight": 1.01,
+     "seq_in_task": 8,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2706,
+     "code": "LJCL-C03-T01-K09",
+     "name": "几何公差的附加要求与组合公差带",
+     "exam_weight": 1.01,
+     "seq_in_task": 9,
+     "entries": 4,
+     "entries_with_evidence": 4
+    }
+   ]
+  },
+  {
+   "chapter_seq": 3,
+   "task_seq": 2,
+   "code": "LJCL-C03-T02",
+   "name": "直线度的测量",
+   "page_span": [
+    47,
+    54
+   ],
+   "pages": 8,
+   "weight": 1.16,
+   "node_count": 9,
+   "nodes": [
+    {
+     "id": 2707,
+     "code": "LJCL-C03-T02-K01",
+     "name": "直线度的定义与被限制的直线",
+     "exam_weight": 1.16,
+     "seq_in_task": 1,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2708,
+     "code": "LJCL-C03-T02-K02",
+     "name": "直线度的三种公差带",
+     "exam_weight": 1.16,
+     "seq_in_task": 2,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2709,
+     "code": "LJCL-C03-T02-K03",
+     "name": "打表法测量直线度的原理与器具",
+     "exam_weight": 1.16,
+     "seq_in_task": 3,
+     "entries": 3,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2710,
+     "code": "LJCL-C03-T02-K04",
+     "name": "打表法测量直线度的步骤与数据处理",
+     "exam_weight": 1.16,
+     "seq_in_task": 4,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2711,
+     "code": "LJCL-C03-T02-K05",
+     "name": "水平仪的结构与工作原理",
+     "exam_weight": 1.16,
+     "seq_in_task": 5,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2712,
+     "code": "LJCL-C03-T02-K06",
+     "name": "桥板的作用与测量点布置",
+     "exam_weight": 1.16,
+     "seq_in_task": 6,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2713,
+     "code": "LJCL-C03-T02-K07",
+     "name": "水平仪测量导轨直线度的步骤",
+     "exam_weight": 1.16,
+     "seq_in_task": 7,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2714,
+     "code": "LJCL-C03-T02-K08",
+     "name": "两端点连线法与直线度误差计算",
+     "exam_weight": 1.16,
+     "seq_in_task": 8,
+     "entries": 5,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2715,
+     "code": "LJCL-C03-T02-K09",
+     "name": "几何公差测量的步骤与表类量具注意事项",
+     "exam_weight": 1.16,
+     "seq_in_task": 9,
+     "entries": 5,
+     "entries_with_evidence": 5
+    }
+   ]
+  },
+  {
+   "chapter_seq": 3,
+   "task_seq": 3,
+   "code": "LJCL-C03-T03",
+   "name": "圆度与圆柱度的测量",
+   "page_span": [
+    54,
+    59
+   ],
+   "pages": 6,
+   "weight": 0.87,
+   "node_count": 8,
+   "nodes": [
+    {
+     "id": 2716,
+     "code": "LJCL-C03-T03-K01",
+     "name": "圆度的定义与公差带",
+     "exam_weight": 0.87,
+     "seq_in_task": 1,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2717,
+     "code": "LJCL-C03-T03-K02",
+     "name": "三点法测量圆度的原理",
+     "exam_weight": 0.87,
+     "seq_in_task": 2,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2718,
+     "code": "LJCL-C03-T03-K03",
+     "name": "三点法测量圆度的步骤与数据处理",
+     "exam_weight": 0.87,
+     "seq_in_task": 3,
+     "entries": 4,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 2719,
+     "code": "LJCL-C03-T03-K04",
+     "name": "圆度测量的注意事项",
+     "exam_weight": 0.87,
+     "seq_in_task": 4,
+     "entries": 4,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2720,
+     "code": "LJCL-C03-T03-K05",
+     "name": "圆柱度的定义与公差带",
+     "exam_weight": 0.87,
+     "seq_in_task": 5,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2721,
+     "code": "LJCL-C03-T03-K06",
+     "name": "圆柱度的综合控制作用",
+     "exam_weight": 0.87,
+     "seq_in_task": 6,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2722,
+     "code": "LJCL-C03-T03-K07",
+     "name": "圆柱度的测量步骤与数据处理",
+     "exam_weight": 0.87,
+     "seq_in_task": 7,
+     "entries": 3,
+     "entries_with_evidence": 0
+    },
+    {
+     "id": 2723,
+     "code": "LJCL-C03-T03-K08",
+     "name": "圆度仪的工作原理",
+     "exam_weight": 0.87,
+     "seq_in_task": 8,
+     "entries": 4,
+     "entries_with_evidence": 0
+    }
+   ]
+  },
+  {
+   "chapter_seq": 3,
+   "task_seq": 4,
+   "code": "LJCL-C03-T04",
+   "name": "平行度和平面度的测量",
+   "page_span": [
+    59,
+    65
+   ],
+   "pages": 7,
+   "weight": 1.01,
+   "node_count": 9,
+   "nodes": [
+    {
+     "id": 2724,
+     "code": "LJCL-C03-T04-K01",
+     "name": "平行度的定义",
+     "exam_weight": 1.01,
+     "seq_in_task": 1,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2725,
+     "code": "LJCL-C03-T04-K02",
+     "name": "平行度的四种公差带",
+     "exam_weight": 1.01,
+     "seq_in_task": 2,
+     "entries": 5,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2726,
+     "code": "LJCL-C03-T04-K03",
+     "name": "相对于基准面的平面平行度测量方案与器具",
+     "exam_weight": 1.01,
+     "seq_in_task": 3,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2727,
+     "code": "LJCL-C03-T04-K04",
+     "name": "打表法测量平行度的步骤与数据处理",
+     "exam_weight": 1.01,
+     "seq_in_task": 4,
+     "entries": 4,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2728,
+     "code": "LJCL-C03-T04-K05",
+     "name": "平面度的定义与公差带",
+     "exam_weight": 1.01,
+     "seq_in_task": 5,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2729,
+     "code": "LJCL-C03-T04-K06",
+     "name": "对角线布点法测量平面度的方案与器具",
+     "exam_weight": 1.01,
+     "seq_in_task": 6,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2730,
+     "code": "LJCL-C03-T04-K07",
+     "name": "对角线布点法测量平面度的步骤",
+     "exam_weight": 1.01,
+     "seq_in_task": 7,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2731,
+     "code": "LJCL-C03-T04-K08",
+     "name": "平面度误差的评定基准与数据处理",
+     "exam_weight": 1.01,
+     "seq_in_task": 8,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2732,
+     "code": "LJCL-C03-T04-K09",
+     "name": "刀口形直尺测量平面度",
+     "exam_weight": 1.01,
+     "seq_in_task": 9,
+     "entries": 3,
+     "entries_with_evidence": 3
+    }
+   ]
+  },
+  {
+   "chapter_seq": 3,
+   "task_seq": 5,
+   "code": "LJCL-C03-T05",
+   "name": "垂直度和位置度的测量",
+   "page_span": [
+    65,
+    73
+   ],
+   "pages": 9,
+   "weight": 1.3,
+   "node_count": 10,
+   "nodes": [
+    {
+     "id": 2733,
+     "code": "LJCL-C03-T05-K01",
+     "name": "垂直度的概念与四种类型",
+     "exam_weight": 1.3,
+     "seq_in_task": 1,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2734,
+     "code": "LJCL-C03-T05-K02",
+     "name": "位置度的概念与三种类型",
+     "exam_weight": 1.3,
+     "seq_in_task": 2,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2735,
+     "code": "LJCL-C03-T05-K03",
+     "name": "相对于基准直线的平面垂直度测量",
+     "exam_weight": 1.3,
+     "seq_in_task": 3,
+     "entries": 4,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2736,
+     "code": "LJCL-C03-T05-K04",
+     "name": "相对于基准直线的中心线垂直度测量方案",
+     "exam_weight": 1.3,
+     "seq_in_task": 4,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2737,
+     "code": "LJCL-C03-T05-K05",
+     "name": "中心线垂直度的心轴使用与数据处理",
+     "exam_weight": 1.3,
+     "seq_in_task": 5,
+     "entries": 3,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2738,
+     "code": "LJCL-C03-T05-K06",
+     "name": "相对于基准面的垂直度测量方法",
+     "exam_weight": 1.3,
+     "seq_in_task": 6,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2739,
+     "code": "LJCL-C03-T05-K07",
+     "name": "位置度的测量方案与器具",
+     "exam_weight": 1.3,
+     "seq_in_task": 7,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2740,
+     "code": "LJCL-C03-T05-K08",
+     "name": "位置度的测量步骤",
+     "exam_weight": 1.3,
+     "seq_in_task": 8,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2741,
+     "code": "LJCL-C03-T05-K09",
+     "name": "位置度误差的数据处理",
+     "exam_weight": 1.3,
+     "seq_in_task": 9,
+     "entries": 3,
+     "entries_with_evidence": 0
+    },
+    {
+     "id": 2742,
+     "code": "LJCL-C03-T05-K10",
+     "name": "垂直度测量的支承方式与器具选择",
+     "exam_weight": 1.3,
+     "seq_in_task": 10,
+     "entries": 2,
+     "entries_with_evidence": 2
+    }
+   ]
+  },
+  {
+   "chapter_seq": 3,
+   "task_seq": 6,
+   "code": "LJCL-C03-T06",
+   "name": "同轴度和圆跳动的测量",
+   "page_span": [
+    73,
+    81
+   ],
+   "pages": 9,
+   "weight": 1.3,
+   "node_count": 10,
+   "nodes": [
+    {
+     "id": 2743,
+     "code": "LJCL-C03-T06-K01",
+     "name": "同轴度的概念与公差带",
+     "exam_weight": 1.3,
+     "seq_in_task": 1,
+     "entries": 4,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2744,
+     "code": "LJCL-C03-T06-K02",
+     "name": "圆跳动的概念与分类",
+     "exam_weight": 1.3,
+     "seq_in_task": 2,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2745,
+     "code": "LJCL-C03-T06-K03",
+     "name": "径向圆跳动与圆度公差带的本质区别",
+     "exam_weight": 1.3,
+     "seq_in_task": 3,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2746,
+     "code": "LJCL-C03-T06-K04",
+     "name": "同轴度的测量方案与器具",
+     "exam_weight": 1.3,
+     "seq_in_task": 4,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2747,
+     "code": "LJCL-C03-T06-K05",
+     "name": "同轴度的测量步骤",
+     "exam_weight": 1.3,
+     "seq_in_task": 5,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2748,
+     "code": "LJCL-C03-T06-K06",
+     "name": "同轴度误差的数据处理与基准确定",
+     "exam_weight": 1.3,
+     "seq_in_task": 6,
+     "entries": 3,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 2749,
+     "code": "LJCL-C03-T06-K07",
+     "name": "径向圆跳动的测量方案与步骤",
+     "exam_weight": 1.3,
+     "seq_in_task": 7,
+     "entries": 4,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2750,
+     "code": "LJCL-C03-T06-K08",
+     "name": "轴向圆跳动的测量方案与步骤",
+     "exam_weight": 1.3,
+     "seq_in_task": 8,
+     "entries": 4,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2751,
+     "code": "LJCL-C03-T06-K09",
+     "name": "圆跳动误差的数据处理",
+     "exam_weight": 1.3,
+     "seq_in_task": 9,
+     "entries": 2,
+     "entries_with_evidence": 0
+    },
+    {
+     "id": 2752,
+     "code": "LJCL-C03-T06-K10",
+     "name": "圆度仪检测同轴度",
+     "exam_weight": 1.3,
+     "seq_in_task": 10,
+     "entries": 3,
+     "entries_with_evidence": 0
+    }
+   ]
+  },
+  {
+   "chapter_seq": 3,
+   "task_seq": 7,
+   "code": "LJCL-C03-T07",
+   "name": "对称度的测量",
+   "page_span": [
+    81,
+    84
+   ],
+   "pages": 4,
+   "weight": 0.58,
+   "node_count": 4,
+   "nodes": [
+    {
+     "id": 2753,
+     "code": "LJCL-C03-T07-K01",
+     "name": "对称度的概念与作用",
+     "exam_weight": 0.58,
+     "seq_in_task": 1,
+     "entries": 2,
+     "entries_with_evidence": 0
+    },
+    {
+     "id": 2754,
+     "code": "LJCL-C03-T07-K02",
+     "name": "面对面对称度的测量解读与方案",
+     "exam_weight": 0.58,
+     "seq_in_task": 2,
+     "entries": 3,
+     "entries_with_evidence": 0
+    },
+    {
+     "id": 2755,
+     "code": "LJCL-C03-T07-K03",
+     "name": "面对面对称度的测量步骤",
+     "exam_weight": 0.58,
+     "seq_in_task": 3,
+     "entries": 3,
+     "entries_with_evidence": 0
+    },
+    {
+     "id": 2756,
+     "code": "LJCL-C03-T07-K04",
+     "name": "对称度误差的数据处理",
+     "exam_weight": 0.58,
+     "seq_in_task": 4,
+     "entries": 2,
+     "entries_with_evidence": 1
+    }
+   ]
+  },
+  {
+   "chapter_seq": 4,
+   "task_seq": 1,
+   "code": "LJCL-C04-T01",
+   "name": "认识表面粗糙度",
+   "page_span": [
+    84,
+    88
+   ],
+   "pages": 5,
+   "weight": 0.72,
+   "node_count": 8,
+   "nodes": [
+    {
+     "id": 2757,
+     "code": "LJCL-C04-T01-K01",
+     "name": "表面粗糙度的定义",
+     "exam_weight": 0.72,
+     "seq_in_task": 1,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2758,
+     "code": "LJCL-C04-T01-K02",
+     "name": "表面粗糙度的影响因素",
+     "exam_weight": 0.72,
+     "seq_in_task": 2,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2759,
+     "code": "LJCL-C04-T01-K03",
+     "name": "表面粗糙度的评定参数 Ra 与 Rz",
+     "exam_weight": 0.72,
+     "seq_in_task": 3,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2760,
+     "code": "LJCL-C04-T01-K04",
+     "name": "表面结构符号的标注位置含义",
+     "exam_weight": 0.72,
+     "seq_in_task": 4,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2761,
+     "code": "LJCL-C04-T01-K05",
+     "name": "表面结构符号的三种基本形式及含义",
+     "exam_weight": 0.72,
+     "seq_in_task": 5,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2762,
+     "code": "LJCL-C04-T01-K06",
+     "name": "表面结构符号的附加标注形式",
+     "exam_weight": 0.72,
+     "seq_in_task": 6,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2763,
+     "code": "LJCL-C04-T01-K07",
+     "name": "表面粗糙度的标注规则",
+     "exam_weight": 0.72,
+     "seq_in_task": 7,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2764,
+     "code": "LJCL-C04-T01-K08",
+     "name": "表面粗糙度数值的选用原则",
+     "exam_weight": 0.72,
+     "seq_in_task": 8,
+     "entries": 6,
+     "entries_with_evidence": 6
+    }
+   ]
+  },
+  {
+   "chapter_seq": 4,
+   "task_seq": 2,
+   "code": "LJCL-C04-T02",
+   "name": "表面粗糙度的检测",
+   "page_span": [
+    88,
+    92
+   ],
+   "pages": 5,
+   "weight": 0.72,
+   "node_count": 7,
+   "nodes": [
+    {
+     "id": 2765,
+     "code": "LJCL-C04-T02-K01",
+     "name": "表面粗糙度检测的常用方法",
+     "exam_weight": 0.72,
+     "seq_in_task": 1,
+     "entries": 6,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2766,
+     "code": "LJCL-C04-T02-K02",
+     "name": "视觉比较法的操作与评定范围",
+     "exam_weight": 0.72,
+     "seq_in_task": 2,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2767,
+     "code": "LJCL-C04-T02-K03",
+     "name": "触觉比较法的操作与评定范围",
+     "exam_weight": 0.72,
+     "seq_in_task": 3,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2768,
+     "code": "LJCL-C04-T02-K04",
+     "name": "表面粗糙度的检测程序",
+     "exam_weight": 0.72,
+     "seq_in_task": 4,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2769,
+     "code": "LJCL-C04-T02-K05",
+     "name": "表面粗糙度检测的测量部位与次数要求",
+     "exam_weight": 0.72,
+     "seq_in_task": 5,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2770,
+     "code": "LJCL-C04-T02-K06",
+     "name": "表面粗糙度的检测步骤",
+     "exam_weight": 0.72,
+     "seq_in_task": 6,
+     "entries": 3,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2771,
+     "code": "LJCL-C04-T02-K07",
+     "name": "其他表面粗糙度测量方法",
+     "exam_weight": 0.72,
+     "seq_in_task": 7,
+     "entries": 4,
+     "entries_with_evidence": 0
+    }
+   ]
+  },
+  {
+   "chapter_seq": 5,
+   "task_seq": 1,
+   "code": "LJCL-C05-T01",
+   "name": "认识普通螺纹公差与配合",
+   "page_span": [
+    92,
+    100
+   ],
+   "pages": 9,
+   "weight": 1.3,
+   "node_count": 11,
+   "nodes": [
+    {
+     "id": 2772,
+     "code": "LJCL-C05-T01-K01",
+     "name": "螺纹的分类与性能要求",
+     "exam_weight": 1.3,
+     "seq_in_task": 1,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2773,
+     "code": "LJCL-C05-T01-K02",
+     "name": "常见螺纹的牙型与应用",
+     "exam_weight": 1.3,
+     "seq_in_task": 2,
+     "entries": 6,
+     "entries_with_evidence": 6
+    },
+    {
+     "id": 2774,
+     "code": "LJCL-C05-T01-K03",
+     "name": "普通螺纹的主要几何参数",
+     "exam_weight": 1.3,
+     "seq_in_task": 3,
+     "entries": 7,
+     "entries_with_evidence": 7
+    },
+    {
+     "id": 2775,
+     "code": "LJCL-C05-T01-K04",
+     "name": "单一中径",
+     "exam_weight": 1.3,
+     "seq_in_task": 4,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2776,
+     "code": "LJCL-C05-T01-K05",
+     "name": "牙型角与牙侧角",
+     "exam_weight": 1.3,
+     "seq_in_task": 5,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2777,
+     "code": "LJCL-C05-T01-K06",
+     "name": "螺纹旋合长度",
+     "exam_weight": 1.3,
+     "seq_in_task": 6,
+     "entries": 3,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2778,
+     "code": "LJCL-C05-T01-K07",
+     "name": "螺纹互换性的主要影响因素",
+     "exam_weight": 1.3,
+     "seq_in_task": 7,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2779,
+     "code": "LJCL-C05-T01-K08",
+     "name": "螺距偏差的中径当量值",
+     "exam_weight": 1.3,
+     "seq_in_task": 8,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2780,
+     "code": "LJCL-C05-T01-K09",
+     "name": "牙侧角偏差的中径当量值",
+     "exam_weight": 1.3,
+     "seq_in_task": 9,
+     "entries": 5,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2781,
+     "code": "LJCL-C05-T01-K10",
+     "name": "中径偏差与大、小径对互换性的影响",
+     "exam_weight": 1.3,
+     "seq_in_task": 10,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2782,
+     "code": "LJCL-C05-T01-K11",
+     "name": "螺纹公差精度等级",
+     "exam_weight": 1.3,
+     "seq_in_task": 11,
+     "entries": 4,
+     "entries_with_evidence": 3
+    }
+   ]
+  },
+  {
+   "chapter_seq": 5,
+   "task_seq": 2,
+   "code": "LJCL-C05-T02",
+   "name": "普通螺纹的测量",
+   "page_span": [
+    100,
+    108
+   ],
+   "pages": 9,
+   "weight": 1.3,
+   "node_count": 10,
+   "nodes": [
+    {
+     "id": 2783,
+     "code": "LJCL-C05-T02-K01",
+     "name": "螺纹千分尺的结构与读数原理",
+     "exam_weight": 1.3,
+     "seq_in_task": 1,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2784,
+     "code": "LJCL-C05-T02-K02",
+     "name": "螺纹千分尺的测量范围与测头选择",
+     "exam_weight": 1.3,
+     "seq_in_task": 2,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2785,
+     "code": "LJCL-C05-T02-K03",
+     "name": "螺纹千分尺的测量精度限制",
+     "exam_weight": 1.3,
+     "seq_in_task": 3,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2786,
+     "code": "LJCL-C05-T02-K04",
+     "name": "螺纹千分尺的测量步骤与注意事项",
+     "exam_weight": 1.3,
+     "seq_in_task": 4,
+     "entries": 6,
+     "entries_with_evidence": 6
+    },
+    {
+     "id": 2787,
+     "code": "LJCL-C05-T02-K05",
+     "name": "螺纹量规的工作原理与分类",
+     "exam_weight": 1.3,
+     "seq_in_task": 5,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2788,
+     "code": "LJCL-C05-T02-K06",
+     "name": "螺纹量规的使用与合格判定",
+     "exam_weight": 1.3,
+     "seq_in_task": 6,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2789,
+     "code": "LJCL-C05-T02-K07",
+     "name": "工具显微镜的功能与测量方法",
+     "exam_weight": 1.3,
+     "seq_in_task": 7,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2790,
+     "code": "LJCL-C05-T02-K08",
+     "name": "影像法测量牙侧角",
+     "exam_weight": 1.3,
+     "seq_in_task": 8,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2791,
+     "code": "LJCL-C05-T02-K09",
+     "name": "影像法测量中径与螺距",
+     "exam_weight": 1.3,
+     "seq_in_task": 9,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2792,
+     "code": "LJCL-C05-T02-K10",
+     "name": "螺纹综合测量技术",
+     "exam_weight": 1.3,
+     "seq_in_task": 10,
+     "entries": 2,
+     "entries_with_evidence": 0
+    }
+   ]
+  },
+  {
+   "chapter_seq": 5,
+   "task_seq": 3,
+   "code": "LJCL-C05-T03",
+   "name": "梯形螺纹的测量",
+   "page_span": [
+    108,
+    113
+   ],
+   "pages": 6,
+   "weight": 0.87,
+   "node_count": 8,
+   "nodes": [
+    {
+     "id": 2793,
+     "code": "LJCL-C05-T03-K01",
+     "name": "梯形螺纹的特点",
+     "exam_weight": 0.87,
+     "seq_in_task": 1,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2794,
+     "code": "LJCL-C05-T03-K02",
+     "name": "梯形螺纹的标记",
+     "exam_weight": 0.87,
+     "seq_in_task": 2,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2795,
+     "code": "LJCL-C05-T03-K03",
+     "name": "梯形螺纹中径公差的确定",
+     "exam_weight": 0.87,
+     "seq_in_task": 3,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2796,
+     "code": "LJCL-C05-T03-K04",
+     "name": "梯形螺纹的旋向、导程与旋合长度",
+     "exam_weight": 0.87,
+     "seq_in_task": 4,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2797,
+     "code": "LJCL-C05-T03-K05",
+     "name": "三针法测量原理与量具",
+     "exam_weight": 0.87,
+     "seq_in_task": 5,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2798,
+     "code": "LJCL-C05-T03-K06",
+     "name": "梯形螺纹实际中径的计算",
+     "exam_weight": 0.87,
+     "seq_in_task": 6,
+     "entries": 3,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2799,
+     "code": "LJCL-C05-T03-K07",
+     "name": "三针法测量梯形螺纹的步骤",
+     "exam_weight": 0.87,
+     "seq_in_task": 7,
+     "entries": 5,
+     "entries_with_evidence": 5
+    },
+    {
+     "id": 2800,
+     "code": "LJCL-C05-T03-K08",
+     "name": "三针法测量的读数与操作注意",
+     "exam_weight": 0.87,
+     "seq_in_task": 8,
+     "entries": 2,
+     "entries_with_evidence": 2
+    }
+   ]
+  },
+  {
+   "chapter_seq": 6,
+   "task_seq": 1,
+   "code": "LJCL-C06-T01",
+   "name": "轴套类典型零件的综合检测",
+   "page_span": [
+    114,
+    117
+   ],
+   "pages": 4,
+   "weight": 0.58,
+   "node_count": 12,
+   "nodes": [
+    {
+     "id": 2801,
+     "code": "LJCL-C06-T01-K01",
+     "name": "综合检测的作用与判定结论",
+     "exam_weight": 0.58,
+     "seq_in_task": 1,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2802,
+     "code": "LJCL-C06-T01-K02",
+     "name": "轴套类零件的检测重点",
+     "exam_weight": 0.58,
+     "seq_in_task": 2,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2803,
+     "code": "LJCL-C06-T01-K03",
+     "name": "传动轴的尺寸公差检测项目",
+     "exam_weight": 0.58,
+     "seq_in_task": 3,
+     "entries": 4,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 2804,
+     "code": "LJCL-C06-T01-K04",
+     "name": "传动轴的几何公差检测项目",
+     "exam_weight": 0.58,
+     "seq_in_task": 4,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2805,
+     "code": "LJCL-C06-T01-K05",
+     "name": "公共基准 A—B 的含义",
+     "exam_weight": 0.58,
+     "seq_in_task": 5,
+     "entries": 3,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 2806,
+     "code": "LJCL-C06-T01-K06",
+     "name": "传动轴量具的选择",
+     "exam_weight": 0.58,
+     "seq_in_task": 6,
+     "entries": 3,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2807,
+     "code": "LJCL-C06-T01-K07",
+     "name": "圆柱度测量的支承与测点要求",
+     "exam_weight": 0.58,
+     "seq_in_task": 7,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2808,
+     "code": "LJCL-C06-T01-K08",
+     "name": "圆柱度误差的计算与取值",
+     "exam_weight": 0.58,
+     "seq_in_task": 8,
+     "entries": 3,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2809,
+     "code": "LJCL-C06-T01-K09",
+     "name": "轴向圆跳动的测量步骤",
+     "exam_weight": 0.58,
+     "seq_in_task": 9,
+     "entries": 4,
+     "entries_with_evidence": 4
+    },
+    {
+     "id": 2810,
+     "code": "LJCL-C06-T01-K10",
+     "name": "径向圆跳动的测量步骤",
+     "exam_weight": 0.58,
+     "seq_in_task": 10,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2811,
+     "code": "LJCL-C06-T01-K11",
+     "name": "轴径多测点的数据记录",
+     "exam_weight": 0.58,
+     "seq_in_task": 11,
+     "entries": 2,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 2812,
+     "code": "LJCL-C06-T01-K12",
+     "name": "综合检测报告单的填写与判定",
+     "exam_weight": 0.58,
+     "seq_in_task": 12,
+     "entries": 3,
+     "entries_with_evidence": 0
+    }
+   ]
+  },
+  {
+   "chapter_seq": 6,
+   "task_seq": 2,
+   "code": "LJCL-C06-T02",
+   "name": "盘类典型零件的综合检测",
+   "page_span": [
+    118,
+    121
+   ],
+   "pages": 4,
+   "weight": 0.58,
+   "node_count": 11,
+   "nodes": [
+    {
+     "id": 2813,
+     "code": "LJCL-C06-T02-K01",
+     "name": "盘类零件检测项目的确定",
+     "exam_weight": 0.58,
+     "seq_in_task": 1,
+     "entries": 2,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 2814,
+     "code": "LJCL-C06-T02-K02",
+     "name": "法兰盘零件图的工艺要求",
+     "exam_weight": 0.58,
+     "seq_in_task": 2,
+     "entries": 3,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2815,
+     "code": "LJCL-C06-T02-K03",
+     "name": "法兰盘的尺寸公差检测项目",
+     "exam_weight": 0.58,
+     "seq_in_task": 3,
+     "entries": 2,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 2816,
+     "code": "LJCL-C06-T02-K04",
+     "name": "法兰盘的几何公差检测项目",
+     "exam_weight": 0.58,
+     "seq_in_task": 4,
+     "entries": 2,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 2817,
+     "code": "LJCL-C06-T02-K05",
+     "name": "盘类零件量具的选择",
+     "exam_weight": 0.58,
+     "seq_in_task": 5,
+     "entries": 3,
+     "entries_with_evidence": 0
+    },
+    {
+     "id": 2818,
+     "code": "LJCL-C06-T02-K06",
+     "name": "盘类零件的定位支承方式",
+     "exam_weight": 0.58,
+     "seq_in_task": 6,
+     "entries": 2,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 2819,
+     "code": "LJCL-C06-T02-K07",
+     "name": "轴向圆跳动的测量步骤·盘类",
+     "exam_weight": 0.58,
+     "seq_in_task": 7,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2820,
+     "code": "LJCL-C06-T02-K08",
+     "name": "同轴度的测量步骤·盘类",
+     "exam_weight": 0.58,
+     "seq_in_task": 8,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2821,
+     "code": "LJCL-C06-T02-K09",
+     "name": "同轴度检测数据的处理与判定",
+     "exam_weight": 0.58,
+     "seq_in_task": 9,
+     "entries": 3,
+     "entries_with_evidence": 3
+    },
+    {
+     "id": 2822,
+     "code": "LJCL-C06-T02-K10",
+     "name": "盘类零件的检测顺序",
+     "exam_weight": 0.58,
+     "seq_in_task": 10,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2823,
+     "code": "LJCL-C06-T02-K11",
+     "name": "法兰盘检测报告单的填写",
+     "exam_weight": 0.58,
+     "seq_in_task": 11,
+     "entries": 2,
+     "entries_with_evidence": 2
+    }
+   ]
+  },
+  {
+   "chapter_seq": 6,
+   "task_seq": 3,
+   "code": "LJCL-C06-T03",
+   "name": "箱体类典型零件的综合检测",
+   "page_span": [
+    121,
+    135
+   ],
+   "pages": 15,
+   "weight": 2.17,
+   "node_count": 10,
+   "nodes": [
+    {
+     "id": 2824,
+     "code": "LJCL-C06-T03-K01",
+     "name": "箱体类零件的检测重点",
+     "exam_weight": 2.17,
+     "seq_in_task": 1,
+     "entries": 3,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2825,
+     "code": "LJCL-C06-T03-K02",
+     "name": "支承箱的尺寸公差检测项目",
+     "exam_weight": 2.17,
+     "seq_in_task": 2,
+     "entries": 2,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 2826,
+     "code": "LJCL-C06-T03-K03",
+     "name": "支承箱的几何公差检测项目",
+     "exam_weight": 2.17,
+     "seq_in_task": 3,
+     "entries": 2,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 2827,
+     "code": "LJCL-C06-T03-K04",
+     "name": "箱体量具的选择",
+     "exam_weight": 2.17,
+     "seq_in_task": 4,
+     "entries": 2,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 2828,
+     "code": "LJCL-C06-T03-K05",
+     "name": "平行度测量的支承方式",
+     "exam_weight": 2.17,
+     "seq_in_task": 5,
+     "entries": 2,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 2829,
+     "code": "LJCL-C06-T03-K06",
+     "name": "百分表的安装与调零",
+     "exam_weight": 2.17,
+     "seq_in_task": 6,
+     "entries": 3,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 2830,
+     "code": "LJCL-C06-T03-K07",
+     "name": "平行度的移动测量与记录",
+     "exam_weight": 2.17,
+     "seq_in_task": 7,
+     "entries": 2,
+     "entries_with_evidence": 1
+    },
+    {
+     "id": 2831,
+     "code": "LJCL-C06-T03-K08",
+     "name": "平行度误差的数据处理与判定",
+     "exam_weight": 2.17,
+     "seq_in_task": 8,
+     "entries": 3,
+     "entries_with_evidence": 0
+    },
+    {
+     "id": 2832,
+     "code": "LJCL-C06-T03-K09",
+     "name": "支承箱检测报告单的填写",
+     "exam_weight": 2.17,
+     "seq_in_task": 9,
+     "entries": 2,
+     "entries_with_evidence": 2
+    },
+    {
+     "id": 2833,
+     "code": "LJCL-C06-T03-K10",
+     "name": "箱体类零件的检测顺序",
+     "exam_weight": 2.17,
+     "seq_in_task": 10,
+     "entries": 2,
+     "entries_with_evidence": 2
+    }
+   ]
+  }
+ ]
+}
