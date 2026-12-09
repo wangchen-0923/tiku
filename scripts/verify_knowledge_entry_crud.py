@@ -791,6 +791,23 @@ def _run(base: dict[str, int]) -> int:
     check("★ 空 body → 400（没有要更新的字段）", r.status_code == 400,
           f"HTTP {r.status_code}")
 
+    # ★ 2026-12-04：写接口 entry_type 与 commit 阶段同一枚举。
+    #   旧前端类型必须 400，不能静默写库（AI LIMITED 白名单不认）。
+    r = ac.patch(URL_ONE.format(eid=e5.id),
+                 data=json.dumps({"entry_type": "PRINCIPLE"}),
+                 content_type="application/json")
+    check("★★ PATCH 旧前端类型 PRINCIPLE → 400", r.status_code == 400,
+          f"HTTP {r.status_code}")
+    e5.refresh_from_db()
+    check("★★ 被拒后 entry_type 没被静默写坏", e5.entry_type == "CONCEPT",
+          e5.entry_type)
+    r = ac.post(KN + "/entries/", data=json.dumps({
+        "title": "R5 类型校验", "content": "不应入库",
+        "entry_type": "FORMULA", "node_ids": [n_free.id],
+    }), content_type="application/json")
+    check("★★ POST 旧前端类型 FORMULA → 400", r.status_code == 400,
+          f"HTTP {r.status_code}")
+
     # ══════════════════════════════════════════════════════════
     section("R6 · 删除走**软删**：行仍在、`deleted_at` 非空、审计 1 条")
     # ══════════════════════════════════════════════════════════

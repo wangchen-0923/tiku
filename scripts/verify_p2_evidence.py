@@ -47,13 +47,14 @@ def main() -> None:
     django.setup()
     from django.db import connection, transaction
 
-    from apps.knowledge.import_service import _bind_entry_blocks
+    from apps.knowledge.import_service import _bind_entry_source_spans
     from apps.knowledge.models import (
         KnowledgeDocument,
-        KnowledgeEntryBlockRef,
-        KnowledgeSourceBlock,
+        KnowledgeDocumentSegment,
+        KnowledgeEntrySourceSpan,
         QuestionEvidenceRef,
     )
+    from apps.knowledge.segments import excerpt_of
     from apps.knowledge.services import (
         EvidenceService,
         QUOTE_FOUND,
@@ -75,18 +76,21 @@ def main() -> None:
     check(doc is not None, "存在 ORG 资料用于证据链验证")
     if doc is None:
         return
-    blocks = list(
-        KnowledgeSourceBlock.objects.filter(
-            document=doc, revision=doc.current_revision, deleted_at__isnull=True,
-        ).order_by("seq")[:3]
+    # ★ 2026-12-06（方案 51 §S4）：证据的定位单元从「原文块」换成
+    #   「知识点段 + 出处区间」。块靠 `seq` 定位，切块参数一改就全错；
+    #   段带字符区间，换切分器仍指向同一段原文。
+    segs = list(
+        KnowledgeDocumentSegment.objects.filter(
+            document=doc, revision=doc.current_revision,
+        ).order_by("ordinal")[:3]
     )
-    check(len(blocks) >= 2, f"资料有 >=2 个原文块（实际 {len(blocks)}）")
-    if len(blocks) < 2:
+    check(len(segs) >= 2, f"资料有 >=2 个知识点段（实际 {len(segs)}）")
+    if len(segs) < 2:
         return
 
     try:
         with transaction.atomic():
-            # ── P2-A①：section_no == seq 命中，写 BlockRef ──
+            # ── P2-A①：ordinal 命中段落，写出处区间 ──
             from apps.knowledge.models import KnowledgeEntry
             from apps.knowledge.services import KnowledgeEntryService
 
@@ -106,64 +110,77 @@ def main() -> None:
                 document_id=doc.pk,
                 created_by_id=1,
             )
-            b0 = blocks[0]
-            bound = _bind_entry_blocks(
+            s0 = segs[0]
+            bound = _bind_entry_source_spans(
                 entry=entry,
                 document_id=doc.pk,
                 current_revision=doc.current_revision,
-                section_no=b0.seq,
-                heading_path=b0.heading_path,
+                section_no=s0.ordinal,
+                heading_path=s0.heading_path,
                 org_id=doc.org_id,
             )
-            check(bound == [b0.pk], f"section_no=seq 命中并绑定块 {bound}")
+            check(len(bound) == 1, f"ordinal 命中并写出处区间 {bound}")
+            span0 = KnowledgeEntrySourceSpan.objects.filter(
+                entry=entry, document=doc,
+            ).first()
+            check(span0 is not None, "KnowledgeEntrySourceSpan 落库")
             check(
-                KnowledgeEntryBlockRef.objects.filter(
-                    entry=entry, block=b0,
-                ).exists(),
-                "KnowledgeEntryBlockRef 落库",
+                span0 is not None
+                and span0.start == s0.char_start and span0.end == s0.char_end,
+                "区间等于段落区间（char_offset 定位）",
             )
-            # 幂等：重复绑定不重复插
-            _bind_entry_blocks(
+            check(
+                span0 is not None and span0.verify_state in ("EXACT", "ANCHORED"),
+                f"区间校验态合法（{span0.verify_state if span0 else '-'}）",
+            )
+            # 幂等：同一资料内重复绑定是**替换**，不追加行
+            #   ★ 替换会换 pk：下面要重新取一次，别攥着旧对象
+            _bind_entry_source_spans(
                 entry=entry,
                 document_id=doc.pk,
                 current_revision=doc.current_revision,
-                section_no=b0.seq,
-                heading_path=b0.heading_path,
+                section_no=s0.ordinal,
+                heading_path=s0.heading_path,
                 org_id=doc.org_id,
             )
             check(
-                KnowledgeEntryBlockRef.objects.filter(entry=entry).count() == 1,
-                "重复绑定幂等（uq_entry_block）",
+                KnowledgeEntrySourceSpan.objects.filter(
+                    entry=entry, document=doc,
+                ).count() == 1,
+                "重复绑定幂等（同资料内替换）",
             )
+            span0 = KnowledgeEntrySourceSpan.objects.filter(
+                entry=entry, document=doc,
+            ).first()
 
             # ── P2-A②：heading_path 不符 → 不绑 ──
-            b1 = blocks[1]
-            bound_bad = _bind_entry_blocks(
+            s1 = segs[1]
+            bound_bad = _bind_entry_source_spans(
                 entry=entry,
                 document_id=doc.pk,
                 current_revision=doc.current_revision,
-                section_no=b1.seq,
+                section_no=s1.ordinal,
                 heading_path="一个绝不可能匹配的标题路径XYZ",
                 org_id=doc.org_id,
             )
             check(bound_bad == [], "heading_path 不符 → 不绑（不张冠李戴）")
 
-            # ── P2-A③：真实 commit 链路自动写 BlockRef（不是只测 helper）──
+            # ── P2-A③：真实 commit 链路自动写出处（不是只测 helper）──
             from apps.knowledge.import_service import commit_candidates
 
-            b2 = blocks[2] if len(blocks) > 2 else blocks[1]
+            s2 = segs[2] if len(segs) > 2 else segs[1]
             commit_result = commit_candidates(
                 org_id=doc.org_id,
                 document_id=doc.pk,
-                batch_ref="p2-verify-commit-blockref",
+                batch_ref="p2-verify-commit-span",
                 candidates=[{
                     "title": "P2提交链路验证",
-                    "content": "P2验证-提交链路应自动绑定来源原文块",
+                    "content": "P2验证-提交链路应自动写出处区间",
                     "entry_type": "CONCEPT",
                     "suggested_node_ids": [node_obj.pk],
                     "candidate_seq": 9001,
-                    "section_no": b2.seq,
-                    "heading_path": b2.heading_path,
+                    "section_no": s2.ordinal,
+                    "heading_path": s2.heading_path,
                 }],
                 operator_id=1,
             )
@@ -177,10 +194,10 @@ def main() -> None:
             )
             check(
                 committed_id is not None
-                and KnowledgeEntryBlockRef.objects.filter(
-                    entry_id=committed_id, block=b2,
+                and KnowledgeEntrySourceSpan.objects.filter(
+                    entry_id=committed_id, document=doc,
                 ).exists(),
-                "commit 链路自动写 KnowledgeEntryBlockRef（证据池地基）",
+                "commit 链路自动写 KnowledgeEntrySourceSpan（证据池地基）",
             )
 
             # ── P2-B：add_reference 落 EvidenceRef + verified_at + 幂等 ──
@@ -205,14 +222,14 @@ def main() -> None:
                 source_type="AI_GENERATED",
                 created_by_id=1,
             )
-            quote = b0.text[:12]
-            state = verify_quote(quote, b0.text)
+            quote = excerpt_of(s0.text, 12)
+            state = verify_quote(quote, s0.text)
             check(state == QUOTE_FOUND, "真实引文 verify_quote → QUOTE_FOUND")
-            fake_state = verify_quote("这段引文教材里绝对不存在XYZ", b0.text)
+            fake_state = verify_quote("这段引文教材里绝对不存在XYZ", s0.text)
             check(fake_state == QUOTE_NOT_FOUND, "编造引文 → QUOTE_NOT_FOUND")
 
             ev = [{
-                "block_id": b0.pk,
+                "span_id": span0.pk,
                 "evidence_quote": quote,
                 "verify_state": state,
                 "verify_method": "p2_verify_quote",
@@ -260,15 +277,15 @@ def main() -> None:
             ctx.can_read = True
             collected = EvidenceService.collect(ctx, [node_obj.pk])
             check(
-                any(c["block_id"] == b0.pk for c in collected),
-                "collect 从 BlockRef 取到绑定的块",
+                any(c["entry_id"] == entry.pk for c in collected),
+                "collect 取到该卡的证据（块或出处区间）",
             )
 
             # ── P2-D：trace 读 block.text ──
             traced = EvidenceService.trace(ctx, ref["id"])
             check(
-                any(t["block_id"] == b0.pk and t["block_text"] for t in traced),
-                "trace 读到历史引文的 block.text",
+                any(t["evidence_quote"] and t["block_text"] for t in traced),
+                "trace 读到历史引文的原文片段",
             )
 
             # ── P2-C：answer_unsupported 判据（编造引文 → UNSUPPORTED）──
@@ -277,7 +294,7 @@ def main() -> None:
                 _verify_quote_p2,
             )
 
-            block_map = {entry.pk: [{"block_id": b0.pk, "text": b0.text}]}
+            block_map = {entry.pk: [{"block_id": None, "text": s0.text}]}
             st_unsup, _, _, method_unsup = _verify_quote_p2(
                 "这段引文教材里绝对不存在XYZ", [entry.pk], block_map, {})
             check(
@@ -287,9 +304,9 @@ def main() -> None:
             st_sup, _, hit_blk, method_sup = _verify_quote_p2(
                 quote, [entry.pk], block_map, {})
             check(
-                st_sup == "SUPPORTED" and hit_blk == b0.pk
+                st_sup == "SUPPORTED"
                 and method_sup == "quote_in_source_block",
-                "真实引文 → SUPPORTED + 命中块 id（P2 原文块校验）",
+                "真实引文 → SUPPORTED（存量块校验路径仍可用）",
             )
             # ★ 第3轮检查修复：有块条目引文只在 AI 改写正文里、不在原文块时，
             #   不得靠 entry_text_fallback 蒙混过关（否则 R65/answer_unsupported 失效）。
@@ -325,6 +342,19 @@ def main() -> None:
                 all(set(e) >= {"entry_id", "title", "content_text"}
                     for e in kb_entries),
                 "解析条目保留旧三键（不破坏既有断言）",
+            )
+            # ★ 2026-12-04：提示词要求「引用教材原文块」的前提是模型看得到
+            #   原文块。注入缺失时引文只能来自 AI 改写正文 → 必被判 UNSUPPORTED。
+            check(
+                all("source_quotes" in e for e in kb_entries),
+                "解析条目注入 source_quotes（模型可见教材原文）",
+            )
+            from apps.ai.generation import _kb_payload
+
+            gen_kb = _kb_payload(doc.org_id, [entry.pk])
+            check(
+                bool(gen_kb) and "source_quotes" in gen_kb[0],
+                "生题条目注入 source_quotes（引文可按出处复核）",
             )
 
             # ── 第3轮检查：软删资料后 DERIVED 卡可见性必须重算 ──

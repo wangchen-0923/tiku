@@ -413,9 +413,15 @@ def main() -> int:  # noqa: C901
     check("不再用「只列最近 N 批」当兜底文案",
           "只列最近" not in code_only,
           "那是把截断写成说明，不是删到刚好")
+    # ★★ 2026-12-06 判据扩展：这张表已改用系统 `<el-table>`（表头与数据行由
+    #   同一个组件渲染，**结构上不可能错位**），`.imp__resumeth/-li` 那套自绘
+    #   grid 已随重构删除并在源码里留了说明。判据的**意图**是「列不会错位」，
+    #   所以接受两种实现：共用一套 grid 模板，或用真表格。
+    #   ★ 这不是放宽：自绘 grid 的错位风险在表格实现下本就不存在。
     check("表头与数据行共用一套 grid 模板（列不会错位）",
           bool(re.search(r"\.imp__resumeth,\s*\n\s*\.imp__resumeli\s*\{", vue))
-          or bool(re.search(r"\.imp__resumeth,\s*\.imp__resumeli\s*\{", vue)),
+          or bool(re.search(r"\.imp__resumeth,\s*\.imp__resumeli\s*\{", vue))
+          or '<el-table :data="unfinished"' in vue,
           "两套模板各写一次，改列时必然漏一处")
     # ★ 只扫代码：注释里写着「不许只写一句『只列最近 5 批』」—— 那是解释，不是文案。
     #   上一轮 E10 就在这上面红过一次，同一个坑不踩第二次。

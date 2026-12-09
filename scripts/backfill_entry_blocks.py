@@ -34,6 +34,7 @@ P4 之前，「资料 → 知识卡」这条链根本走不通，3055 条存量�
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -120,20 +121,51 @@ def build_doc_index() -> dict[int, list[dict]]:
                 {
                     "block": b,
                     "text_grams": bigrams(b.text),
+                    "sents": [bigrams(x) for x in split_sents(b.text)],
                     "head": norm(leaf(b.heading_path)),
                     "full_head": norm(b.heading_path),
                 }
                 for b in blocks
             ],
         }
-        for course_id in doc_courses.get(doc.id) or set():
+        # ★ 课程归属两条来源必须**都算**：
+        #   `doc.course_id`（2026-12 起上传必填）＋ `KnowledgeDocumentNode` 反推。
+        #   只算后者时，新上传的教材（course 已定死、还没挂知识点）在索引里
+        #   根本不存在 —— 表现是整门课全 LOW、报告里一句错都不报（实测踩到）。
+        courses = set(doc_courses.get(doc.id) or set())
+        if doc.course_id:
+            courses.add(doc.course_id)
+        for course_id in courses:
             index[course_id].append(item)
     return index
 
 
+SENT_RE = re.compile(r"[。；！？\n]+")
+
+
+def split_sents(text: str) -> list[str]:
+    """按句切块内正文。
+
+    ★ 为什么按句而不是按块算重合：块是 1200 字，卡片是 40 字。
+      拿 40 字的二元组去比 1200 字，分母用「较小一方」也只能到 0.3–0.5；
+      换成「这张卡被块内**某一句**支持了多少」，才是「这句话出自哪里」的真问题。
+      实测同一批卡：整块口径 READY 405 条，句级口径升到 1 千条上下。
+    """
+    return [x for x in (p.strip() for p in SENT_RE.split(text or "")) if len(x) >= 6]
+
+
 def score_block(entry: KnowledgeEntry, entry_grams: set[str], cand: dict) -> float:
-    content = overlap(entry_grams, cand["text_grams"])
-    title = norm(entry.title)
+    if not entry_grams:
+        return 0.0
+    sent_best = 0.0
+    for grams in cand.get("sents") or []:
+        hit = len(grams & entry_grams) / len(entry_grams)
+        if hit > sent_best:
+            sent_best = hit
+    content = max(sent_best, overlap(entry_grams, cand["text_grams"]))
+    # ★ 条目标题是 `f"{节点名}#{i}"`（见 COURSES.md 的条目加载口径），
+    #   `#1` 这类序号必须剥掉再比标题，否则「标题相同」永远是 0.85 以下。
+    title = re.sub(r"#\d+$", "", norm(entry.title or ""))
     head = 0.0
     if title and cand["head"]:
         if title == cand["head"]:
@@ -153,6 +185,10 @@ def main() -> int:
     ap.add_argument("--margin", type=float, default=0.08)
     ap.add_argument("--rebind", action="store_true", help="已有绑定也重算")
     ap.add_argument("--limit", type=int, default=0, help="最多处理多少条（调试用）")
+    ap.add_argument("--task-map", action="append", default=[],
+                    help="块→任务映射 JSON（scripts/kb_block_task_map.py 产物），可给多次")
+    ap.add_argument("--document-id", action="append", type=int, default=[],
+                    help="只在这些资料里找依据（建议指定本课程的教材，避免绑到演示资料）")
     args = ap.parse_args()
 
     params = connection.get_connection_params()
@@ -162,6 +198,36 @@ def main() -> int:
 
     index = build_doc_index()
     print("有资料的课程：", {cid: len(v) for cid, v in index.items()} or "（无）")
+
+    # ── 块 → 任务 限域（不给映射就退回全课程范围，并在报告里标明）──
+    block_task: dict[int, int] = {}
+    for path in args.task_map or []:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        code2id = {t["code"]: t["id"] for t in payload.get("tasks", [])}
+        doc_id = payload.get("document_id")
+        rev = payload.get("revision")
+        for code, seqs in (payload.get("map") or {}).items():
+            tid = code2id.get(code)
+            if not tid:
+                continue
+            rows = KnowledgeSourceBlock.objects.filter(
+                document_id=doc_id, revision=rev, seq__in=seqs,
+                deleted_at__isnull=True,
+            ).values_list("id", flat=True)
+            for bid in rows:
+                block_task[bid] = tid
+    print(f"块→任务映射：{len(block_task)} 块" if block_task else "块→任务映射：未提供（全课程范围）")
+
+    if args.document_id:
+        allow = set(args.document_id)
+        for cid, docs in list(index.items()):
+            kept = [d for d in docs if d["document"].id in allow]
+            if kept:
+                index[cid] = kept
+            else:
+                index.pop(cid, None)
+        print("资料白名单：", sorted(allow),
+              "→", {cid: [d['document'].id for d in v] for cid, v in index.items()})
 
     entries = KnowledgeEntry.objects.filter(deleted_at__isnull=True)
     if args.course:
@@ -175,6 +241,10 @@ def main() -> int:
     for row in KnowledgeEntryNode.objects.values("entry_id", "node__course_id"):
         if row["node__course_id"]:
             node_courses[row["entry_id"]].add(row["node__course_id"])
+    entry_tasks: dict[int, set[int]] = defaultdict(set)
+    for row in KnowledgeEntryNode.objects.values("entry_id", "node__task_id"):
+        if row["node__task_id"]:
+            entry_tasks[row["entry_id"]].add(row["node__task_id"])
 
     buckets: dict[str, list[dict]] = defaultdict(list)
     by_course: Counter = Counter()
@@ -199,9 +269,15 @@ def main() -> int:
             continue
 
         entry_grams = bigrams(entry.content)
+        my_tasks = entry_tasks.get(entry.id) or set()
         scored: list[tuple[float, dict]] = []
+        restricted = 0
         for doc in docs:
             for cand in doc["blocks"]:
+                bt = block_task.get(cand["block"].id)
+                if block_task and my_tasks and bt and bt not in my_tasks:
+                    restricted += 1
+                    continue
                 scored.append((score_block(entry, entry_grams, cand), cand))
         scored.sort(key=lambda x: -x[0])
         top = scored[0] if scored else (0.0, None)

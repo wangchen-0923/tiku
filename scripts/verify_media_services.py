@@ -126,10 +126,19 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 
 def main() -> int:
+    # ★★ 自建机构，不依赖"自检库里恰好有测试学校"（2026-12-06 打红一次）。
+    #   实测：把 sqlite 自检库重建成「迁移后的空库」之后，本脚本直接
+    #   `未找到测试机构` 退出 —— 它默认那行数据是别人塞进去的。
+    #   仓库规则本来就说「造数要自建 + 记 id + 可重复跑」，这里补上。
+    created_org = False
     org = Org._base_manager.filter(name="测试学校").first()
     if org is None:
-        print("未找到测试机构")
-        return 1
+        org = Org.objects.create(
+            name="测试学校", short_name="测试",
+            type="SCHOOL", status="ACTIVE",
+        )
+        created_org = True
+        print(f"（自建测试机构 org#{org.pk}）")
     tmp = tempfile.mkdtemp(prefix="zf-media-")
     try:
         return _run(org.id, tmp)
@@ -138,6 +147,9 @@ def main() -> int:
         import shutil
 
         shutil.rmtree(tmp, ignore_errors=True)
+        if created_org:
+            # 只删自己造的那一行；别人预置的不动
+            Org._base_manager.filter(pk=org.pk).delete()
 
 
 def cleanup(org_id: int) -> None:

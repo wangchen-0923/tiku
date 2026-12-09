@@ -58,6 +58,7 @@ from apps.org.models import Classroom, ClassroomStudent  # noqa: E402
 from apps.paper.models import Paper, PaperItem  # noqa: E402
 from apps.questionbank.models import Question  # noqa: E402
 from apps.response.models import Response, StudentTotalScore  # noqa: E402
+from devcreds import admin_user, require_admin_pass  # noqa: E402
 
 ORG_ID = 1
 ADMIN_ID = 301
@@ -78,7 +79,7 @@ STUDENTS = [
 
 def admin() -> User:
     u = User.objects.get(pk=ADMIN_ID)
-    u.set_password("zhifou@2026")
+    u.set_password(require_admin_pass("prepare_batch 演示造数"))
     u.save(update_fields=["password"])
     return u
 

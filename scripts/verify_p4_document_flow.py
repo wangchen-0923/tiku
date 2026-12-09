@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import os
+import time
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -170,13 +171,28 @@ def main() -> int:
         doc_id = d.get("id")
         check("P4-1 上传 201", r.status_code == 201, f"status={r.status_code}")
         check("P4-1 资料 id", bool(doc_id), f"id={doc_id}")
+        # ★★ 2026-12-06：本脚本用 `transaction.atomic()` + `set_rollback(True)`
+        #   保证「跑完库里一条不留」，而上传已改为「后台线程做 AI 整理 → 再切块」。
+        #   后台线程是**另一个连接**，看不到未提交的资料，必然报「资料不存在」，
+        #   资料就永远停在 PENDING（等多久都没用，不是慢，是看不见）。
+        #   → 在本脚本里用同一个 service **同步完成切块**（与 `verify_p1_http.py`
+        #     同一处置）。本脚本验的是「文档流程」，异步调度由
+        #     `verify_p4_async_parse.py` 单独验，两边不重叠。
+        from apps.knowledge.library_service import KnowledgeLibraryService
+        KnowledgeLibraryService.extract_and_chunk(
+            org_id=teacher.org_id, document_id=doc_id,
+            full_text=text, raw_full_text=text, normalized=True,
+        )
         blocks = list(
             KnowledgeSourceBlock.objects.filter(document_id=doc_id)
             .order_by("seq")
         )
         check("P4-1 原文块 >=2", len(blocks) >= 2, f"blocks={len(blocks)}")
-        check("P4-1 状态 EXTRACTED",
-              d.get("parse_status") == "EXTRACTED", d.get("parse_status", ""))
+        # ★ 上传响应里的 parse_status 是接口那一刻的快照（PENDING）；
+        #   切块在之后才发生 → 断言必须读库，不能读旧响应。
+        _st = (KnowledgeDocument.objects.filter(pk=doc_id)
+               .values_list("parse_status", flat=True).first())
+        check("P4-1 状态 EXTRACTED", _st == "EXTRACTED", _st)
         tc.put(f"/api/v1/knowledge/documents/{doc_id}/nodes/",
                {"node_ids": [node.pk]}, format="json")
         doc = KnowledgeDocument.objects.get(pk=doc_id)
@@ -338,6 +354,11 @@ def main() -> int:
         }, format="multipart")
         d2 = data_of(r)
         doc2_id = d2.get("id")
+        # 同上：本脚本在事务里跑，后台线程看不见未提交资料 → 同步切块
+        KnowledgeLibraryService.extract_and_chunk(
+            org_id=teacher.org_id, document_id=doc2_id,
+            full_text=many, raw_full_text=many, normalized=True,
+        )
         blocks2 = list(
             KnowledgeSourceBlock.objects.filter(document_id=doc2_id).order_by("seq")
         )

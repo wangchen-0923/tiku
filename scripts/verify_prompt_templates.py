@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import os
+import re
 import sys
 import tempfile
 
@@ -316,7 +318,53 @@ SAMPLE_PAYLOAD: dict[str, dict] = {
         "answer": "屈服强度符号为 ReL。",
         "kb_entries": [{"id": 1, "content": "..."}],
     },
+    # ★ 2026-12-05：原文整理场景的样例必须带真实分片字段；
+    #   缺 content_text 时模板渲染虽不报错（保留占位符），但证明不了链路。
+    "normalize_kb_source": {
+        "title": "机械基础·第一章",
+        "part_no": 1,
+        "part_total": 1,
+        "content_text": "# 第一章 金属材料\n\n页眉：机械基础\n强度是材料抵抗变形和断裂的能力。",
+    },
     "parse_kb_document": {"subject": "机械基础", "payload": {"text": "第一章..."}},
+    # ★ 2026-12-06（方案 51）：依据出处重构卡正文；变量必须全给到。
+    "reforge_kb_entry": {
+        "subject": "机械基础",
+        # ★ 平铺键：模板用 `{{title}}` 这类单变量，套一层 payload 会全部缺失
+        "title": "钢的定义与含碳量分界",
+        "entry_type": "CONCEPT",
+        "node_names": "钢与铸铁的含碳量分界",
+        "content": "含碳量小于 2.11% 的叫钢。",
+        "sibling_titles": "铸铁的定义",
+        "source_quotes": "[0] 含碳量小于 2.11% 的铁碳合金称为钢。",
+        "entry_type_options": "CONCEPT / THEOREM / METHOD",
+    },
+    # ★ 2026-12-06（方案 49 §B3）：知识库治理三场景的样例。
+    #   每个样例必须把模板正文引用到的变量**都给到**，否则渲染会留残留占位符。
+    #   ★ 注意：样例的键要**平铺**（`build_context` 把 payload 键提到顶层），
+    #     套一层 `payload` 会让模板拿不到变量（实测：缺变量报 3 个）。
+    "split_kb_boundary": {
+        "subject": "机械基础",
+        "pairs_text": (
+            "### 第 1 对\n[前] 2.轴承的结构（12 字）\n首：2.轴承的结构\n尾：2.轴承的结构\n"
+            "[后] 滚动轴承由内圈、外圈、滚动体和保持架组成…\n首：滚动轴承由…\n尾：…保持架。"
+        ),
+    },
+    "mount_kb_block": {
+        "subject": "机械基础",
+        "card_title": "强度的定义与常用指标",
+        "card_body": "强度是指金属材料在外力作用下抵抗永久变形和断裂的能力。",
+        "candidates_text": (
+            "[block_id=1] 页码 3 · 项目一 / 任务一 / 知识链接\n"
+            "1）强度强度是指金属材料在静载荷作用下抵抗永久变形或断裂的能力。"
+        ),
+    },
+    "revise_kb_source": {
+        "subject": "机械基础",
+        "course_name": "机械基础",
+        "heading_path": "项目三 / 任务三 / 知识链接",
+        "block_text": "安装时将内圈压人轴颈，切勿敲击外圈。009任务一分析二级齿轮减速器中轴的力学性能——金属材料的性能",
+    },
 }
 
 
@@ -405,6 +453,47 @@ def _run_checks(
     check("key 与 task 自洽",
           all(r.key == scene_key(r.task) for r in actives),
           str([(r.key, r.task) for r in actives if r.key != scene_key(r.task)]))
+
+    # ══════════════════════════════════════════════════════
+    print("== S1b 知识库口径防漂移（文档 43 第八节）==")
+    from apps.common.constants import KnowledgeEntryType
+
+    by_task = {b["task"]: b for b in BASELINES}
+    valid_types = {t.value for t in KnowledgeEntryType}
+    # ★ 词边界扫描：`misconception` 里的 concept、`standard_answers` 里的
+    #   standard 不是旧枚举；用 \b 才不会误伤。
+    stale_re = re.compile(
+        r"\b(kp_suggestions|PRINCIPLE|PROCEDURE|PARAMETER|FORMULA|SAFETY"
+        r"|concept|principle|formula|procedure|standard|pitfall)\b"
+    )
+    stale: list[tuple[str, list[str]]] = []
+    for r in actives:
+        text = (
+            (r.system_prompt or "") + " " + (r.user_prompt or "") + " "
+            + json.dumps(r.kb_injection or {}, ensure_ascii=False)
+        )
+        hits = stale_re.findall(text)
+        if hits:
+            stale.append((r.task, hits))
+    check("生效模板无旧字段/旧枚举", not stale, str(stale))
+    bad_types = [
+        (r.task, (r.kb_injection or {}).get("types"))
+        for r in actives
+        if r.task != "tag_question"  # 打标任务的 knowledge_node 是另一维
+        and not set((r.kb_injection or {}).get("types") or []) <= valid_types
+    ]
+    check("kb_injection.types 全为后端 8 类", not bad_types, str(bad_types))
+    from apps.knowledge.import_service import OUTPUT_SCHEMA as PARSE_SCHEMA
+    from apps.questionbank.explain_service import OUTPUT_SCHEMA as EXPLAIN_SCHEMA
+    check("拆条模板 Schema 与运行时同一口径",
+          by_task["parse_kb_document"]["output_schema"] == PARSE_SCHEMA)
+    check("解析模板 Schema 与运行时同一口径",
+          by_task["gen_explanation"]["output_schema"] == EXPLAIN_SCHEMA)
+    active_parse = next((r for r in actives if r.task == "parse_kb_document"), None)
+    check("DB 生效拆条系统提示词 = baseline",
+          active_parse is not None
+          and (active_parse.system_prompt or "").strip()
+          == (by_task["parse_kb_document"]["system_prompt"] or "").strip())
 
     # ══════════════════════════════════════════════════════
     print("\n== S2 模板内容质量 ==")
@@ -614,8 +703,16 @@ def _run_checks(
           "语言层面" in sys_p or "润色" in sys_p, sys_p[:60])
     check("编排器返回的 user 提示词含实际输入",
           "自检题干" in usr_p, usr_p[:80])
-    check("ctx.prompt_version 被记为 1", ctx.prompt_version == 1,
-          str(ctx.prompt_version))
+    # ★ 不再写死 1：基线正常升版后生效版本可能是 2/3/4，
+    #   断言要守的是「记下当前生效版本」这个行为。
+    polish_active = AIPromptTemplate.objects.get(
+        org__isnull=True,
+        key=scene_key("polish_stem"),
+        status=PromptTemplateStatus.ACTIVE,
+    )
+    check("ctx.prompt_version 记为生效版本",
+          ctx.prompt_version == polish_active.version,
+          f"got={ctx.prompt_version} want={polish_active.version}")
 
     # 无模板 → 回退 + version 为 None
     req_miss = AIRequest(
@@ -656,9 +753,10 @@ def _run_checks(
     )
     check("端到端调用成功", r.ok, f"status={r.status} err={r.error_message}")
     log = AICallLog.objects.filter(pk=r.call_log_id).first() if r.call_log_id else None
-    check("ai_call_log.prompt_version 落库为 1",
-          log is not None and log.prompt_version == 1,
-          f"got={getattr(log, 'prompt_version', None)}")
+    check("ai_call_log.prompt_version 落库为生效版本",
+          log is not None and log.prompt_version == polish_active.version,
+          f"got={getattr(log, 'prompt_version', None)} "
+          f"want={polish_active.version}")
     check("ai_call_log 记下了模板 key",
           log is not None and log.prompt_template_key == scene_key("polish_stem"),
           f"got={getattr(log, 'prompt_template_key', None)}")
@@ -683,6 +781,13 @@ def _run_checks(
         status=PromptTemplateStatus.ACTIVE,
     )
     original = row.system_prompt
+    before_versions = list(
+        AIPromptTemplate.objects
+        .filter(org__isnull=True, key=scene_key("calibrate_difficulty"))
+        .order_by("version")
+        .values_list("version", "status")
+    )
+    latest_version = max(v for v, _ in before_versions)
     AIPromptTemplate.objects.filter(pk=row.pk).update(
         system_prompt=original + "（人为改动）"
     )
@@ -701,7 +806,7 @@ def _run_checks(
     check("报冲突时没擅自改库", still.system_prompt == original + "（人为改动）",
           still.system_prompt[-20:])
 
-    # 加 --bump → 归档旧的、新建 v2
+    # 加 --bump → 归档旧的、新建「当前版本 +1」
     call_command(
         "seed_prompt_templates", "--bump",
         stdout=io.StringIO(), verbosity=0,
@@ -713,9 +818,17 @@ def _run_checks(
         .order_by("version")
         .values_list("version", "status")
     )
-    check("--bump 后有两个版本", len(versions) == 2, str(versions))
-    check("v1 被归档", versions and versions[0] == (1, "ARCHIVED"), str(versions))
-    check("v2 启用", len(versions) > 1 and versions[1] == (2, "ACTIVE"), str(versions))
+    check("--bump 后版本数 +1",
+          len(versions) == len(before_versions) + 1,
+          f"{before_versions} → {versions}")
+    check("旧版本全部归档",
+          all(st == PromptTemplateStatus.ARCHIVED
+              for v, st in versions if v <= latest_version),
+          str(versions))
+    check("新版本启用",
+          bool(versions) and versions[-1] == (latest_version + 1,
+                                              PromptTemplateStatus.ACTIVE),
+          str(versions))
     active_cnt = AIPromptTemplate.objects.filter(
         org__isnull=True, key=scene_key("calibrate_difficulty"),
         status=PromptTemplateStatus.ACTIVE,

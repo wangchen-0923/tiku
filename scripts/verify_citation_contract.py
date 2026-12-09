@@ -239,9 +239,21 @@ def _run(world: World) -> None:
     check("B3 quote 对不上 → UNSUPPORTED（不丢题）",
           q.source_ref["citation_state"] == "UNSUPPORTED",
           str(q.source_ref.get("citation_state")))
-    check("B4 未支持时 confidence × 0.7（0.8 → 0.56）",
-          abs(float(q.source_ref["confidence"]) - 0.56) < 1e-6,
-          str(q.source_ref.get("confidence")))
+    # ★★ 2026-12-06 契约变更（方案 49 §B5.11）：置信度从「模型自报 × 0.7」
+    #   改为**四因子加权** `0.40×引文 + 0.25×块质量 + 0.20×锚点 + 0.15×自洽`。
+    #   未支持 → 引文因子 0 → 0.40×0 + 0.25 + 0.20 + 0.15 = **0.60**。
+    #   ★ 判据改的是"具体数值"，不是"有没有惩罚"：下面两条同时守住
+    #     「必须显著低于模型自报」与「引文因子必须是 0」，
+    #     避免以后有人把公式一改就悄悄不再惩罚。
+    _conf = float(q.source_ref["confidence"])
+    _model_conf = float(q.source_ref.get("model_confidence") or 0.8)
+    check("B4 未支持时引文因子归零（四因子公式 → 0.60）",
+          abs(_conf - 0.60) < 1e-6, str(q.source_ref.get("confidence")))
+    check("B4b 未支持时置信度必须显著低于模型自报",
+          _conf < _model_conf - 0.15, f"{_conf} vs {_model_conf}")
+    check("B4c 置信度分解里引文因子 = 0",
+          float((q.source_ref.get("confidence_parts") or {}).get("citation", -1)) == 0.0,
+          str(q.source_ref.get("confidence_parts")))
 
     arm([{"questions": [
         choice("标点与全半角走样的引用？", cited_entry_ids=[world.e0.id],

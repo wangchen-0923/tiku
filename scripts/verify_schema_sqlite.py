@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -14,6 +16,7 @@ try:
 except Exception:  # pragma: no cover
     pass
 
+ROOT = Path(__file__).resolve().parents[1]
 DB = Path(r"D:\tiku\server\db.sqlite3.dev-only")
 
 # DDL 文档里定义的表（02-数据模型与DDL.md 第三～十五章）
@@ -53,7 +56,32 @@ EXPECTED = [
 DJANGO_GENERATED = {"user_groups", "user_user_permissions"}
 
 
+def ensure_migrated() -> int:
+    """确保自检库是**全量迁移后**的状态。
+
+    ★★ 为什么要它（2026-12-06 打红一次）：本脚本原先只读现成的 sqlite 文件，
+      不负责建库。于是任何一次「只迁移某个 app」的操作都会把它污染成
+      半成品 —— 实测 `migrate knowledge` 之后跑本脚本，报出
+      `✗ audit_log / data_export_log / pii_mapping / ingest_item` 四张表缺失，
+      看起来像"代码把表搞丢了"，实际上是我自己造了一半的库。
+      `migrate` 是幂等的：对半成品库再跑一次会补齐，所以这里**每次都跑**。
+    """
+    env = {**os.environ, "ZF_DB_ENGINE": "sqlite", "ZF_CACHE": "locmem"}
+    env.pop("ZF_DB_PORT", None)  # sqlite 模式下不该带 PG 端口
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "server" / "manage.py"), "migrate", "--noinput"],
+        env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if r.returncode != 0:
+        print("自检库迁移失败（下面只输出尾部）：")
+        print((r.stderr or r.stdout or "")[-1200:])
+    return r.returncode
+
+
 def main() -> int:
+    rc = ensure_migrated()
+    if rc != 0:
+        return rc
     if not DB.exists():
         print(f"自检库不存在: {DB}")
         return 1

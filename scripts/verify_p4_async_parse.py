@@ -233,6 +233,17 @@ def main() -> int:
         if doc_id:
             docs.append(doc_id)
         check("A1 上传 201", r.status_code == 201, f"status={r.status_code}")
+        # ★ 2026-12-06：产品在 12-05 改成「上传 → **后台 AI 整理** → 整理成功才切块」，
+        #   上传接口立即返回时块还不存在（`parse_status=EXTRACTING`）。
+        #   这里必须等整理落终态，否则断言的是"上一版同步切块"的时序。
+        #   ★ 这不是放宽判据：等的仍然是「块真的落库」，只是允许后台任务先跑完。
+        deadline = time.time() + 180
+        while time.time() < deadline:
+            cur = (KnowledgeDocument.objects.filter(pk=doc_id)
+                   .values_list("parse_status", flat=True).first())
+            if cur and cur != "EXTRACTING":
+                break
+            time.sleep(1.5)
         blocks = list(
             KnowledgeSourceBlock.objects.filter(document_id=doc_id).order_by("seq"))
         # ★ 块数**不写死**：切块算法会随合并规则变化（本节 3 段同父级，
@@ -240,8 +251,9 @@ def main() -> int:
         #   否则每次调切块都要来改这个脚本。
         n_blocks = len(blocks)
         check("A1 至少 2 块", n_blocks >= 2, f"blocks={n_blocks}")
-        check("A1 状态 EXTRACTED", d.get("parse_status") == "EXTRACTED",
-              str(d.get("parse_status")))
+        final_status = (KnowledgeDocument.objects.filter(pk=doc_id)
+                        .values_list("parse_status", flat=True).first())
+        check("A1 状态 EXTRACTED", final_status == "EXTRACTED", str(final_status))
 
         print("\n【A2 · 受理异步拆解】")
         tc.put(f"/api/v1/knowledge/documents/{doc_id}/nodes/",

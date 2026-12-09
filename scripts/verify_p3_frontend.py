@@ -155,7 +155,10 @@ def main() -> None:
                 org_id=doc.org_id,
                 document=doc,
                 revision=b0.revision - 1,
-                seq=b0.seq,
+                # ★ 2026-12-05：资料可能已重建多个 revision，旧 revision
+                #   的 seq 可能被软删块占用（uq 约束不区分 deleted_at）。
+                #   标记等价只看 page/heading/sha/offset，seq 用独立值即可。
+                seq=99999,
                 occurrence=b0.occurrence,
                 page_no=b0.page_no,
                 heading_path=b0.heading_path,
@@ -357,6 +360,25 @@ def main() -> None:
                     "interface QuestionEvidenceItem",
                 ]),
                 "前端 API 补齐 P3 端点与证据类型",
+            )
+            # ★ 2026-12-04：类型徽标收口。文案对齐后端 8 类，
+            #   旧前端枚举不能残留（它们会让模型输出被 parse 回落成 CONCEPT）。
+            check(
+                all(s in api for s in [
+                    "THEOREM: '定理·公式'", "METHOD: '方法'",
+                    "SYLLABUS: '考纲要求'", "EXPERIMENT: '实验·实训'",
+                    "REFERENCE: '参考资料'", "export function entryTypeBadge",
+                    "export const CORE_ENTRY_TYPES",
+                ]) and all(s not in api for s in [
+                    "PRINCIPLE:", "PROCEDURE:", "PARAMETER:", "FORMULA:", "SAFETY:",
+                ]),
+                "条目类型文案对齐后端 8 类，前端旧枚举已移除",
+            )
+            check(
+                "entryTypeBadge(row.entry_type)" in editor
+                and "核心依据" in api and "辅助材料" in api
+                and "LIMITED 生题白名单" in editor,
+                "列表徽标收口为核心依据/辅助材料，编辑器有白名单说明",
             )
 
             # ★★ 显式回滚放在所有查询之后（rollback-only 事务禁止再查询）。

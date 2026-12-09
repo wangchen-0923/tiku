@@ -741,6 +741,10 @@ def _run(base: dict[str, int], live: bool) -> int:  # noqa: C901
         "candidate_seq",
         # 2026-12-01：模型对原文的补全/改正说明（没有校准就是空数组）。
         "calibration_notes",
+        # ★ 2026-12-07（方案 51 §五 ③）：段级卡动作（NEW / UPDATE / SKIP）。
+        #   候选上要带「这段判了更新哪张卡」，老师才看得懂为什么不是新建。
+        #   ★ 这条契约本来就是"不多不少"，新增字段漏改就会红 —— 正是它的用处。
+        "matched_entry_id",
     }
     check("★★ 候选字段与契约一致（不多不少）",
           bool(cands) and all(set(c) == expect_fields for c in cands),

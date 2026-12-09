@@ -168,6 +168,33 @@ def _run() -> int:
           payload.data.get("chapter_name") == "第一章 金属材料")
     check("正常字段 stem 保留", "stem" in payload.data)
 
+    # ══════════════ M2b ★ 嵌套原文块也要脱敏（2026-12-04）══════════════
+    # P2 引文口径要求把教材原文块注入模型；块文本里同样会有校名/人名，
+    # 只扫第一层 list 等于给脱敏承诺开了一个静默口子。
+    nested, nested_map, nested_fields = sanitize(
+        {
+            "kb_entries": [{
+                "entry_id": 1,
+                "content_text": "金属材料的基本性能",
+                "source_blocks": [
+                    {"block_id": 2,
+                     "text": "张三老师在某某中学讲授强度与塑性"},
+                ],
+            }],
+        },
+        org_id=1, persist_mapping=False,
+    )
+    nested_json = json.dumps(nested.data, ensure_ascii=False)
+    check("source_blocks[].text 已脱敏",
+          not re.search(r"张三|某某中学", nested_json), nested_json[:200])
+    check("source_blocks 结构未丢",
+          nested.data["kb_entries"][0]["source_blocks"][0]["block_id"] == 2)
+    nested_back = restore_with_field_names(
+        nested.data, nested_map, nested_fields
+    )
+    check("还原后原文块恢复",
+          "张三" in nested_back["kb_entries"][0]["source_blocks"][0]["text"])
+
     # ══════════════ M3 ★ 幂等：脱敏后的键名不再被判为禁用 ══════════════
     print("\n【M3】★ is_prohibited_key 必须幂等")
     for k in ("person_ref", "org_ref", "phone_ref", "idno_ref", "generic_ref",

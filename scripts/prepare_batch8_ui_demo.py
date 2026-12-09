@@ -41,6 +41,7 @@ from apps.ingest.models import IngestBatch, IngestItem  # noqa: E402
 from apps.org.models import Classroom, ClassroomStudent  # noqa: E402
 from apps.paper.models import Paper, PaperItem  # noqa: E402
 from apps.questionbank.models import Question  # noqa: E402
+from devcreds import admin_user, require_admin_pass  # noqa: E402
 
 ORG_ID = 1
 ADMIN_ID = 301
@@ -57,7 +58,7 @@ STUDENT_NAMES = [
 
 def admin() -> User:
     u = User.objects.get(pk=ADMIN_ID)
-    u.set_password("zhifou@2026")
+    u.set_password(require_admin_pass("prepare_batch 演示造数"))
     u.save(update_fields=["password"])
     return u
 
@@ -243,7 +244,7 @@ def main() -> None:
     print(f"班级 #{c.id} {c.name}（名册 {len(roster)} 人）")
     print(f"作业 #{a.id} {a.title}（{a.status}）")
     print(f"试卷 #{paper.id}；导入批次 #{b.id}")
-    print("账号：admin / zhifou@2026")
+    print(f"账号：{admin_user} / （口令见 scripts/.devcreds.local）")
 
 
 if __name__ == "__main__":

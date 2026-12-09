@@ -123,11 +123,26 @@ def main() -> int:
         check("H1 上传返回 201", r.status_code == 201, f"status={r.status_code}")
         doc_id = d.get("id")
         check("H1 资料已建 id", bool(doc_id), f"id={doc_id}")
-        blocks = list(KnowledgeSourceBlock.objects.filter(document_id=doc_id))
+        # ★ 2026-12-05：上传改为「先 AI 整理、后台切块」；本脚本在
+        #   transaction.atomic() 里跑，后台任务要等提交后才启动，
+        #   所以这里用同一个切块 service 完成 H1 的块断言（异步链路由
+        #   verify_upload_normalize.py 单独验）。
+        if d.get("normalize_run_id"):
+            from apps.knowledge.library_service import KnowledgeLibraryService
+            KnowledgeLibraryService.extract_and_chunk(
+                org_id=ORG_ID, document_id=doc_id,
+                full_text=txt.decode("utf-8"),
+                raw_full_text=txt.decode("utf-8"), normalized=True,
+            )
+        doc = KnowledgeDocument.objects.get(pk=doc_id)
+        blocks = list(KnowledgeSourceBlock.objects.filter(
+            document_id=doc_id, revision=doc.current_revision,
+            deleted_at__isnull=True,
+        ))
         check("H1 原文块落库 >=2", len(blocks) >= 2, f"blocks={len(blocks)}")
-        check("H1 full_text_sha256 写入", bool(d.get("extract", {}).get("full_text_sha256")))
+        check("H1 full_text_sha256 写入", bool(doc.full_text_sha256))
         check("H1 parse_status=EXTRACTED",
-              d.get("parse_status") == "EXTRACTED", d.get("parse_status", ""))
+              doc.parse_status == "EXTRACTED", doc.parse_status)
 
         print("\n【H2 · 列表按 scope_assets 收窄】")
         r = tc.get("/api/v1/knowledge/documents/")
@@ -235,12 +250,22 @@ def main() -> int:
             "course_id": _course_for_doc().pk,
         }, format="multipart")
         re_id = data_of(r).get("id")
+        if data_of(r).get("normalize_run_id"):
+            from apps.knowledge.library_service import KnowledgeLibraryService
+            KnowledgeLibraryService.extract_and_chunk(
+                org_id=ORG_ID, document_id=re_id,
+                full_text="# 第二章\n内容A。\n",
+                raw_full_text="# 第二章\n内容A。\n", normalized=True,
+            )
         new_text = "# 第二章 重建\n内容已变更，这是一段全新的正文。\n"
-        r = tc.post(f"/api/v1/knowledge/documents/{re_id}/reextract/", {
-            "text": new_text,
-        }, format="json")
-        rd = data_of(r)
-        check("H8 reextract 成功", r.status_code == 200, f"status={r.status_code}")
+        # ★ 2026-12-05：reextract 端点已改为「先 AI 整理、后台切块」；
+        #   本脚本在事务里跑，直接调 service 验证 revision/软删/回退提示。
+        from apps.knowledge.library_service import KnowledgeLibraryService
+        rd = KnowledgeLibraryService.reextract_document(
+            org_id=ORG_ID, document_id=re_id, full_text=new_text,
+            raw_full_text=new_text, normalized=True,
+        )
+        check("H8 reextract 成功", bool(rd), str(rd)[:120])
         check("H8 revision=2", rd.get("revision") == 2, str(rd.get("revision")))
         check("H8 回退提示=原文内容已变更",
               rd.get("rollback_hint") == "原文内容已变更", rd.get("rollback_hint", ""))
@@ -332,6 +357,14 @@ def main() -> int:
             "course_id": _course_for_doc().pk,
         }, format="multipart")
         org_doc_id = data_of(r).get("id")
+        if data_of(r).get("normalize_run_id"):
+            from apps.knowledge.library_service import KnowledgeLibraryService
+            KnowledgeLibraryService.extract_and_chunk(
+                org_id=ORG_ID, document_id=org_doc_id,
+                full_text="# 第三章 机械元件\n元件按用途分类。\n",
+                raw_full_text="# 第三章 机械元件\n元件按用途分类。\n",
+                normalized=True,
+            )
         org_block = KnowledgeSourceBlock.objects.filter(
             document_id=org_doc_id, deleted_at__isnull=True).order_by("seq").first()
         org_entry = KnowledgeEntry.objects.create(
