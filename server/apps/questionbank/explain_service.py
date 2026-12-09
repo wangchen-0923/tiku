@@ -158,32 +158,30 @@ def _kb_entries(
 ) -> tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]]]:
     """取该题知识点下**可引用**的知识库条目（最多 `ai.kb_top_k` 条）。
 
-    ★★ P2-D：返回 `(条目列表, 原文块图)`。条目形状保持旧三键不变
-      （`verify_ingest_explain_pipeline.py` 静态检查键名/注入点）；原文块
-      图按 entry_id 聚合，供 `base` 携带、落库时写 QuestionEvidenceRef。
-      没有 BlockRef 的存量条目 → 块图为空，解析仍按条目正文生成。
+    ★★ P2-D：返回 `(条目列表, 原文块图)`。条目保留旧三键，并补
+      `source_blocks`（模型据此逐字引用教材原文；服务端复核仍用完整块图）。
+      原文块图按 entry_id 聚合，供 `base` 携带、落库时写 QuestionEvidenceRef。
+      没有 BlockRef 的存量条目 → 块图为空，解析按条目正文生成。
     """
     from apps.knowledge.selectors import KnowledgeEntrySelector
     from apps.knowledge.services import EvidenceService
 
     top_k = int(get_config("ai.kb_top_k") or 6)
-    out: list[dict[str, Any]] = []
-    for nid in node_ids:
-        if len(out) >= top_k:
-            break
-        for e in KnowledgeEntrySelector.by_node(org_id, nid)[:top_k]:
-            if len(out) >= top_k:
-                break
-            out.append({
-                "entry_id": e.id,
-                "title": (e.title or "")[:200],
-                "content_text": (e.content or "")[:MAX_KB_ENTRY_CHARS],
-            })
 
     # P2-D：原文块证据图。复用 EvidenceService.collect 的可见性口径
     #   （两层过滤 + org 收窄），不在这里另写一套过滤逻辑（单一事实源）。
+    #   ★ 先取块图再拼 kb_entries：模型需要看到 source_blocks 才能按
+    #     引文单一口径逐字引用教材原文，否则只能从 content_text 编引文。
     block_map: dict[int, list[dict[str, Any]]] = {}
-    if node_ids and out:
+    entries_by_node: dict[int, list[Any]] = {}
+    for nid in node_ids:
+        entries_by_node[nid] = list(
+            KnowledgeEntrySelector.by_node(org_id, nid)[:top_k]
+        )
+    entry_ids: set[int] = {
+        e.id for rows in entries_by_node.values() for e in rows
+    }
+    if entry_ids:
         class _Ctx:
             pass
         ctx = _Ctx()
@@ -200,6 +198,29 @@ def _kb_entries(
         except Exception:  # noqa: BLE001
             # 证据取数失败不阻断解析生成（与生题链路同口径：证据是增强）。
             logger.exception("P2-D 解析取原文块失败 org=%s nodes=%s", org_id, node_ids)
+
+    out: list[dict[str, Any]] = []
+    for nid in node_ids:
+        if len(out) >= top_k:
+            break
+        for e in entries_by_node.get(nid, []):
+            if len(out) >= top_k:
+                break
+            evs = block_map.get(e.id, [])
+            out.append({
+                "entry_id": e.id,
+                "title": (e.title or "")[:200],
+                "content_text": (e.content or "")[:MAX_KB_ENTRY_CHARS],
+                # ★ 块与出处区间分开给：块的 `text` 是切块后的整段，
+                #   区间给的是卡的主出处摘录（`EvidenceService.collect`
+                #   的卡级兜底）。模型看到两个键都能逐字引用，
+                #   而"这条依据来自块还是区间"在排障时是两件事。
+                "source_blocks": [b for b in evs if b.get("block_id")],
+                "source_quotes": [
+                    (b.get("text") or "")[:MAX_KB_ENTRY_CHARS]
+                    for b in evs if b.get("text")
+                ][:3],
+            })
     return out, block_map
 
 
@@ -395,7 +416,8 @@ def explain_text(
         "insufficient_evidence": insufficient,
         "grounded": bool(cited),
         # ★ P2-D：原文块图随 base 传给落库段写 QuestionEvidenceRef。
-        #   不进 payload（模型只看条目正文），不进审计 after（那是展示字段）。
+        #   注入给模型的只是每条的 `source_blocks` 摘要；这里传的是完整块图，
+        #   不进审计 after（那是展示字段）。
         "_kb_block_map": kb_block_map,
     })
 

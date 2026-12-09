@@ -93,7 +93,22 @@ RETRIEVAL_TASKS: frozenset[str] = frozenset({"embed_text"})
 #:
 #: ★ 它仍归 `text` 桶（`bucket_of`）与 `p1_generate` 队列：输入是文本，
 #:   产出是文本，走的是同一套文本模型与限流。
-KB_IMPORT_TASKS: frozenset[str] = frozenset({"parse_kb_document"})
+KB_IMPORT_TASKS: frozenset[str] = frozenset({
+    "parse_kb_document",
+    # ★ 切块前的原文整理；同样发生在知识库导入阶段，走文本模型。
+    "normalize_kb_source",
+    # ★ 2026-12-06（方案 49 §B3）：链路优化的三个新场景。
+    #   都发生在**知识库导入/治理**阶段，既不读也不写题目，
+    #   所以归这里而不是 TEXT_TASKS（后者语义是「只在题目编辑阶段」）。
+    "mount_kb_block",      # 知识卡语义回挂（卡 ↔ 块）
+    "split_kb_boundary",   # 切块边界语义确认（合并/保持）
+    "revise_kb_source",    # 原文修订（只治 B/C 级块）
+    # ★ 2026-12-06（方案 51）：依据出处重构卡正文，只产候选。
+    "reforge_kb_entry",
+    # ★ 2026-12-07（方案 51 §五 第 ③ 环）：复核「段落 → 卡」的匹配是否成立。
+    #   同属知识库导入/治理阶段，不读也不写题目。
+    "match_kb_entry",
+})
 
 #: 批改后的学情判定类（U32 错因判定）。
 #:
@@ -141,6 +156,11 @@ CITATION_EXEMPT_TASKS: frozenset[str] = frozenset({
     #   否则 `citation_required()` 会为它返回 True，而没有任何代码
     #   真的去校验它的引用。
     "parse_kb_document",
+    # ★ 原文整理只清洗抽取文本，不引知识库条目。
+    "normalize_kb_source",
+    # ★ 匹配复核的输入是「段落 + 给定卡清单」，产出是 MATCH/MISMATCH，
+    #   不检索也不引用知识库条目。
+    "match_kb_entry",
     # ★ `judge_error_tag`（U32）：判定依据是「题目 + 标准答案 + 学生答案」，
     #   这三样都是**同一次批改里已经在手上的内容**，不需要检索知识库。
     #   放进豁免名单是为了让口径自洽：否则 `citation_required()` 会为它
@@ -290,6 +310,24 @@ DEFAULT_ROUTES: dict[str, list[ModelRoute]] = {
         ModelRoute("echo", "text-strong", 2.0, 6.0),
         ModelRoute("echo", "text-fast", 0.5, 1.5),
     ],
+    # ★ 2026-12-06（方案 51）：依据出处重构卡正文。产出要直接进候选、
+    #   采纳后成为教学依据，所以先强模型；失败可降一档，但类型/正文校验不过就不入库。
+    "reforge_kb_entry": [
+        ModelRoute("echo", "text-strong", 2.0, 6.0),
+        ModelRoute("echo", "text-fast", 0.5, 1.5),
+    ],
+    # ★ 2026-12-05：原文整理会决定后续所有块的边界，**只用强模型**。
+    #   整理错一处，整份资料的证据链都会带错；不允许降级。
+    # ★ 2026-12-07（方案 51 §五 第 ③ 环）：复核「这段讲的是不是这张卡」。
+    #   **只用强模型、不允许降级**：判错会把段动作从 UPDATE 降成 NEW
+    #   （或反过来），后果是教师的教学依据被换成另一段原文，且界面上
+    #   看不出来——这种错不该由"便宜模型猜一次"来决定。
+    "match_kb_entry": [
+        ModelRoute("echo", "text-strong", 2.0, 6.0),
+    ],
+    "normalize_kb_source": [
+        ModelRoute("echo", "text-strong", 2.0, 6.0),
+    ],
     # ── 批改后的学情判定（U32）──
     # ★ 用强模型：判错因要读懂「学生为什么这么写」，比润色难得多。
     #   判错的代价也高——错因会直接指向老师的教学补救动作。
@@ -312,6 +350,18 @@ DEFAULT_ROUTES: dict[str, list[ModelRoute]] = {
     "grading_crop_transcribe": [
         ModelRoute("echo", "vision-strong", 3.0, 9.0),
         ModelRoute("echo", "vision-fast", 1.0, 3.0),
+    ],
+    # ── 知识库治理（2026-12-06）──
+    # ★ 全部走强模型：判「这句原文是否支撑这条卡」比润色难得多，
+    #   判错的代价是证据链指向错处（界面还显示"已溯源"）。
+    "mount_kb_block": [
+        ModelRoute("echo", "text-strong", 2.0, 6.0),
+    ],
+    "split_kb_boundary": [
+        ModelRoute("echo", "text-strong", 2.0, 6.0),
+    ],
+    "revise_kb_source": [
+        ModelRoute("echo", "text-strong", 2.0, 6.0),
     ],
     # ── 检索类：向量化用最便宜的 ──
     "embed_text": [

@@ -83,6 +83,9 @@ class TaskKind(models.TextChoices):
     #     异步端点 `parse-async/` 才建本类型任务 —— 两条路走同一个 service 方法，
     #     差别只在「谁来等结果」。
     KNOWLEDGE_PARSE = "KNOWLEDGE_PARSE", "资料 AI 拆解"
+    #: ★ 2026-12-05：切块前的原文整理。大资料要分片多次调用，
+    #:   同步上传必超时，所以和 AI 拆解一样走后台任务。
+    KNOWLEDGE_NORMALIZE = "KNOWLEDGE_NORMALIZE", "资料原文整理"
 
 
 class TaskRunStatus(models.TextChoices):

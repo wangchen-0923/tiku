@@ -101,6 +101,11 @@ PROMPT_KEY = "generate_question.v1"
 
 #: 知识库条目在提示词里的截断长度（标题 + 正文）
 MAX_KB_ENTRY_CHARS = 1500
+#: ★ P2 引文口径：模型必须能看到教材原文块，才能逐字引用它。
+#:   每条最多注入 2 块、每块 800 字，避免把生题输入撑爆；
+#:   服务端复核用的是完整块（见 `_verify_quote_p2`），截断只影响模型可见范围。
+MAX_SOURCE_BLOCKS_PER_ENTRY = 2
+MAX_SOURCE_BLOCK_CHARS = 800
 
 #: 题干上限（字符）。超过的**整题判失败**，不静默截断 ——
 #: 截断的题干会变成一道语义残缺的题，比没有更糟。
@@ -212,6 +217,13 @@ CITATION_SUPPORTED = "SUPPORTED"
 CITATION_UNSUPPORTED = "UNSUPPORTED"
 CITATION_UNVERIFIED = "UNVERIFIED"
 CITATION_MISSING = "MISSING"
+#: ★ 2026-12-06（方案 49 §B5.5）：近失配但引文落在块的**污染带**内。
+#:   语义是「这条依据可能没错，是块有问题」——**不降权**，转成块修订任务。
+#:   与 `UNSUPPORTED` 分开存，是为了让"模型编造"与"块脏"两件事在审计里可区分。
+CITATION_BLOCK_SUSPECT = "BLOCK_SUSPECT"
+#: 引文可判为同义转述（相似度 0.60–0.90）。★ 不降权的极限在这里：
+#: 0.80 的引文因子，比"编造"（0）与"近失配"（0.95）之间的定位更精确。
+CITATION_PARAPHRASE = "PARAPHRASE"
 
 #: 判断题的「真/假」说法。★ 生成（`_normalize_answer`）与反查（`_answer_equal`）
 #: **共用同一张表**：两处各写一份的话，一处认「√」另一处不认，
@@ -450,8 +462,9 @@ OUTPUT_SCHEMA: dict[str, Any] = {
                     "evidence_quote": {
                         "type": "string",
                         "description": (
-                            "从所引条目原文照抄的一句支撑性原文，"
-                            "不超过 80 字，不要改写"
+                            "连续照抄的支撑性原文，≤80 字：有 source_blocks 时"
+                            "必须来自 source_blocks[].text；仅无块存量条目"
+                            "才允许用 content_text"
                         ),
                     },
                     "confidence": {
@@ -482,9 +495,11 @@ DEFAULT_SYSTEM_PROMPT = (
     "6. 输入里的 existing_questions 是题库已有的题。不要换个说法重出，\n"
     "   也不要只改数值、改人名就当成新题——那算重复。\n"
     "7. 每道题都要申报依据：cited_entry_ids 填 kb_entries 里真正支撑这道题的\n"
-    "   entry_id（至少一条），evidence_quote 从所引条目原文**照抄**一句\n"
-    "   支撑性原文（不超过 80 字，不要改写、不要拼接）。\n"
+    "   entry_id（至少一条），evidence_quote 连续照抄一句原文（≤80 字，不改写、不拼接）：\n"
+    "   条目有 source_blocks 时必须来自 source_blocks[].text；\n"
+    "   仅无块存量条目才允许用 content_text。服务端按原文块复核，命中不了判 UNSUPPORTED。\n"
     "   只能引用 kb_entries 里出现过的 entry_id，凭印象编造 id 或原文会被服务端拒绝。\n"
+    "   不要输出 block_id：命中块由服务端校验后自动附上。\n"
     "8. 分析题 / 计算题 / 识图题按**整题**出：材料与设备参数写进 stem，\n"
     "   具体问什么拆成 2–6 个小问放 sub_questions（各自有 qtype、score、answer）。\n"
     "   给了 sub_questions 之后**不要**再给顶层 answer —— 父题答案由各小问派生。\n"
@@ -574,6 +589,15 @@ def _kb_payload(org_id: int, entry_ids: list[int]) -> list[dict[str, Any]]:
         .values("id", "title", "content")
     )
     by_id = {r["id"]: r for r in rows}
+    # ★ 与服务端引文复核同一份可见性口径（ACTIVE/FLAGGED、未软删、同 org）。
+    #   没有它，提示词要求「引用教材原文块」就是一句空话：模型只看得到
+    #   AI 改写后的 content_text，写出的引文会被 P2 复核判 UNSUPPORTED。
+    block_map = _block_evidence(org_id, entry_ids)
+    # ★ 方案 51：块退场的过渡期，同时给「出处摘录」（来自 span）。
+    #   模型能看到逐字原文，块表删掉后这一路仍然成立。
+    from apps.knowledge.spans import card_evidence_map
+
+    span_map = card_evidence_map(org_id, entry_ids)
     out: list[dict[str, Any]] = []
     # ★ 按闸门给的顺序（已按 weight 降序），不按数据库返回顺序：
     #   强依据排在前面，模型对前文更敏感。
@@ -588,6 +612,15 @@ def _kb_payload(org_id: int, entry_ids: list[int]) -> list[dict[str, Any]]:
             "entry_id": r["id"],
             "title": (r["title"] or "")[:200],
             "content_text": (r["content"] or "")[:MAX_KB_ENTRY_CHARS],
+            "source_blocks": [
+                {"block_id": b["block_id"],
+                 "text": (b["text"] or "")[:MAX_SOURCE_BLOCK_CHARS]}
+                for b in block_map.get(eid, [])[:MAX_SOURCE_BLOCKS_PER_ENTRY]
+            ],
+            "source_quotes": [
+                (s.get("quote") or "")[:MAX_SOURCE_BLOCK_CHARS]
+                for s in span_map.get(eid, [])[:MAX_SOURCE_BLOCKS_PER_ENTRY]
+            ],
         })
     return out
 
@@ -793,6 +826,90 @@ def _block_evidence(
     return out
 
 
+def _flag_suspect_blocks(org_id: int, flags: list[dict], operator_id: int | None) -> None:
+    """把「疑似块错字」写成 `KnowledgeBlockFlag`（同块同因只保留一条）。
+
+    ★ 为什么用 flag 表而不是直接改块分级：块分级是**重建时算出来的**，
+      生成时改它会与下次重建打架。flag 是"证据"，累积到阈值再由体检流程改状态。
+    ★ 幂等：`(block, reason)` 已存在时只更新 `flagged_at`，不重复插
+      —— 否则模型每生成一次就多一条，界面会被噪声淹没。
+    """
+    from django.utils import timezone
+
+    from apps.knowledge.models import KnowledgeBlockFlag, KnowledgeSourceBlock
+
+    for f in flags:
+        bid = f.get("block_id")
+        if not bid:
+            continue
+        block = KnowledgeSourceBlock.objects.for_org(org_id).filter(pk=bid).first()
+        if block is None:
+            continue
+        KnowledgeBlockFlag.objects.update_or_create(
+            block=block, reason=f.get("reason") or "AUTO_QUOTE_MISMATCH",
+            defaults={
+                "org_id": org_id,
+                "flagged_at": timezone.now(),
+                "flagged_by_id": operator_id or None,
+            },
+        )
+
+
+def _best_block_for(cited: list[int], block_map: dict[int, list[dict]]) -> dict | None:
+    """取被引条目里**最长**的那个块，用于四档归因。
+
+    ★ 为什么取最长：同一条目可能绑多块（长块被切开时全绑）。归因关心的是
+      「这句话在这条依据的原文里到底有多像」，长块覆盖的字更多，
+      对近失配的判定更宽松（少冤枉模型）。
+    """
+    best = None
+    for eid in cited or []:
+        for blk in block_map.get(eid, []):
+            if best is None or len(blk.get("text") or "") > len(best.get("text") or ""):
+                best = blk
+    return best
+
+
+def _fact_anchors(stem: str) -> list[str]:
+    """从题干提取**事实锚点**（牌号/标准号/公差等级/材料硬度）。
+
+    ★ 与「题设参数」区分开：`φ40 mm`、`40.018 mm` 是题目自设条件，
+      不要求出处（要求了等于禁止出计算题）；牌号/标准号/等级才是事实声明。
+    """
+    import re as _re
+    pat = _re.compile(
+        r"(?:HT\d{3}|QT\d{3}|Q\d{3}[A-Z]?|\d{2}Cr[A-Za-z]*|GCr\d{2}|"
+        r"IT\d{1,2}|HRC\d{1,2}|HBW\d{1,3}|GB/?T?\s*\d{3,5})"
+    )
+    return list(dict.fromkeys(pat.findall(stem or "")))
+
+
+def _block_quality(org_id: int, block_map: dict[int, list[dict]]) -> dict[int, dict]:
+    """取被引块的 `quality_grade / quality_defects / quality_anchors`。
+
+    ★ 一次查完：生成一次最多 10 条依据 × 若干块，逐块查会变成 N+1。
+    """
+    from apps.knowledge.models import KnowledgeSourceBlock
+
+    ids = {b["block_id"] for bs in block_map.values() for b in bs}
+    if not ids:
+        return {}
+    rows = (
+        KnowledgeSourceBlock.objects.for_org(org_id)
+        .filter(pk__in=ids)
+        .values("id", "seq", "quality_grade", "quality_defects", "quality_anchors")
+    )
+    return {
+        r["id"]: {
+            "grade": r["quality_grade"] or "A",
+            "defects": r["quality_defects"] or [],
+            "anchors": r["quality_anchors"] or [],
+            "seq": r["seq"],
+        }
+        for r in rows
+    }
+
+
 def _verify_quote_p2(
     quote: str,
     cited: list[int],
@@ -835,6 +952,8 @@ def _empty_citation_stats() -> dict[str, int]:
         "cited": 0, "supported": 0,
         "unsupported": 0, "unverified": 0,
         "missing": 0, "dropped_ids": 0,
+        # ★ 2026-12-06：新增两档，缺键会让前端「引证一栏」整块不显示
+        "block_suspect": 0, "paraphrase": 0,
     }
 
 
@@ -1914,26 +2033,101 @@ def generate_questions(
     contents = _entry_contents(org_id, cited_all)
     # P2：原文块证据图。没有 BlockRef 的存量条目这里为空，自动走正文回退。
     block_map = _block_evidence(org_id, cited_all)
+    # ★ 方案 51：卡级校验优先（正文→出处摘录），旧块校验作为存量兜底。
+    from apps.knowledge.spans import card_evidence_map, verify_quote_in_cards
+
+    span_map = card_evidence_map(org_id, cited_all)
     p2_block_hits = sum(len(v) for v in block_map.values())
 
     # cite_states: idx → (状态, 命中条目 id, 命中块 id, 校验方式)
     cite_states: dict[int, tuple[str, int | None, int | None, str]] = {}
+    # ★ 2026-12-06（方案 49 §B5.5）：引文校验从「二值」升级为「先归因、再定分」。
+    #   旧行为是「UNSUPPORTED 一律 confidence×0.7」——块里有错字时，
+    #   模型**照抄错字**拿满分、**纠正错字**反被判伪并降权（实测 block 3398）。
+    #   新行为：按相似度分四档，只有 FABRICATED 才重罚；NEAR_MISS 落在块的
+    #   污染带内时算**块的**责任，并把该块推进修订队列。
+    from apps.knowledge.block_quality import (
+        TIER_NEAR, TIER_PARAPHRASE, anchor_factor, confidence_of,
+        consistency_factor, hit_dirty_span, tier_of,
+    )
+    quality_map = _block_quality(org_id, block_map)
+    cite_factors: dict[int, float] = {}
+    quality_flags: list[dict] = []
+
     for idx, norm in prepared:
         citation = norm["citation"]
-        state, hit_id, hit_block_id, verify_method = _verify_quote_p2(
-            citation["quote"], citation["entry_ids"], block_map, contents)
+        state, hit_id, verify_method = verify_quote_in_cards(
+            citation["quote"], citation["entry_ids"], contents, span_map)
+        hit_block_id = None
+        if state != CITATION_SUPPORTED:
+            # 存量无出处的卡：仍按块校验（S6 删块后这段一起删）
+            state, hit_id, hit_block_id, verify_method = _verify_quote_p2(
+                citation["quote"], citation["entry_ids"], block_map, contents)
         if not citation["entry_ids"]:
             state = CITATION_MISSING
             verify_method = "no_cited_entry"
+
+        # ── 四档归因（只在"有引文但未逐字命中"时需要）──
+        tier, ratio, dirty = "", 0.0, False
+        if citation["quote"] and state != CITATION_SUPPORTED:
+            best_blk = _best_block_for(citation["entry_ids"], block_map)
+            if best_blk is not None:
+                tier, ratio = tier_of(citation["quote"], best_blk["text"])
+                dirty = hit_dirty_span(
+                    citation["quote"], best_blk["text"],
+                    (quality_map.get(best_blk["block_id"]) or {}).get("defects") or [],
+                )
+                if tier == TIER_NEAR and dirty:
+                    # ★ 不归罪模型：判 BLOCK_SUSPECT，并给这块记一次待修订
+                    state = CITATION_BLOCK_SUSPECT
+                    verify_method = "block_suspect_near_miss"
+                    quality_flags.append({
+                        "block_id": best_blk["block_id"], "seq": best_blk.get("seq"),
+                        "reason": "AUTO_QUOTE_MISMATCH", "ratio": ratio,
+                    })
+                elif tier == TIER_NEAR:
+                    verify_method = "near_miss_minor_rewrite"
+                elif tier == TIER_PARAPHRASE:
+                    state = CITATION_PARAPHRASE
+                    verify_method = "paraphrase"
+
+        # ── 四因子置信度 ──
+        blk_q = quality_map.get(hit_block_id) or {}
+        cf = 1.0
         if state == CITATION_UNSUPPORTED:
-            # ★ 不丢题：模型可能是合理转述，也可能在编。降权后交给老师
-            #   优先复核 —— 直接毙掉会把「换了个说法但依据成立」的题也毙了。
-            #   降权是**唯一**正确的惩罚方式：`confidence` 是排序与优先复核的依据。
+            cf = 0.0
+        elif state == CITATION_PARAPHRASE:
+            cf = 0.80
+        elif tier == TIER_NEAR and not dirty:
+            cf = 0.95
+        # 块质量因子：命中块的分级；未命中块按最差命中块算
+        bf = 1.0
+        if hit_block_id and blk_q:
+            bf = 0.85 if dirty else (1.0 if blk_q.get("grade") == "A" else 0.95)
+            if blk_q.get("grade") == "C":
+                bf = 0.85   # C 级块仍可引用，只降分；不判 0（避免把存量全打成低分）
+        fact = _fact_anchors(norm.get("stem_text") or "")
+        af = anchor_factor(fact, blk_q.get("anchors") or [])
+        sf = consistency_factor(
+            norm.get("type") or "", norm.get("stem_text") or "",
+            {o.get("label"): (o.get("content") or o.get("content_text") or "")
+             for o in (norm.get("options") or [])},
+            (norm.get("answer") or {}).get("value") or "",
+        )
+        norm["model_confidence"] = norm["confidence"]
+        norm["confidence"] = confidence_of(
+            model_confidence=norm["confidence"], citation_factor=cf,
+            block=bf, anchor=af, consistency=sf)
+        norm["confidence_parts"] = {
+            "citation": cf, "block": bf, "anchor": af, "consistency": sf,
+        }
+        cite_factors[idx] = cf
+
+        if state in (CITATION_UNSUPPORTED,):
             logger.warning(
-                "生题引证未支持 org=%s index=%s cited=%s quote=%r",
-                org_id, idx, citation["entry_ids"], citation["quote"][:40],
+                "生题引证未支持 org=%s index=%s cited=%s quote=%r ratio=%s",
+                org_id, idx, citation["entry_ids"], citation["quote"][:40], ratio,
             )
-            norm["confidence"] = round(norm["confidence"] * 0.7, 4)
         cite_states[idx] = (state, hit_id, hit_block_id, verify_method)
 
     # ── ③ 答案反查（P1-B）：不含答案再问一遍模型，逐题比对 ──
@@ -2022,6 +2216,14 @@ def generate_questions(
                        if norm["figure_spec"] else {}),
                     "node_ids": list(node_ids),
                     "confidence": norm["confidence"],
+                    # ★★ 四因子分解与模型自报值**落库**（2026-12-06，方案 49 §B5.11
+                    #   验收第 9 条「置信度可解释：四因子各自落库」）。
+                    #   只回给前端不落库的话，事后问「这道题为什么 0.62」
+                    #   就答不上来 —— 而置信度正是优先复核的排序依据。
+                    **({"confidence_parts": norm["confidence_parts"]}
+                       if norm.get("confidence_parts") else {}),
+                    **({"model_confidence": norm["model_confidence"]}
+                       if norm.get("model_confidence") is not None else {}),
                     "index": idx,
                 },
                 created_by_id=operator_id,
@@ -2034,6 +2236,10 @@ def generate_questions(
                 "stem": norm["stem_text"][:80],
                 "difficulty": norm["difficulty"],
                 "confidence": norm["confidence"],
+                # ★ 2026-12-06：四因子分解 + 模型自报值一起回给界面，
+                #   老师能看到「这次为什么是 0.62」，而不是一个无法解释的数。
+                "confidence_parts": norm.get("confidence_parts") or {},
+                "model_confidence": norm.get("model_confidence"),
                 "has_explanation": bool(norm["explanation"]),
                 # ★ 整题的小问数（2026-11-07）。界面据此显示「整题 · 3 问」，
                 #   否则一条 3 问的分析题与一条单问主观题在结果列表里长得一样。
@@ -2080,6 +2286,8 @@ def generate_questions(
                 CITATION_UNSUPPORTED: "unsupported",
                 CITATION_UNVERIFIED: "unverified",
                 CITATION_MISSING: "missing",
+                CITATION_BLOCK_SUSPECT: "block_suspect",
+                CITATION_PARAPHRASE: "paraphrase",
             }[state]] += 1
             # ── 两级计分：只有**落库成功**的题才算「引用过」 ──
             #
@@ -2189,6 +2397,13 @@ def generate_questions(
             })
         _bump_many(run_id, ok=0, bad=short)
 
+    # ── 反哺：把「疑似块错字」落成块标记（方案 49 §B5.7）──
+    if quality_flags:
+        try:
+            _flag_suspect_blocks(org_id, quality_flags, operator_id)
+        except Exception:  # noqa: BLE001 - 反哺失败不该让整批生成作废
+            logger.exception("块缺陷反哺失败 org=%s count=%s", org_id, len(quality_flags))
+
     return {
         **base,
         "status": "OK" if created else "FAILED",
@@ -2209,6 +2424,10 @@ def generate_questions(
         #   ★ `undeclared > 0` 是要**单独说一句**的：那几道题模型没说清要什么图，
         #     而且它们会被 `usable_for_paper()` 的「提到图但无图」拦住。
         "figure_needed": figure_stats,
+        # ★ 2026-12-06（方案 49 §B5.7）：本次被判定「疑似块错字」的块，
+        #   已自动记 flag 并推入修订队列。0 表示所有引文都能在干净区间里解释。
+        "block_suspects": quality_flags[:50],
+        "block_suspect_count": len(quality_flags),
     }
 
 

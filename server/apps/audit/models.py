@@ -105,6 +105,18 @@ class AuditAction(models.TextChoices):
     #   现在由 `apps/audit/tests/test_services.py::test_no_unregistered_action_code_written_as_literal`
     #   守着，源码里再写裸码就会红。
     KNOWLEDGE_ENTRY_UPDATE = "knowledge_entry.update", "修改知识库条目"
+    # ★★ 2026-12-06（方案 51）：重构候选的采纳/驳回、出处区间写入。
+    #   与 `update` 分开：这三类动作都能改「AI 生题的依据」，
+    #   排障时要能单独筛出「谁把候选变成正式版本」。
+    KNOWLEDGE_ENTRY_REWRITE_ACCEPT = (
+        "knowledge_entry.rewrite_accept", "采纳知识卡重构",
+    )
+    KNOWLEDGE_ENTRY_REWRITE_REJECT = (
+        "knowledge_entry.rewrite_reject", "驳回知识卡重构",
+    )
+    KNOWLEDGE_ENTRY_SPAN_SET = (
+        "knowledge_entry.span_set", "设置知识卡出处",
+    )
     QUESTION_KNOWLEDGE_REVIEW = (
         "question_knowledge.review", "知识点关联审核",
     )

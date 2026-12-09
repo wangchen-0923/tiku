@@ -51,15 +51,15 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from decimal import Decimal
-
 from django.db import IntegrityError, transaction
 from django.db.models import F
+from django.utils import timezone
 
 from apps.ai.base import AIRequest
 from apps.ai.masking import sanitize
 from apps.ai.models import AITask
 from apps.ai.orchestrator import AIOrchestrator, CallContext
+from apps.ai.prompt_baseline import PARSE_KB_DOCUMENT
 from apps.ai.selectors import PromptTemplateSelector
 from apps.audit.models import AuditAction
 from apps.audit.services import audit_log
@@ -67,16 +67,19 @@ from apps.common.constants import GradeBand, KnowledgeEntryType, KnowledgeSource
 from apps.common.exceptions import ErrorCode, ValidationFailed, ZfError
 from apps.knowledge.models import (
     KnowledgeDocument,
+    KnowledgeDocumentSegment,
     KnowledgeEntry,
-    KnowledgeEntryBlockRef,
     KnowledgeEntryNode,
+    KnowledgeEntrySourceSpan,
     KnowledgeNode,
-    KnowledgeSourceBlock,
+    KnowledgeSpanVerifyState,
 )
 from apps.knowledge.node_match import auto_fill_nodes, match_block_nodes
 from apps.knowledge.services import (
+    QUOTE_FOUND,
     KnowledgeEntryService,
     recompute_entry_visibility,
+    verify_quote,
 )
 
 logger = logging.getLogger(__name__)
@@ -100,7 +103,9 @@ VALID_ENTRY_TYPES: tuple[str, ...] = tuple(t.value for t in KnowledgeEntryType)
 #:   2 元/M 输入 + 6 元/M 输出）单块约 `4000/1e6*2 + 1000/1e6*6 ≈ 0.014 元`。
 #:   切得再大，模型对「一条只讲一件事」的遵守度会下降（长上下文里
 #:   它倾向输出一坨摘要），而拆条质量正是这个功能的全部价值。
-MAX_SECTION_CHARS = 4000
+#: 单块硬上限。★ 2026-12-05 从 4000 降到 1800：原文块首先是**引文单位**，
+#: 4000 字的块会让「这句话出自哪一块」失去定位精度，也超出一次生题注入预算。
+MAX_SECTION_CHARS = 1800
 
 #: 合并小块的目标上限（字符）。★ 不是硬上限，是「同一父级下的小节尽量并成一块」。
 #: 44 块 / 4271 字的资料实测：不合并平均 97 字/块，AI 每块都要单独调用一次；
@@ -111,6 +116,12 @@ BLOCK_TARGET_CHARS = 1200
 #: 「纯标题块」判定：正文去掉空白后就是标题本身，且长度不超过这个值。
 #: 这类块没有任何可拆的知识内容，进 AI 只会得到「无可用信息」。
 HEADING_ONLY_MAX_CHARS = 30
+
+#: 「标题栈」判定：去掉首行标题后，剩余每行都短于这个值且全篇无句读，
+#: 视为只有标题层（如「任务二 …材料 / 非合金钢」）。
+#: ★ 真库实测：允许到 16 字才能覆盖「**铸铁**」「非合金钢」这类副标题，
+#:   同时不会误伤「靠轮齿啮合传递运动和动力」这类 18 字短定义句。
+HEADING_STACK_MAX_LINE = 16
 
 #: 一次 parse 最多切出多少块（= 最多多少次 AI 调用）。
 #:
@@ -165,32 +176,9 @@ _HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(\S.*)$")
 #:   的最小值（只保证不空），本句是**这个任务**的业务口径。
 #:   若没有它，模型会自由发挥，拆条质量与「8 种类型 + 只建议给定知识点」
 #:   这两条硬要求都无从落地。
-DEFAULT_SYSTEM_PROMPT = (
-    "你是职业院校（中职/高职）专业课的教研助手，"
-    "正在帮老师把一份教学资料拆成**知识库条目**并自动归类。\n"
-    "只输出 JSON，不要输出解释文字，也不要用 Markdown 代码围栏。\n"
-    '输出结构：{"entries": [{"title": 字符串, "content": 字符串, '
-    '"entry_type": 字符串, "source_ref": 字符串, '
-    '"suggested_node_ids": [整数], "confidence": 0~1 的小数, '
-    '"warnings": [字符串]}]}\n'
-    "规则：\n"
-    "1. 只依据给定文本，不得编造原文没有的内容；原文缺环节就在 warnings 里写明。\n"
-    "2. 一个条目只讲一件事；原文里的表格、并列清单保持在一起，不要拆散。\n"
-    "3. entry_type 只能取 entry_type_options 里的一个值（8 选 1）；拿不准用 CONCEPT。\n"
-    "4. ★★ 归类先看 heading_path（教材原文标题），再看正文：\n"
-    "   - node_candidates 是系统**按标题**从本课程知识点里预筛出的候选，"
-    "match=EXACT 表示标题与知识点名完全对应，STRONG 表示标题里含该知识点名或"
-    "其前半段，TASK 表示同属一个任务（只是范围，不代表一定相关）。\n"
-    "   - 请逐条比对 node_candidates 的名称与本块正文：名称与正文讲的是同一件事"
-    "就必须选它，不要因为正文措辞不同就弃用标题已经指明的关系。\n"
-    "   - node_candidates 不足以覆盖时，再从 node_hints 里挑。\n"
-    "5. suggested_node_ids 只能填 node_candidates 与 node_hints 里出现过的 node_id；"
-    "候选名称都与本块内容无关时才返回空数组，并在 warnings 写明「候选均不匹配」，"
-    "不要猜列表外的 id，也不要为了凑数选一个明显无关的点。\n"
-    "6. 一条内容对应多个知识点时全部列出（同一任务内的上下游概念常常一起出现）。\n"
-    "7. content 用简明、可直接作为教学依据的中文陈述，不要保留 Markdown 标题符号。\n"
-    "8. source_ref 填能追溯回原文的定位（如「文档名 第 N 节」）。\n"
-)
+#: ★ 2026-12-04：不再自写一份口径。查库失败时的 fallback 与 baseline /
+#:   DB 生效模板共用同一段文本，避免「DB 改了、兜底没改」再次分叉。
+DEFAULT_SYSTEM_PROMPT = PARSE_KB_DOCUMENT["system_prompt"].strip()
 
 #: 输出 Schema。
 #:
@@ -204,12 +192,38 @@ OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "required": ["entries"],
     "properties": {
+        # ★ 2026-12-06（方案 51 §五 第③环）：**段级**卡动作。
+        #   放在 entries 同级而不是每条候选里：一段的处置是一个决定，
+        #   不是每条候选各有一个。缺这个键时服务端按「有候选=NEW」降级并留痕。
+        "section_action": {
+            "type": "string",
+            "enum": ["NEW", "UPDATE", "SKIP"],
+            "description": "这一段该怎么处置：新建卡 / 更新已有卡 / 跳过不建",
+        },
+        "matched_entry_id": {
+            "type": ["integer", "string"],
+            "description": (
+                "section_action=UPDATE 时必填：从 existing_entries 里选出的卡 id"
+                "（`[E123]` 的 123）。只能填清单里出现过的 id。"
+            ),
+        },
+        "section_confidence": {
+            "type": "number",
+            "description": "对 section_action 的把握，0~1",
+        },
+        "section_reason": {
+            "type": "string",
+            "description": "为什么这么判，一句话（跳过必须说明是什么内容）",
+        },
         "entries": {
             "type": "array",
             "items": {
                 "type": "object",
                 "required": ["title", "content", "entry_type"],
                 "properties": {
+                    # ★ 优化场景用它回填定位；parse 场景 `_normalize_candidate`
+                    #   不消费这个键（静默忽略是既有约定，见文档 43 第五节）。
+                    "source_id": {"type": ["integer", "string"]},
                     "title": {"type": "string"},
                     "content": {"type": "string"},
                     "entry_type": {
@@ -230,6 +244,7 @@ OUTPUT_SCHEMA: dict[str, Any] = {
                     "calibration_notes": {
                         "type": "array",
                         "items": {"type": "string"},
+                        "description": "对原文做的补全/改正，逐条说明依据；没改就是空数组",
                     },
                 },
             },
@@ -256,6 +271,14 @@ OUTPUT_SCHEMA: dict[str, Any] = {
                     "suggestion": {"type": "string"},
                 },
             },
+            "description": "资料体检：原文的错误、缺失与前后矛盾",
+        },
+        # ★ 与 baseline 同一形态；服务端不消费 skipped，但允许模型
+        #   说明「哪些段落被跳过」，避免它把说明硬塞进 audit。
+        "skipped": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "被跳过的段落及原因（目录/版权/无关内容）",
         },
     },
 }
@@ -263,6 +286,20 @@ OUTPUT_SCHEMA: dict[str, Any] = {
 
 #: 体检结论的严重度排序（前端按这个顺序展示，HIGH 先看）。
 _AUDIT_SEVERITY_ORDER = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
+
+
+def normalize_content_for_dedupe(text: str) -> str:
+    """正文归一化 —— 判「同知识点下是否已有同一张卡」的唯一口径。
+
+    ★ 口径写死（方案 49 §B6.4）：NFKC（全半角统一）→ 去全部空白 → 去末尾标点。
+    ★ **只做这一层，不做相似度**：相似但不同的卡片（「强度的定义」vs「强度指标」）
+      一律视为不同卡，交给人工/AI 判断。调低阈值会误杀正常多卡。
+    """
+    import unicodedata
+
+    s = unicodedata.normalize("NFKC", text or "")
+    s = "".join(ch for ch in s if not ch.isspace())
+    return s.rstrip("。．.；;，,、")
 
 
 def _dedupe_audit(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -310,12 +347,24 @@ class Section:
     text: str
     #: 字符数
     chars: int
+    #: 页码（可选）。★ 2026-12-06：外部切块（阶段一重建）能给出**权威页码**，
+    #:   比按 `page_char_counts` 累计反推准；为 None 时行为与旧版一致（反推）。
+    page_no: int | None = None
+    #: 在**归一化全文**中的字符区间（左闭右开）。★ 2026-12-06（方案 51 §S4）：
+    #:   段落要能直接落成 `KnowledgeDocumentSegment` 与卡出处区间，
+    #:   不能再靠 `text.find()` 二次定位（合并/前插后必然错位）。
+    #:   0 表示未计算（外部传入 `Section` 的旧路径），此时由服务层回填。
+    char_start: int = 0
+    char_end: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "section_no": self.index,
             "heading_path": self.heading_path,
             "chars": self.chars,
+            "page_no": self.page_no,
+            "char_start": self.char_start,
+            "char_end": self.char_end,
         }
 
 
@@ -323,8 +372,18 @@ def _leaf_title(heading_path: str) -> str:
     return (heading_path or "").split(" / ")[-1].strip()
 
 
+#: 判「有没有正文句子」的标点：出现任一个就不算纯标题块。
+_BODY_PUNCT = "。！？；，、："
+
+
 def _is_heading_only(section: Section) -> bool:
-    """只有标题、没有正文的块（如「任务一　认识互换性」5–18 字）。"""
+    """只有标题、没有正文的块（如「任务一　认识互换性」5–18 字）。
+
+    ★ 只认**正文恰好等于末级标题**这一种。更宽的「标题栈」（标题 + 紧跟的
+      中文副标题，如「任务二 …材料 / 非合金钢」）用 `_is_heading_stack` 判，
+      两者处置不同：本函数判出的直接丢（标题已在下一块 heading_path 里），
+      标题栈要**前插**进下一块（副标题是原文信息，丢了就找不回）。
+    """
     leaf = _leaf_title(section.heading_path)
     return (
         bool(leaf)
@@ -333,13 +392,50 @@ def _is_heading_only(section: Section) -> bool:
     )
 
 
+def _is_heading_stack(section: Section) -> bool:
+    """「标题 + 中文副标题栈」且通篇没有正文句子。
+
+    判据四条同时成立（缺一不可，宁可漏判也不误伤正文）：
+    1. 正文以末级标题开头；
+    2. 去掉该标题后剩下的每行都 ≤ `HEADING_STACK_MAX_LINE` 字；
+    3. 全篇没有任何句读标点（`_BODY_PUNCT`）——有标点就是句子；
+    4. 剩余行含中文——纯拉丁/数字短串（如测试里的 `aaaa1`）不当标题。
+
+    ★ 反例（必须判 False）：`1．尺寸偏差\\n某一尺寸减去…称为尺寸偏差。`
+      有句号；`任务小结\\n通过本任务的学习，你学会了…` 有问号。
+    """
+    leaf = _leaf_title(section.heading_path)
+    body = section.text.strip()
+    if not leaf or not body.startswith(leaf):
+        return False
+    rest = body[len(leaf):].strip()
+    lines = [ln.strip() for ln in rest.splitlines() if ln.strip()]
+    if not lines:
+        return True
+    if any(ch in rest for ch in _BODY_PUNCT):
+        return False
+    longest = max(len(ln.strip("*_`# ")) for ln in lines)
+    if longest > HEADING_STACK_MAX_LINE:
+        return False
+    return any("\u4e00" <= ch <= "\u9fff" for ch in rest)
+
+
 def _parent_path(heading_path: str) -> str:
     return heading_path.rsplit(" / ", 1)[0] if " / " in heading_path else ""
 
 
 def _combine_sections(a: Section, b: Section, path: str) -> Section:
     text = (a.text.rstrip() + "\n\n" + b.text.lstrip()).strip()
-    return Section(index=0, heading_path=path, text=text, chars=len(text))
+    # ★ 区间取并集：拼起来的正文在原文里是连续的一段（同父级相邻块），
+    #   min/max 会连标题行一起框进去，但那仍是原文的真实区间，可定位。
+    start = min(a.char_start, b.char_start) if a.char_start and b.char_start else (
+        a.char_start or b.char_start
+    )
+    end = max(a.char_end, b.char_end)
+    return Section(
+        index=0, heading_path=path, text=text, chars=len(text),
+        char_start=start, char_end=end,
+    )
 
 
 def _merge_sections(
@@ -362,6 +458,39 @@ def _merge_sections(
     kept = [s for s in sections if not _is_heading_only(s)]
     if not kept:
         return []
+
+    # ★★ 标题栈前插（2026-12-05）：`标题 + 中文副标题` 的块既没有可引用正文，
+    #   又不能丢（副标题是原文信息）。处置是把它**前插**到下一块开头——
+    #   空壳块消失，文字一个不少。文档末尾的孤立标题栈追加到上一块末尾。
+    absorbed: list[Section] = []
+    carry: list[Section] = []
+    for s in kept:
+        if _is_heading_stack(s):
+            carry.append(s)
+            continue
+        if carry:
+            pre = "\n".join(x.text.strip() for x in carry if x.text.strip())
+            text = f"{pre}\n{s.text}".strip() if pre else s.text
+            starts = [x.char_start for x in carry if x.char_start]
+            start = min(starts + [s.char_start]) if (starts or s.char_start) else 0
+            s = Section(
+                index=0, heading_path=s.heading_path,
+                text=text, chars=len(text),
+                char_start=start, char_end=max(s.char_end, *(x.char_end for x in carry)),
+            )
+            carry = []
+        absorbed.append(s)
+    if carry and absorbed:
+        tail = "\n".join(x.text.strip() for x in carry if x.text.strip())
+        last = absorbed[-1]
+        text = f"{last.text.rstrip()}\n{tail}".strip()
+        absorbed[-1] = Section(
+            index=0, heading_path=last.heading_path,
+            text=text, chars=len(text),
+            char_start=last.char_start,
+            char_end=max([last.char_end] + [x.char_end for x in carry]),
+        )
+    kept = absorbed if absorbed else kept
 
     # ★ 不做「父块吸收子块」：父块自己有正文时（如「第一章」下只有「1.1」），
     #   并成一块会丢掉「1.1」这个可引用的定位；只合并**同父级的兄弟小节**，
@@ -392,41 +521,218 @@ def _merge_sections(
     return merged
 
 
-def _chunk_text(body: str, max_chars: int) -> list[str]:
-    """把一段正文按**段落**切成 ≤ `max_chars` 的若干块。
+#: ── 语义边界标记（方案 49 §B4 / 阶段一同一判据）──
+#: ★ 编号必须**后接汉字**才算标记：`2.11%以下` 这类被 OCR 切断的数字尾巴
+#:   不是编号，否则残片会被误判成新单元、再也回不到上一块（实测坑）。
+_MARK_PATTERNS: list[tuple[str, "re.Pattern[str]"]] = [
+    ("L1", re.compile(r"^\d+[.．、]\s*\S")),
+    ("L2", re.compile(r"^[（(]\d+[）)]\s*\S")),
+    ("L3", re.compile(r"^\d+[）)]\s*\S")),
+    ("L4", re.compile(r"^[①②③④⑤⑥⑦⑧⑨⑩⑪⑫]")),
+]
+_MARK_NEEDS_CN = re.compile(r"^(?:\d+[.．、]|[（(]\d+[）)]|\d+[）)])[ \t]*[\u4e00-\u9fff]")
+_TABLE_TITLE = re.compile(r"^(?:附?表\s*\d+(?:\s*[-—.．]\s*\d+)?)")
+_CONT_TABLE = re.compile(r"^续表")
+_FIG_TITLE = re.compile(r"^(?:附?图\s*\d+(?:\s*[-—.．]\s*\d+)?)")
+#: 纲领类小节：正文是项目/任务级介绍，整节一块（切开只产生无引用价值的碎片）
+_OUTLINE_SECTIONS = frozenset({"项目描述", "项目目标", "任务描述", "任务目标", "任务小结"})
+_INLINE_SECTION = re.compile(r"^(?P<sec>项目描述|项目目标|任务描述|任务目标|任务小结)(?=[^\s])")
+#: 流程小节：中文序号 + 流程动词 → 整节一块（"怎么做"不是知识点）
+_FLOW_SECTION = re.compile(r"^[一二三四五六七八九十]+、")
+_FLOW_VERB = re.compile(r"(?:测量|检测|步骤|准备|处理|报告|方案|器具|工具|安全|操作|实施|记录)")
+_PUNCT_END = re.compile(r"[。！？；：）”\"】]$")
+MIN_SECTION_CHARS = 70
+#: 软上限：超过就在**下一个语义边界**再切，绝不按字数硬劈句子
+MAX_SOFT_CHARS = 1400
 
-    ★ 优先在空行处切（段落边界），其次在单行处切；
-      只有一个超长段落时才硬切——硬切会把一句话劈开，
-      模型读到半句仍会「补全」，那正是幻觉的入口，
-      所以硬切是最后手段。
+
+def _mark_of(text: str) -> str | None:
+    t = text.strip()
+    for name, pat in _MARK_PATTERNS:
+        if pat.match(t):
+            if name != "L4" and not _MARK_NEEDS_CN.match(t):
+                continue
+            return name
+    return None
+
+
+def _looks_like_title(text: str) -> bool:
+    t = (text or "").strip()
+    return (bool(t) and len(t) <= 24 and not _PUNCT_END.search(t)
+            and bool(re.search(r"[\u4e00-\u9fff]", t)))
+
+
+def _chunk_text(body: str, max_chars: int) -> list[str]:
+    """把一个标题组内的正文按**语义边界**切块（方案 49 §B4）。
+
+    ★★ 与旧实现的根本差别：旧版是「段落拼到 max_chars 就 flush、超长段落
+      `para[i:i+max_chars]` 硬劈」——34 个块撞 1800 上限，表格被劈成
+      `表5-11外循` + `环方式 | 定义`，一句话被切成两半。
+      新版只在**编号标记 / 表格标题 / 行首小节名**处切；任何情况下不劈句子。
+
+    判据（与阶段一 `kb_rebuild_phase1.py` 同一套，验收要求逐块一致）：
+      1. `1.` / `（1）` / `1）` / `①` 开启新单元，编号必须后接汉字；
+      2. 表格整体不劈（表标题 + 表体 + 续表 + 紧邻图注同块）；
+      3. 行首小节名（`项目描述` 这类与正文粘在一行的）开启**纲领单元**，
+         其后的编号行不再切分（项目目标/任务目标是清单，切开只是碎片）；
+      4. < MIN_SECTION_CHARS 的碎片并入上一块，但**带编号的永不合并**；
+      5. 超过 MAX_SOFT_CHARS 只在下一个语义边界再切。
     """
     body = body.strip("\n")
     if not body.strip():
         return []
-    if len(body) <= max_chars:
-        return [body]
 
-    chunks: list[str] = []
-    buf = ""
-    for para in re.split(r"\n\s*\n", body):
-        para = para.strip("\n")
-        if not para.strip():
+    lines = body.split("\n")
+    units: list[list[str]] = []
+    cur: list[str] = []
+    in_table = False
+    in_outline = False
+
+    def close() -> None:
+        nonlocal cur, in_outline
+        if cur:
+            units.append(cur)
+        cur = []
+        in_outline = False
+
+    for raw in lines:
+        line = raw.rstrip()
+        t = line.strip()
+        if not t:
             continue
-        if len(para) > max_chars:
-            if buf.strip():
-                chunks.append(buf.strip("\n"))
-                buf = ""
-            for i in range(0, len(para), max_chars):
-                chunks.append(para[i:i + max_chars])
+        if _TABLE_TITLE.match(t):
+            close()
+            in_table = True
+            cur = [line]
             continue
-        if buf and len(buf) + 1 + len(para) > max_chars:
-            chunks.append(buf.strip("\n"))
-            buf = para
+        if in_table:
+            if _CONT_TABLE.match(t) or _FIG_TITLE.match(t) or "|" in t:
+                cur.append(line)
+                continue
+            # ★ 表格里的单元格可能没写 `|`（一行一个格），也可能是被 OCR 拉平的
+            #   短行。判据：短、无句末标点、不是新表标题、不是编号项 →
+            #   仍视为表格内容。长句（>60 且带句末标点）才判表格结束。
+            is_cell = (len(t) <= 30 and not _PUNCT_END.search(t)
+                       and not _TABLE_TITLE.match(t) and _mark_of(t) is None)
+            if is_cell:
+                cur.append(line)
+                continue
+            in_table = False
+            close()
+        # 行首小节名：开启纲领单元（其后的编号行不再切）
+        if _INLINE_SECTION.match(t):
+            close()
+            in_outline = True
+            cur = [line]
+            continue
+        if in_outline:
+            cur.append(line)
+            continue
+        if _mark_of(t):
+            close()
+            cur = [line]
+            continue
+        if not cur:
+            cur = [line]
         else:
-            buf = f"{buf}\n{para}" if buf else para
-    if buf.strip():
-        chunks.append(buf.strip("\n"))
-    return chunks
+            cur.append(line)
+    close()
+
+    # 前向合并：纯标题壳（`2.轴承的结构` 只有一行、无句末标点）
+    #   ★ 必须并入**下一块**：留着它就是一个"引用了空壳"的块
+    #   （实测：旧库 5 个标题栈块被引用，界面显示"已溯源"但引的是标题）。
+    fwd: list[list[str]] = []
+    carry: list[str] | None = None
+    for u in units:
+        if carry is not None:
+            u = carry + u
+            carry = None
+        if (len(u) == 1 and _looks_like_title(u[0].strip())
+                and not _TABLE_TITLE.match(u[0].strip())):
+            carry = u
+            continue
+        fwd.append(u)
+    if carry:
+        # ★ 组内只有一行短正文时，`carry` 前面没有可并的块 —— 必须**保留**，
+        #   否则整块被丢弃（实测：`# 第 1 节\n内容 1` 这种短节会全部消失，
+        #   接口说"没有可解析的内容"，而输入明明有字）。
+        if fwd:
+            fwd[-1].extend(carry)
+        else:
+            fwd.append(carry)
+    units = fwd
+
+    # 碎片合并：带编号的永不合并（否则多个知识点挤成一块）
+    merged: list[list[str]] = []
+    for u in units:
+        n = len("\n".join(u))
+        if merged and n < MIN_SECTION_CHARS:
+            first = u[0].strip()
+            is_fragment = (_mark_of(first) is None
+                           and not _looks_like_title(first)
+                           and not first.endswith(("。", "；", "！", "？", "：")))
+            if is_fragment and len("\n".join(merged[-1])) + n <= MAX_SOFT_CHARS:
+                merged[-1].extend(u)
+                continue
+        merged.append(u)
+
+    # 单行超长（OCR 把整段拉平、没有换行）：在「句末 + 编号」处切。
+    #   ★ 这是唯一允许"在一行内部切"的情形，切点仍要求是语义边界
+    #     （前面是句末标点、后面是编号），不是按字数硬劈。
+    #   实测：`图5-2-4…\n1.显微镜立柱倾斜…` 被拉平成 1838 字单行。
+    def _split_flat_line(one: str) -> list[str]:
+        if len(one) <= MAX_SOFT_CHARS:
+            return [one]
+        parts = re.split(
+            r"(?<=[。；！？])(?=(?:\d+[.．、]|[（(]\d+[）)]|\d+[）)]|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫]))",
+            one,
+        )
+        if len(parts) <= 1:
+            return [one]
+        chunks, buf = [], ""
+        for p_ in parts:
+            if buf and len(buf) + len(p_) > MAX_SOFT_CHARS:
+                chunks.append(buf)
+                buf = p_
+            else:
+                buf = buf + p_ if buf else p_
+        if buf:
+            chunks.append(buf)
+        return chunks
+
+    out: list[str] = []
+    for u in merged:
+        if len("\n".join(u)) <= MAX_SOFT_CHARS:
+            out.append("\n".join(u))
+            continue
+        if len(u) == 1:
+            parts = _split_flat_line(u[0])
+            # ★ 最后手段：整段没有任何语义边界（如一长串同字、被 OCR 拉平的
+            #   无标点串）时，只能按字符硬切。这不是"偷懒"：
+            #   此时不存在"被劈开的句子"，不存在比硬切更好的选择；
+            #   若不切，这个块会超出单块上限，进不了提示词预算。
+            fixed = []
+            for p_ in parts:
+                if len(p_) <= max_chars:
+                    fixed.append(p_)
+                else:
+                    fixed.extend(p_[i:i + max_chars]
+                                 for i in range(0, len(p_), max_chars))
+            out.extend(fixed)
+            continue
+        buf: list[str] = []
+        acc = 0
+        for line in u:
+            buf.append(line)
+            acc += len(line)
+            if (acc >= MAX_SOFT_CHARS
+                    and (_mark_of(line) or _TABLE_TITLE.match(line.strip()))
+                    and len(buf) > 1):
+                out.append("\n".join(buf))
+                buf, acc = [], 0
+        if buf:
+            out.append("\n".join(buf))
+    return out
 
 
 def split_document(
@@ -438,23 +744,62 @@ def split_document(
       见 `extract._heading_prefix`），所以层级信息没有在这一步丢失。
     """
     lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    # ★ 2026-12-06（方案 51 §S4）：每行的绝对偏移。段的 `char_start/char_end`
+    #   必须落在**归一化全文**上，否则落库后无法与原文对齐（`text.find()`
+    #   在合并/前插之后必然错位，且错位不报错）。
+    line_offsets: list[int] = []
+    _pos = 0
+    for raw in lines:
+        line_offsets.append(_pos)
+        _pos += len(raw) + 1
+    # ★★ 定位必须在「与 `_chunk_text` 同口径的坐标系」里做。
+    #    `_chunk_text` 有两条改写与本函数不同：
+    #      ① 逐行 `rstrip()`（Markdown 用行尾两个空格表示硬换行）；
+    #      ② **丢弃空行**（`if not t: continue`）。
+    #    所以 `chunk` 不是原串的子串，也不是「去行尾空格后的原串」的子串
+    #    ——直接 `find` 必然 -1，而 -1 又会被兜底成「组起点」。
+    #    实测后果：doc153 段 11~13 的区间全部指向前一段开头
+    #    （`1.设计方面` 指向 `互换性给产品的设计…`），摘录校验只说「找不到」。
+    #    这里建 `compact_text`（逐行 rstrip + 丢空行）与 `pos_map`
+    #    （每个下标 → 原串下标），定位在 compact 上做，再映射回原文。
+    compact_parts: list[str] = []
+    pos_map: list[int] = []
+    for i, raw in enumerate(lines):
+        st = raw.rstrip()
+        if not st.strip():
+            continue
+        base = line_offsets[i]
+        compact_parts.append(st)
+        pos_map.extend(range(base, base + len(st)))
+        # 换行在 compact_text 里占一格，映射到本行末尾（`end` 用它 +1 收口）
+        pos_map.append(base + len(st))
+    compact_text = "\n".join(compact_parts)
+    pos_map = pos_map[:len(compact_text)]
 
-    groups: list[tuple[str, str]] = []
+    groups: list[tuple[str, str, int, int]] = []
     stack: list[tuple[int, str]] = []
     cur_path = ""
     cur_lines: list[str] = []
+    cur_start = -1
+    cur_end = 0
 
     def flush() -> None:
-        nonlocal cur_lines
+        nonlocal cur_lines, cur_start, cur_end
         body = "\n".join(cur_lines).strip("\n")
         if body.strip():
-            groups.append((cur_path, body))
+            groups.append((cur_path, body, max(cur_start, 0), cur_end))
         cur_lines = []
+        cur_start = -1
+        cur_end = 0
 
-    for raw in lines:
+    for i, raw in enumerate(lines):
         line = raw.rstrip()
         m = _HEADING_RE.match(line.strip())
         if m is None:
+            if line.strip():
+                if cur_start < 0:
+                    cur_start = line_offsets[i]
+                cur_end = line_offsets[i] + len(raw)
             cur_lines.append(line)
             continue
         # ── 标题行：先冲掉上一组，再按层级重算路径 ──
@@ -465,19 +810,52 @@ def split_document(
             stack.pop()
         stack.append((level, title))
         cur_path = " / ".join(t for _, t in stack)
-        # ★ 标题文本进正文（去掉 `#`）：模型要看见「这一节讲什么」，
-        #   而层级由 `heading_path` 单独承载，不必让它解析 Markdown。
-        cur_lines = [title]
+        # ★ 2026-12-06：标题行**不进块正文**（只在 `heading_path` 里）。
+        #   理由：块必须是正文的**精确切片**，否则 `start_offset/end_offset`
+        #   无法用 `find()` 定位，阶段一的「结构守恒」断言也就无从验证。
+        #   模型仍能看到层级 —— `heading_path` 作为独立字段进 payload。
+        cur_lines = []
     flush()
 
     sections: list[Section] = []
-    for path, body in groups:
-        for chunk in _chunk_text(body, max_section_chars):
+    #: 全文查找游标：每命中一段就推进到段尾，避免同一段文案第二次出现时
+    #: `find` 又回到前面（正文里重复的短语很多，比如每节都以「如图所示」开头）。
+    compact_cursor = 0
+    for path, body, gstart, gend in groups:
+        leaf = _leaf_title(path)
+        # ★ 纲领类 / 流程类小节：整节一块，不按编号切（方案 49 §B4）。
+        #   判据「中文序号 + 流程动词」：`二、测量步骤` 整块；
+        #   而 `活动二认识偏差、公差相关术语` 是**知识单元组**，照常按编号切
+        #   （否则 6 个知识点共引一块，与 seq4 病根同型）。
+        is_flow = bool(_FLOW_SECTION.match(leaf)) and bool(_FLOW_VERB.search(leaf))
+        if leaf in _OUTLINE_SECTIONS or is_flow or bool(_INLINE_SECTION.match(leaf)):
+            chunks = [body] if body.strip() else []
+        else:
+            chunks = _chunk_text(body, max_section_chars)
+        # ★ 段内定位：在与 `_chunk_text` 同口径的 `compact_text` 上顺序查找。
+        #   顺序游标而不是每组重置：同一句话在教材里出现多次很常见
+        #   （每节都以「如图所示」开头），从头 `find` 会全部落到第一处。
+        for chunk in chunks:
+            if not chunk:
+                continue
+            at = compact_text.find(chunk, compact_cursor)
+            if at < 0:
+                at = compact_text.find(chunk)
+            if at < 0:
+                # 合并/前插后的 chunk 可能不在原文里（`\n\n` 拼接、标题前插），
+                # 退回组区间：粗但不会错位到别的段。
+                start, end = gstart, gstart + len(chunk)
+            else:
+                compact_cursor = at + len(chunk)
+                start = pos_map[at]
+                end = pos_map[min(at + len(chunk) - 1, len(pos_map) - 1)] + 1
             sections.append(Section(
                 index=len(sections) + 1,
                 heading_path=path,
                 text=chunk,
                 chars=len(chunk),
+                char_start=start,
+                char_end=end,
             ))
     # ★ 出口统一合并：上传切块与 legacy parse 用的是同一份块，
     #   否则「资料块 seq」与「parse 候选 section_no」会各按一套粒度编号。
@@ -613,6 +991,68 @@ def _resolve_node_hints(
 # ══════════════════════════════════════════════════════════════
 
 
+def _sibling_titles(
+    org_id: int, node_ids: list[int], *, limit: int = 50,
+) -> str:
+    """取「同一知识点下**已有**知识卡的标题」，换行拼接成一个字符串。
+
+    ★★ 为什么必须有：`PARSE_KB_DOCUMENT` 提示词第 5 条明写
+      「同一知识点下会有多张卡（见 `source_entries` / `sibling_titles`）：
+      每张卡的标题必须写出这张卡独有的方面」——但后端**从来没发过这两个字段**
+      （全仓 grep 只在 prompt_baseline 里命中）。模型被要求参考兄弟卡片，
+      手上却没有清单，只能重复拆同一件事。
+
+    ★ 为什么返回 `str` 而不是 `list[str]`：
+      脱敏层对字符串值走 `_mask_field_value`，对**列表元素直接 return**；
+      而字符串若键名不在 `TEXT_KEYS`，≥4 位数字（`GB/T 1800`、`10 000 转`）
+      会被 token 成 `P1a2b3c4d5e`，标题就废了。
+      故：拼成一个字符串 + 键名进 `TEXT_KEYS`（数字保留、姓名校名照扫）。
+    """
+    if not node_ids:
+        return ""
+    rows = (
+        KnowledgeEntry.objects.for_org(org_id)
+        .filter(deleted_at__isnull=True, entry_links__node_id__in=node_ids)
+        .values_list("title", flat=True)
+        .distinct()[:limit]
+    )
+    titles = [t.strip() for t in rows if (t or "").strip()]
+    return "\n".join(titles)
+
+
+def _existing_entries_text(
+    org_id: int, node_ids: list[int], *, limit: int = 12,
+) -> str:
+    """取「同一知识点下已有卡」的 id + 标题 + 正文头，供模型判断 UPDATE。
+
+    ★★ 与 `_sibling_titles` 的差别：那个只要标题（防重复拆卡），
+      这个要 `entry_id`（判「这一段讲的就是那张卡」→ UPDATE 而不是 NEW）。
+      没有 id，模型只能说"像某张卡"，说不出是哪张，动作就落不了地。
+
+    ★ 仍然拼成**一个字符串**而不是 list：脱敏层对 list 元素直接放行、
+      对 `TEXT_KEYS` 里的字符串走正文扫描——后者既能保住 `GB/T 1800`
+      这类数字，又能扫出夹在正文里的人名/校名。键名 `existing_entries`
+      已进 `TEXT_KEYS`。
+    """
+    if not node_ids:
+        return ""
+    rows = (
+        KnowledgeEntry.objects.for_org(org_id)
+        .filter(deleted_at__isnull=True, entry_links__node_id__in=node_ids)
+        .values("id", "title", "content", "entry_type", "current_version_no")
+        .distinct()
+        .order_by("id")[:limit]
+    )
+    lines: list[str] = []
+    for row in rows:
+        body = " ".join((row["content"] or "").split())[:120]
+        lines.append(
+            f"[E{row['id']}] v{row['current_version_no']} {row['entry_type']}"
+            f" | {row['title'] or '（无标题）'} | {body}"
+        )
+    return "\n".join(lines)
+
+
 def _resolve_node_pool(
     org_id: int, hints: list[dict[str, Any]]
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -675,6 +1115,67 @@ def _resolve_node_pool(
 # ══════════════════════════════════════════════════════════════
 
 
+#: 段级卡动作的合法取值（与 `KnowledgeSegmentAction` 同名，但这里是**模型口径**：
+#: `PENDING` 不是模型能输出的值——它是我们还没解析时的初始态）。
+_SECTION_ACTIONS = frozenset({"NEW", "UPDATE", "SKIP"})
+
+
+def _as_float(value: Any, default: float = 0.0) -> float:
+    """宽容地把模型给的数转 float（`"0.8"` / `0.8` / `None` 都要能用）。
+
+    ★ 不用 `float(value or 0)`：`"high"` 会抛 ValueError 把整块候选搞崩。
+    """
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _resolve_section_action(
+    raw: dict[str, Any], *,
+    allowed_entry_ids: set[int], has_entries: bool,
+) -> tuple[str, int | None, str]:
+    """判定这一段该「新建 / 更新 / 跳过」，并校验卡 id 的真实性。
+
+    返回 `(action, matched_entry_id, reason)`；`reason` 记录所有降级理由
+    （给老师看，不能静默）。
+
+    ★★ 三条硬规则：
+      1. `UPDATE` 的 `matched_entry_id` **必须在本段候选卡清单里**。
+         模型编一个课程里真实存在但与本段无关的 id 时，界面上完全合法——
+         这种错误入库后极难发现，所以在这里挡住。
+      2. 判了 `UPDATE` 却没给卡 → 降为 `NEW` 并写明原因（不丢正文）。
+      3. 模型没给动作（或给了非法值）→ 有候选按 `NEW`，没候选按 `SKIP`，
+         并写明「模型未给出卡动作」——不能假装它判过了。
+    """
+    action = str(raw.get("section_action") or "").strip().upper()
+    reason = str(raw.get("section_reason") or "").strip()[:200]
+    raw_eid = raw.get("matched_entry_id")
+    try:
+        eid = int(raw_eid or 0)
+    except (TypeError, ValueError):
+        eid = 0
+
+    if action not in _SECTION_ACTIONS:
+        fallback = "NEW" if has_entries else "SKIP"
+        note = f"模型未给出可用的卡动作（{action or '空'}），已按 {fallback} 处理"
+        return fallback, None, "；".join(x for x in (reason, note) if x)
+
+    if action == "SKIP":
+        return "SKIP", None, reason
+
+    if action == "UPDATE":
+        if eid and eid in allowed_entry_ids:
+            return "UPDATE", eid, reason
+        note = (
+            f"要更新的卡 {eid} 不在本段候选清单内，已按新建处理"
+            if eid else "判为更新但未给出卡 id，已按新建处理"
+        )
+        return "NEW", None, "；".join(x for x in (reason, note) if x)
+
+    return "NEW", eid or None, reason
+
+
 def _normalize_candidate(
     raw: Any,
     *,
@@ -682,6 +1183,7 @@ def _normalize_candidate(
     filename: str,
     valid_node_ids: set[int],
     fallback_nodes: list[dict[str, Any]] | None = None,
+    allowed_entry_ids: set[int] | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """把模型给的一条候选洗成「可以直接展示给老师」的形态。
 
@@ -769,6 +1271,21 @@ def _normalize_candidate(
     if not source_ref:
         source_ref = _default_source_ref(filename, section)
 
+    # ── 要更新的卡（仅 UPDATE 段有意义）：不在候选清单里就当没给 ──
+    matched_eid: int | None = None
+    try:
+        _eid = int(raw.get("matched_entry_id") or 0)
+    except (TypeError, ValueError):
+        _eid = 0
+    if _eid:
+        pool = allowed_entry_ids or set()
+        if _eid in pool:
+            matched_eid = _eid
+        else:
+            warnings.append(
+                f"要更新的卡 {_eid} 不在本段候选清单内，已忽略该绑定"
+            )
+
     return {
         "title": title,
         "content": content,
@@ -783,6 +1300,8 @@ def _normalize_candidate(
         "calibration_notes": calibration_notes,
         "section_no": section.index,
         "heading_path": section.heading_path,
+        # ★ 与段级动作配套：只有 `UPDATE` 段带这张卡的 id（其余为 None）。
+        "matched_entry_id": matched_eid,
     }, ""
 
 
@@ -906,6 +1425,10 @@ def parse_document(
     fallback_node_ids = {h["node_id"] for h in hints}
 
     candidates: list[dict[str, Any]] = []
+    #: ★ 段级卡动作（方案 51 §五 第③环）。每段一条，含被拒原因——
+    #:   「模型判了 UPDATE 但 id 编造」必须落在 `action_reason` 里让老师看见，
+    #:   不能悄悄按 NEW 建卡（那会生成一张重复卡）。
+    section_actions: list[dict[str, Any]] = []
     #: ★ 资料体检结论（跨块汇总）：只读、不回写原文，供老师核对时参考。
     audit_items: list[dict[str, Any]] = []
     dropped: list[dict[str, Any]] = []
@@ -931,6 +1454,14 @@ def parse_document(
         valid_node_ids = fallback_node_ids | {c["node_id"] for c in block_nodes}
         if block_nodes:
             heading_matched_candidates += 1
+        # ★ 本块可「更新」的现有卡（同知识点下）。模型只能在这份清单里挑，
+        #   挑清单外的 → 按 NEW 处理并留痕（不静默接受编造的 id）。
+        existing_text = _existing_entries_text(
+            org_id, [c["node_id"] for c in block_nodes],
+        )
+        allowed_entry_ids = {
+            int(x) for x in re.findall(r"\[E(\d+)\]", existing_text)
+        }
 
         # ── 脱敏（第一重强制；`persist_mapping=False`：映射只留在内存）──
         #
@@ -963,6 +1494,15 @@ def parse_document(
                     }
                     for c in block_nodes
                 ],
+                # ★ 同一知识点下**已有卡片**的标题（换行分隔的单个字符串）。
+                #   模型据此避开已覆盖的方面，从源头减少重复候选。
+                "sibling_titles": _sibling_titles(
+                    org_id, [c["node_id"] for c in block_nodes],
+                ),
+                # ★ 2026-12-06（方案 51 §五 第③环）：本块可能「更新」的现有卡，
+                #   带 `[E{id}]` 以便模型指认具体卡；没有它，`UPDATE` 只是一个
+                #   形容词，落不了地（模型会说"像某张卡"，但说不出是哪张）。
+                "existing_entries": existing_text,
             },
             subject=meta["subject"] or None,
             org_id=org_id,
@@ -1050,6 +1590,35 @@ def parse_document(
             })
             continue
 
+        # ── 段级卡动作：NEW / UPDATE / SKIP（★ 在候选入库前定，不靠候选反推）──
+        # ★ `has_entries` 必须传：模型没给动作时的兜底方向由它决定
+        #   （有候选 → NEW，无候选 → SKIP）。漏传就是 TypeError，
+        #   整条 parse 链路直接 500（实测 verify_knowledge_import_parse 打红）。
+        action, matched_entry_id, action_reason = _resolve_section_action(
+            restored, allowed_entry_ids=allowed_entry_ids,
+            has_entries=bool(entries),
+        )
+        section_actions.append({
+            "section_no": section.index,
+            "action": action,
+            "matched_entry_id": matched_entry_id,
+            "reason": action_reason,
+            "confidence": _as_float(restored.get("section_confidence")),
+        })
+        if action == "SKIP":
+            # ★ 跳过段不产候选。旧实现靠 `entries` 是否为空推断跳过，
+            #   结果「模型明确说这段不用建卡」和「模型漏了这段」长得一样。
+            if progress_cb is not None:
+                progress_cb(1, len(sections))
+            continue
+
+        if action == "UPDATE" and matched_entry_id is None:
+            # 判了更新却没给卡 → 降级为 NEW 并留痕（不丢这一段的正文）
+            action_reason = (action_reason + "；" if action_reason else "") + \
+                "判为更新但未给出可用的卡 id，已按新建处理"
+            section_actions[-1]["reason"] = action_reason
+            section_actions[-1]["action"] = "NEW"
+
         if len(entries) > MAX_CANDIDATES_PER_BLOCK:
             warnings.append(
                 f"第 {section.index} 块模型给了 {len(entries)} 条候选，"
@@ -1065,12 +1634,15 @@ def parse_document(
             entries = entries[:MAX_CANDIDATES_PER_BLOCK]
 
         for raw in entries:
+            if isinstance(raw, dict) and action == "UPDATE":
+                raw = {**raw, "matched_entry_id": matched_entry_id}
             cand, reason = _normalize_candidate(
                 raw,
                 section=section,
                 filename=filename,
                 valid_node_ids=valid_node_ids,
                 fallback_nodes=block_fallbacks,
+                allowed_entry_ids=allowed_entry_ids,
             )
             if cand is None:
                 dropped.append({
@@ -1117,6 +1689,11 @@ def parse_document(
             "over_cap": meta["over_cap"],
         },
         "candidates": candidates,
+        # ★ 2026-12-06（方案 51 §五 第③环）：每段的卡动作。
+        #   与 `candidates` 是**两层**数据：候选是"要写的正文"，
+        #   动作是"这段该怎么处置"。跳过段没有候选但一定有动作，
+        #   所以不能靠 candidates 反推（旧实现就是这么把 SKIP 和漏检混成一件事的）。
+        "section_actions": section_actions,
         # ★ 2026-12-01：资料体检（原文错误/缺失/矛盾）。老师确认候选时可先看它，
         #   再决定是否接受带 `calibration_notes` 的补全内容。
         "material_audit": _dedupe_audit(audit_items),
@@ -1203,7 +1780,30 @@ def _upsert_entry(
     return entry
 
 
-def _bind_entry_blocks(
+def _find_existing_entry(*, org_id: int, node_ids: list[int], norm_content: str):
+    """同机构 + 知识点交集非空 + 归一化正文相同的第一张卡。
+
+    ★ 用 Python 侧归一化比对而不是 SQL：归一化规则（NFKC/去空白/去尾标点）
+      在 SQL 里表达会与 Python 不一致，不一致就会「判重漏一条」——
+      而那类 bug 只表现为"偶尔重复"，极难查。
+    ★ 候选集先按知识点收窄，再逐个归一化比对；同点下卡片数最多几十，
+      不做全库扫描。
+    """
+    if not norm_content:
+        return None
+    candidates = (
+        KnowledgeEntry.objects.for_org(org_id)
+        .filter(deleted_at__isnull=True, entry_links__node_id__in=node_ids)
+        .distinct()
+        .only("id", "title", "content")
+    )
+    for cand in candidates:
+        if normalize_content_for_dedupe(cand.content) == norm_content:
+            return cand
+    return None
+
+
+def _bind_entry_source_spans(
     *,
     entry: KnowledgeEntry,
     document_id: int | None,
@@ -1212,58 +1812,79 @@ def _bind_entry_blocks(
     heading_path: str,
     org_id: int,
 ) -> list[int]:
-    """把知识卡绑到它的来源原文块（P2-A：证据池写链路）。
+    """把知识卡绑到它的来源**知识点段**（写 `KnowledgeEntrySourceSpan`）。
 
-    ★★ 为什么要绑：`EvidenceService.collect()` 只从 `KnowledgeEntryBlockRef`
-       取块。没有这张中间表，原文块对出题链路**完全不可见**——上传的资料
-       切了再多路也进不了生成。这是 P2「三链路接原文块」的地基。
+    ★★ 2026-12-06（方案 51 §S4）换掉了按 `seq` 绑原文块的旧实现。原因：
+      块的 `seq` 是切块算法的输出，切块参数一改（上限、标题栈合并、体检判据）
+      seq 全变，卡的绑定随之指向错误的块——而且**不报错**，只是引文校验
+      以后全失败。段的身份带字符区间，换切分器仍指向同一段原文。
 
-    定位判据（与 `extract_and_chunk` 用同一个 `split_document`）：
-        parse 候选的 `section_no` == 资料块的 `seq`；`heading_path` 作校验。
-      只在 `document_id` 存在、块属于该资料当前 revision 时才绑——
-      **猜不到就不绑**（不静默塞一个错误的块，那会让引文校验张冠李戴）。
+    定位判据：`section_no` == 段的 `ordinal`，`heading_path` 作二次校验；
+    区间取段的 `[char_start, char_end)`，摘录取段首 200 字。
+    `EXACT` 要求摘录与区间正文逐字一致；合并块（区间里夹了标题行）会退到
+    `locate_text()` 重新定位并标 `ANCHORED`；定位不到就**不写**（不写 UNRESOLVED）。
 
-    幂等：`uq_entry_block(entry, block)` 兜底，`get_or_create` 不重复插。
-    绑定后调 `recompute_entry_visibility()`（DERIVED 卡取来源最严格值）。
-
-    返回绑定到的 block_id 列表（没绑到返回空，调用方据此留痕）。
+    返回写入的 span id 列表（空 = 没定位到，调用方留痕）。
     """
-    if document_id is None or current_revision is None:
+    if document_id is None or not isinstance(section_no, int) or section_no < 1:
         return []
-    if not isinstance(section_no, int) or section_no < 1:
+    doc = KnowledgeDocument.objects.filter(
+        pk=document_id, org_id=org_id, deleted_at__isnull=True,
+    ).first()
+    if doc is None:
         return []
-    block = (
-        KnowledgeSourceBlock.objects.filter(
-            document_id=document_id,
-            revision=current_revision,
-            seq=section_no,
-            deleted_at__isnull=True,
-        ).first()
-    )
-    if block is None:
+    rev = current_revision if current_revision is not None else doc.current_revision
+    seg = KnowledgeDocumentSegment.objects.filter(
+        document=doc, revision=rev, ordinal=section_no,
+    ).first()
+    if seg is None:
         return []
-    # heading_path 双重校验：不一致说明 parse 用的文本与资料块不是同一版，
+    # heading_path 双重校验：不一致说明 parse 用的段落与库里不是同一版，
     # 宁可不绑也不张冠李戴（引文校验会因此失败，但那是可发现的错误）。
-    if heading_path and (block.heading_path or "") != heading_path:
+    if heading_path and (seg.heading_path or "") != heading_path:
         return []
-    # ★ 检查修复：reextract 后重新 commit，同一条目可能还挂着指向**旧 revision
-    #   软删块**的绑定。get_or_create 只增不删会留下脏绑定并污染 visibility
-    #   重算（跨 FK join 会读到软删块的 PERSONAL）。绑定前按本资料清理旧绑定，
-    #   与 services.set_entry_blocks 的「先删差集再建」语义一致。
-    KnowledgeEntryBlockRef.objects.filter(
-        entry=entry, block__document_id=document_id,
-    ).exclude(block_id=block.pk).delete()
-    KnowledgeEntryBlockRef.objects.get_or_create(
-        entry=entry,
-        block=block,
-        defaults={
-            "org_id": org_id,
-            "seq": section_no,
-            "weight": Decimal("1.0"),
-        },
-    )
+
+    # ★ 摘录只取第一个自然段：合并块的块间在原文里还夹着标题行，
+    #   跨块摘录在原文里不存在，`verify_quote` 会判"找不到"（实测 doc26 9/14 段）。
+    from apps.knowledge.segments import excerpt_of
+
+    quote = excerpt_of(seg.text)
+    if not quote:
+        return []
+    start, end = int(seg.char_start), int(seg.char_end)
+    state = KnowledgeSpanVerifyState.EXACT
+    body = (doc.normalized_text or "")[start:end]
+    if not body or verify_quote(quote, body) != QUOTE_FOUND:
+        # 段的区间里夹了标题行（合并块），用摘录重新定位。
+        from apps.knowledge.spans import locate_text
+
+        loc = locate_text(doc, quote)
+        if loc is None:
+            return []
+        start, end = loc
+        state = KnowledgeSpanVerifyState.ANCHORED
+    if end <= start:
+        return []
+
+    with transaction.atomic():
+        # 同一份资料内替换（不是全量替换）：卡可能同时有多份资料的出处，
+        # 全量删会把别的资料的依据一起抹掉。
+        KnowledgeEntrySourceSpan.objects.filter(
+            entry=entry, document=doc,
+        ).delete()
+        has_primary = KnowledgeEntrySourceSpan.objects.filter(
+            entry=entry, primary=True,
+        ).exists()
+        span = KnowledgeEntrySourceSpan.objects.create(
+            org_id=org_id, entry=entry, document=doc,
+            start=start, end=end,
+            heading_path=(seg.heading_path or "")[:500],
+            quote=quote, primary=not has_primary,
+            verify_state=state, method="char_offset",
+            verified_at=timezone.now(),
+        )
     recompute_entry_visibility(entry)
-    return [block.pk]
+    return [span.pk]
 
 
 def commit_candidates(
@@ -1391,7 +2012,7 @@ def commit_candidates(
             continue
 
         # ── 批内去重：完全相同的（正文 + 知识点集合）只建第一条 ──
-        key = (content, tuple(sorted(node_ids)))
+        key = (normalize_content_for_dedupe(content), tuple(sorted(node_ids)))
         if key in seen:
             skipped.append({
                 **row, "reason": "DUPLICATE_IN_BATCH",
@@ -1399,6 +2020,69 @@ def commit_candidates(
             })
             continue
         seen[key] = index
+
+        # ── 跨资料去重（方案 49 §B6.4）：同知识点下已有同一张卡 ──
+        #
+        # ★★ 为什么必须有这一闸：幂等三元组第一段是 `document_id`，
+        #   换一份资料必然不命中 → 同一句知识会被建成第二张卡
+        #   （真库已发生 1 例：2894 手录 / 8300 上传拆解，正文逐字相同）。
+        # ★ 判据限「知识点交集非空」：按机构全局判重会误杀 321 组
+        #   跨课程 MOUNT 副本（那是正常业务）。
+        # ★★ 只在**带资料上下文**（`document_id` 非空）时启用：这闸门治的是
+        #   「上传一份新资料，把库里已有的卡又建一遍」。纯 API 直接提交
+        #   （无 document_id）已有批次幂等三元组兜底，再拦会误伤
+        #   重跑/补录这类合法写入（实测：E2E 用例被误拦成 created=0）。
+        # ★★ 重新提交**同一批**时不能走这条闸（2026-12-06）：
+        #   同一 (document, batch_ref, candidate_seq) 已存在，说明这是重放，
+        #   应交给下面的幂等 upsert（它会返回 created=N 表示 upsert 了几条）。
+        #   否则"跨资料判重"先命中自己，created 从 2 变 0，语义从
+        #   「幂等重放」变成「重复被跳过」—— 实测打红 P4-6。
+        #   而"补绑"对同一份资料本身也没有意义（块早就绑过了）。
+        replay = False
+        _seq_pre = str(raw.get("candidate_seq") or "").strip()
+        if document_id is not None and _seq_pre:
+            replay = KnowledgeEntry.objects.filter(
+                org_id=org_id, document_id=document_id,
+                origin_batch_ref=batch_ref, origin_candidate_seq=_seq_pre,
+            ).exists()
+        if node_ids and document_id is not None and not replay:
+            norm_content = normalize_content_for_dedupe(content)
+            dup = _find_existing_entry(
+                org_id=org_id, node_ids=node_ids, norm_content=norm_content,
+            )
+            if dup is not None:
+                bound = []
+                try:
+                    with transaction.atomic():
+                        # ★ 只跳建卡、**不丢证据**：把本次的出处区间补绑到既有卡上，
+                        #   否则新资料的原文永远进不了证据池（等于白传）。
+                        bound = _bind_entry_source_spans(
+                            entry=dup,
+                            document_id=document_id,
+                            current_revision=(
+                                KnowledgeDocument.objects.filter(
+                                    pk=document_id, org_id=org_id,
+                                ).values_list("current_revision", flat=True).first()
+                                if document_id else None
+                            ),
+                            section_no=raw.get("section_no"),
+                            heading_path=str(raw.get("heading_path") or "")[:500],
+                            org_id=org_id,
+                        )
+                except Exception:  # noqa: BLE001 - 补绑失败不阻断去重结论
+                    logger.exception("重复卡补绑失败 entry=%s", dup.pk)
+                skipped.append({
+                    **row, "reason": "DUPLICATE_EXISTING",
+                    "existing_entry_id": dup.pk,
+                    "existing_title": (dup.title or "")[:80],
+                    # ★ 2026-12-06：值是**出处区间 id**（`KnowledgeEntrySourceSpan`），
+                    #   不是块 id。字段随之改名——旧名 `bound_block_ids` 会让
+                    #   排障的人以为块还在参与，而块正是要退场的东西。
+                    "bound_span_ids": bound,
+                })
+                seen[(content, tuple(sorted(node_ids)))] = index
+                continue
+
 
         # ── R54/R67 幂等三元组：candidate_seq 必带，缺失即 400（不代补）──
         raw_seq = raw.get("candidate_seq")
@@ -1488,9 +2172,9 @@ def commit_candidates(
                         course=doc_course if not node_ids else None,
                     )
 
-                # ── P2-A：绑来源原文块 + 重算可见性（两分支都要）──
+                # ── P2-A：写来源出处区间 + 重算可见性（两分支都要）──
                 # 在事务内：绑定失败会整条回滚，不留半条证据链。
-                bound = _bind_entry_blocks(
+                bound = _bind_entry_source_spans(
                     entry=entry,
                     document_id=document_id,
                     current_revision=current_revision,
@@ -1498,7 +2182,7 @@ def commit_candidates(
                     heading_path=heading_path,
                     org_id=org_id,
                 )
-                row["block_ids"] = bound
+                row["span_ids"] = bound
         except IntegrityError as exc:
             # ★★ 并发幂等竞态（P1-⑥）：两个线程都查不到 existing、都去 create，
             #   后写者撞 `uq_entry_candidate`。此时 winner 尚未提交、MVCC 不可见，

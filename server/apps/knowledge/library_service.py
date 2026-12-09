@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import uuid
+from difflib import SequenceMatcher
 from datetime import timedelta
 from typing import Any, Callable
 
@@ -28,6 +30,7 @@ from django.utils import timezone
 
 from apps.common.constants import AssetKind
 from apps.common.exceptions import ErrorCode, ValidationFailed, ZfError
+from apps.knowledge.block_scan import scan_block
 from apps.knowledge.models import (
     DocumentParseStatus,
     KnowledgeBlockFlag,
@@ -113,6 +116,10 @@ def document_dict(doc: KnowledgeDocument, *, with_counts: bool = True) -> dict[s
         "course_name": doc.course.name if doc.course_id else "",
         "source_filename": doc.source_filename,
         "parse_status": doc.parse_status,
+        "normalize_status": doc.normalize_status,
+        "normalized_at": (
+            doc.normalized_at.isoformat() if doc.normalized_at else None
+        ),
         "needs_ocr": bool(doc.needs_ocr),
         "ocr_page_numbers": list(doc.ocr_page_numbers or []),
         "page_count": doc.page_count,
@@ -273,14 +280,29 @@ class KnowledgeLibraryService:
         page_char_counts: list[int] | None = None,
         needs_ocr: bool = False, ocr_page_numbers: list[int] | None = None,
         revision: int | None = None,
+        raw_full_text: str | None = None,
+        normalized: bool = False,
+        sections: list[Any] | None = None,
     ) -> dict[str, Any]:
-        """抽取全文 → 切块 → 原文块落库，并计算 full_text_sha256（R60）。
+        """抽取全文 → **切段**（不再建原文块），并计算 `full_text_sha256`（R60）。
 
-        ★ 块落库幂等：`(document, seq, revision)` 唯一，重复抽取同 revision
-          命中则更新 text/sha/offset，不重复插行。
+        ★★ 2026-12-06（方案 51 §S4/S6）：本函数**停写**
+          `KnowledgeSourceBlock`，改为落 `KnowledgeDocumentSegment`。
+          理由见 `apps/knowledge/segments.py` 的模块 docstring：
+          块的身份是 `(document, revision, seq)`，seq 由切块算法产出，
+          换一次切块参数就全变，卡的绑定随之指错且**不报错**；
+          段带字符区间，换切分器仍指向同一段原文。
+
+        ★ 返回键 `block_count` 保留（脚本与前端旧代码在读），值恒为 0；
+          新代码读 `segment_count`。块表归档删除后这个键也随之删。
+
         ★ `full_text_sha256` 首次抽取即写入（R60）；reextract 时重算比较。
+        ★ 2026-12-05：`full_text` 是**切段用文本**（通常是 AI 整理后的）；
+          `raw_full_text` 非空时，`full_text` 字段仍保存原始抽取文本，
+          整理结果写 `normalized_text` —— 两者不能混，否则追溯不到原文。
         """
         from apps.knowledge.import_service import split_document
+        from apps.knowledge.segments import ensure_segments
 
         doc = KnowledgeDocument.objects.filter(
             pk=document_id, org_id=org_id, deleted_at__isnull=True,
@@ -289,65 +311,85 @@ class KnowledgeLibraryService:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资料不存在")
 
         rev = revision if revision is not None else doc.current_revision
-        sections = split_document(full_text)
+        # ★ 允许外部传入已切好的段（阶段一数据重建 / 切分器验证路径）。
+        #   不传时行为与旧版一致（走 `split_document`）。
+        if sections is None:
+            sections = split_document(full_text)
+        else:
+            sections = list(sections)
         if not sections:
-            raise ValidationFailed(detail="抽取到的文本为空，无法切块")
+            raise ValidationFailed(detail="抽取到的文本为空，无法切段")
 
-        full_hash = _sha(full_text)
-        created = 0
-        # 累计偏移：块的 start/end 按切出的正文顺序定位。
-        cursor = 0
-        for sec in sections:
-            start = full_text.find(sec.text, cursor)
-            if start < 0:
-                start = cursor
-            end = start + len(sec.text)
-            cursor = end
-            page_no = None
-            if page_char_counts:
-                # 用累计字符数推断页码（1 基），无法精确时留空。
-                acc = 0
-                for i, cnt in enumerate(page_char_counts, start=1):
-                    acc += int(cnt or 0)
-                    if start < acc:
-                        page_no = i
-                        break
-            defaults = {
-                "org_id": org_id,
-                "text": sec.text,
-                "char_count": sec.chars,
-                "sha256": _sha(sec.text),
-                "stable_key": f"{doc.pk}:{page_no}:{_sha(sec.text)}:{0}",
-                "page_no": page_no,
-                "heading_path": sec.heading_path,
-                "start_offset": start,
-                "end_offset": end,
-                "lifecycle": "ACTIVE",
-            }
-            _, was_created = KnowledgeSourceBlock.objects.update_or_create(
-                document=doc, seq=sec.index, revision=rev, defaults=defaults,
-            )
-            if was_created:
-                created += 1
+        from django.utils import timezone
 
-        doc.full_text = full_text
-        doc.full_text_sha256 = full_hash
-        doc.char_count = len(full_text)
+        persisted = raw_full_text if raw_full_text is not None else full_text
+        doc.full_text = persisted
+        doc.full_text_sha256 = _sha(persisted)
+        doc.char_count = len(persisted)
         doc.page_count = len(page_char_counts) if page_char_counts else doc.page_count
         doc.needs_ocr = bool(needs_ocr)
         doc.ocr_page_numbers = list(ocr_page_numbers or [])
         doc.parse_status = DocumentParseStatus.EXTRACTED.value
-        doc.save(update_fields=[
+        fields = [
             "full_text", "full_text_sha256", "char_count", "page_count",
             "needs_ocr", "ocr_page_numbers", "parse_status", "updated_at",
-        ])
+        ]
+        if normalized:
+            doc.normalized_text = full_text
+            doc.normalize_status = "DONE"
+            doc.normalized_at = timezone.now()
+            fields += ["normalized_text", "normalize_status", "normalized_at"]
+        doc.save(update_fields=fields)
+
+        # ★ 先存 doc 再切段：`ensure_segments` 读的是库里的正文
+        #   （normalized_text 优先），顺序颠倒会把上一版正文切成段。
+        seg = ensure_segments(
+            doc, revision=rev, refresh=True,
+            sections=sections, source_text=full_text,
+        )
         return {
             "document_id": doc.pk,
             "revision": rev,
-            "block_count": len(sections),
-            "created_blocks": created,
-            "full_text_sha256": full_hash,
+            "block_count": 0,
+            "created_blocks": 0,
+            "segment_count": seg["total"],
+            "created_segments": seg["created"],
+            "updated_segments": seg["updated"],
+            "full_text_sha256": doc.full_text_sha256,
             "parse_status": doc.parse_status,
+        }
+
+    @staticmethod
+    def find_duplicate_document(
+        *, org_id: int, raw_text: str, exclude_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        """上传前判「这份资料是不是已经传过」。
+
+        ★ 只**提示不拒绝**（方案 49 §B6.4）：老师可能是故意重传（换课程、
+          换可见性），直接拦会把正常操作堵死；但不提示就会白花一次
+          AI 整理的钱（128 次真实调用里已有重复）。
+        ★ 判据是 `full_text_sha256`（原始抽取文本的哈希），不是文件名：
+          同内容改名再传必须能识别出来。
+        """
+        import hashlib
+
+        if not (raw_text or "").strip():
+            return None
+        sha = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+        qs = KnowledgeDocument.objects.filter(
+            org_id=org_id, full_text_sha256=sha, deleted_at__isnull=True,
+        )
+        if exclude_id:
+            qs = qs.exclude(pk=exclude_id)
+        doc = qs.order_by("-id").first()
+        if doc is None:
+            return None
+        return {
+            "duplicate_of_document_id": doc.pk,
+            "duplicate_of_title": doc.title,
+            "duplicate_of_created_at": (
+                doc.created_at.isoformat() if doc.created_at else None
+            ),
         }
 
     @staticmethod
@@ -393,7 +435,13 @@ class KnowledgeLibraryService:
                     detail="资料还没有抽取文本：请先抽取切块，再做 AI 拆解"
                 )
             assert_parseable(doc, now)
-            text = doc.full_text
+            from apps.knowledge.segments import (
+                ensure_segments,
+                segment_source_text,
+                segments_of,
+            )
+
+            text, text_source = segment_source_text(doc)
             filename = doc.source_filename or doc.title or ""
             # ★ node_hints 必须先有值：parse 的 suggested_node_ids 只会在
             #   传进去的知识点里挑，空 hints 必然得到空建议——老师看到的是
@@ -415,28 +463,26 @@ class KnowledgeLibraryService:
             #   匹配不上的候选以待匹配状态入库。
             no_node_hints = not node_hints
 
-            # ★ 解析必须用**已落库的原文块**，不能重新 split_document：
-            #   存量资料的块是旧版切块算法落的，重新切会得到另一套 seq，
-            #   commit 时 `_bind_entry_blocks` 按 seq 找不到块 → 静默不绑。
-            blocks = list(
-                KnowledgeSourceBlock.objects.filter(
-                    document_id=document_id,
-                    revision=doc.current_revision,
-                    deleted_at__isnull=True,
-                ).order_by("seq")
-            )
-            if not blocks:
+            # ★★ 2026-12-06（方案 51 §S4）：解析读**知识点段**，不再读原文块。
+            #   块靠 `seq` 定位，切块参数一改 seq 就变；段的身份是
+            #   `(document, revision, ordinal)` + 字符区间，换切分器仍指向同一段。
+            #   这是 S6「块表归档删除」的前置：改完之后解析链路不再依赖块。
+            ensure_segments(doc)
+            segs = segments_of(doc)
+            if not segs:
                 raise ValidationFailed(
-                    detail="资料没有原文块：请先完成抽取切块，再做 AI 拆解"
+                    detail="资料没有可解析的段落：请先完成 AI 整理与切段"
                 )
             sections = [
                 Section(
-                    index=block.seq,
-                    heading_path=block.heading_path or "",
-                    text=block.text or "",
-                    chars=block.char_count or len(block.text or ""),
+                    index=seg.ordinal,
+                    heading_path=seg.heading_path or "",
+                    text=seg.text or "",
+                    chars=seg.char_count or len(seg.text or ""),
+                    char_start=seg.char_start,
+                    char_end=seg.char_end,
                 )
-                for block in blocks
+                for seg in segs
             ]
             max_total = MAX_BLOCKS * MAX_PARSE_BATCHES
             if len(sections) > max_total:
@@ -466,6 +512,8 @@ class KnowledgeLibraryService:
             merged_calls: list[dict[str, Any]] = []
             merged_warnings: list[str] = []
             merged_audit: list[dict[str, Any]] = []
+            #: 段号 → 卡动作（跨批合并；一段只允许一个动作，后到的覆盖先到的并留痕）
+            merged_actions: dict[int, dict[str, Any]] = {}
             status_counts: dict[str, int] = {}
             cost_total = 0.0
             blocks_called = 0
@@ -513,6 +561,14 @@ class KnowledgeLibraryService:
                 merged_blocks.extend(part.get("blocks") or [])
                 merged_warnings.extend(part.get("warnings") or [])
                 merged_audit.extend(part.get("material_audit") or [])
+                for act in part.get("section_actions") or []:
+                    try:
+                        sno = int(act.get("section_no") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if sno <= 0:
+                        continue
+                    merged_actions[sno] = act
                 # ★ 知识点匹配口径跨批累加：候选池大小取任一批（各批相同），
                 #   命中块数与补挂条数相加。不累加的话跨批资料会显示 0。
                 nm = part.get("node_match") or {}
@@ -540,6 +596,42 @@ class KnowledgeLibraryService:
                     updated_at=timezone.now(),
                 )
             raise
+
+        # ★★ 2026-12-07（方案 51 §五 第③环）：先复核 UPDATE 判定，再落库。
+        #   顺序不能反：复核会把错配的段降为 NEW，先落库再复核等于
+        #   让界面闪一下"更新 E123"，然后莫名其妙变成"新建"。
+        match_review: dict[str, Any] = {"checked": 0, "downgraded": 0, "error": ""}
+        try:
+            from apps.knowledge.entry_review import review_document_update_actions
+
+            match_review = review_document_update_actions(
+                doc, org_id=org_id, actions=merged_actions,
+                segments=segs, operator_id=operator_id,
+            )
+        except Exception:  # noqa: BLE001
+            # ★ 复核是增强：它崩了不能把整份解析作废（老师已经等了几分钟）。
+            #   但必须留痕——否则「这段为什么没被复核」永远查不到。
+            logger.exception("匹配复核失败 document=%s", document_id)
+            match_review = {
+                "checked": 0, "downgraded": 0,
+                "error": "复核异常，所有 UPDATE 判定按模型原判落库",
+            }
+        if match_review.get("error"):
+            merged_warnings.append(f"匹配复核未完成：{match_review['error']}")
+        elif match_review.get("downgraded"):
+            merged_warnings.append(
+                f"匹配复核：{match_review['downgraded']} 段被判为错配，已按新建处理"
+            )
+
+        # ★★ 2026-12-06（方案 51 §五 第③环）：段级动作落库。
+        #   放在「课程内匹配兜底」之前：兜底会改候选的 suggested_node_ids，
+        #   但段动作只关心 NEW/UPDATE/SKIP 与匹配卡，先后不影响结果；
+        #   放前面是为了让「模型漏给的段」统计不被兜底逻辑干扰。
+        from apps.knowledge.segments import apply_parse_actions
+
+        segment_stats = apply_parse_actions(
+            doc, actions=merged_actions, candidates=merged_candidates,
+        )
 
         # ★ 没挂知识点的资料：用「课程内全部知识点」做确定性匹配兜底。
         #   只在有把握时自动填（分数达自动线且明显高于第二名），
@@ -587,7 +679,10 @@ class KnowledgeLibraryService:
             "prompt_template_key": head.get("prompt_template_key", ""),
             "prompt_source": head.get("prompt_source", ""),
             "text_chars": len(text or ""),
+            # ★ `blocks_total` 保留键名（前端/脚本仍在读），值已是**段数**；
+            #   新代码读 `segments_total`。两个键同值，不给第三个口径。
             "blocks_total": len(sections),
+            "segments_total": len(sections),
             "blocks_called": blocks_called,
             "batch_count": len(batches),
             "blocks": merged_blocks,
@@ -623,6 +718,14 @@ class KnowledgeLibraryService:
                 "candidates_filled_by_heading": heading_filled,
             },
             "warnings": merged_warnings,
+            # ★ 段级动作（方案 51 §五 第③环）：`NEW/UPDATE/SKIP` 逐段一条。
+            #   与 `candidates` 两层：跳过段无候选但有动作，漏检段两者都无。
+            "section_actions": [
+                merged_actions[k] for k in sorted(merged_actions)
+            ],
+            "segment_stats": segment_stats,
+            #: 匹配复核（`match_kb_entry`）的执行情况：没调、调了降级几段、失败原因
+            "match_review": match_review,
             "persisted": False,
         }
 
@@ -721,12 +824,22 @@ class KnowledgeLibraryService:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资料不存在")
         doc.visibility = visibility
         doc.save(update_fields=["visibility", "updated_at"])
-        # 级联：所有引用了本文档原块的 DERIVED 卡重算。
+        # 级联：所有引用了本文档的 DERIVED 卡重算。
+        # ★ 2026-12-06（方案 51 §S3）：来源有两种——存量原文块与出处区间。
+        #   只查块会让新卡在「资料切成 PERSONAL」后仍保持 ORG，
+        #   即卡可见、依据不可见（生题能引到别人看不到的原文）。
+        from apps.knowledge.models import KnowledgeEntrySourceSpan
+
         entry_ids = list(
             KnowledgeEntryBlockRef.objects.filter(
                 block__document=doc,
             ).values_list("entry_id", flat=True).distinct()
         )
+        for eid in KnowledgeEntrySourceSpan.objects.filter(
+            document=doc,
+        ).values_list("entry_id", flat=True).distinct():
+            if eid not in entry_ids:
+                entry_ids.append(eid)
         changed = 0
         for eid in entry_ids:
             entry = KnowledgeEntry.objects.filter(
@@ -843,6 +956,9 @@ class KnowledgeLibraryService:
     @transaction.atomic
     def reextract_document(
         *, org_id: int, document_id: int, full_text: str,
+        raw_full_text: str | None = None, normalized: bool = False,
+        page_char_counts: list[int] | None = None,
+        sections: list[Any] | None = None,
     ) -> dict[str, Any]:
         """整份重建：软删旧块 → 新 revision 切块 → 推进 revision（同一事务）。
 
@@ -851,6 +967,10 @@ class KnowledgeLibraryService:
           当前 revision 无块可读，资料内容丢失。整段必须同事务，要么全成
           要么全回滚（R43/R46）。
         ★ 视图层禁止直接 ORM 写（本文件模块头铁律）：编排统一收口到 service。
+        ★ 2026-12-05 修复：`page_char_counts` 此前**没有透传**，导致整份重建后
+          新 revision 的块 `page_no` 全为 NULL（实测 doc 322/323 的 revision 2
+          全部丢页码，而 revision 1 有）。页码是引文定位的一部分，丢了之后
+          教师按页核对引用无从下手。参数可选，不传时行为与旧版一致。
         """
         import hashlib
         from django.utils import timezone
@@ -864,7 +984,8 @@ class KnowledgeLibraryService:
             raise ValidationFailed(detail="必须提供 text 才能整份重建")
 
         old_sha = doc.full_text_sha256
-        new_sha = hashlib.sha256(full_text.encode("utf-8")).hexdigest()
+        persisted = raw_full_text if raw_full_text is not None else full_text
+        new_sha = hashlib.sha256(persisted.encode("utf-8")).hexdigest()
         new_rev = doc.current_revision + 1
         now = timezone.now()
         # 旧 revision 块软删；历史 QuestionEvidenceRef 仍指向旧块（PROTECT 不丢）。
@@ -876,6 +997,8 @@ class KnowledgeLibraryService:
         result = KnowledgeLibraryService.extract_and_chunk(
             org_id=org_id, document_id=document_id,
             full_text=full_text, revision=new_rev,
+            raw_full_text=raw_full_text, normalized=normalized,
+            page_char_counts=page_char_counts, sections=sections,
         )
         # extract_and_chunk 内部重新查 doc 并写了 full_text_sha256 / parse_status；
         # 这里重新取最新实例再推进 revision，避免覆盖它刚写的字段。
@@ -891,6 +1014,181 @@ class KnowledgeLibraryService:
         )
         result["previous_sha256"] = old_sha
         return result
+
+    @staticmethod
+    def rebind_entries_after_reextract(
+        *, org_id: int, document_id: int,
+        from_revision: int, to_revision: int, dry_run: bool = True,
+    ) -> dict[str, Any]:
+        """把指向旧 revision 的知识卡 BlockRef 重绑到新 revision 的块。
+
+        ★ 只在「整份重建」后调用：旧块已软删，不重绑的话
+          `EvidenceService.collect()` 会全部过滤掉，知识卡看起来"没有依据"。
+        ★ 文本匹配用归一化后的子串优先 + SequenceMatcher 兜底：
+          整理只清页眉/断行，正文主体仍在，子串匹配能覆盖大多数；
+          长块被切成多块时，每个新块都是旧块的子串，全部绑上。
+        ★ dry-run 不写库；返回未匹配条目供人工处理，不静默丢引用。
+        """
+        from apps.knowledge.models import KnowledgeEntryBlockRef
+
+        entry_ids = list(
+            KnowledgeEntryBlockRef.objects.for_org(org_id)
+            .filter(
+                block__document_id=document_id,
+                block__revision=from_revision,
+                entry__deleted_at__isnull=True,
+            )
+            .values_list("entry_id", flat=True)
+            .distinct()
+        )
+        if not entry_ids:
+            return {
+                "document_id": document_id, "entries": 0, "rebound": 0,
+                "unmapped": [], "refs_old": 0, "refs_new": 0,
+            }
+
+        old_blocks = list(
+            KnowledgeSourceBlock._base_manager
+            .filter(document_id=document_id, revision=from_revision)
+            .order_by("seq")
+        )
+        new_blocks = list(
+            KnowledgeSourceBlock.objects.for_org(org_id)
+            .filter(
+                document_id=document_id, revision=to_revision,
+                deleted_at__isnull=True,
+            )
+            .order_by("seq")
+        )
+
+        def _norm(s: str) -> str:
+            return re.sub(r"\s+", "", s or "")
+
+        def _match(old_text: str) -> list[int]:
+            old_n = _norm(old_text)
+            if not old_n:
+                return []
+            scored: list[tuple[float, int]] = []
+            for nb in new_blocks:
+                nn = _norm(nb.text)
+                if not nn:
+                    continue
+                if old_n in nn or nn in old_n:
+                    scored.append((1.0, nb.pk))
+                    continue
+                # ★ 旧块可能被整理后拆成多块：单块 ratio 不会很高，
+                #   但不能因此漏掉（0.25 能把「同一段被拆成 2-3 块」收进来）。
+                ratio = SequenceMatcher(None, old_n, nn).ratio()
+                if ratio >= 0.25:
+                    scored.append((ratio, nb.pk))
+            scored.sort(key=lambda x: -x[0])
+            return [bid for _, bid in scored[:3]]
+
+        def _fallback(entry: KnowledgeEntry) -> list[int]:
+            """旧块整块被清理掉（页眉/表格残片）时，按卡片正文找最相近新块。"""
+            text_n = _norm((entry.title or "") + (entry.content or ""))
+            if not text_n:
+                return []
+            scored: list[tuple[float, int]] = []
+            for nb in new_blocks:
+                nn = _norm(nb.text)
+                if not nn:
+                    continue
+                # ★ 卡片正文通常就是原文摘录：先看子串，再看整体相似度。
+                if text_n and (text_n in nn or nn in text_n):
+                    scored.append((1.0, nb.pk))
+                    continue
+                ratio = SequenceMatcher(None, text_n, nn).ratio()
+                if ratio >= 0.18:
+                    scored.append((ratio, nb.pk))
+            scored.sort(key=lambda x: -x[0])
+            return [bid for _, bid in scored[:1]]
+
+        # old_block_id -> [new_block_id]
+        block_map: dict[int, list[int]] = {
+            b.pk: _match(b.text) for b in old_blocks
+        }
+        refs = list(
+            KnowledgeEntryBlockRef.objects.for_org(org_id)
+            .filter(
+                block__document_id=document_id,
+                block__revision=from_revision,
+                entry_id__in=entry_ids,
+            )
+            .values("entry_id", "block_id", "weight")
+        )
+        by_entry: dict[int, list[dict[str, Any]]] = {}
+        for r in refs:
+            by_entry.setdefault(r["entry_id"], []).append(r)
+
+        rebound = 0
+        fallback_count = 0
+        unmapped: list[dict[str, Any]] = []
+        planned: list[dict[str, Any]] = []
+        for eid, rows in by_entry.items():
+            new_ids: list[int] = []
+            for r in rows:
+                for bid in block_map.get(r["block_id"], []):
+                    if bid not in new_ids:
+                        new_ids.append(bid)
+            fallback = False
+            if not new_ids:
+                entry = KnowledgeEntry.objects.for_org(org_id).filter(
+                    pk=eid,
+                ).first()
+                if entry is not None:
+                    new_ids = _fallback(entry)
+                    fallback = bool(new_ids)
+            if not new_ids:
+                unmapped.append({
+                    "entry_id": eid,
+                    "old_block_ids": [r["block_id"] for r in rows],
+                })
+                continue
+            seq_by_id = {b.pk: b.seq for b in new_blocks}
+            planned.append({
+                "entry_id": eid,
+                "new_ids": new_ids,
+                "weight": rows[0]["weight"],
+                "seq": min(seq_by_id.get(i, 0) for i in new_ids),
+                "fallback": fallback,
+            })
+            rebound += 1
+            if fallback:
+                fallback_count += 1
+
+        if not dry_run and planned:
+            with transaction.atomic():
+                for item in planned:
+                    eid = item["entry_id"]
+                    KnowledgeEntryBlockRef.objects.filter(
+                        entry_id=eid, block__document_id=document_id,
+                        block__revision=from_revision,
+                    ).delete()
+                    for bid in item["new_ids"]:
+                        KnowledgeEntryBlockRef.objects.get_or_create(
+                            entry_id=eid, block_id=bid,
+                            defaults={
+                                "org_id": org_id,
+                                "weight": item["weight"],
+                                "seq": item["seq"],
+                            },
+                        )
+                    entry = KnowledgeEntry.objects.for_org(org_id).filter(
+                        pk=eid,
+                    ).first()
+                    if entry is not None:
+                        recompute_entry_visibility(entry)
+
+        return {
+            "document_id": document_id,
+            "entries": len(by_entry),
+            "rebound": rebound,
+            "fallback": fallback_count,
+            "unmapped": unmapped,
+            "refs_old": len(refs),
+            "refs_new": sum(len(x["new_ids"]) for x in planned),
+        }
 
     @staticmethod
     @transaction.atomic
@@ -991,6 +1289,16 @@ def _recompute_entries_for_document(doc: KnowledgeDocument) -> int:
             block__document=doc,
         ).values_list("entry_id", flat=True).distinct()
     )
+    # ★ 2026-12-06（方案 51 §S3）：出处区间的卡也要重算。
+    #   软删资料后 `recompute_entry_visibility` 会排除软删文档，
+    #   所以这些卡能正确回到 ORG；不把它们列进来就永远停在 PERSONAL。
+    from apps.knowledge.models import KnowledgeEntrySourceSpan
+
+    for eid in KnowledgeEntrySourceSpan._base_manager.filter(
+        document=doc,
+    ).values_list("entry_id", flat=True).distinct():
+        if eid not in entry_ids:
+            entry_ids.append(eid)
     changed = 0
     for eid in entry_ids:
         entry = KnowledgeEntry.objects.filter(

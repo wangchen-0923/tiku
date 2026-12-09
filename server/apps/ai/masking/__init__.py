@@ -54,6 +54,21 @@ TEXT_KEYS: tuple[str, ...] = (
     #   真题卷面常有校名、命题人姓名，那就是一条静默的出站泄漏：
     #   `sanitize()` 承诺「返回的 data 里不含身份字段明文」，而对 `text` 键它做不到。
     "text",
+    # ★ `sibling_titles`（2026-12-06）：解析拆条时注入的「同点已有卡标题」。
+    #   它是**正文类**内容（标题里常有 `GB/T 1800`、`10 000 转` 这类数字），
+    #   若不进白名单会被字段级数字正则 token 掉，模型看到的标题就全是乱码。
+    "sibling_titles",
+    # ★ `existing_entries`（方案 51 §五 第③环）：解析时注入的「同点已有卡」
+    #   清单（`[E123] v2 CONCEPT | 标题 | 正文头`）。它同时含卡 id 与正文，
+    #   必须当正文类处理：走 `text` 分支才不会被数字正则把 `GB/T 1800`
+    #   token 掉，同时人名/校名仍会被正文扫描命中。
+    "existing_entries",
+    # ★ 2026-12-07（方案 51 §五 第 ③ 环）：匹配复核的两块输入。
+    #   `match_items` 是「段号 + 判定 + 原文」，`match_entries` 是
+    #   「卡 id + 类型 + 标题 + 正文头」。两者都含卡 id 与标准号这类数字，
+    #   必须当正文类处理（走 text 分支才不被数字正则 token 掉）。
+    "match_items",
+    "match_entries",
 )
 
 #: 选项列表所在的键
@@ -274,6 +289,18 @@ def _mask_texts(
             for tkey in TEXT_KEYS:
                 if isinstance(item.get(tkey), str):
                     item[tkey] = mask_str(item[tkey], tkey)
+            # ★ 2026-12-04：再下一层（kb_entries[i].source_blocks[j].text）。
+            #   原文块会带校名/人名，只扫第一层等于把字段承诺的脱敏范围
+            #   开了一个口子；这里只碰 TEXT_KEYS，不改数字型结构化值。
+            for subval in item.values():
+                if not isinstance(subval, list):
+                    continue
+                for subitem in subval:
+                    if not isinstance(subitem, dict):
+                        continue
+                    for tkey in TEXT_KEYS:
+                        if isinstance(subitem.get(tkey), str):
+                            subitem[tkey] = mask_str(subitem[tkey], tkey)
 
 
 def _make_token(

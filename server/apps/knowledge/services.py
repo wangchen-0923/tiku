@@ -1554,6 +1554,7 @@ class KnowledgeEntryService:
         block_ids: list[int] | None = None,
         allow_unmatched: bool = False,
         course: Any = None,
+        status: str = "ACTIVE",
     ) -> KnowledgeEntry:
         """录入一条知识库条目并挂到知识点。
 
@@ -1628,7 +1629,11 @@ class KnowledgeEntryService:
             entry_type=entry_type,
             source_type=source_type,
             source_ref=source_ref,
-            status="ACTIVE",
+            # ★ 2026-12-07（方案 51 §S4）：新卡可以先进 `DRAFT` 等审核。
+            #   默认仍是 ACTIVE（老调用方行为不变）；只有「按段落动作生成」
+            #   这条路会传 DRAFT —— 它要过审核页才发布，因为原文到卡正文
+            #   之间是模型改写，老师必须看一眼。
+            status=status,
             created_by_id=created_by_id,
             # ★ 幂等三元组在 INSERT 时一次性写入（P1-⑥ 并发必需）：
             #   分两段写（先 create 后 save）会让并发撞键时留下 origin 为空的孤儿行。
@@ -2046,7 +2051,7 @@ def recompute_entry_visibility(entry: KnowledgeEntry) -> str:
     if entry.visibility_source == "MANUAL":
         return entry.visibility
 
-    from apps.knowledge.models import KnowledgeEntryBlockRef
+    from apps.knowledge.models import KnowledgeEntryBlockRef, KnowledgeEntrySourceSpan
 
     # ★ 检查修复：跨 FK join 不应用目标模型的软删 manager，软删块/软删资料的
     #   PERSONAL 仍会被算进来 → 卡卡在 PERSONAL → collect() 的 ORG 过滤把它
@@ -2057,6 +2062,16 @@ def recompute_entry_visibility(entry: KnowledgeEntry) -> str:
             block__deleted_at__isnull=True,
             block__document__deleted_at__isnull=True,
         ).values_list("block__document__visibility", flat=True)
+    )
+    # ★★ 2026-12-06（方案 51 §S3）：**出处区间也算来源**。
+    #   写路径切到 span 之后，新卡没有 BlockRef；只读块会让
+    #   「资料切成 PERSONAL，卡仍是 ORG」——卡可见而依据不可见，
+    #   比整卡不可见更危险（生题能引到别人看不到的原文）。
+    doc_visibilities += list(
+        KnowledgeEntrySourceSpan.objects.filter(
+            entry=entry,
+            document__deleted_at__isnull=True,
+        ).values_list("document__visibility", flat=True)
     )
     new_visibility = (
         "PERSONAL" if "PERSONAL" in doc_visibilities else "ORG"
@@ -2144,11 +2159,83 @@ class EvidenceService:
                 break
             out.append({
                 "block_id": r["block_id"],
+                # ★ 块与 span 二选一：调用方只认 `text`/`entry_id` 两个键，
+                #   多出来的定位键用于追溯（`block_id` 或 `span_id`）。
+                "span_id": None,
                 "text": r["block__text"],
                 "page_no": r["block__page_no"],
                 "sha256": r["block__sha256"],
                 "entry_id": r["entry_id"],
                 "weight": float(r["weight"]),
+            })
+
+        # ★★ 2026-12-06（方案 51 §S3）：**卡级兜底**。
+        #   2026-12-06 起新建/重新解析的卡不再写 `KnowledgeEntryBlockRef`
+        #   （写路径已切到 `KnowledgeEntrySourceSpan`），只查块会让
+        #   「新卡有出处却查不到证据」——接口 200、列表空，最难发现的那种错。
+        #   这里按 span 补一条等价证据：`text` = 该卡主出处摘录。
+        if budget is None or len(out) < budget:
+            out.extend(EvidenceService._collect_from_spans(
+                ctx, node_ids=node_ids,
+                exclude_entry_ids={r["entry_id"] for r in out},
+                budget=None if budget is None else budget - len(out),
+            ))
+        return out
+
+    @staticmethod
+    def _collect_from_spans(
+        ctx: Any, *, node_ids: list[int], exclude_entry_ids: set[int],
+        budget: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """按「卡 → 出处区间」取证据（块表退场后的唯一路径）。
+
+        ★ 可见性口径与块路径逐项对齐：卡 ORG 可见、ACTIVE、未软删；
+          文档 ORG 可见、未软删。少一层就会出现「collect 取到、复核取不到」。
+        ★ 一张卡只取**主出处**：证据池的语义是「这道题的依据来自哪段原文」，
+          同一段原文的多个区间只会让提示词变长而不增加信息。
+        """
+        from apps.knowledge.models import KnowledgeEntryNode
+        from apps.knowledge.spans import card_evidence_map
+
+        org_id = getattr(ctx, "org_id", None)
+        qs = (
+            KnowledgeEntryNode.objects.filter(
+                node_id__in=node_ids,
+                entry__deleted_at__isnull=True,
+                entry__visibility="ORG",
+                entry__status="ACTIVE",
+            )
+            .select_related("entry")
+            .values("entry_id", "weight")
+        )
+        if org_id is not None:
+            qs = qs.filter(entry__org_id=org_id)
+        picked: dict[int, float] = {}
+        for r in qs:
+            eid, w = r["entry_id"], float(r["weight"] or 0)
+            if eid in exclude_entry_ids:
+                continue
+            if eid not in picked or w > picked[eid]:
+                picked[eid] = w
+        if not picked:
+            return []
+        span_map = card_evidence_map(org_id or 0, list(picked))
+        out: list[dict[str, Any]] = []
+        for eid, weight in sorted(picked.items(), key=lambda kv: -kv[1]):
+            spans = span_map.get(eid) or []
+            if not spans:
+                continue
+            primary = next((x for x in spans if x.get("primary")), spans[0])
+            if budget is not None and len(out) >= budget:
+                break
+            out.append({
+                "block_id": None,
+                "span_id": primary["span_id"],
+                "text": primary.get("quote") or "",
+                "page_no": None,
+                "sha256": "",
+                "entry_id": eid,
+                "weight": weight,
             })
         return out
 
@@ -2163,7 +2250,7 @@ class EvidenceService:
 
         refs = (
             QuestionEvidenceRef.objects.filter(question_ref_id=question_ref_id)
-            .select_related("block")
+            .select_related("block", "span", "span__document")
             .order_by("id")
         )
         user = getattr(ctx, "user", None)
@@ -2172,11 +2259,22 @@ class EvidenceService:
             return []
         out: list[dict[str, Any]] = []
         for ref in refs:
-            block = ref.block  # PROTECT：软删资料后块仍在
+            block = ref.block
+            span = ref.span
+            if block is not None:
+                text = block.text
+            elif span is not None:
+                # ★ 2026-12-06：块的替代物是区间，读原文切片即为证据文本。
+                text = (span.document.normalized_text or "")[span.start:span.end]
+            else:
+                # 两个定位键都没了（资料与块都被物理删）：保留引文本身，
+                # 让人能看到「当时引了什么」，而不是整条消失。
+                text = ""
             out.append({
                 "evidence_id": ref.pk,
-                "block_id": block.pk,
-                "block_text": block.text,
+                "block_id": block.pk if block is not None else None,
+                "span_id": span.pk if span is not None else None,
+                "block_text": text,
                 "evidence_quote": ref.evidence_quote,
                 "verify_state": ref.verify_state,
                 "verified_at": (

@@ -172,8 +172,12 @@ class EntryVersionService:
                     obj.refresh_from_db(fields=["is_current"])
             evidence_ids: list[int] = []
             for ev in evidences or []:
+                # ★ 2026-12-06（方案 51 §S6）：证据的定位键优先 `span_id`
+                #   （卡级出处区间），`block_id` 只作存量兜底。
+                #   两者都没有 → 跳过（没有定位就没有证据，不写一条空壳行）。
+                span_id = ev.get("span_id")
                 block_id = ev.get("block_id")
-                if not block_id:
+                if not span_id and not block_id:
                     continue
                 # ★★ P2-B：evidence 幂等 + verified_at 落值。
                 #   原实现无条件 `create`：同一 (question_ref, block) 重复
@@ -181,10 +185,16 @@ class EntryVersionService:
                 #   且 verified_at 恒为 NULL，trace 永远读不到校验时间。
                 #   同一道题对同一块只应有一条证据——按 (question_ref, block)
                 #   update_or_create，重复调用更新引文/状态/时间而非追加。
+                lookup: dict[str, Any] = {"question_ref": obj}
+                if span_id:
+                    lookup["span_id"] = int(span_id)
+                else:
+                    lookup["block_id"] = int(block_id)
                 evidence, _ = QuestionEvidenceRef.objects.update_or_create(
-                    question_ref=obj,
-                    block_id=int(block_id),
+                    **lookup,
                     defaults={
+                        # ★ 显式带 org：`save()` 的派生是兜底，不是主路径
+                        "org_id": org_id,
                         "evidence_quote": str(ev.get("evidence_quote") or ""),
                         "verify_state": str(ev.get("verify_state") or "UNVERIFIED"),
                         "verify_method": str(ev.get("verify_method") or ""),

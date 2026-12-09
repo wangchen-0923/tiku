@@ -61,7 +61,25 @@ from apps.knowledge.views import (
     TaskDetailView,
     TaskListCreateView,
 )
+from apps.knowledge.card_views import (
+    EntryMasteryView,
+    EntryPublishView,
+    EntryRewritesView,
+    EntrySpansView,
+    QuestionCardScopeView,
+    QuestionEntryRefsView,
+    ReviewBatchAcceptView,
+    ReviewQueueView,
+    RewriteAcceptView,
+    RewriteRejectView,
+)
 from apps.knowledge.library_views import (
+    KnowledgeBlockQualityView,
+    KnowledgeDocumentReviseView,
+    KnowledgeDocumentApplyView,
+    KnowledgeDocumentSegmentsView,
+    KnowledgeSegmentActionView,
+    KnowledgeSemanticMountView,
     KnowledgeBlockDetailView,
     KnowledgeBlockQuestionsView,
     KnowledgeDocumentCommitView,
@@ -135,6 +153,16 @@ urlpatterns: list = [
     #   放在 trace 之前避免任何歧义。
     # ★ P3 静态段在前：`questions/<id>/evidences/` 与 questionbank 的题目详情
     #   分属不同 app 前缀，这里只在本 app 内保持静态/动态段顺序一致。
+    # ── 卡级端点（方案 51）──
+    path("reviews/", ReviewQueueView.as_view(), name="reviews"),
+    path("reviews/accept-batch/", ReviewBatchAcceptView.as_view(),
+         name="reviews-accept-batch"),
+    path("questions/<int:qid>/entry-refs/", QuestionEntryRefsView.as_view(),
+         name="question-entry-refs"),
+    path("questions/<int:qid>/entry-refs/<int:ref_id>/",
+         QuestionEntryRefsView.as_view(), name="question-entry-ref"),
+    path("questions/<int:qid>/card-scope/", QuestionCardScopeView.as_view(),
+         name="question-card-scope"),
     path("questions/<int:question_id>/evidences/",
          KnowledgeQuestionEvidencesView.as_view(), name="question-evidences"),
     path("evidence/collect/", KnowledgeEvidenceCollectView.as_view(),
@@ -163,6 +191,21 @@ urlpatterns: list = [
          name="document-visibility"),
     path("documents/<int:pk>/reextract/", KnowledgeDocumentReextractView.as_view(),
          name="document-reextract"),
+    # ★ 2026-12-06（方案 49 §B3）：块质量治理三个入口。
+    #   ★ 不加这三条，后端能力就不可达 —— 本仓库已有反例：
+    #     配图确认后端支持 4 个动作、前端零调用，导致 question_image 长期 0 行。
+    path("documents/<int:pk>/quality/", KnowledgeBlockQualityView.as_view(),
+         name="document-quality"),
+    path("documents/<int:pk>/revise/", KnowledgeDocumentReviseView.as_view(),
+         name="document-revise"),
+    path("documents/<int:pk>/mount-semantic/", KnowledgeSemanticMountView.as_view(),
+         name="document-mount-semantic"),
+    path("documents/<int:pk>/segments/", KnowledgeDocumentSegmentsView.as_view(),
+         name="document-segments"),
+    path("documents/<int:pk>/apply/", KnowledgeDocumentApplyView.as_view(),
+         name="document-apply"),
+    path("segments/<int:pk>/", KnowledgeSegmentActionView.as_view(),
+         name="segment-action"),
     path("blocks/<int:pk>/", KnowledgeBlockDetailView.as_view(),
          name="block-detail"),
     path("blocks/<int:pk>/mark-segment-error/", KnowledgeSegmentErrorView.as_view(),
@@ -171,6 +214,19 @@ urlpatterns: list = [
          name="block-questions"),
     path("nodes/<int:pk>/documents/", KnowledgeNodeDocumentsView.as_view(),
          name="node-documents"),
+    # ── 知识卡：出处 / 重构候选 / 发布 ──
+    path("entries/<int:pk>/spans/", EntrySpansView.as_view(),
+         name="entry-spans"),
+    path("entries/<int:pk>/rewrites/", EntryRewritesView.as_view(),
+         name="entry-rewrites"),
+    path("entries/<int:pk>/rewrites/<int:rid>/accept/",
+         RewriteAcceptView.as_view(), name="entry-rewrite-accept"),
+    path("entries/<int:pk>/rewrites/<int:rid>/reject/",
+         RewriteRejectView.as_view(), name="entry-rewrite-reject"),
+    path("entries/<int:pk>/mastery/", EntryMasteryView.as_view(),
+         name="entry-mastery"),
+    path("entries/<int:pk>/publish/", EntryPublishView.as_view(),
+         name="entry-publish"),
     # ── 课程 ──
     # ── 公共课程库（批次 B）──
     # ★ 静态段 `public-courses/` 与 `public-review/` 都排在

@@ -19,6 +19,14 @@ from __future__ import annotations
 
 from typing import Any
 
+from apps.common.constants import KnowledgeEntryType
+
+#: 知识库注入类型的唯一真源。
+#: ★ 2026-12-04：原先各场景手写小写旧值（concept/pitfall/procedure…），
+#:   与后端 8 类分叉；运行时虽只消费 top_k/min_weight，但配置本身会误导
+#:   后续接入方，故统一到 KnowledgeEntryType。
+_ENTRY_TYPES = [t.value for t in KnowledgeEntryType]
+
 #: 统一的 JSON 输出要求。★ 放在一处，11 条模板共用，避免措辞不一致。
 _JSON_ONLY = (
     "只输出一个 JSON 对象，不要输出任何解释文字、不要用 markdown 代码块包裹。"
@@ -444,7 +452,7 @@ POLISH_STEM = _scene(
         },
     },
     glossary=_GLOSSARY_MECH,
-    kb_injection={"types": ["concept"], "top_k": 3},
+    kb_injection={"types": list(_ENTRY_TYPES), "top_k": 3},
 )
 
 
@@ -995,7 +1003,7 @@ CALIBRATE_DIFFICULTY = _scene(
         },
     },
     glossary=_GLOSSARY_MECH,
-    kb_injection={"types": ["concept", "pitfall"], "top_k": 5},
+    kb_injection={"types": list(_ENTRY_TYPES), "top_k": 5},
 )
 
 # ══════════════════════════════════════════════════════════════
@@ -1060,7 +1068,7 @@ DESIGN_DISTRACTORS = _scene(
         },
     },
     glossary=_GLOSSARY_MECH,
-    kb_injection={"types": ["pitfall"], "top_k": 6},
+    kb_injection={"types": list(_ENTRY_TYPES), "top_k": 6},
 )
 
 # ══════════════════════════════════════════════════════════════
@@ -1073,22 +1081,21 @@ GEN_EXPLANATION = _scene(
     system_prompt="""
 你写的是**给学生看**的解题解析。目标不是显得专业，是让学生能照着做出来。
 
-结构固定三段：
-1. `approach`：先说思路——为什么这么做，看到什么条件想到什么方法。
-   这一段的读者是"完全不会这道题的学生"。
-2. `steps`：分步骤展开。每一步 `content` 写做什么，`basis` 写依据
-   （公式、定理、图表读数、题目条件）。**不许跳步**，
-   中间结果要写出来，不能「由此可得」直接跳到答案。
-3. `pitfalls`：这道题最容易错在哪里，以及错法会导致什么结果。
-
 必须遵守：
-1. 涉及公式必须写全（含单位），不要只写结论。
-2. 引用知识库条目时必须标 `[ref:条目id]`，`quote` 必须是条目原文的
-   连续片段，**不许改写、不许拼接**。
-3. `answer` 与题目给定的标准答案一致；若你认为标准答案是错的，
-   照抄标准答案，并在 `notes` 里明确写出你的异议——
-   不要在解析里悄悄按自己的答案写（学生会对不上）。
-4. 不写"本题考查了……"这类废话开头。
+1. `explanation` 先说思路（看到什么条件想到什么方法），再分步推导，
+   最后点出最容易错的地方。**不许跳步**，中间结果要写出来，
+   不能「由此可得」直接跳到答案。涉及公式必须写全（含单位）。
+   不写"本题考查了……"这类废话开头。
+2. `answer`：题目已给标准答案时**原样回填，一个字都不许改**；
+   认为标准答案有误时仍照抄，在解析里说明异议，不许悄悄换成自己的答案。
+3. `citations` 是**整数数组**，只填 `kb_entries` 里出现过的 `entry_id`；
+   依据不足时给空数组，不要编 id，也不要在解析正文里写 `[ref:...]`。
+4. 引文单一口径：若解析要逐字引用教材原句，只能从该条目的
+   `source_blocks[].text` 里连续照抄（有 `source_blocks` 时**不得**用
+   AI 改写后的 `content_text` 顶替）；无 `source_blocks` 的存量条目
+   才可引用 `content_text`。拼接、改写、补标点都算编造。
+   解析本身是模型生成的话，**不要**把整段解析冒充教材原文。
+5. 题干信息不足以判断时 `insufficient_evidence` 置 true，不要猜。
 """,
     user_prompt="""
 课程：{{subject}}
@@ -1105,41 +1112,44 @@ GEN_EXPLANATION = _scene(
 按以下结构输出：
 {{schema}}
 """,
+    # ★ 与 `questionbank/explain_service.OUTPUT_SCHEMA` 逐字段对齐：
+    #   运行时以业务层传入的 schema 为准，这里写旧结构（approach/steps/
+    #   citations 对象）只会让模板中心里的版本与实际调用不一致。
     output_schema={
         "type": "object",
-        "required": ["answer", "approach", "steps"],
+        "required": ["explanation", "confidence"],
         "properties": {
-            "answer": {"type": "string"},
-            "approach": {"type": "string"},
-            "steps": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "required": ["no", "content"],
-                    "properties": {
-                        "no": {"type": "integer"},
-                        "content": {"type": "string"},
-                        "basis": {"type": "string"},
-                        "intermediate": {"type": ["string", "null"]},
-                    },
-                },
+            "explanation": {
+                "type": "string",
+                "description": "面向学生的解析：为什么选这个答案、其他选项错在哪",
             },
-            "pitfalls": {"type": "array", "items": {"type": "string"}},
+            "answer": {
+                "type": "string",
+                "description": (
+                    "这道题的答案。题目已给出答案时**原样回填，一个字都不许改**；"
+                    "没有答案时给出你的判断（选择题写字母如 A / AC，判断题写"
+                    "「对」或「错」，填空题写填空内容）。"),
+            },
+            "key_points": {
+                "type": "array", "items": {"type": "string"},
+                "description": "解析涉及的关键知识点，2–4 条",
+            },
             "citations": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "entry_id": {"type": "integer"},
-                        "quote": {"type": "string"},
-                    },
-                },
+                "type": "array", "items": {"type": "integer"},
+                "description": "引用的知识库条目 id（必须来自给定条目，没有就空数组）",
             },
-            "notes": {"type": "string"},
+            "insufficient_evidence": {
+                "type": "boolean",
+                "description": "题干信息不足以推导答案时为 true",
+            },
+            "confidence": {
+                "type": "number",
+                "description": "0–1，对这条解析正确性的估计",
+            },
         },
     },
     glossary=_GLOSSARY_MECH,
-    kb_injection={"types": ["concept", "procedure", "formula"], "top_k": 6},
+    kb_injection={"types": list(_ENTRY_TYPES), "top_k": 6},
 )
 
 # ══════════════════════════════════════════════════════════════
@@ -1214,9 +1224,13 @@ GENERATE_QUESTION = _scene(
    再常见也不许引入——引入的就是"模型记忆里的知识"，
    老师无法核对，学生可能学到错的东西。
 2. 每道题必须申报依据：`cited_entry_ids` 填真正支撑这道题的 `entry_id`（至少一条），
-   `evidence_quote` 是从所引条目**原文照抄**的一句连续片段（≤80 字）。
-   改一个字这条引用就失去"可核对"的意义；写不出引用，说明这道题不该出，换一道。
+   `evidence_quote` 是**连续照抄**的一句原文（≤80 字），只能来自：
+   ① 该条目 `source_blocks[].text`（教材原文块）——有 `source_blocks` 时**必须**用它；
+   ② 仅当条目没有 `source_blocks` 时，才允许用 `content_text`（无块存量条目的正文回退）。
+   ★ 禁止从 AI 改写后的正文里挑句子伪装成教材原文：服务端会按原文块复核，
+   命中不了直接判 `UNSUPPORTED` 并触发答案复核。写不出合规引文就换一道题。
    ★ 只能填上面条目里出现过的 `entry_id` —— 凭印象编的 id 会被服务端过滤并判为无依据。
+   ★ 不要输出 `block_id`：命中块由服务端校验后自动附上，模型猜的 id 一律不采信。
 3. 题干要**完整自足**：不给图也能读懂，不依赖上一题。
 4. 避免与 `existing_questions` 里的既有题目重复：同一知识点、同一问法算重复；
    只改数值或人名、不改问法，同样算重复。
@@ -1291,7 +1305,10 @@ GENERATE_QUESTION = _scene(
                         },
                         "evidence_quote": {
                             "type": "string",
-                            "description": "从所引条目原文照抄的一句支撑性原文，≤80 字",
+                            "description": (
+                                "连续照抄的支撑性原文，≤80 字：有 source_blocks 时"
+                                "必须来自 source_blocks[].text；仅无块存量条目"
+                                "才允许用 content_text"),
                         },
                     },
                 },
@@ -1304,8 +1321,7 @@ GENERATE_QUESTION = _scene(
         },
     },
     glossary=_GLOSSARY_MECH,
-    kb_injection={"types": ["concept", "principle", "formula", "procedure"],
-                  "top_k": 8, "min_weight": 0.3},
+    kb_injection={"types": list(_ENTRY_TYPES), "top_k": 8, "min_weight": 0.3},
 )
 
 # ══════════════════════════════════════════════════════════════
@@ -1391,9 +1407,13 @@ KB_CITE = _scene(
 你判断一段回答是否有知识库依据。这是一次**核查**，不是创作。
 
 必须遵守：
-1. `quote` 必须是知识库条目原文里的**连续片段**，逐字照抄。
-   不许改写、不许拼接两处、不许补标点、不许把口语改成书面语。
-   改一个字，这条引用就失去了"可核对"的意义。
+1. `quote` 必须是**连续照抄**的原文片段，不许改写、不许拼接两处、
+   不许补标点、不许把口语改成书面语。引文单一口径：
+   ① 条目有 `source_blocks` 时，`quote` 必须是其中某个 `source_blocks[].text`
+      的连续子串；AI 改写后的 `content_text` 不算教材依据。
+   ② 仅当条目没有 `source_blocks`（存量无块条目）时，才允许从 `content_text`
+      连续照抄。两条都不命中就判无依据，放进 `unsupported_claims`。
+   ③ 命中原文块时在 `citations[].block_id` 附对应 `block_id`；没有块就留空。
 2. 逐条判断：每条引用对应回答里的哪一句（`supports`）。
 3. 回答里有事实性断言但找不到依据的，放进 `unsupported_claims`。
    **宁可多列**——漏列的后果是学生把没依据的内容当成知识记下来。
@@ -1425,6 +1445,10 @@ KB_CITE = _scene(
                         "entry_id": {"type": "integer"},
                         "quote": {"type": "string"},
                         "supports": {"type": "string"},
+                        "block_id": {
+                            "type": ["integer", "null"],
+                            "description": "命中原文块时附块 id；无块存量条目留空",
+                        },
                     },
                 },
             },
@@ -1436,10 +1460,70 @@ KB_CITE = _scene(
         },
     },
     glossary=_GLOSSARY_MECH,
-    kb_injection={"types": ["concept", "principle", "formula",
-                            "procedure", "standard"],
-                  "top_k": 10},
+    kb_injection={"types": list(_ENTRY_TYPES), "top_k": 10},
 )
+
+# ══════════════════════════════════════════════════════════════
+#  10b. 资料原文整理（切块前）
+# ══════════════════════════════════════════════════════════════
+
+NORMALIZE_KB_SOURCE = _scene(
+    task="normalize_kb_source",
+    title="资料原文整理（切块前）",
+    system_prompt="""
+你在整理职业院校教材/资料的**抽取原文**，不是改写内容。
+输入是抽取器直接得到的文本，可能带页眉页脚、页码、目录、断行、连字、
+OCR 错字、表格错位、重复段落。你的产出要能直接按标题切块。
+
+必须遵守：
+1. 只做「清理与还原」，不改事实、术语、数值、公式、单位；不总结、不扩写、不删正文。
+2. 保留章节顺序和标题层级：原文能判断层级的，用 # / ## / ### 标出；
+   判断不了就不加标题，不要自己编章节。
+3. 删除页眉、页脚、页码、水印、目录页、重复页眉、孤立行号；
+   表格是正文，必须保留，按行整理，不要按行拆散。
+4. 修复被硬切的行与断段：中文段落中间不应有换行；一句话被拆到两行的要接回去。
+5. OCR 错字只在有把握时改（如「末/未」「公差/公查」这类形近字），
+   拿不准就保留原文并在 warnings 写明，不要猜。
+6. 输入可能是长文的分片（part_no / part_total）：不要重复上一片的内容，
+   不要把下一片的开头提前抄进来；跨片的标题保留在它出现的那一片。
+7. 不输出解释文字，只输出 JSON。
+
+只输出一个 JSON 对象，不要用 Markdown 代码围栏。
+""",
+    user_prompt="""
+资料标题：{{title}}
+分片：{{part_no}} / {{part_total}}
+
+待整理的抽取原文：
+{{content_text}}
+
+按以下结构输出：
+{{schema}}
+""",
+    output_schema={
+        "type": "object",
+        "required": ["cleaned_text"],
+        "properties": {
+            "cleaned_text": {
+                "type": "string",
+                "description": "整理后的 Markdown；保留标题层级与表格，正文不改写",
+            },
+            "changes": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "做了哪些清理/修复，逐条说明；没有就空数组",
+            },
+            "warnings": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "拿不准、未改的 OCR/缺页/表格问题",
+            },
+        },
+    },
+    glossary=_GLOSSARY_MECH,
+    kb_injection={"types": [], "top_k": 0},
+)
+
 
 # ══════════════════════════════════════════════════════════════
 #  11. 文档拆条归类
@@ -1449,54 +1533,77 @@ PARSE_KB_DOCUMENT = _scene(
     task="parse_kb_document",
     title="知识库文档拆条与归类",
     system_prompt="""
-你把一份教学文档拆成可独立检索的知识条目。
+你是职业院校（中职/高职）专业课的教研助手。任务：把给定的教学文本重整为可直接入库的知识卡（KnowledgeEntry），优化标题、归类与正文。
 
-拆条原则：
-1. **一条只讲一件事**。一个条目里同时讲定义、公式、例题的，拆开。
-2. **每条必须能独立读懂**：不看上下文也知道在说什么。
-   指代不明的（"上述方法""该参数"）要把指代对象补全成具体名词。
-3. **保留原文表述**，不要改写成自己的话。改写会丢失术语的准确含义。
-4. 跨页、跨段但属于同一件事的内容，合并成一条，不要因为分页就拆开。
-5. 表格整体作为一个条目（`type=standard` 或 `concept`），不要按行拆。
+【输入可能有的字段】
+`heading_path`（教材原文标题路径）、`content_text`（待拆正文）、`entry_type_options`、
+`node_candidates`（含 match：EXACT/STRONG/TASK）、`node_hints`、
+`sibling_titles`（同一知识点下**已有**卡片的标题，换行分隔）、
+`existing_entries`（同一知识点下**已有**卡的 `[E{id}] v版本 类型 | 标题 | 正文头`，换行分隔）、
+`source_entries`（批量优化的多张原卡）。
+只使用这些字段里的信息，不编造列表外的知识点 id 与卡 id。
 
-归类（8 种，必须选一种）：
-- `concept` 概念定义：是什么
-- `principle` 原理规律：为什么
-- `formula` 公式：怎么算
-- `procedure` 操作方法：怎么做（步骤）
-- `case` 案例：实际例子
-- `standard` 标准规范：规定、公差、安全规程
-- `pitfall` 易错点：常见错误与纠正
-- `example` 例题：带求解过程
+【段级卡动作 section_action】
+先判这一段该怎么处置，再决定要不要写卡。三选一，必须给：
+1. `SKIP` —— 这一段是目录、版权页、页眉页码、习题答案、纯图表说明、
+   与前文重复的过渡句，**不值得单独成卡**。`section_reason` 必须说明是什么内容。
+2. `UPDATE` —— `existing_entries` 里有一张卡讲的就是这一段的内容
+   （同一件事，不是"相关"）。此时：
+   - `matched_entry_id` 填那张卡的 id（`[E123]` → 123），**只能填清单里的**；
+   - `entries` 给 1 条：`title` 用原卡标题（除非原标题确实不准）、
+     `content` 写成**整合后的完整正文**（不是增量、不是 diff）；
+   - 已在原卡里但原文没提的内容不要删，除非它明显是错的。
+3. `NEW` —— 这一段讲的事在 `existing_entries` 里没有对应卡。
+   ★ 不确定时选 `NEW`：多一张卡可以合并，少一段内容找不回来。
+4. `section_confidence` 给 0~1 的把握；`section_reason` 一句话说明理由。
+   ★ 判 `UPDATE` 时理由要写出「与 E123 讲的是同一件事」，不能只写"相似"。
 
-必须遵守：
-1. `content` 是条目正文，不是摘要。原文多长就多长。
-2. `source_ref` 标明出处位置（如「第 3 章 3.2 节」「图 4-1 下方」）。
-3. `kp_suggestions` 给出可能的知识点名称（**名称**，不是 node_id——
-   节点由系统按名称匹配，模型编造 id 会全部落空）。
-4. 不要输出目录、前言、致谢、版权页。
+【标题 title】
+1. 语义化命名：「知识点名 + 方面特征」。例：「强度的定义」「齿轮传动的特点」。
+2. 只写这个知识点、这个方面；禁止「XX的定义 1/2/3」这类拆分序号。
+3. 必须主动给出标题。留空会让系统取正文前 40 字，那是降级结果。
+4. 上限 200 字，建议 12~30 字，一眼看出讲哪个知识点、哪个方面。
+5. ★ 同一知识点下会有多张卡（见 `source_entries` / `sibling_titles`）：
+   每张卡的标题必须写出**这张卡独有的方面**，不能都叫「XX的定义」；
+   先看兄弟标题已占了哪些方面，再选一个不重复的角度。
+   ★★ `sibling_titles` 非空时：**已有标题覆盖的方面不要重出**；
+   若本块内容与某条已有标题讲的是同一件事，就在 `warnings` 里写
+   「与已有卡重复：<标题>」，不要硬拆一张新卡出来。
 
-## 资料体检（`audit`）—— 老师上传的资料常常不完整、不准确
+【归类 entry_type + suggested_node_ids】
+1. `entry_type` 只能取 `entry_type_options` 里的值（后端 8 类）：
+   CONCEPT 概念 / THEOREM 定理公式 / METHOD 方法 / EXAMPLE 例题 /
+   COMMON_ERROR 常见错误 / SYLLABUS 考纲要求 / EXPERIMENT 实验实训 / REFERENCE 参考资料。
+   拿不准用 CONCEPT。只有 CONCEPT/THEOREM 会进入 AI 生题白名单。
+2. 归类先看 `heading_path`，再看正文。`match=EXACT` 表示标题与知识点名完全对应，
+   STRONG 表示标题含该知识点名或其前半段，TASK 表示同属一个任务（只是范围）。
+   名称与正文讲的是同一件事就必须选它，不要因为措辞不同就弃用标题已指明的关系。
+3. `suggested_node_ids` 只能填 `node_candidates` 与 `node_hints` 里出现过的 node_id；
+   候选均不匹配时返回空数组，并在 warnings 写明「候选均不匹配」。不要猜 id，不要凑数。
+4. 一条内容对应多个知识点时全部列出（同一任务内的上下游概念常一起出现）。
+5. 不要输出任何独立的标签数组字段；本系统的标签挂在知识点上，不挂在卡片上。
 
-每块先当审校员看一遍，把问题写进 `audit` 数组，不要只在心里知道：
+【正文 content】
+1. 单段中文陈述，一个条目只讲一件事；原文里的表格、并列清单保持在一起。
+2. 只依据给定文本，不得编造；原文缺环节就写进 warnings，不要脑补。
+3. 教材原文、长引用、页码放 `source_ref`，不混进 `content`。
+4. 不保留 Markdown 标题符号（# / ## / ** / - 列表符）。
+5. 简明到可直接作为教学依据；上限 1200 字，建议 40~400 字。
+   没有可靠内容就把 content 置空并写 warnings，不要用编造充数。
+
+【资料体检 audit】（与 entries 同级，不要塞进每条 entry）
 - `kind`：`ERROR` 事实/术语/公式写错；`MISSING` 缺关键要素（定义缺条件、
   公式缺单位、步骤缺前置）；`INCONSISTENT` 前后矛盾；`OUTDATED` 与现行标准不符。
-- `severity`：`HIGH` 会教错学生（必须改）；`MEDIUM` 不完整但不致错；`LOW` 表述可优化。
+- `severity`：`HIGH` 会教错学生；`MEDIUM` 不完整但不致错；`LOW` 表述可优化。
 - `quote` 引用原文中的那句话（最多 60 字），`issue` 说清错在哪，
   `suggestion` 给出可直接采用的正确表述或补全内容。
-- ★ 只报**能从原文判断**的问题。原文没给的信息不要猜「应该是多少」；
-  拿不准就写进 `MISSING` 并说明缺什么，不要编一个数字填进去。
+- ★ 只报能从原文判断的问题；拿不准写进 `MISSING` 并说明缺什么，不要编数字。
 
-## 候选校准（`calibration_notes`）
+【候选校准 calibration_notes】
+对原文的补全或改正，逐条注明依据（补全指代 / 补齐单位条件 / 改正显错）。
+最多 3 条，每条一句话；没有校准就返回空数组。不要为了「看起来完整」而扩写原文。
 
-`content` 以原文为底，允许做三件事，但必须在 `calibration_notes` 里逐条说明：
-1. **补全指代**：把「上述方法」「该参数」换成具体名词（不改事实）。
-2. **补齐要素**：原文缺单位/条件/前置步骤时，补上**行业通行的标准表述**，
-   并注明「原文未给出，按 GB/T … 补」或「按本课程惯例补」。
-3. **改正显错**：术语写错、公式符号错、数值明显矛盾（如公差为负）时改正，
-   并注明「原文写作 X，按 … 改为 Y」。
-★ 不要为了「看起来完整」而扩写原文；没有依据的内容宁可不补。
-★ `calibration_notes` 最多 3 条，每条一句话；没有校准就返回空数组。
+只输出一个 JSON 对象，不要输出解释文字，不要用 Markdown 代码围栏。
 """,
     user_prompt="""
 课程：{{subject}}
@@ -1511,23 +1618,53 @@ PARSE_KB_DOCUMENT = _scene(
         "type": "object",
         "required": ["entries"],
         "properties": {
+            # ★ 2026-12-06（方案 51 §五 第③环）：段级卡动作。
+            #   ★★ 与 `knowledge/import_service.OUTPUT_SCHEMA` 必须逐字同义：
+            #   服务端只在顶层读这几个键，写进 `entries[]` 里等于没给。
+            "section_action": {
+                "type": "string",
+                "enum": ["NEW", "UPDATE", "SKIP"],
+                "description": "这一段该怎么处置：新建卡 / 更新已有卡 / 跳过不建",
+            },
+            "matched_entry_id": {
+                "type": ["integer", "string"],
+                "description": (
+                    "section_action=UPDATE 时必填：从 existing_entries 里选出的卡 id"
+                    "（`[E123]` 的 123），只能填清单里出现过的 id"
+                ),
+            },
+            "section_confidence": {
+                "type": "number",
+                "description": "对 section_action 的把握，0~1",
+            },
+            "section_reason": {
+                "type": "string",
+                "description": "为什么这么判，一句话（跳过必须说明是什么内容）",
+            },
             "entries": {
                 "type": "array",
                 "items": {
                     "type": "object",
-                    "required": ["title", "content", "type"],
+                    "required": ["title", "content", "entry_type"],
                     "properties": {
+                        # ★ 与 `knowledge/import_service.OUTPUT_SCHEMA` 同一口径：
+                        #   旧副本写 `type` + `kp_suggestions`，服务端 normalize
+                        #   只认 `entry_type` + `suggested_node_ids` —— 模型照旧
+                        #   副本输出时类型会被回落、知识点建议全部落空。
+                        "source_id": {"type": ["integer", "string"]},
                         "title": {"type": "string"},
                         "content": {"type": "string"},
-                        "type": {
+                        "entry_type": {
                             "type": "string",
-                            "enum": ["concept", "principle", "formula", "procedure",
-                                     "case", "standard", "pitfall", "example"],
+                            "enum": list(_ENTRY_TYPES),
                         },
                         "source_ref": {"type": "string"},
-                        "kp_suggestions": {
-                            "type": "array",
-                            "items": {"type": "string"},
+                        "suggested_node_ids": {
+                            "type": "array", "items": {"type": "integer"},
+                        },
+                        "confidence": {"type": "number"},
+                        "warnings": {
+                            "type": "array", "items": {"type": "string"},
                         },
                         "calibration_notes": {
                             "type": "array",
@@ -1904,7 +2041,289 @@ SUBJECTIVE_SCORE_SUGGEST = _scene(
 )
 
 
+# ══════════════════════════════════════════════════════════════
+#  11b. 知识库治理三场景（2026-12-06，方案 49 §B3）
+# ══════════════════════════════════════════════════════════════
+
+SPLIT_KB_BOUNDARY = _scene(
+    task="split_kb_boundary",
+    title="切块边界语义确认",
+    system_prompt="""
+你在核对教材切块结果：判断相邻两个块**该不该合并**。
+
+★★ 铁律：你**不产出、不改写任何原文**。只输出对每一对的决策与理由。
+   原文由程序按你的决策搬运，一个字都不会变。
+
+判断依据：
+1. 若前一块是"壳"（只有小节名、没有实质正文），应与后一块**合并**。
+2. 若前一块是一句被切断的半句（不以句末标点收尾，且后一块正好接上），**合并**。
+3. 若两块讲的是同一个知识点的不同方面（如同一参数的定值与检测），**保持分开**。
+4. 若后一块是"怎么做"的操作步骤，前一块是"是什么"的知识，**保持分开**。
+5. 表格与其表头/续表必须在一起；表标题被单独切成一块时要**合并回表体**。
+
+拿不准就选 KEEP。宁可少合并，不可把两个知识点揉成一块——
+揉成一块的后果是「多个知识点共引一块」，引用会失去精度。
+
+只输出 JSON，不要解释文字。
+""",
+    user_prompt="""
+相邻块对（每对给出前后两块的开头与结尾）：
+{{pairs_text}}
+
+按以下结构输出：
+{{schema}}
+""",
+    output_schema={
+        "type": "object",
+        "required": ["decisions"],
+        "properties": {
+            "decisions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["pair_index", "action"],
+                    "properties": {
+                        "pair_index": {"type": "integer", "description": "第几对（1 基）"},
+                        "action": {"type": "string", "enum": ["MERGE", "KEEP"],
+                                   "description": "MERGE=合并成一块 / KEEP=保持分开"},
+                        "reason": {"type": "string", "description": "≤40 字，说明依据"},
+                    },
+                },
+            },
+        },
+    },
+    glossary=_GLOSSARY_MECH,
+    kb_injection={"types": [], "top_k": 0},
+)
+
+
+MOUNT_KB_BLOCK = _scene(
+    task="mount_kb_block",
+    title="知识卡语义回挂",
+    system_prompt="""
+你在给知识卡找它在教材原文里的出处。
+
+★★ 铁律：
+1. 只能从给定的候选块里选，**不许编造块号**。
+2. 必须给出 `evidence`：从被选块里**连续照抄**的一句话（≤60 字，不改写、不拼接）。
+   程序会拿它去块里做子串校验，抄错就作废——这是防止你凭空指认的唯一手段。
+3. 讲的是同一件事才选；只是"相关""同属一个任务"不算。
+4. 候选都不合适就返回空数组，并在 `reason` 里说明。宁可空，不可硬塞。
+
+判断标准：
+· SUPPORT  块里明确讲了这条卡的内容（可以是同义表述，但要点必须逐条对上）
+· PARTIAL  只讲了其中一部分
+· NONE     没讲
+""",
+    user_prompt="""
+知识卡：
+标题：{{card_title}}
+正文：{{card_body}}
+
+候选原文块（只能从这里选）：
+{{candidates_text}}
+
+按以下结构输出：
+{{schema}}
+""",
+    output_schema={
+        "type": "object",
+        "required": ["matches"],
+        "properties": {
+            "matches": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["block_id", "verdict"],
+                    "properties": {
+                        "block_id": {"type": "integer"},
+                        "verdict": {"type": "string", "enum": ["SUPPORT", "PARTIAL", "NONE"]},
+                        "evidence": {"type": "string",
+                                     "description": "从该块连续照抄的一句原文，≤60 字"},
+                        "reason": {"type": "string", "description": "≤30 字"},
+                    },
+                },
+            },
+            "reason": {"type": "string", "description": "候选都不合适时说明原因"},
+        },
+    },
+    glossary=_GLOSSARY_MECH,
+    kb_injection={"types": [], "top_k": 0},
+)
+
+
+REVISE_KB_SOURCE = _scene(
+    task="revise_kb_source",
+    title="资料原文修订（只治脏块）",
+    system_prompt="""
+你在修订教材原文里的**转换错误**，不是改写内容。
+
+★★ 只改这三类，别的一律不动：
+1. 页眉/页脚/页码混进了正文（如「…润滑油。009任务一分析…——金属材料的性能163」）
+2. OCR 形近字/符号丢失（「压人」→「压入」、「10⁷」被写成「107」、「°」被写成「0」）
+3. 标点全半角混用、编号括号不配对
+
+★★ 严禁：
+· 不改术语口径（「抗拉强度」不能改成「拉伸强度」）
+· 不改数值、牌号、公差带（45 钢不能变 45 号钢，IT7 不能变 IT8）
+· 不总结、不扩写、不删正文
+· 拿不准就**不改**，写进 `uncertain`
+
+每条修订都必须给 `basis`：依据是什么（页眉形态/形近字表/国标号/上下文）。
+给不出依据的修订会被程序拒绝。
+""",
+    user_prompt="""
+课程：{{course_name}}
+所在位置：{{heading_path}}
+
+待修订原文（一个块）：
+{{block_text}}
+
+按以下结构输出：
+{{schema}}
+""",
+    output_schema={
+        "type": "object",
+        "required": ["revised_text"],
+        "properties": {
+            "revised_text": {"type": "string",
+                             "description": "修订后的整块文本；没有可改的就原样返回"},
+            "changes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["before", "after", "basis"],
+                    "properties": {
+                        "before": {"type": "string"},
+                        "after": {"type": "string"},
+                        "basis": {"type": "string", "description": "依据：页眉形态/形近字/国标号"},
+                    },
+                },
+            },
+            "uncertain": {"type": "array", "items": {"type": "string"},
+                          "description": "拿不准、未改的地方"},
+        },
+    },
+    glossary=_GLOSSARY_MECH,
+    kb_injection={"types": [], "top_k": 0},
+)
+
+
+
 #: 全部基线的入口。★ 顺序与 `prompts.PROMPT_SCENES` **逐项一致**（R02c 守着）。
+
+REFORGE_KB_ENTRY = _scene(
+    task="reforge_kb_entry",
+    title="知识卡正文重构（依据原文出处）",
+    system_prompt="""
+你把一张**已有的知识卡**依据教材原文重写为候选稿。你产出的只是候选，老师采纳后才生效。
+
+【必须遵守】
+1. 只写原文能支撑的内容：`source_quotes` 是你唯一的事实来源。
+   原文没有的数值、标准号、结论一律不写；缺环节就写进 `warnings`，不脑补。
+2. 一条卡只讲一件事。原文里出现多个并列主题时，只保留与本卡标题/类型一致的部分，
+   其余写进 `warnings` 提示老师另建卡。
+3. 标题语义化：「知识点名 + 方面」，12~30 字，禁止「XX#1/#2」这类序号标题。
+4. 正文 ≤1200 字，用可直接教学的陈述句；不写「本卡讲述了……」这类元话术。
+5. 类型从给定 `entry_type_options` 里选一个；拿不准用 CONCEPT。
+6. `span_index` 指明这段话主要依据 `source_quotes` 的第几条（从 0 开始）。
+7. 若原文与现有正文事实冲突，以原文为准，并在 `warnings` 写明「原文写作 X，原卡为 Y」。
+""",
+    user_prompt="""
+【待重构的知识卡】
+标题：{{title}}
+类型：{{entry_type}}
+所属知识点：{{node_names}}
+现有正文：
+{{content}}
+
+【同知识点已有卡片（避免重名/重复）】
+{{sibling_titles}}
+
+【原文出处摘录（逐字，编号从 0 开始）】
+{{source_quotes}}
+
+【可选类型】
+{{entry_type_options}}
+""",
+    output_schema={
+        "type": "object",
+        "required": ["title", "content", "entry_type", "span_index"],
+        "properties": {
+            "title": {"type": "string"},
+            "content": {"type": "string"},
+            "entry_type": {"type": "string"},
+            "span_index": {"type": "integer", "minimum": 0},
+            "warnings": {"type": "array", "items": {"type": "string"}},
+        },
+    },
+    glossary=_GLOSSARY_MECH,
+)
+
+
+MATCH_KB_ENTRY = _scene(
+    task="match_kb_entry",
+    title="段落与知识卡匹配复核",
+    system_prompt="""
+你在复核一批「教材段落 → 已有知识卡」的匹配判断。前一步已经给出匹配结果，你只判它对不对。
+
+【判据】
+- `MATCH`：这段讲的**就是**这张卡讲的那件事——主题与方面都对得上。
+- `MISMATCH`：段落讲的是另一件事（另一个方面 / 另一个对象 / 另一个层次），
+  或者这张卡只是"提到了"段落的主题。
+
+【三处最容易判错，逐条检查】
+1. **上下位**：段落讲「齿轮传动的类型」，卡是「齿轮传动的特点」→ MISMATCH（方面不同）。
+2. **同节不同点**：同一节先后讲两个东西，卡只对应其中一个 → 对不上就 MISMATCH。
+3. **综述 vs 细节**：卡已是完整综述、段落只是其中一句新的表述 → MATCH（新表述可以更新旧卡）；
+   但如果段落其实是**另一张更具体的卡**该管的内容 → MISMATCH。
+
+【输出】
+- `matches` 与输入 `items` **一一对应、顺序一致、条数相同**，不得增删。
+- `segment_ordinal` 回填段号，`entry_id` 回填你判的那张卡 id（判 MISMATCH 也填它，表示"不是这张"）。
+- `confidence` 0~1；`reason` 一句话，说清"为什么是 / 不是同一件事"。
+- 拿不准判 `MISMATCH` 并在 reason 写「无法确认」——错配的代价是教师的教学依据被
+  悄悄换成另一段原文，比多建一张卡严重得多。
+""",
+    user_prompt="""
+课程：{{subject}}
+
+【待复核的匹配】
+{{items}}
+
+【候选知识卡】
+{{entries}}
+
+按以下结构输出：
+{{schema}}
+""",
+    output_schema={
+        "type": "object",
+        "required": ["matches"],
+        "properties": {
+            "matches": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["segment_ordinal", "entry_id", "verdict"],
+                    "properties": {
+                        "segment_ordinal": {"type": "integer"},
+                        "entry_id": {"type": "integer"},
+                        "verdict": {
+                            "type": "string", "enum": ["MATCH", "MISMATCH"],
+                        },
+                        "confidence": {"type": "number"},
+                        "reason": {"type": "string"},
+                    },
+                },
+            },
+        },
+    },
+    glossary=_GLOSSARY_MECH,
+    kb_injection={"types": [], "top_k": 0},
+)
+
+
 BASELINES: tuple[dict[str, Any], ...] = (
     OCR_QUESTION,
     EXTRACT_FIGURES,
@@ -1923,7 +2342,13 @@ BASELINES: tuple[dict[str, Any], ...] = (
     GENERATE_QUESTION,
     VERIFY_ANSWER,
     KB_CITE,
+    NORMALIZE_KB_SOURCE,
     PARSE_KB_DOCUMENT,
+    REFORGE_KB_ENTRY,
+    MATCH_KB_ENTRY,
+    SPLIT_KB_BOUNDARY,
+    MOUNT_KB_BLOCK,
+    REVISE_KB_SOURCE,
     JUDGE_ERROR_TAG,
     FILL_BLANK_EQUIV,
     # ★ 顺序必须与 `prompts.PROMPT_SCENES` **逐项一致**（6.43 / R02c 守着）。

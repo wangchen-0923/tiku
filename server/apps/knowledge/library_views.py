@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from django.db.models import QuerySet
@@ -45,6 +46,9 @@ from apps.knowledge.models import (
     KnowledgeEntryBlockRef,
     KnowledgeSourceBlock,
     QuestionEvidenceRef,
+    KnowledgeEntry,
+    KnowledgeEntryNode,
+    Task,
 )
 from apps.knowledge.serializers import (
     KnowledgeDocumentCommitSerializer,
@@ -57,6 +61,9 @@ from apps.knowledge.serializers import (
     KnowledgeEvidenceTraceSerializer,
     KnowledgeSegmentErrorSerializer,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 def _org_id(request: Request) -> int:
@@ -177,21 +184,43 @@ class KnowledgeDocumentListCreateView(APIView):
             #   无法往公共课程（只读模板）放资料，只能先挂载副本——过度限制。
             course=_must_course(org_id, v["course_id"], request.user),
         )
-        # ★ 上传即抽取+切块（R60：首次 extract 的 EXTRACTED 时写 full_text_sha256）。
-        result = KnowledgeLibraryService.extract_and_chunk(
-            org_id=org_id, document_id=kdoc.pk,
-            full_text=doc_extract.text,
-            page_char_counts=doc_extract.page_char_counts or None,
-            needs_ocr=bool(getattr(doc_extract, "warnings", None)
-                           and any("扫描" in w for w in doc_extract.warnings)),
+        # ★ 2026-12-05：抽取后**先 AI 整理、再切块**。整理要分片多次调模型，
+        #   同步跑必然超时，所以走后台任务；切块在任务成功后才发生。
+        from apps.knowledge.normalize_job import submit as submit_normalize
+
+        kdoc.full_text = doc_extract.text
+        kdoc.char_count = len(doc_extract.text)
+        kdoc.save(update_fields=["full_text", "char_count", "updated_at"])
+        # ★ 2026-12-06（方案 49 §B6.4 第一道闸）：同内容重复上传 → **提示不拒绝**。
+        #   老师可能故意重传（换课程/换可见性），拦住会堵死正常操作；
+        #   但不提示会白花一次 AI 整理（实测 128 次调用里已有重复）。
+        dup_hint = KnowledgeLibraryService.find_duplicate_document(
+            org_id=org_id, raw_text=doc_extract.text, exclude_id=kdoc.pk,
         )
-        # ★ extract_and_chunk 内部重新查了 doc 实例并写库，本视图的 kdoc
-        #   还是创建时的 PENDING 快照——不刷新会把陈旧状态回给前端（实测抓到）。
+        run_id = submit_normalize(
+            org_id=org_id, document_id=kdoc.pk,
+            raw_text=doc_extract.text,
+            page_char_counts=doc_extract.page_char_counts or None,
+            operator_id=request.user.id,
+        )
         kdoc.refresh_from_db()
         data = document_dict(kdoc)
-        data["extract"] = result
+        data["normalize_run_id"] = run_id
+        data["extract"] = {
+            "document_id": kdoc.pk,
+            "block_count": 0,
+            "normalize_run_id": run_id,
+        }
         data["warnings"] = doc_extract.warnings
-        return created(data, message="资料已上传并完成抽取切块")
+        if dup_hint:
+            data.update(dup_hint)
+            data.setdefault("warnings", [])
+            data["warnings"] = list(data["warnings"]) + [
+                f'这份资料的原文与「{dup_hint["duplicate_of_title"]}」'
+                f'（doc {dup_hint["duplicate_of_document_id"]}）完全相同，'
+                f'可能已经上传过；如确需保留两份可忽略本提示。'
+            ]
+        return created(data, message="资料已上传，正在由 AI 整理原文")
 
 
 # ══════════════════════════════════════════════════════════════
@@ -219,21 +248,28 @@ class KnowledgeDocumentDetailView(APIView):
         if doc is None:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资料不存在")
         data = document_dict(doc)
-        blocks = KnowledgeSourceBlock.objects.filter(
-            document=doc, deleted_at__isnull=True,
-            revision=doc.current_revision,
-        ).order_by("seq")
-        # ★ 检查修复：前端列表逐块渲染 `historical_flags`，这里必须返回，
-        #   否则 P3「旧 revision 等价块标记带出」在资料页恒空（接口却 200）。
-        data["blocks"] = [
-            {
-                **block_dict(b),
-                "historical_flags": flags_for_current_equivalent(
-                    org_id=org_id, block=b,
-                ),
-            }
-            for b in blocks
-        ]
+        # ★★ 2026-12-06（方案 51 §7.3）：资料详情**默认不返回块**。
+        #   实测这一项让响应变成 582 KB（624 块全文），而块 UI 已随方案删除，
+        #   返回它只是把一份没人看的数据塞进每次详情请求。
+        #   `?with_blocks=1` 留给 S6 之前的排障（块表删掉后这个参数一并删）。
+        if str(request.query_params.get("with_blocks") or "") in ("1", "true"):
+            blocks = KnowledgeSourceBlock.objects.filter(
+                document=doc, deleted_at__isnull=True,
+                revision=doc.current_revision,
+            ).order_by("seq")
+            data["blocks"] = [
+                {
+                    **block_dict(b),
+                    "historical_flags": flags_for_current_equivalent(
+                        org_id=org_id, block=b,
+                    ),
+                }
+                for b in blocks
+            ]
+        else:
+            data["blocks"] = []
+            #: 段数在详情里给一个数（前端要显示"知识点段 N 个"），不回正文。
+            data["segment_count"] = doc.segment_count
         nodes = doc.document_nodes.select_related("node").order_by("id")
         data["nodes"] = [
             {"id": n.node_id, "name": n.node.name, "source": n.source}
@@ -308,11 +344,18 @@ class KnowledgeDocumentExtractView(APIView):
             if not (full_text or "").strip():
                 raise ValidationFailed(detail="必须提供 file 或 text 才能抽取")
 
-        result = KnowledgeLibraryService.extract_and_chunk(
-            org_id=org_id, document_id=pk, full_text=full_text,
-            page_char_counts=page_counts,
+        # ★ 2026-12-05：重新抽取也必须先 AI 整理再切块，走后台任务。
+        from apps.knowledge.normalize_job import submit as submit_normalize
+
+        run_id = submit_normalize(
+            org_id=org_id, document_id=pk, raw_text=full_text,
+            page_char_counts=page_counts, operator_id=request.user.id,
         )
-        return ok(result, message="抽取切块完成")
+        return ok({
+            "document_id": pk,
+            "block_count": 0,
+            "normalize_run_id": run_id,
+        }, message="已受理，正在由 AI 整理原文")
 
 
 class KnowledgeDocumentNodesView(APIView):
@@ -720,3 +763,398 @@ class KnowledgeEvidenceCollectView(APIView):
         })()
         items = EvidenceService.collect(ctx, node_ids)
         return ok({"items": items, "total": len(items)})
+
+
+# ══════════════════════════════════════════════════════════════
+#  块质量治理（2026-12-06，方案 49 §B3）
+# ══════════════════════════════════════════════════════════════
+
+
+class KnowledgeBlockQualityView(APIView):
+    """`GET /documents/{id}/quality/` 块质量总览 + 缺陷清单。
+
+    ★ 为什么必须有这个端点：块质量是**下游校验的前提**（方案 §B5.2：
+      块有错这件事目前系统里完全不可见）。没有界面，老师就无从判断
+      "这条题被判依据不足，到底是模型编的，还是块本身脏"。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        doc = scope_assets(
+            KnowledgeDocument.objects.filter(
+                pk=pk, org_id=org_id, deleted_at__isnull=True),
+            request.user,
+            owner_id=request.query_params.get("owner_id") or None,
+        ).first()
+        if doc is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资料不存在")
+
+        blocks = list(
+            KnowledgeSourceBlock.objects.filter(
+                document=doc, revision=doc.current_revision,
+                deleted_at__isnull=True,
+            ).order_by("seq").values(
+                "id", "seq", "page_no", "char_count",
+                "quality_grade", "quality_defects", "quality_anchors",
+            )
+        )
+        dist = {"A": 0, "B": 0, "C": 0}
+        detail = []
+        for b in blocks:
+            dist[b["quality_grade"] or "A"] = dist.get(b["quality_grade"] or "A", 0) + 1
+            if b["quality_defects"]:
+                detail.append({
+                    "block_id": b["id"], "seq": b["seq"], "page_no": b["page_no"],
+                    "grade": b["quality_grade"],
+                    "defects": [
+                        {"code": d.get("code"), "start": d.get("start"),
+                         "end": d.get("end"), "text": (d.get("text") or "")[:40]}
+                        for d in b["quality_defects"]
+                    ],
+                })
+        return ok({
+            "document_id": doc.pk,
+            "revision": doc.current_revision,
+            "blocks": len(blocks),
+            "grade_dist": dist,
+            # ★ 两个口径分开报（2026-12-06）：`defect_blocks` 是「有标记的块」，
+            #   含 TAIL 这种**零宽信息标记**（块尾是图注/公式，教材常态）；
+            #   `degraded_blocks` 才是「真的降级了」的块（B/C）。
+            #   只报前一个会让老师以为"189 个块有问题"，而其中 187 个是 A 级。
+            "defect_blocks": len(detail),
+            "degraded_blocks": dist.get("B", 0) + dist.get("C", 0),
+            "info_blocks": sum(
+                1 for b in blocks
+                if b["quality_defects"]
+                and all(d.get("code") == "TAIL" for d in b["quality_defects"])
+            ),
+            "items": detail[:200],
+        })
+
+
+class KnowledgeDocumentReviseView(APIView):
+    """`POST /documents/{id}/revise/` 对 B/C 级块跑 AI 修订（**只出建议，不写库**）。
+
+    ★ 边界：本端点返回 `revised_text` 供老师确认，**不直接改块**。
+      理由：块是引文校验的基准，未经确认就改，历史引文会集体失效。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        from apps.knowledge.revise_service import revise_block
+
+        org_id = _org_id(request)
+        doc = KnowledgeDocument.objects.filter(
+            pk=pk, org_id=org_id, deleted_at__isnull=True).select_related("course").first()
+        if doc is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资料不存在")
+        _assert_writable(request, doc)
+
+        limit = min(int(request.data.get("limit") or 20), 50)
+        blocks = list(
+            KnowledgeSourceBlock.objects.filter(
+                document=doc, revision=doc.current_revision,
+                deleted_at__isnull=True,
+            ).exclude(quality_grade="A").order_by("seq")[:limit]
+        )
+        if not blocks:
+            return ok({"document_id": doc.pk, "candidates": 0, "items": []},
+                      message="没有 B/C 级块需要修订")
+
+        items = []
+        for b in blocks:
+            r = revise_block(
+                org_id=org_id,
+                block={"seq": b.seq, "text": b.text,
+                       "heading_path": b.heading_path,
+                       "quality_grade": b.quality_grade,
+                       "quality_defects": b.quality_defects},
+                course_name=doc.course.name if doc.course_id else "",
+                operator_id=request.user.id,
+            )
+            items.append({
+                "block_id": b.pk, "seq": b.seq, "page_no": b.page_no,
+                "grade": b.quality_grade,
+                "accepted": r["accepted"],
+                "partial": r.get("partial", False),
+                "changes": r["changes"],
+                "rejected": r["rejected"],
+                "uncertain": r["uncertain"],
+                "before": (b.text or "")[:400],
+                "after": (r["revised_text"] or "")[:400],
+                "status": (r["call"] or {}).get("status"),
+            })
+        return ok({
+            "document_id": doc.pk,
+            "candidates": len(blocks),
+            "accepted": sum(1 for x in items if x["accepted"]),
+            "items": items,
+        })
+
+
+class KnowledgeSemanticMountView(APIView):
+    """`POST /documents/{id}/mount-semantic/` 对未绑定卡跑 AI 语义回挂。
+
+    ★ 参数：`limit`（本次最多判几条，默认 20 / 上限 50）。
+    ★ 只写 SUPPORT 且证据可反查的；`dry_run=true` 时只返回判定不写库。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        from apps.knowledge.semantic_mount import mount_entries
+
+        org_id = _org_id(request)
+        doc = KnowledgeDocument.objects.filter(
+            pk=pk, org_id=org_id, deleted_at__isnull=True).select_related("course").first()
+        if doc is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资料不存在")
+
+        limit = min(int(request.data.get("limit") or 20), 50)
+        dry = bool(request.data.get("dry_run"))
+
+        blocks = list(KnowledgeSourceBlock.objects.filter(
+            document=doc, revision=doc.current_revision, deleted_at__isnull=True,
+        ).order_by("seq"))
+        # 块 → 任务：用 heading_path 第 2 段（任务标题）分组，按出现顺序对齐库内任务
+        tasks = list(
+            Task.objects.filter(course_id=doc.course_id, deleted_at__isnull=True)
+            .select_related("chapter").order_by("chapter__seq", "seq"))
+        task_names: list[str] = []
+        for b in blocks:
+            parts = [x.strip() for x in (b.heading_path or "").split(" / ") if x.strip()]
+            if len(parts) >= 2 and parts[1] not in task_names:
+                task_names.append(parts[1])
+        order = [(t.chapter.seq, t.seq) for t in tasks]
+        name2tid = {n: tasks[i].pk for i, n in enumerate(task_names) if i < len(tasks)}
+        tid2blocks: dict[int, list] = {}
+        for b in blocks:
+            parts = [x.strip() for x in (b.heading_path or "").split(" / ") if x.strip()]
+            tid = name2tid.get(parts[1]) if len(parts) >= 2 else None
+            if tid:
+                tid2blocks.setdefault(tid, []).append(b)
+
+        bound = {r["entry_id"] for r in KnowledgeEntryBlockRef.objects.filter(
+            block__document=doc, block__revision=doc.current_revision).values("entry_id")}
+        entry_tasks: dict[int, set[int]] = {}
+        for eid, tid in KnowledgeEntryNode.objects.filter(
+            entry__course_id=doc.course_id, entry__deleted_at__isnull=True,
+            node__task_id__isnull=False,
+        ).values_list("entry_id", "node__task_id"):
+            entry_tasks.setdefault(eid, set()).add(tid)
+
+        items = []
+        for e in KnowledgeEntry.objects.filter(
+                course_id=doc.course_id, deleted_at__isnull=True).values("id", "title", "content"):
+            if e["id"] in bound:
+                continue
+            wanted = entry_tasks.get(e["id"]) or set()
+            cands = [b for t in wanted for b in tid2blocks.get(t, [])]
+            if not cands:
+                continue
+            items.append({
+                "entry_id": e["id"], "title": e["title"], "content": e["content"],
+                "candidates": [
+                    {"block_id": b.pk, "text": b.text, "page_no": b.page_no,
+                     "heading_path": b.heading_path}
+                    for b in cands[:8]
+                ],
+            })
+            if len(items) >= limit:
+                break
+
+        if not items:
+            return ok({"document_id": doc.pk, "pending": 0, "written": 0},
+                      message="没有待回挂的知识卡")
+
+        res = mount_entries(org_id=org_id, items=items, operator_id=request.user.id)
+        written = 0
+        if not dry:
+            for r in res["results"]:
+                if r["verdict"] != "SUPPORT" or not r["block_ids"]:
+                    continue
+                entry = KnowledgeEntry.objects.filter(pk=r["entry_id"]).first()
+                if entry is None:
+                    continue
+                for bid in r["block_ids"]:
+                    blk = next((b for b in blocks if b.pk == bid), None)
+                    if blk is None:
+                        continue
+                    KnowledgeEntryBlockRef.objects.get_or_create(
+                        entry=entry, block=blk,
+                        defaults={"org_id": org_id, "seq": blk.seq, "weight": 0.8})
+                    written += 1
+        return ok({
+            "document_id": doc.pk,
+            "pending": len(items),
+            "supported": res["supported"],
+            "errors": res["errors"],
+            "written": written,
+            "dry_run": dry,
+            "results": res["results"][:50],
+        })
+
+
+class KnowledgeDocumentSegmentsView(APIView):
+    """资料的知识点段列表（方案 51 §7.3 资料页）。
+
+    ★ 替代 `blocks/*` 与 `documents/{id}/quality`：资料页只展示
+      「知识点段 N 个 / 候选卡 M 张 / 待采纳 K」，块维度的接口随块一起退场。
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        from apps.knowledge.segments import (
+            ensure_segments,
+            segment_payload,
+            segments_of,
+        )
+
+        org_id = _org_id(request)
+        doc = _get_document(org_id, pk)
+        if not doc.segment_count:
+            # ★ 首次访问补建：老资料没走过新链路，不能让人看到空页面。
+            #   幂等（`(document, revision, ordinal)`），重复访问不会新增。
+            try:
+                ensure_segments(doc, refresh=True)
+            except ValidationFailed:
+                # 切段失败（正文为空/超长）不该让页面 500：返回空列表 +
+                # 明确原因，老师看到的是「为什么没有段」而不是一个红块。
+                logger.exception("资料 %s 切段失败", doc.pk)
+        segs = segments_of(doc)
+        actions: dict[str, int] = {}
+        for s in segs:
+            actions[s.action] = actions.get(s.action, 0) + 1
+        # ★ 分页（默认 200 段）：624 段 × 200 字正文 ≈ 470 KB，
+        #   一次全给会让首屏渲染卡 6–12 秒（实测）。分页只切"渲染量"，
+        #   上面的 total / actions 统计仍按**全量**算——数字必须是真的。
+        try:
+            page = max(1, int(request.query_params.get("page") or 1))
+        except (TypeError, ValueError):
+            page = 1
+        try:
+            size = min(500, max(1, int(request.query_params.get("page_size") or 200)))
+        except (TypeError, ValueError):
+            size = 200
+        full = str(request.query_params.get("full") or "") in ("1", "true")
+        chunk = segs[(page - 1) * size: page * size]
+        return ok({
+            "document_id": doc.pk,
+            "revision": doc.current_revision,
+            "total": len(segs),
+            "actions": actions,
+            "candidates": sum(s.candidate_count for s in segs),
+            "page": page,
+            "page_size": size,
+            "items": [segment_payload(s, full=full) for s in chunk],
+        })
+
+
+class KnowledgeSegmentActionView(APIView):
+    """就地改判一段的卡动作（新建卡 / 更新卡 / 跳过）。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def patch(self, request: Request, pk: int) -> Response:
+        from apps.knowledge.segments import segment_payload, set_segment_action
+
+        org_id = _org_id(request)
+        payload = request.data or {}
+        seg = set_segment_action(
+            org_id=org_id,
+            segment_id=pk,
+            action=str(payload.get("action") or ""),
+            entry_id=payload.get("entry_id"),
+            operator_id=getattr(request.user, "pk", None),
+        )
+        # ★ 改判要留审计：卡动作决定"这段会不会建卡"，
+        #   事后追「这张卡为什么没建」只有审计能回答。
+        from apps.audit.models import AuditAction
+        from apps.audit.services import audit_log
+
+        # ★★ `audit_log` 是 `AuditService` 的**实例**，不是函数 ——
+        #   必须 `audit_log.record(action, target, operator_id, *, org_id=...)`。
+        #   写成 `audit_log(...)` 直接 `TypeError: 'AuditService' object is not callable`
+        #   → 接口 500，而业务数据其实已经写进去了（最坏的一种失败形态）。
+        #   ★ 同一个坑 `paper/services.py:345` 已经记过注释，我仍踩了一次：
+        #     新写审计调用前，先 grep 一处既有用法。
+        audit_log.record(
+            AuditAction.KNOWLEDGE_ENTRY_UPDATE.value,
+            ("knowledge_document_segment", seg.pk),
+            operator_id=getattr(request.user, "pk", None),
+            org_id=org_id,
+            after={"action": seg.action, "matched_entry_id": seg.matched_entry_id},
+            reason="段落卡动作改判",
+        )
+        return ok(segment_payload(seg))
+
+
+class KnowledgeDocumentApplyView(APIView):
+    """`POST /documents/{id}/apply/` 执行段落的卡动作（方案 51 §S4）。
+
+    请求体：
+    ```json
+    {"segment_ids": [12, 13], "limit": 5}
+    ```
+
+    - `segment_ids` 省略 → 按段号顺序取前 `limit` 个 NEW/UPDATE 段；
+    - 响应带 `remaining`，前端循环调用直到它为 0（每批都有明确结果，
+      不用再发明一套任务状态机）。
+
+    ★ 分批不做成异步任务：一批 5 段约 40 秒，落在网关 60 秒内；
+      而异步任务要多一套「状态机 + 轮询 + 断点续跑」，收益不抵复杂度。
+      （上传解析是 600 段 × 8 秒，所以才必须异步——两者规模不同。）
+    """
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        from apps.knowledge.segment_apply import apply_document_segments
+
+        org_id = _org_id(request)
+        doc = _get_document(org_id, pk)
+        _assert_writable(request, doc)
+        payload = request.data or {}
+        raw_ids = payload.get("segment_ids") or []
+        try:
+            seg_ids = [int(x) for x in raw_ids][:50] if raw_ids else None
+        except (TypeError, ValueError):
+            raise ValidationFailed(detail="segment_ids 必须是整数数组")
+        try:
+            limit = int(payload.get("limit") or 5)
+        except (TypeError, ValueError):
+            limit = 5
+
+        res = apply_document_segments(
+            doc, org_id=org_id,
+            operator_id=getattr(request.user, "pk", None),
+            segment_ids=seg_ids, limit=limit,
+        )
+        if res["created"] or res["rewrites"]:
+            # ★ 这两个 import 不能少：`audit_log` / `AuditAction` 只在
+            #   `KnowledgeSegmentActionView` 方法内 import 过，本方法看不到。
+            #   缺了的表现是 `NameError` → 500，而**建卡已经写进库了**——
+            #   前端看到失败、数据其实成功，最难对账的一种失败。
+            from apps.audit.models import AuditAction
+            from apps.audit.services import audit_log
+
+            audit_log.record(
+                AuditAction.KNOWLEDGE_ENTRY_UPDATE.value,
+                ("knowledge_document", doc.pk),
+                operator_id=getattr(request.user, "pk", None),
+                org_id=org_id,
+                after={
+                    "created": len(res["created"]),
+                    "rewrites": len(res["rewrites"]),
+                    "failed": len(res["failed"]),
+                },
+                reason="按段落动作生成知识卡 / 重构候选",
+            )
+        return ok(res, message=(
+            f"新建 {len(res['created'])} 张、生成候选 {len(res['rewrites'])} 条"
+            f"，剩余 {res['remaining']} 段"
+        ))

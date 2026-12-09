@@ -29,7 +29,7 @@ from typing import Any
 
 from rest_framework import serializers
 
-from apps.common.constants import KnowledgeEntryStatus
+from apps.common.constants import KnowledgeEntryStatus, KnowledgeEntryType
 from apps.knowledge.models import (
     Chapter,
     Course,
@@ -598,8 +598,11 @@ class EntryCreateSerializer(serializers.Serializer):
     #: ★ 六段结构已下线。**保留声明只为报错** —— 不声明的话 DRF 会把这个键
     #:   静默丢掉，调用方会以为六段写进去了（201 但内容消失，最坏的一种）。
     structure = serializers.JSONField(required=False)
-    entry_type = serializers.CharField(
-        required=False, allow_blank=True, default="CONCEPT", max_length=30)
+    # ★ 手写接口与 import commit 必须同一口径：非法类型 400，
+    #   不能让 PRINCIPLE / FORMULA 这类前端旧值静默写进库（AI LIMITED 白名单不认）。
+    entry_type = serializers.ChoiceField(
+        required=False, default="CONCEPT",
+        choices=[t.value for t in KnowledgeEntryType])
     source_type = serializers.CharField(
         required=False, allow_blank=True, default="TEACHER_INPUT",
         max_length=30)
@@ -758,7 +761,9 @@ class EntryUpdateSerializer(serializers.Serializer):
     structure = serializers.JSONField(required=False)
     change_note = serializers.CharField(
         required=False, allow_blank=True, max_length=300)
-    entry_type = serializers.CharField(required=False, max_length=20)
+    # ★ 与创建接口同一枚举（见 EntryCreateSerializer 的说明）。
+    entry_type = serializers.ChoiceField(
+        required=False, choices=[t.value for t in KnowledgeEntryType])
     source_type = serializers.CharField(required=False, max_length=20)
     source_ref = serializers.CharField(
         required=False, allow_blank=True, max_length=300)

@@ -23,7 +23,7 @@ from typing import Any
 
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
-from django.db.models import Q
+from django.db.models import Q, Value
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
@@ -1313,6 +1313,10 @@ class KnowledgeEntryVersion(models.Model):
     #: ★ 2026-12-01：`structure` 已删（单段正文）。版本正文看 `content_snapshot`，
     #:   这才是不可变快照的**唯一**事实源；`structure` 当年只是它的结构化重复。
     content_snapshot = models.TextField(_("纯文本快照"), blank=True)
+    #: ★ 2026-12-06（方案 51 §2.3）：出处区间快照。卡改版后老题仍锁旧版，
+    #:   出处不能跟着新表漂移，所以和正文一起冻结在这里。
+    #:   形状：[{document_id, start, end, heading_path, quote, primary}]
+    source_spans = models.JSONField(_("出处区间快照"), default=list, blank=True)
     embedding = models.JSONField(_("版本向量"), null=True, blank=True)
     change_note = models.CharField(_("变更说明"), max_length=300, blank=True)
     created_by = models.ForeignKey(
@@ -1455,6 +1459,20 @@ class DocumentParseStatus(models.TextChoices):
     CANCELED = "CANCELED", "已取消"
 
 
+class DocumentNormalizeStatus(models.TextChoices):
+    """切块前的 AI 原文整理状态（2026-12-05）。
+
+    ★ 与 `parse_status` 分开：整理失败时资料还没有可切块的干净文本，
+      不能复用 EXTRACT_FAILED（那表示文件本身抽不出来）。
+    """
+
+    PENDING = "PENDING", "待整理"
+    RUNNING = "RUNNING", "整理中"
+    DONE = "DONE", "已整理"
+    FAILED = "FAILED", "整理失败"
+    SKIPPED = "SKIPPED", "无需整理"
+
+
 class KnowledgeAssetVisibility(models.TextChoices):
     """资料可见范围（R22）。"""
 
@@ -1509,9 +1527,23 @@ class KnowledgeDocument(SoftDeleteModel):
         _("全文内容哈希"), max_length=64, default="", db_default="",
     )  # R60：首次 extract 的 EXTRACTED 时即写入，reextract 重算
     full_text = models.TextField(_("抽取全文"), default="")
+    #: AI 整理后的 Markdown 正文；切块只读这一份，`full_text` 保留原始抽取结果供追溯。
+    normalized_text = models.TextField(_("AI 整理全文"), default="", blank=True)
+    normalize_status = models.CharField(
+        _("AI 整理状态"), max_length=20, default="PENDING", db_default="PENDING",
+        choices=DocumentNormalizeStatus.choices,
+    )
+    normalized_at = models.DateTimeField(_("AI 整理时间"), null=True, blank=True)
     analysis_batch_ref = models.CharField(
         _("AI 解析批次"), max_length=100, default="", db_default="",
     )
+    #: 知识点段（方案 51 §S4）。★ 段是块的替代物：切分器怎么改，段的字符区间
+    #: 仍指向同一段原文；块靠 `seq` 定位，换参数就全错。
+    segment_count = models.IntegerField(_("知识点段数"), default=0, db_default=0)
+    segment_revision = models.IntegerField(
+        _("段落修订号"), default=0, db_default=0,
+    )
+    segmented_at = models.DateTimeField(_("切段时间"), null=True, blank=True)
     created_by = models.ForeignKey(
         "accounts.User", on_delete=models.SET_NULL, null=True, blank=True,
         related_name="+", verbose_name=_("上传者"),
@@ -1565,6 +1597,38 @@ class KnowledgeSourceBlock(SoftDeleteModel):
         _("证据生命周期"), max_length=16, default="ACTIVE", db_default="ACTIVE",
     )  # ACTIVE / FLAGGED / DEPRECATED
     error_msg = models.TextField(_("最近标记原因"), default="")
+
+    # ── 块质量档案（2026-12-06，方案 49 §B5）──
+    #
+    # ★★ 为什么块自己要有质量档案：块是引文校验的**裁判**。裁判自己错时，
+    #   现状会「照抄错字的引文判 QUOTE_FOUND、纠正错字的判 QUOTE_NOT_FOUND」
+    #   —— 越严格越糟（实测 block 3398「压人/压入」）。所以必须让下游知道
+    #   这个块可信到什么程度、哪一段是脏的。
+    #
+    # ★ 三列都带 `db_default`：迁移窗口期旧 ORM 的 INSERT 不会撞 NOT NULL
+    #   （项目铁律，V-84 的教训）。
+    quality_grade = models.CharField(
+        _("质量分级"), max_length=1, default="A", db_default="A",
+        help_text=_("A 可作裁判 / B 可引用但校验失败不归罪模型 / C 不作裁判"),
+    )
+    #: `[{code, start, end, text}]`。★ 必须带区间：污染中位只占块长 1.7%，
+    #: 块级一刀切会废掉整块正文（实测会连带 859 条引用失去依据）。
+    quality_defects = models.JSONField(
+        _("缺陷带"), default=list, blank=True,
+        # ★★ 必须写 `Value([], ...)` 而不是 `Value("[]", ...)`：
+        #  后者在 PG 侧落成 `'"[]"'::jsonb`（字符串 "[]"），
+        #  `len()` 得 2、`if x:` 恒真 —— 仓库里已踩过一次（common/fields.py 有完整记录）。
+        db_default=Value([], output_field=models.JSONField()),
+    )
+    #: `[{kind, value}]` 锚点清单（牌号 / 标准号 / 公差带 / 数值+单位）。
+    #: 生成侧用它做「事实锚点必须有出处」的校验。
+    quality_anchors = models.JSONField(
+        _("锚点清单"), default=list, blank=True,
+        # ★★ 必须写 `Value([], ...)` 而不是 `Value("[]", ...)`：
+        #  后者在 PG 侧落成 `'"[]"'::jsonb`（字符串 "[]"），
+        #  `len()` 得 2、`if x:` 恒真 —— 仓库里已踩过一次（common/fields.py 有完整记录）。
+        db_default=Value([], output_field=models.JSONField()),
+    )
 
     objects = OrgScopedManager()
 
@@ -1629,6 +1693,293 @@ class KnowledgeEntryBlockRef(models.Model):
 
     def __str__(self) -> str:
         return f"E{self.entry_id}·B{self.block_id}"
+
+
+# ══════════════════════════════════════════════════════════════
+#  4.20 知识卡出处区间（方案 51 · 取代原文块体系）
+# ══════════════════════════════════════════════════════════════
+
+
+class KnowledgeSpanVerifyState(models.TextChoices):
+    """出处区间校验状态。
+
+    ★ `UNRESOLVED` 只允许出现在存量迁移里（并在「出处待修」清单可查）；
+      新建/重构产出的出处必须是 EXACT，否则拒绝入库（不静默降级）。
+    """
+
+    EXACT = "EXACT", "逐字命中"
+    ANCHORED = "ANCHORED", "锚点定位"
+    UNRESOLVED = "UNRESOLVED", "未能定位"
+
+
+class KnowledgeEntrySourceSpan(models.Model):
+    """知识卡 → 教材原文的出处区间（`normalized_text[start:end)`）。
+
+    ★ 这是「原文块」退场后的唯一追溯单元：
+      题目 → 卡版本 → 出处区间 → 原文档，中间不再有 block。
+    ★ 区间落在**整理稿**（`KnowledgeDocument.normalized_text`）上，
+      因为整理稿才是切块与 AI 读到的正文；原始 `full_text` 保留可对照。
+    """
+
+    org = models.ForeignKey(
+        "org.Org", on_delete=models.CASCADE,
+        related_name="knowledge_entry_spans", verbose_name=_("机构"),
+    )
+    entry = models.ForeignKey(
+        KnowledgeEntry, on_delete=models.CASCADE,
+        related_name="source_spans", verbose_name=_("知识卡"),
+    )
+    document = models.ForeignKey(
+        KnowledgeDocument, on_delete=models.PROTECT,
+        related_name="entry_spans", verbose_name=_("资料"),
+    )
+    start = models.IntegerField(_("起始偏移"))
+    end = models.IntegerField(_("结束偏移"))
+    heading_path = models.CharField(
+        _("标题路径"), max_length=500, blank=True, default="",
+    )
+    quote = models.TextField(_("原文摘录"), blank=True, default="")
+    primary = models.BooleanField(_("主出处"), default=False)
+    verify_state = models.CharField(
+        _("校验状态"), max_length=16,
+        choices=KnowledgeSpanVerifyState.choices,
+        default=KnowledgeSpanVerifyState.EXACT,
+    )
+    method = models.CharField(
+        _("定位方式"), max_length=32, blank=True, default="char_offset",
+    )
+    verified_at = models.DateTimeField(_("校验时间"), null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    objects = OrgScopedManager()
+
+    class Meta:
+        db_table = "knowledge_entry_source_span"
+        verbose_name = _("知识卡出处区间")
+        verbose_name_plural = _("知识卡出处区间")
+        constraints = [
+            models.UniqueConstraint(
+                fields=["entry", "document", "start", "end"],
+                name="uq_entry_span",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["org", "entry"], name="idx_kes_org_entry"),
+            models.Index(fields=["document", "start"], name="idx_kes_doc_start"),
+        ]
+
+    def __str__(self) -> str:
+        return f"E{self.entry_id}@{self.document_id}[{self.start}:{self.end}]"
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        # org 从卡派生：调用方漏传时不能静默写空（跨租户会查不到或串租户）
+        if self.entry_id and self.org_id is None:
+            self.org_id = self.entry.org_id
+        super().save(*args, **kwargs)
+
+
+# ══════════════════════════════════════════════════════════════
+#  4.21 知识卡重构候选（方案 51 §2.5 · AI 重构必须可采纳）
+# ══════════════════════════════════════════════════════════════
+
+
+class KnowledgeRewriteStatus(models.TextChoices):
+    PENDING = "PENDING", "待审核"
+    ACCEPTED = "ACCEPTED", "已采纳"
+    REJECTED = "REJECTED", "已驳回"
+    STALE = "STALE", "已过期"
+
+
+class KnowledgeEntryRewrite(models.Model):
+    """一次「依据原文重构正文」的候选（AI 只产候选，采纳才升版）。
+
+    ★★ 采纳的四条硬约束（`RewriteService.accept` 实现，缺一即视为未完成）：
+      1. 版本乐观锁：`entry.current_version_no != base_version_no` → STALE；
+      2. 同版唯一：`(entry, base_version_no)` 最多一条 PENDING；
+      3. 幂等：同一候选二次采纳 → ALREADY_DECIDED，不写第二版；
+      4. 单事务：写版本快照（含 spans）→ 改 entry → 标候选 → 写审计。
+    """
+
+    org = models.ForeignKey(
+        "org.Org", on_delete=models.CASCADE,
+        related_name="knowledge_entry_rewrites", verbose_name=_("机构"),
+    )
+    entry = models.ForeignKey(
+        KnowledgeEntry, on_delete=models.CASCADE,
+        related_name="rewrites", verbose_name=_("知识卡"),
+    )
+    document = models.ForeignKey(
+        KnowledgeDocument, on_delete=models.SET_NULL,
+        null=True, blank=True, related_name="entry_rewrites",
+        verbose_name=_("依据资料"),
+    )
+    base_version_no = models.IntegerField(_("基于版本"))
+    status = models.CharField(
+        _("状态"), max_length=16, choices=KnowledgeRewriteStatus.choices,
+        default=KnowledgeRewriteStatus.PENDING, db_default="PENDING",
+    )
+
+    title_before = models.CharField(_("原标题"), max_length=300, blank=True, default="")
+    content_before = models.TextField(_("原正文"), blank=True, default="")
+    title_after = models.CharField(_("候选标题"), max_length=300, blank=True, default="")
+    content_after = models.TextField(_("候选正文"), blank=True, default="")
+    entry_type_after = models.CharField(
+        _("候选类型"), max_length=20, blank=True, default="",
+    )
+    #: 候选出处：[{document_id, start, end, heading_path, quote, primary}]
+    spans = models.JSONField(_("候选出处"), default=list, blank=True)
+    warnings = models.JSONField(_("提醒"), default=list, blank=True)
+    prompt_version = models.IntegerField(_("提示词版本"), default=0, db_default=0)
+
+    decided_by = models.ForeignKey(
+        "accounts.User", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+", verbose_name=_("处理人"),
+    )
+    decided_at = models.DateTimeField(_("处理时间"), null=True, blank=True)
+    reason = models.CharField(_("驳回原因"), max_length=200, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    objects = OrgScopedManager()
+
+    class Meta:
+        db_table = "knowledge_entry_rewrite"
+        verbose_name = _("知识卡重构候选")
+        verbose_name_plural = _("知识卡重构候选")
+        ordering = ["entry", "-id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["entry", "base_version_no"],
+                condition=Q(status="PENDING"),
+                name="uq_rewrite_pending",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["org", "status", "-created_at"],
+                         name="idx_ker_org_status"),
+            models.Index(fields=["entry", "-id"], name="idx_ker_entry"),
+        ]
+
+    def __str__(self) -> str:
+        return f"E{self.entry_id}·v{self.base_version_no}→{self.status}"
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        if self.entry_id and self.org_id is None:
+            self.org_id = self.entry.org_id
+        super().save(*args, **kwargs)
+
+
+class KnowledgeSegmentAction(models.TextChoices):
+    """段落 → 卡动作（方案 51 §五 第 ③④ 环）。
+
+    ★ `UPDATE` 必须带 `matched_entry`：更新哪张卡是**动作的一部分**，
+      不能只留一个置信度让人猜。
+    """
+
+    PENDING = "PENDING", "待判定"
+    NEW = "NEW", "新建卡"
+    UPDATE = "UPDATE", "更新卡"
+    SKIP = "SKIP", "跳过"
+
+
+class KnowledgeSegmentStatus(models.TextChoices):
+    PENDING = "PENDING", "待解析"
+    PARSED = "PARSED", "已解析"
+    FAILED = "FAILED", "解析失败"
+
+
+class KnowledgeDocumentSegment(models.Model):
+    """资料的知识点段（`normalized_text[char_start:char_end)` 的一节）。
+
+    ★★ 为什么它替代「原文块」而不是块换个名字：
+
+      块（`KnowledgeSourceBlock`）是**切块算法的产物**——同一份资料换一次
+      切块参数就换一套 seq，卡的引用随之悬空。段是**原文的结构单元**
+      （标题路径 + 字符区间），切分器怎么改，区间都指向同一段原文。
+
+      所以：段是持久事实，块是过时中间物。方案 51 §S6 把块表归档删除，
+      段表接住「上传 → 解析 → 建卡/更新卡」的全部定位需求。
+
+    ★ 一个段可以产出 0~N 张卡（`SKIP` 就是 0 张）；
+      卡与段不是外键一对一，卡的真实依据仍由 `KnowledgeEntrySourceSpan`
+      的字符区间表达——段只是「这次解析处理了哪一段」的进度单位。
+    """
+
+    org = models.ForeignKey(
+        "org.Org", on_delete=models.CASCADE,
+        related_name="knowledge_document_segments", verbose_name=_("机构"),
+    )
+    document = models.ForeignKey(
+        KnowledgeDocument, on_delete=models.CASCADE,
+        related_name="segments", verbose_name=_("资料"),
+    )
+    revision = models.IntegerField(_("资料修订号"), default=1, db_default=1)
+    ordinal = models.IntegerField(_("段序号"), default=1, db_default=1)
+    heading_path = models.CharField(
+        _("标题路径"), max_length=500, blank=True, default="",
+    )
+    text = models.TextField(_("段落正文"))
+    char_start = models.IntegerField(_("起始偏移"), default=0, db_default=0)
+    char_end = models.IntegerField(_("结束偏移"), default=0, db_default=0)
+    char_count = models.IntegerField(_("字数"), default=0, db_default=0)
+
+    status = models.CharField(
+        _("解析状态"), max_length=10, default="PENDING", db_default="PENDING",
+        choices=KnowledgeSegmentStatus.choices,
+    )
+    action = models.CharField(
+        _("卡动作"), max_length=10, default="PENDING", db_default="PENDING",
+        choices=KnowledgeSegmentAction.choices,
+    )
+    matched_entry = models.ForeignKey(
+        KnowledgeEntry, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+", verbose_name=_("匹配到的卡"),
+    )
+    confidence = models.FloatField(_("匹配置信度"), default=0.0, db_default=0.0)
+    node_ids = models.JSONField(_("建议知识点"), default=list, blank=True)
+    candidate_count = models.IntegerField(_("产出候选数"), default=0, db_default=0)
+    warnings = models.JSONField(_("提醒"), default=list, blank=True)
+    parsed_at = models.DateTimeField(_("解析时间"), null=True, blank=True)
+    #: 段动作被**执行**过的时间（方案 51 §五 第 ④ 环）。
+    #:
+    #: ★★ 没有它，`apply` 会空转：`_pending_segments` 只按 action 筛，
+    #:   执行完的段动作还是 NEW/UPDATE，下一批又取到它，
+    #:   `remaining` 永远不归零——前端只能靠"60 批上限"硬停，
+    #:   而老师看到的是"处理了 60 次还在跑"。
+    applied_at = models.DateTimeField(_("动作执行时间"), null=True, blank=True)
+    #: 执行结果摘要：`{kind, entry_id|rewrite_id, title}`。
+    #: ★ 存下来是为了界面上能显示「已生成 → 卡 #123」，
+    #:   而不是执行完就什么都没了（老师要点进去才能确认）。
+    applied_result = models.JSONField(_("执行结果"), default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    objects = OrgScopedManager()
+
+    class Meta:
+        db_table = "knowledge_document_segment"
+        verbose_name = _("资料知识点段")
+        verbose_name_plural = _("资料知识点段")
+        constraints = [
+            models.UniqueConstraint(
+                fields=["document", "revision", "ordinal"],
+                name="uq_doc_segment",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["org", "document", "revision"], name="idx_kds_org_doc",
+            ),
+            models.Index(fields=["document", "char_start"], name="idx_kds_doc_start"),
+        ]
+        ordering = ["document_id", "revision", "ordinal"]
+
+    def __str__(self) -> str:
+        return f"D{self.document_id}#{self.ordinal} {self.heading_path[-30:]}"
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        if self.document_id and self.org_id is None:
+            self.org_id = self.document.org_id
+        super().save(*args, **kwargs)
 
 
 class KnowledgeDocumentNode(models.Model):
@@ -1733,9 +2084,19 @@ class QuestionEvidenceRef(models.Model):
         QuestionEntryRef, on_delete=models.CASCADE,
         related_name="evidences", verbose_name=_("题目条目引用"),
     )
+    #: ★ 2026-12-06（方案 51 §S6）：`block` 从 PROTECT 改为**可空 SET_NULL**。
+    #:   块表即将归档删除，PROTECT 会让删表直接失败；而证据的语义
+    #:   已经由 `span`（出处区间）承担——块只是存量兜底。
     block = models.ForeignKey(
-        KnowledgeSourceBlock, on_delete=models.PROTECT,
+        KnowledgeSourceBlock, on_delete=models.SET_NULL,
+        null=True, blank=True,
         related_name="question_evidences", verbose_name=_("依据原文块"),
+    )
+    #: 卡级出处区间（新口径）。与 `block` 二选一，`span` 优先。
+    span = models.ForeignKey(
+        KnowledgeEntrySourceSpan, on_delete=models.SET_NULL,
+        null=True, blank=True,
+        related_name="question_evidences", verbose_name=_("依据出处区间"),
     )
     evidence_quote = models.TextField(_("引文"), default="")
     verify_state = models.CharField(
@@ -1754,12 +2115,26 @@ class QuestionEvidenceRef(models.Model):
         indexes = [
             models.Index(fields=["org", "question_ref"], name="idx_qer_org_ref"),
             models.Index(fields=["block"], name="idx_qer_block"),
+            models.Index(fields=["span"], name="idx_qer_span"),
         ]
 
     def save(self, *args: Any, **kwargs: Any) -> None:
-        # ★ org 从依据块派生：QuestionEntryRef 不带 org，block 才是 tenant 锚点。
-        if self.block_id and self.org_id is None:
-            self.org_id = self.block.org_id
+        # ★ org 从依据派生：QuestionEntryRef 不带 org，
+        #   出处区间 / 原文块才是 tenant 锚点（新口径优先 span）。
+        # ★★ 用 `values_list` 而不是 `self.span.org_id`：后者在
+        #   「传了 span_id 但该行不存在」时抛 `DoesNotExist`——
+        #   2026-12-06 实测就是它把一条证据写入变成了 500。查不到时
+        #   留给 NOT NULL 约束报错（错误信息明确指向 org_id），不在这里吞掉。
+        if self.org_id is None and self.span_id:
+            self.org_id = (
+                KnowledgeEntrySourceSpan.objects.filter(pk=self.span_id)
+                .values_list("org_id", flat=True).first()
+            )
+        if self.org_id is None and self.block_id:
+            self.org_id = (
+                KnowledgeSourceBlock.objects.filter(pk=self.block_id)
+                .values_list("org_id", flat=True).first()
+            )
         super().save(*args, **kwargs)
 
     def __str__(self) -> str:
