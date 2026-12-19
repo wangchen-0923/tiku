@@ -127,6 +127,16 @@ def main() -> int:
             username="citation-teacher", org=org,
             real_name="引用契约验收", role=Role.TEACHER,
         )
+        from apps.questionbank.models import QuestionBank
+
+        bank = QuestionBank.objects.create(
+            org=org, name="引用契约题库", created_by=user,
+        )
+        question = Question.objects.create(
+            org_id=org.pk, bank=bank, stem_text="引用契约测试题",
+            type="SINGLE_CHOICE", status="DRAFT",
+            source_type="AI_GENERATED", created_by_id=user.pk,
+        )
         entry = KnowledgeEntryService.create_entry(
             org_id=org.pk, content="单段正文：配合公差等于孔公差加轴公差。",
             node_ids=[node.pk], title="引用契约知识卡", created_by_id=user.pk,
@@ -135,10 +145,10 @@ def main() -> int:
 
         print("\n【C3 · 不传 section 也能建；重复调用幂等】")
         ref1 = EntryVersionService.add_reference(
-            org_id=org.pk, question_id=22018, entry_version_id=version.pk,
+            org_id=org.pk, question_id=question.pk, entry_version_id=version.pk,
         )
         ref2 = EntryVersionService.add_reference(
-            org_id=org.pk, question_id=22018, entry_version_id=version.pk,
+            org_id=org.pk, question_id=question.pk, entry_version_id=version.pk,
         )
         check("建引用成功", ref1["version_no"] == version.version_no,
               str(ref1.get("version_no")))
@@ -150,7 +160,7 @@ def main() -> int:
         print("\n【C4 · 旧参数 section= 直接报错】")
         try:
             EntryVersionService.add_reference(
-                org_id=org.pk, question_id=22018,
+                org_id=org.pk, question_id=question.pk,
                 entry_version_id=version.pk, section="DEFINITION",
             )
             type_err = None
@@ -167,13 +177,7 @@ def main() -> int:
               str(trace[:1]))
 
         print("\n【C6 · 题目依据区无 section】")
-        question = (
-            Question.objects.filter(org_id=org.pk).first()
-            or Question.objects.filter().order_by("id").first()
-        )
-        if question is None:
-            print("  SKIP 题目依据区 —— 库里没有任何题目，无法挂引用")
-        else:
+        if question is not None:
             asset = Asset.objects.create(
                 org=org, kind=AssetKind.KNOWLEDGE_ATTACH,
                 oss_key=f"cit/{org.pk}/doc.txt", mime="text/plain",
@@ -187,6 +191,12 @@ def main() -> int:
                 org=org, document=doc, seq=1, revision=1,
                 heading_path="第一章 > 一、配合", text="配合公差等于孔公差加轴公差。",
                 char_count=14, sha256="3" * 64,
+            )
+            from apps.knowledge.models import KnowledgeEntryBlockRef
+
+            # 证据归属规则要求 block 真属于被引用卡；旧夹具只造了块，没挂引用。
+            KnowledgeEntryBlockRef.objects.create(
+                org_id=org.pk, entry=entry, block=block, weight=1, seq=1,
             )
             EntryVersionService.add_reference(
                 org_id=org.pk, question_id=question.pk,

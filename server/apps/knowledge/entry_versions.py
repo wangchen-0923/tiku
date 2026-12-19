@@ -139,9 +139,10 @@ class EntryVersionService:
         """
         from apps.questionbank.models import Question
 
-        if not Question.objects.filter(
-            pk=question_id, org_id=org_id, deleted_at__isnull=True,
-        ).exists():
+        question_row = Question.objects.for_org(org_id).filter(
+            pk=question_id, deleted_at__isnull=True,
+        ).first()
+        if question_row is None or question_row.org_id != org_id:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="题目不存在或不属于本机构")
         version = KnowledgeEntryVersion.objects.filter(
             pk=entry_version_id, entry__org_id=org_id,

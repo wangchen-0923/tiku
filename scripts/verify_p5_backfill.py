@@ -120,7 +120,7 @@ def main() -> int:
     check("B3 没有跨课程误绑", not cross,
           f"cross={cross[:5]} unknown={unknown}")
 
-    print("\n【B4 · 证据链可取到块】")
+    print("\n【B4 · 证据链可取到段出处或旧块】")
     node_ids = list(
         KnowledgeEntryNode.objects.filter(entry_id__in=entry_ids)
         .values_list("node_id", flat=True)[:2]
@@ -130,9 +130,9 @@ def main() -> int:
         items = EvidenceService.collect(ctx, node_ids)
         check("B4 collect 有结果", bool(items), f"items={len(items)}")
         if items:
-            check("B4 带 block_id 与正文",
-                  all(i.get("block_id") and i.get("text") for i in items[:3]),
-                  str(items[0].get("block_id")))
+            check("B4 带 span_id/block_id 定位与正文",
+                  all((i.get("span_id") or i.get("block_id")) and i.get("text") for i in items[:3]),
+                  str({k: items[0].get(k) for k in ("span_id", "block_id")}))
     else:
         check("B4 collect（无知识点可抽样，跳过）", True)
 
