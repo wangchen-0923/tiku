@@ -50,6 +50,11 @@ from apps.org.models import Org  # noqa: E402
 
 PASS, FAIL = [], []
 
+#: 进入破坏性“0 条”场景前，第一个真实知识点上的原有卡挂接快照。
+#: 2026-12-19 P0 实测：本脚本曾把 node#1 上新建的 3 张卡的挂接全部删掉，
+#: 只建了自己的 TESTAISVC 条目并在 cleanup 里删掉——原挂接永远回不来。
+_ORIGINAL_LINKS: list[dict] = []
+
 
 def check(name: str, ok: bool, detail: str = "") -> None:
     (PASS if ok else FAIL).append(name)
@@ -70,6 +75,17 @@ def main() -> int:
 def cleanup(org_id: int) -> None:
     KnowledgeEntry._base_manager.filter(
         org_id=org_id, title__startswith="TESTAISVC").delete()
+    if _ORIGINAL_LINKS:
+        # 原挂接可能指向任意真实条目：逐行恢复原权重/source，不清空重造。
+        existing = set(KnowledgeEntryNode._base_manager.filter(
+            node_id__in={r["node_id"] for r in _ORIGINAL_LINKS},
+        ).values_list("entry_id", "node_id"))
+        KnowledgeEntryNode._base_manager.bulk_create(
+            [KnowledgeEntryNode(**r) for r in _ORIGINAL_LINKS
+             if (r["entry_id"], r["node_id"]) not in existing],
+            ignore_conflicts=True,
+        )
+        _ORIGINAL_LINKS.clear()
 
 
 def _run(org_id: int) -> int:
@@ -127,6 +143,14 @@ def _run(org_id: int) -> int:
         print("无知识点，跳过")
         return _summary()
     node = nodes[0]
+
+    # 先快照这个知识点上已有的关联；finally→cleanup 必须原样恢复。
+    # （旧实现直接硬删，P0 真数据上线后把 3 条新建草稿的挂接连根拔掉。）
+    _ORIGINAL_LINKS[:] = list(
+        KnowledgeEntryNode._base_manager.filter(node_id=node.id).values(
+            "org_id", "entry_id", "node_id", "weight", "source",
+        )
+    )
 
     # 先清掉这个知识点上已有的关联，保证「0 条」场景
     # ★ `KnowledgeEntryNode` **没有** `deleted_at`（它不是
