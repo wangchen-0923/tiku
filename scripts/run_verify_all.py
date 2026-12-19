@@ -90,6 +90,10 @@ def _env() -> dict[str, str]:
     e["ZF_STORAGE_ROOT"] = str(ROOT / "server" / ".zf-storage")
     e["PYTHONPATH"] = r"D:\tiku\.devdeps;D:\tiku\server"
     e["PYTHONIOENCODING"] = "utf-8"
+    # Windows 子进程的 text=True 默认按控制台代码页(GBK)解码，而 Node/Python
+    # 校验脚本输出 UTF-8 → UnicodeDecodeError（2026-12-19 基线实测两处）。
+    # 显式开 UTF-8 mode，让所有被调度的 Python 及其子进程用同一编码。
+    e["PYTHONUTF8"] = "1"
     e.pop("ZF_TASK_MODE", None)  # 用默认 inline，别让外部环境改变行为
     return e
 

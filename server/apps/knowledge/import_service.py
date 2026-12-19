@@ -204,7 +204,7 @@ OUTPUT_SCHEMA: dict[str, Any] = {
             "type": ["integer", "string"],
             "description": (
                 "section_action=UPDATE 时必填：从 existing_entries 里选出的卡 id"
-                "（`[E123]` 的 123）。只能填清单里出现过的 id。"
+                "（`[E123]` 的 123），只能填清单里出现过的 id"
             ),
         },
         "section_confidence": {

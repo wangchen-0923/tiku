@@ -339,6 +339,13 @@ SAMPLE_PAYLOAD: dict[str, dict] = {
         "source_quotes": "[0] 含碳量小于 2.11% 的铁碳合金称为钢。",
         "entry_type_options": "CONCEPT / THEOREM / METHOD",
     },
+    # 2026-12-19：match_kb_entry 在 PROMPT_SCENES 里，旧样例字典漏了它 → 渲染检查
+    # KeyError 崩溃。键名必须与 entry_review._build_payload 一致（items/entries）。
+    "match_kb_entry": {
+        "subject": "机械基础",
+        "items": "[S1] 判定：更新 E1「强度的定义」\n原文：强度是指材料抵抗变形和断裂的能力。",
+        "entries": "[E1] CONCEPT | 强度的定义 | 强度是材料抵抗塑性变形或断裂的能力。",
+    },
     # ★ 2026-12-06（方案 49 §B3）：知识库治理三场景的样例。
     #   每个样例必须把模板正文引用到的变量**都给到**，否则渲染会留残留占位符。
     #   ★ 注意：样例的键要**平铺**（`build_context` 把 payload 键提到顶层），
