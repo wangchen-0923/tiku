@@ -218,15 +218,18 @@ class EntryVersionService:
                             ErrorCode.COMMON_VALIDATION_ERROR,
                             detail="原文块不存在或不属于被引用的知识卡",
                         )
+                verify_state = str(ev.get("verify_state") or "UNVERIFIED")
                 evidence, _ = QuestionEvidenceRef.objects.update_or_create(
                     **lookup,
                     defaults={
                         # ★ 显式带 org：`save()` 的派生是兜底，不是主路径
                         "org_id": org_id,
                         "evidence_quote": str(ev.get("evidence_quote") or ""),
-                        "verify_state": str(ev.get("verify_state") or "UNVERIFIED"),
+                        "verify_state": verify_state,
                         "verify_method": str(ev.get("verify_method") or ""),
-                        "verified_at": timezone.now(),
+                        # UNVERIFIED 不是“已验证”：不能写当前时间冒充。只有
+                        # QUOTE_FOUND/QUOTE_NOT_FOUND 这种实际做过核对的才记时间。
+                        "verified_at": timezone.now() if verify_state != "UNVERIFIED" else None,
                         # ★ P1/P2：冻结写入当下的原文和定位；之后 set_spans 删旧 span
                         #   （FK SET_NULL）也不会丢历史依据。空 dict = 旧行待下一次写入补。
                         "locator_snapshot": snapshot_locator(span=span_obj, block=block_obj),

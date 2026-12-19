@@ -257,6 +257,21 @@ def main() -> None:
             er = evidences.first()
             check(er.verified_at is not None, "verified_at 非空（P2 修复点）")
             check(er.verify_state == QUOTE_FOUND, "verify_state 落库正确")
+            from django.db import IntegrityError
+            duplicate_blocked = False
+            try:
+                with transaction.atomic():
+                    QuestionEvidenceRef.objects.create(
+                        org_id=doc.org_id, question_ref_id=er.question_ref_id, span=span0, block=None,
+                        evidence_quote="重复", verify_state="UNVERIFIED",
+                    )
+            except IntegrityError:
+                duplicate_blocked = True
+            check(
+                duplicate_blocked and QuestionEvidenceRef.objects.filter(
+                    question_ref_id=er.question_ref_id, span=span0).count() == 1,
+                "同一 question_ref+span 的重复证据被数据库唯一约束拦住",
+            )
 
             # 幂等：同参重复 add_reference 不追加 evidence
             EntryVersionService.add_reference(
@@ -300,6 +315,9 @@ def main() -> None:
             old_block = KnowledgeSourceBlock._base_manager.filter(
                 org_id=doc.org_id, deleted_at__isnull=True,
             ).order_by("id").first()
+            block_only = KnowledgeSourceBlock._base_manager.filter(
+                org_id=doc.org_id, deleted_at__isnull=True,
+            ).exclude(pk=old_block.pk if old_block else -1).order_by("id").first()
             check(old_block is not None, "存在旧块用于 block-only 兼容")
             from apps.ai.generation import _citation_evidences_for_entry
 
@@ -318,13 +336,15 @@ def main() -> None:
             )
             extra = {}
             if old_block is not None:
+                # 同一 (question_ref, span) 由数据库唯一约束保护，不能再造第二条；
+                # 把已存在的 span 证据同时补上旧块，构造 both 场景。
+                er.block = old_block
+                er.save(update_fields=["block"])
+                extra["both"] = er
+            if block_only is not None:
                 extra["block"] = QuestionEvidenceRef.objects.create(
-                    org_id=doc.org_id, question_ref=cur, block=old_block, span=None,
+                    org_id=doc.org_id, question_ref=cur, block=block_only, span=None,
                     evidence_quote="旧块兼容引文", verify_state="QUOTE_FOUND",
-                )
-                extra["both"] = QuestionEvidenceRef.objects.create(
-                    org_id=doc.org_id, question_ref=cur, block=old_block, span=span0,
-                    evidence_quote="双定位优先 span", verify_state="QUOTE_FOUND",
                 )
             extra["missing"] = QuestionEvidenceRef.objects.create(
                 org_id=doc.org_id, question_ref=cur, block=None, span=None,
@@ -333,14 +353,15 @@ def main() -> None:
             read_all = question_evidences(org_id=doc.org_id, question=question)
             by_eid = {x["evidence_id"]: x for x in read_all["items"]}
             check(len(read_all["items"]) >= 3, "多类证据一次返回不相互覆盖")
-            if old_block is not None:
+            if block_only is not None:
                 b = by_eid.get(extra["block"].pk, {})
                 check(
                     b.get("locator_type") == "block"
-                    and b.get("block_id") == old_block.pk
-                    and b.get("text") == old_block.text,
+                    and b.get("block_id") == block_only.pk
+                    and b.get("text") == block_only.text,
                     "block-only 证据仍返回旧块原文（存量兼容）",
                 )
+            if old_block is not None:
                 both = by_eid.get(extra["both"].pk, {})
                 check(
                     both.get("locator_type") == "span"

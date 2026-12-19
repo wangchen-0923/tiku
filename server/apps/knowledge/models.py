@@ -2120,6 +2120,16 @@ class QuestionEvidenceRef(models.Model):
             models.Index(fields=["block"], name="idx_qer_block"),
             models.Index(fields=["span"], name="idx_qer_span"),
         ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["question_ref", "span"], condition=Q(span__isnull=False),
+                name="uq_qer_ref_span",
+            ),
+            models.UniqueConstraint(
+                fields=["question_ref", "block"], condition=Q(block__isnull=False),
+                name="uq_qer_ref_block",
+            ),
+        ]
 
     def save(self, *args: Any, **kwargs: Any) -> None:
         # ★ org 从依据派生：QuestionEntryRef 不带 org，

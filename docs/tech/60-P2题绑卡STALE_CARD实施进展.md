@@ -154,6 +154,23 @@ span 被换或 task 表删除而变化。旧 `locator_snapshot={}` 的2条现有
   水位线一致；`pnpm typecheck` + Vite build通过；本地服务重启 code_stamp=1797702100.626。
 - 尚无自动化浏览器截图回归；题详情只读态、loadCardScope失败重试、审核页直接重绑/解绑处理仍未做。
 
+## 证据唯一约束与 verified_at 语义（2026-12-20）
+
+- `QuestionEvidenceRef.Meta.constraints` 新增两条部分唯一约束（迁移
+  `knowledge.0024_evidence_ref_unique_locator`，已本地应用）：
+  - `uq_qer_ref_span (question_ref,span) WHERE span IS NOT NULL`
+  - `uq_qer_ref_block (question_ref,block) WHERE block IS NOT NULL`
+  并发写同一题同一出处不再能堆重复证据；无定位行（两者NULL）不受限。
+- `EntryVersionService.add_reference`：`verified_at` 仅对 `QUOTE_FOUND/QUOTE_NOT_FOUND`
+  这类实际做过核对的写当前时间；`UNVERIFIED` 写 NULL，不再把“未验证”冒充已验证时间。
+- `verify_p2_evidence.py` 新增事务内重复 span 证据断言：嵌套 atomic 捕获 IntegrityError，
+  条数仍1。为满足新约束，原「both」夹具改为在已有 span 证据上补旧 block，
+  另一个 block-only 证据用另一块，不再造重复行。PASS 50→**51/0**。
+- 同跑 `verify_card_level`23/0、`verify_card_ref_stale`11/0、`verify_card_search`8/0、
+  `verify_ai_generation`56/0、`verify_ai_explanation`19/0；水位线一致；
+  `makemigrations --check`无变更；本地迁移0024已应用。
+- 旧2条 QUOTE_FOUND block-only 证据 verified_at 本来为空，属历史数据，本轮不伪造补写。
+
 ## 题详情依据卡 UI 可恢复性（2026-12-20）
 
 - `QuestionDetailDrawer` 依据卡读取异常不再静默清空后消失：新增 `cardError`，
