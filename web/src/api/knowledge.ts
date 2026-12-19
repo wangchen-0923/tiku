@@ -1600,25 +1600,25 @@ export async function collectEvidence(nodeIds: number[]): Promise<{
 }
 
 // ══════════════════════════════════════════════════════════════
-//  块质量治理（2026-12-06，方案 49 §B3）
+//  文档质量体检（2026-12-20 P1 已从块切到段；历史函数名保留兼容）
 // ══════════════════════════════════════════════════════════════
 
-/** 块质量总览 + 缺陷清单。★ 老师据此判断"依据不足"是模型问题还是块问题。 */
+/** 段质量总览 + 缺陷清单；`segments/grade_dist` 是 P1 段口径。 */
 export interface BlockQualityOverview {
   document_id: number
   revision: number
-  blocks: number
+  segments: number
   grade_dist: Record<string, number>
-  /** 有缺陷标记的块（含 TAIL 这种零宽信息标记） */
-  defect_blocks: number
-  /** 真的降级了的块（B/C）—— 与上面分开报，避免"189 个块有问题"的误读 */
-  degraded_blocks: number
-  /** 只有 TAIL 标记的块：块尾是图注/表格/公式，教材常态，不影响判定 */
-  info_blocks: number
+  /** 有缺陷标记的段（含 TAIL 这种零宽信息标记） */
+  defect_segments: number
+  /** 真的降级了的段（B/C） */
+  degraded_segments: number
+  /** 只有 TAIL 标记的段：段尾是图注/表格/公式，教材常态，不影响判定 */
+  info_segments: number
   items: Array<{
-    block_id: number
-    seq: number
-    page_no: number | null
+    segment_id: number
+    ordinal: number
+    heading_path: string
     grade: string
     defects: Array<{ code: string; start: number; end: number; text: string }>
   }>

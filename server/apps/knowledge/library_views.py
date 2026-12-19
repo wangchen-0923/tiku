@@ -773,11 +773,12 @@ class KnowledgeEvidenceCollectView(APIView):
 
 
 class KnowledgeBlockQualityView(APIView):
-    """`GET /documents/{id}/quality/` 块质量总览 + 缺陷清单。
+    """`GET /documents/{id}/quality/` 段质量总览 + 缺陷清单（P1 读路径已迁段）。
 
-    ★ 为什么必须有这个端点：块质量是**下游校验的前提**（方案 §B5.2：
-      块有错这件事目前系统里完全不可见）。没有界面，老师就无从判断
-      "这条题被判依据不足，到底是模型编的，还是块本身脏"。
+    ★ 2026-12-20（P1）：读的已是当前 revision 的 `KnowledgeDocumentSegment`，
+      不再查询/依赖 `KnowledgeSourceBlock`。判据仍是同一个纯函数
+      `block_scan.scan_block(seg.text)`，所以新旧文本的 A/B/C、缺陷区间、锚点同源。
+      URL 与历史 view 名保留给调用方迁移；响应字段用 segments / *_segments。
     """
 
     permission_classes = [IsAuthenticated, IsTeacherAccount]
@@ -793,45 +794,45 @@ class KnowledgeBlockQualityView(APIView):
         if doc is None:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="资料不存在")
 
-        blocks = list(
-            KnowledgeSourceBlock.objects.filter(
+        from apps.knowledge.block_scan import scan_block
+        from apps.knowledge.models import KnowledgeDocumentSegment
+
+        segments = list(
+            KnowledgeDocumentSegment.objects.filter(
                 document=doc, revision=doc.current_revision,
-                deleted_at__isnull=True,
-            ).order_by("seq").values(
-                "id", "seq", "page_no", "char_count",
-                "quality_grade", "quality_defects", "quality_anchors",
-            )
+            ).order_by("ordinal").only("id", "ordinal", "heading_path", "text")
         )
         dist = {"A": 0, "B": 0, "C": 0}
         detail = []
-        for b in blocks:
-            dist[b["quality_grade"] or "A"] = dist.get(b["quality_grade"] or "A", 0) + 1
-            if b["quality_defects"]:
+        info = 0
+        for seg in segments:
+            grade, defects, _anchors = scan_block(seg.text)
+            dist[grade] = dist.get(grade, 0) + 1
+            if defects:
                 detail.append({
-                    "block_id": b["id"], "seq": b["seq"], "page_no": b["page_no"],
-                    "grade": b["quality_grade"],
+                    "segment_id": seg.pk, "ordinal": seg.ordinal,
+                    "heading_path": seg.heading_path, "grade": grade,
                     "defects": [
                         {"code": d.get("code"), "start": d.get("start"),
                          "end": d.get("end"), "text": (d.get("text") or "")[:40]}
-                        for d in b["quality_defects"]
+                        for d in defects
                     ],
                 })
+                if all(d.get("code") == "TAIL" for d in defects):
+                    info += 1
         return ok({
             "document_id": doc.pk,
             "revision": doc.current_revision,
-            "blocks": len(blocks),
+            "segments": len(segments),
             "grade_dist": dist,
             # ★ 两个口径分开报（2026-12-06）：`defect_blocks` 是「有标记的块」，
             #   含 TAIL 这种**零宽信息标记**（块尾是图注/公式，教材常态）；
             #   `degraded_blocks` 才是「真的降级了」的块（B/C）。
             #   只报前一个会让老师以为"189 个块有问题"，而其中 187 个是 A 级。
-            "defect_blocks": len(detail),
-            "degraded_blocks": dist.get("B", 0) + dist.get("C", 0),
-            "info_blocks": sum(
-                1 for b in blocks
-                if b["quality_defects"]
-                and all(d.get("code") == "TAIL" for d in b["quality_defects"])
-            ),
+            #   P1 后统计单位改为段，字段名同步为 *_segments；口径不变。
+            "defect_segments": len(detail),
+            "degraded_segments": dist.get("B", 0) + dist.get("C", 0),
+            "info_segments": info,
             "items": detail[:200],
         })
 
