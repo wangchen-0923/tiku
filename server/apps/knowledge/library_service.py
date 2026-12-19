@@ -1322,11 +1322,12 @@ def _recompute_entries_for_document(doc: KnowledgeDocument) -> int:
 
 
 def question_evidences(*, org_id: int, question: Any) -> dict[str, Any]:
-    """题目「依据」区取数：逐条 `QuestionEvidenceRef` + 块定位/上下文/标记。
+    """题目「依据」区取数：逐条 `QuestionEvidenceRef` + 出处区间/旧块兜底。
 
     ★ 权限由视图层先过 `can_read_content(question)`；这里只做机构收窄。
-    ★ `block` 是 PROTECT：资料软删/整份重建后历史证据仍指向旧块，本函数
-      照常返回（审计需要）；界面按 lifecycle 展示警示，不隐藏。
+    ★ P1：`span` 优先，读原文用 `document.normalized_text[start:end]`；
+      旧 block-only 证据原样返回块上下文与 lifecycle；两条定位都没有时返回
+      `locator_type=missing`（仍保留引文），绝不因 block=None 对 None 取属性而 500。
     """
     from django.db.models import Prefetch
 
@@ -1339,7 +1340,8 @@ def question_evidences(*, org_id: int, question: Any) -> dict[str, Any]:
     evs = QuestionEvidenceRef.objects.filter(
         question_ref__in=refs, org_id=org_id,
     ).select_related(
-        "block__document", "question_ref__entry_version", "question_ref__entry",
+        "block__document", "span__document",
+        "question_ref__entry_version", "question_ref__entry",
     ).prefetch_related(
         Prefetch(
             "block__flags",
@@ -1350,18 +1352,10 @@ def question_evidences(*, org_id: int, question: Any) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     documents: dict[int, dict[str, Any]] = {}
     for ev in evs:
-        block = ev.block
         ref = ev.question_ref
-        bd = block_dict(block, context=True)
-        current_flags = list(bd.pop("flags"))
-        historical = flags_for_current_equivalent(org_id=org_id, block=block)
-        items.append({
+        common = {
             "evidence_id": ev.pk,
             "question_ref_id": ref.pk,
-            # ★ 双口径兼容：`block_id`/`block_text` 与 EvidenceService.trace 同键，
-            #   `id`/`text` 与 block_dict 同键 —— 前端依据区用前者，编辑器用后者。
-            "block_id": block.pk,
-            "block_text": block.text,
             "entry_id": ref.entry_id,
             "entry_title": ref.entry_version.title if ref.entry_version_id else "",
             "entry_version_no": (
@@ -1373,12 +1367,59 @@ def question_evidences(*, org_id: int, question: Any) -> dict[str, Any]:
             "verify_state": ev.verify_state,
             "verified_at": ev.verified_at.isoformat() if ev.verified_at else None,
             "verify_method": ev.verify_method,
-            **bd,
-            "flags": current_flags,
-            "historical_flags": historical,
-        })
-        doc = block.document
-        if doc.pk not in documents and doc.org_id == org_id and \
+        }
+        doc = None
+        if ev.span_id is not None:
+            span = ev.span
+            doc = span.document
+            normalized = doc.normalized_text or ""
+            span_text = (
+                normalized[span.start:span.end]
+                if 0 <= span.start <= span.end <= len(normalized) else ""
+            )
+            items.append({
+                **common,
+                "locator_type": "span",
+                "span_id": span.pk,
+                "document_id": doc.pk,
+                "document_title": doc.title,
+                "heading_path": span.heading_path,
+                "start": span.start,
+                "end": span.end,
+                "text": span_text,
+                "char_count": len(span_text),
+                "span_quote": span.quote,
+                "span_verify_state": span.verify_state,
+                "flags": [],
+                "historical_flags": [],
+            })
+        elif ev.block_id is not None:
+            block = ev.block
+            doc = block.document
+            bd = block_dict(block, context=True)
+            current_flags = list(bd.pop("flags"))
+            historical = flags_for_current_equivalent(org_id=org_id, block=block)
+            items.append({
+                **common,
+                "locator_type": "block",
+                # ★ 双口径兼容：`block_id`/`block_text` 与 EvidenceService.trace 同键，
+                #   `id`/`text` 与 block_dict 同键 —— 旧前端用前者，编辑器用后者。
+                "block_id": block.pk,
+                "block_text": block.text,
+                **bd,
+                "flags": current_flags,
+                "historical_flags": historical,
+            })
+        else:
+            # 两条旧定位都被 SET_NULL（或历史上就没写定位）：不崩、不丢证据引文。
+            items.append({
+                **common,
+                "locator_type": "missing",
+                "text": "",
+                "flags": [],
+                "historical_flags": [],
+            })
+        if doc is not None and doc.pk not in documents and doc.org_id == org_id and \
                 doc.deleted_at is None:
             documents[doc.pk] = {
                 "id": doc.pk,

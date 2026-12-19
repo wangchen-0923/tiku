@@ -269,6 +269,66 @@ def main() -> None:
                 cur is not None and cur.is_current is True,
                 "重复 add_reference 后 is_current 仍为 True（R56 幂等）",
             )
+            # ── P2-D0：题目依据读取与 P1 源区间（含 span-only / 旧 block / 双定位 / 空定位）──
+            from apps.knowledge.library_service import question_evidences
+            from apps.knowledge.models import KnowledgeSourceBlock
+
+            read_span = question_evidences(org_id=doc.org_id, question=question)
+            span_rows = [x for x in read_span["items"] if x.get("locator_type") == "span"]
+            expected_span_text = (doc.normalized_text or "")[span0.start:span0.end]
+            check(len(span_rows) == 1, f"span-only 证据可读且不 500（{len(span_rows)}条）")
+            check(
+                len(span_rows) == 1
+                and span_rows[0].get("span_id") == span0.pk
+                and span_rows[0].get("text") == expected_span_text
+                and span_rows[0].get("document_id") == doc.pk
+                and span_rows[0].get("start") == span0.start
+                and span_rows[0].get("end") == span0.end,
+                "span 证据按 normalized_text[开始:结束] 返回原文与定位",
+            )
+
+            old_block = KnowledgeSourceBlock._base_manager.filter(
+                org_id=doc.org_id, deleted_at__isnull=True,
+            ).order_by("id").first()
+            check(old_block is not None, "存在旧块用于 block-only 兼容")
+            extra = {}
+            if old_block is not None:
+                extra["block"] = QuestionEvidenceRef.objects.create(
+                    org_id=doc.org_id, question_ref=cur, block=old_block, span=None,
+                    evidence_quote="旧块兼容引文", verify_state="QUOTE_FOUND",
+                )
+                extra["both"] = QuestionEvidenceRef.objects.create(
+                    org_id=doc.org_id, question_ref=cur, block=old_block, span=span0,
+                    evidence_quote="双定位优先 span", verify_state="QUOTE_FOUND",
+                )
+            extra["missing"] = QuestionEvidenceRef.objects.create(
+                org_id=doc.org_id, question_ref=cur, block=None, span=None,
+                evidence_quote="定位缺失但仍保留引文", verify_state="UNVERIFIED",
+            )
+            read_all = question_evidences(org_id=doc.org_id, question=question)
+            by_eid = {x["evidence_id"]: x for x in read_all["items"]}
+            check(len(read_all["items"]) >= 3, "多类证据一次返回不相互覆盖")
+            if old_block is not None:
+                b = by_eid.get(extra["block"].pk, {})
+                check(
+                    b.get("locator_type") == "block"
+                    and b.get("block_id") == old_block.pk
+                    and b.get("text") == old_block.text,
+                    "block-only 证据仍返回旧块原文（存量兼容）",
+                )
+                both = by_eid.get(extra["both"].pk, {})
+                check(
+                    both.get("locator_type") == "span"
+                    and both.get("span_id") == span0.pk
+                    and both.get("text") == expected_span_text,
+                    "span+block 同时存在时优先返回 span",
+                )
+            miss = by_eid.get(extra["missing"].pk, {})
+            check(
+                miss.get("locator_type") == "missing"
+                and miss.get("evidence_quote") == "定位缺失但仍保留引文",
+                "无定位证据返回 missing + 引文，不崩不丢",
+            )
 
             # ── P2-C：collect 从 BlockRef 取块 ──
             ctx = _Ctx()

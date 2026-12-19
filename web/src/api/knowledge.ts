@@ -1325,10 +1325,9 @@ export interface KnowledgeSourceBlockItem {
 }
 
 /** 题目「依据」区逐条证据（P3：`GET /questions/{id}/evidences/`）。 */
-export interface QuestionEvidenceItem extends KnowledgeSourceBlockItem {
-  /** 与 EvidenceService.trace 同口径的别名（block_dict 用 id/text）。 */
-  block_id: number
-  block_text: string
+interface QuestionEvidenceBase {
+  /** P1：新证据定位在原文 span，旧证据兼容 block；两者都无时 missing。 */
+  locator_type: 'block' | 'span' | 'missing'
   evidence_id: number
   question_ref_id: number
   entry_id: number | null
@@ -1340,7 +1339,38 @@ export interface QuestionEvidenceItem extends KnowledgeSourceBlockItem {
   verify_state: 'QUOTE_FOUND' | 'QUOTE_NOT_FOUND' | 'UNVERIFIED'
   verified_at: string | null
   verify_method: string
+  flags?: KnowledgeBlockFlagItem[]
+  historical_flags?: KnowledgeBlockFlagItem[]
 }
+/** 旧块证据，字段与迁移前完全一致。 */
+export interface QuestionEvidenceBlock extends QuestionEvidenceBase, KnowledgeSourceBlockItem {
+  locator_type: 'block'
+  /** 与 EvidenceService.trace 同口径的别名（block_dict 用 id/text）。 */
+  block_id: number
+  block_text: string
+}
+/** 新口径：原文区间证据，不再伪造 seq/块号。 */
+export interface QuestionEvidenceSpan extends QuestionEvidenceBase {
+  locator_type: 'span'
+  span_id: number
+  document_id: number
+  document_title: string
+  heading_path: string
+  start: number
+  end: number
+  text: string
+  char_count: number
+  span_quote: string
+  span_verify_state: string
+}
+export interface QuestionEvidenceMissing extends QuestionEvidenceBase {
+  locator_type: 'missing'
+  text: string
+}
+export type QuestionEvidenceItem =
+  | QuestionEvidenceBlock
+  | QuestionEvidenceSpan
+  | QuestionEvidenceMissing
 
 export interface QuestionEvidencesResult {
   question_id: number

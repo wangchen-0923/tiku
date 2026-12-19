@@ -1257,18 +1257,24 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
                 <span class="zf-dim">
                   {{ e.entry_title || '知识卡' }}
                   <template v-if="e.entry_version_no">· v{{ e.entry_version_no }}</template>
-                  · 块 #{{ e.seq }}
-                  <template v-if="e.page_no">· 第 {{ e.page_no }} 页</template>
+                  <template v-if="e.locator_type === 'block'">
+                    · 块 #{{ e.seq }}
+                    <template v-if="e.page_no">· 第 {{ e.page_no }} 页</template>
+                  </template>
+                  <template v-else-if="e.locator_type === 'span'">
+                    · 原文 {{ e.start }}–{{ e.end }}
+                  </template>
+                  <template v-else>· 出处定位缺失</template>
                 </span>
                 <el-tag
-                  v-if="e.lifecycle !== 'ACTIVE'" size="small" type="warning"
+                  v-if="e.locator_type === 'block' && e.lifecycle !== 'ACTIVE'" size="small" type="warning"
                   effect="plain"
                 >{{ e.lifecycle === 'FLAGGED' ? '切块错误' : '已废弃' }}</el-tag>
               </div>
               <p class="qd__evidence-quote">引文：{{ e.evidence_quote || '（未记录引文）' }}</p>
               <p class="qd__evidence-text">{{ e.text }}</p>
-              <p v-if="e.prev_text" class="qd__evidence-ctx">上文：{{ e.prev_text }}</p>
-              <p v-if="e.next_text" class="qd__evidence-ctx">下文：{{ e.next_text }}</p>
+              <p v-if="e.locator_type === 'block' && e.prev_text" class="qd__evidence-ctx">上文：{{ e.prev_text }}</p>
+              <p v-if="e.locator_type === 'block' && e.next_text" class="qd__evidence-ctx">下文：{{ e.next_text }}</p>
               <p
                 v-for="f in [...(e.flags || []), ...(e.historical_flags || [])]"
                 :key="`${e.evidence_id}-f${f.id}`"
