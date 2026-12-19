@@ -377,6 +377,22 @@ def main() -> None:
                 any(t["evidence_quote"] and t["block_text"] for t in traced),
                 "trace 读到历史引文的原文片段",
             )
+            traced_by_eid = {t["evidence_id"]: t for t in traced}
+            both_trace = traced_by_eid.get(extra["both"].pk, {})
+            check(
+                both_trace.get("locator_type") == "span"
+                and both_trace.get("span_id") == span0.pk
+                and both_trace.get("block_text") == expected_span_text
+                and both_trace.get("span_text") == expected_span_text,
+                "trace 对同时有 block+span 的证据也优先返回 span 原文",
+            )
+            miss_trace = traced_by_eid.get(extra["missing"].pk, {})
+            check(
+                miss_trace.get("locator_type") == "missing"
+                and miss_trace.get("block_text") == ""
+                and miss_trace.get("evidence_quote") == "定位缺失但仍保留引文",
+                "trace 对无定位证据保留引文返回 missing",
+            )
 
             # ── P2-C：answer_unsupported 判据（编造引文 → UNSUPPORTED）──
             from apps.ai.generation import (

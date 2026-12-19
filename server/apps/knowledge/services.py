@@ -2263,20 +2263,32 @@ class EvidenceService:
         for ref in refs:
             block = ref.block
             span = ref.span
-            if block is not None:
-                text = block.text
-            elif span is not None:
-                # ★ 2026-12-06：块的替代物是区间，读原文切片即为证据文本。
+            if span is not None:
+                # ★ P1：与 question_evidences 同口径，有 span 时优先它；
+                #   旧 block 即使还在，也不得遮蔽新的唯一事实源。
                 text = (span.document.normalized_text or "")[span.start:span.end]
+                locator_type = "span"
+                document_id = span.document_id
+            elif block is not None:
+                text = block.text
+                locator_type = "block"
+                document_id = block.document_id
             else:
                 # 两个定位键都没了（资料与块都被物理删）：保留引文本身，
                 # 让人能看到「当时引了什么」，而不是整条消失。
                 text = ""
+                locator_type = "missing"
+                document_id = None
             out.append({
                 "evidence_id": ref.pk,
+                "locator_type": locator_type,
+                "document_id": document_id,
                 "block_id": block.pk if block is not None else None,
                 "span_id": span.pk if span is not None else None,
                 "block_text": text,
+                "span_text": text if span is not None else "",
+                "start": span.start if span is not None else None,
+                "end": span.end if span is not None else None,
                 "evidence_quote": ref.evidence_quote,
                 "verify_state": ref.verify_state,
                 "verified_at": (
