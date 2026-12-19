@@ -126,8 +126,8 @@ def check_nav_shape() -> None:
         ("概览", "Home"),
         ("任务", "TaskCenter"),
         ("题库", "QuestionList"),
-        ("知识体系", "Knowledge"),
-        ("知识库", "KnowledgeBase"),
+        # 2026-12-06：知识体系与知识库合并为单入口「知识库」。
+        ("知识库", "Knowledge"),
         ("真题", "ExamProfile"),
         ("班级", "Classroom"),
         ("试卷", "PaperList"),
@@ -137,7 +137,7 @@ def check_nav_shape() -> None:
         ("设置", "Settings"),
     ]
     check(
-        "一级入口固定 12 项（11 核心 + 公共题审核）且顺序正确",
+        "一级入口固定 11 项（10 核心 + 公共题审核）且顺序正确",
         pairs == expected,
         f"实际: {'|'.join(f'{label}:{name}' for label, name in pairs)}",
     )
@@ -285,8 +285,7 @@ def check_routes() -> None:
         "QuestionList": "题目列表",
         "QuestionMarkDifficulty": "难度打标",
         "ImportPaper": "导入题目",
-        "Knowledge": "知识体系",
-        "KnowledgeBase": "知识库",
+        "Knowledge": "知识库",
         "QuestionMarkKnowledge": "知识点补标",
         "KnowledgeManage": "知识体系管理",
         "Settings": "设置",
