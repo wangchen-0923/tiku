@@ -21,7 +21,7 @@
  *   于是永远选不出题。**这里是唯一能人工补标注的入口。**
  */
 import { ElImageViewer, ElMessage, ElMessageBox } from 'element-plus'
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 
 import * as Q from '@/api/questionbank'
 import type { OptionInput, QuestionDetail } from '@/api/questionbank'
@@ -108,14 +108,60 @@ const cardPickQ = ref('')
 /** 当前题目 id（`load(id)` 写入）：绑/解绑要用它，不能从 props 直接读 */
 const currentId = ref<number | null>(null)
 let cardSeq = 0
+const cardSearchResults = ref<Array<{
+  id: number; title: string; current_version_no?: number; course_name?: string
+}>>([])
+const cardSearchTotal = ref(0)
+const cardSearchLoading = ref(false)
+const cardSearchError = ref('')
+let cardSearchSeq = 0
+let cardSearchTimer: ReturnType<typeof setTimeout> | null = null
 
-const pickableCards = computed(() => {
+const pickableCards = computed<Array<{
+  id: number; title: string; current_version_no?: number; course_name?: string
+}>>(() => {
   const bound = new Set(cardRefs.value.map((r) => r.entry_id))
   const q = cardPickQ.value.trim()
+  if (q) return cardSearchResults.value.filter((c) => !bound.has(c.id))
   return (cardScope.value?.cards ?? [])
     .filter((c) => !bound.has(c.id))
-    .filter((c) => !q || c.title.includes(q))
     .slice(0, 40)
+})
+
+async function searchCards(q: string): Promise<void> {
+  const seq = ++cardSearchSeq
+  cardSearchLoading.value = true
+  cardSearchError.value = ''
+  try {
+    const res = await K.searchKnowledgeCards(q, 20)
+    if (seq !== cardSearchSeq) return
+    cardSearchResults.value = res.items
+    cardSearchTotal.value = res.total
+  } catch (e) {
+    if (seq !== cardSearchSeq) return
+    cardSearchResults.value = []
+    cardSearchTotal.value = 0
+    cardSearchError.value = e instanceof Error ? e.message : '搜索失败'
+  } finally {
+    if (seq === cardSearchSeq) cardSearchLoading.value = false
+  }
+}
+
+watch(cardPickQ, (raw) => {
+  if (cardSearchTimer) clearTimeout(cardSearchTimer)
+  const q = raw.trim()
+  if (!q) {
+    cardSearchSeq += 1
+    cardSearchResults.value = []
+    cardSearchTotal.value = 0
+    cardSearchError.value = ''
+    cardSearchLoading.value = false
+    return
+  }
+  cardSearchTimer = setTimeout(() => void searchCards(q), 250)
+})
+onBeforeUnmount(() => {
+  if (cardSearchTimer) clearTimeout(cardSearchTimer)
 })
 
 async function loadCardScope(id: number): Promise<void> {
@@ -1223,13 +1269,22 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
                 {{ cardPickOpen ? '收起' : '绑定卡' }}
               </el-button>
               <template v-if="cardPickOpen">
-                <el-input v-model="cardPickQ" size="small" placeholder="按标题筛选" style="width: 180px" />
-                <div v-if="pickableCards.length" class="qd__cardlist">
+                <el-input v-model="cardPickQ" size="small" placeholder="搜索全库知识卡" style="width: 180px" />
+                <span v-if="cardPickQ.trim() && !cardSearchLoading" class="zf-dim">
+                  全库匹配 {{ cardSearchTotal }} 张<template v-if="cardSearchTotal > pickableCards.length">，显示前 {{ pickableCards.length }} 张</template>
+                </span>
+                <div v-if="cardSearchLoading" class="zf-dim">搜索中…</div>
+                <div v-else-if="cardSearchError" class="zf-dim">
+                  搜索失败：{{ cardSearchError }}
+                  <el-button link size="small" @click="searchCards(cardPickQ.trim())">重试</el-button>
+                </div>
+                <div v-else-if="pickableCards.length" class="qd__cardlist">
                   <button v-for="c in pickableCards" :key="c.id" class="qd__cardopt" @click="bindCard(c.id)">
                     {{ c.title || `卡 ${c.id}` }}
+                    <template v-if="cardPickQ.trim() && c.current_version_no"> · v{{ c.current_version_no }} · {{ c.course_name || '未归课程' }}</template>
                   </button>
                 </div>
-                <span v-else class="zf-dim">该题绑定的知识点下没有可绑的卡</span>
+                <span v-else class="zf-dim">{{ cardPickQ.trim() ? '没有匹配的 ACTIVE 卡' : '该题绑定的知识点下没有可绑的卡' }}</span>
               </template>
             </div>
           </template>

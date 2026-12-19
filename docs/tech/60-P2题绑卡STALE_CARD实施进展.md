@@ -126,3 +126,20 @@ span 被换或 task 表删除而变化。旧 `locator_snapshot={}` 的2条现有
 
 剩余：错误证据未归属的显式负向用例尚未写；仍可绑定 DRAFT/ARCHIVED；证据唯一约束/并发、
 跨点搜卡、只读态按钮、审核页 STALE 列表、旧块退场、生产未部署。
+
+## 跨任务/跨知识点搜卡（2026-12-20）
+
+- 新增 `KnowledgeEntrySelector.search_active_cards(org_id,user,q)`：
+  同机构、ACTIVE、未软删、`visibility=ORG` 或本人 PERSONAL；标题或正文 `icontains q`。
+  不依赖题目当前绑定的知识点范围，因此能找到别的任务/课程的 ACTIVE 卡。
+- 新增 `GET /api/v1/knowledge/entries/search/?q=&limit=`（默认20，服务端硬夹1..50）：
+  返回 `{q,total,items:[{id,title,entry_type,current_version_no,course_id,course_name}]}`；
+  空 q 返回空，不泄露 DRAFT/其他教师 PERSONAL。
+- 题详情「绑定卡」输入框改为全库搜索（250ms 防抖、序号丢弃过期响应），有结果总数/超限提示、
+  搜索失败可重试；搜索结果显示版本和课程；原 cardScope 推荐仍保留（未输入时）。
+- 新增 `scripts/verify_card_search.py`：真实 API 对 ACTIVE 卡标题搜到、同机构 ACTIVE验证、
+  DRAFT 不出现、空 q空、limit≤50：**PASS 8/0**；`verify_card_level.py`23/0、
+  `verify_card_ref_stale.py`11/0；水位线一致；`pnpm typecheck`+Vite build通过；
+  本地服务重启 code_stamp=1797701788.981。
+- 尚未做：跨校/个人可见性的大样本负向用例；审核页 STALE 列表；把 `loadCardScope` 失败按独立
+  区域展示；只读态隐藏按钮；`add_reference` 归属校验的显式负向用例；遗留块、P0待决、生产部署。

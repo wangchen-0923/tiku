@@ -592,6 +592,20 @@ class KnowledgeEntrySelector:
         return qs.distinct()
 
     @staticmethod
+    def search_active_cards(org_id: int, user, q: str, limit: int = 20):
+        """P2 绑卡搜索：同机构 ACTIVE、ORG 或本人 PERSONAL，标题/正文包含 q。"""
+        from django.db.models import Q
+
+        term = (q or "").strip()
+        if not term:
+            return KnowledgeEntry.objects.none()
+        qs = KnowledgeEntry.objects.filter(
+            org_id=org_id, status=KnowledgeEntryStatus.ACTIVE,
+            deleted_at__isnull=True,
+        ).filter(Q(visibility="ORG") | Q(created_by_id=getattr(user, "pk", None)))
+        return qs.filter(Q(title__icontains=term) | Q(content__icontains=term))
+
+    @staticmethod
     def by_chapter(org_id: int, chapter_id: int) -> QuerySet[KnowledgeEntry]:
         return KnowledgeEntry.objects.for_org(org_id).filter(chapter_id=chapter_id)
 

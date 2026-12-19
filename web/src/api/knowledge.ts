@@ -1821,6 +1821,17 @@ export async function getQuestionCardScope(questionId: number): Promise<CardScop
   return http.get(`/api/v1/knowledge/questions/${questionId}/card-scope/`)
 }
 
+/** 跨任务/跨知识点搜可绑的 ACTIVE 卡（ORG 或本人 PERSONAL）。 */
+export async function searchKnowledgeCards(q: string, limit = 20): Promise<{
+  q: string; total: number
+  items: Array<{
+    id: number; title: string; entry_type: string; current_version_no: number
+    course_id: number | null; course_name: string
+  }>
+}> {
+  return http.get(`/api/v1/knowledge/entries/search/?q=${encodeURIComponent(q)}&limit=${limit}`)
+}
+
 /** 题目当前显式绑定的知识卡（`is_current=True`）。 */
 export async function listQuestionEntryRefs(questionId: number): Promise<Array<{
   id: number

@@ -388,6 +388,37 @@ class QuestionCardScopeView(APIView):
         })
 
 
+class KnowledgeEntrySearchView(APIView):
+    """`GET /knowledge/entries/search/?q=` 跨任务/跨知识点搜可绑的 ACTIVE 卡。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request) -> Response:
+        from apps.knowledge.selectors import KnowledgeEntrySelector
+
+        org_id = _org_id(request)
+        q = (request.query_params.get("q") or "").strip()
+        try:
+            limit = max(1, min(50, int(request.query_params.get("limit") or 20)))
+        except (TypeError, ValueError):
+            limit = 20
+        if not q:
+            return ok({"q": "", "total": 0, "items": []})
+        qs = KnowledgeEntrySelector.search_active_cards(org_id, request.user, q)
+        total = qs.count()
+        rows = qs.select_related("course").order_by("-updated_at", "id")[:limit]
+        return ok({
+            "q": q, "total": total,
+            "items": [{
+                "id": e.pk, "title": e.title or f"卡 {e.pk}",
+                "entry_type": e.entry_type,
+                "current_version_no": e.current_version_no,
+                "course_id": e.course_id,
+                "course_name": e.course.name if e.course_id else "",
+            } for e in rows],
+        })
+
+
 class EntryMasteryView(APIView):
     """卡的使用情况：任务级掌握度 + 引用本卡的题正确率（方案 51 §7.2）。
 
