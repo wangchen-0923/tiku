@@ -143,3 +143,13 @@ span 被换或 task 表删除而变化。旧 `locator_snapshot={}` 的2条现有
   本地服务重启 code_stamp=1797701788.981。
 - 尚未做：跨校/个人可见性的大样本负向用例；审核页 STALE 列表；把 `loadCardScope` 失败按独立
   区域展示；只读态隐藏按钮；`add_reference` 归属校验的显式负向用例；遗留块、P0待决、生产部署。
+
+## 审核页依据待复核列表（2026-12-20）
+
+- 审核页筛选新增「依据待复核」（kind=stale）；`ReviewItem.kind` 扩为 `STALE_CARD`，
+  队列计数新增 `stale`；stale 响应补齐 base/target_version_no 与 warnings 空数组，前端共用类型。
+- 列表行显示「题 #N · 引 v旧 → 卡 v新」；点击该行跳到 `/questions?open=<question_id>` 处理，
+  不进入采纳/驳回动作。`acceptCurrent` 对 STALE_CARD 明确禁止；旧 kind=all 仍未混入 stale。
+- `verify_card_ref_stale.py` 11/0（核对 stale API 与旧 new 队列）、`verify_card_level.py` 23/0；
+  水位线一致；`pnpm typecheck` + Vite build通过；本地服务重启 code_stamp=1797702100.626。
+- 尚无自动化浏览器截图回归；题详情只读态、loadCardScope失败重试、审核页直接重绑/解绑处理仍未做。

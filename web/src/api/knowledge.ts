@@ -1747,7 +1747,7 @@ export interface EntryRewrite {
 }
 
 export interface ReviewItem {
-  kind: 'NEW' | 'REWRITE'
+  kind: 'NEW' | 'REWRITE' | 'STALE_CARD'
   id: number
   entry_id: number
   title: string
@@ -1758,6 +1758,10 @@ export interface ReviewItem {
   nodes?: number[]
   spans?: number
   created_at: string | null
+  question_id?: number
+  ref_version_no?: number
+  current_version_no?: number
+  stale_code?: 'STALE_CARD' | null
 }
 
 export async function listEntrySpans(entryId: number): Promise<EntrySourceSpan[]> {
@@ -1791,9 +1795,9 @@ export async function publishEntry(entryId: number): Promise<{ entry_id: number;
   return http.post(`/api/v1/knowledge/entries/${entryId}/publish/`)
 }
 
-export async function listReviews(kind: 'all' | 'new' | 'rewrite' = 'all'): Promise<{
+export async function listReviews(kind: 'all' | 'new' | 'rewrite' | 'stale' = 'all'): Promise<{
   items: ReviewItem[]
-  counts: { all: number; new: number; rewrite: number }
+  counts: { all: number; new: number; rewrite: number; stale: number }
   total: number
 }> {
   return http.get(`/api/v1/knowledge/reviews/`, { kind })

@@ -8,17 +8,19 @@
  *   - 过期候选（卡已升版）禁用采纳，只能重新生成。
  */
 import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import * as K from '@/api/knowledge'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 
-type Filter = 'all' | 'new' | 'rewrite'
+type Filter = 'all' | 'new' | 'rewrite' | 'stale'
 
 const filter = ref<Filter>('all')
 const items = ref<K.ReviewItem[]>([])
-const counts = ref({ all: 0, new: 0, rewrite: 0 })
+const counts = ref({ all: 0, new: 0, rewrite: 0, stale: 0 })
+const router = useRouter()
 const loading = ref(false)
 const selectedKey = ref('')
 const busy = ref(false)
@@ -63,6 +65,10 @@ async function load() {
 async function loadDetail() {
   const item = selected.value
   if (!item) {
+    detail.value = null
+    return
+  }
+  if (item.kind === 'STALE_CARD') {
     detail.value = null
     return
   }
@@ -111,6 +117,10 @@ async function loadDetail() {
 }
 
 function select(x: K.ReviewItem) {
+  if (x.kind === 'STALE_CARD') {
+    if (x.question_id) router.push({ path: '/questions', query: { open: x.question_id } })
+    return
+  }
   selectedKey.value = keyOf(x)
   loadDetail()
 }
@@ -132,7 +142,7 @@ const diff = computed(() => {
 
 async function acceptCurrent() {
   const item = selected.value
-  if (!item || item.stale || busy.value) return
+  if (!item || item.kind === 'STALE_CARD' || item.stale || busy.value) return
   busy.value = true
   try {
     if (item.kind === 'NEW') {
@@ -222,13 +232,13 @@ onMounted(() => {
     <div class="kbr__bar">
       <div class="seg">
         <button
-          v-for="f in (['all', 'new', 'rewrite'] as Filter[])"
+          v-for="f in (['all', 'new', 'rewrite', 'stale'] as Filter[])"
           :key="f"
           class="segbtn"
           :class="{ active: filter === f }"
           @click="filter = f; load()"
         >
-          {{ f === 'all' ? '全部' : f === 'new' ? '新卡' : '重构' }}
+          {{ f === 'all' ? '全部' : f === 'new' ? '新卡' : f === 'rewrite' ? '重构' : '依据待复核' }}
           <span class="cnt">{{ counts[f] }}</span>
         </button>
       </div>
@@ -248,10 +258,17 @@ onMounted(() => {
             :class="{ active: keyOf(x) === selectedKey }"
             @click="select(x)"
           >
-            <span class="tag" :class="x.kind === 'NEW' ? 'brand' : ''">{{ x.kind === 'NEW' ? '新卡' : '重构' }}</span>
+            <span class="tag" :class="x.kind === 'NEW' ? 'brand' : ''">
+              {{ x.kind === 'NEW' ? '新卡' : x.kind === 'REWRITE' ? '重构' : '依据待复核' }}
+            </span>
             <span class="qrow__title">{{ x.title }}</span>
-            <span class="mono muted">v{{ x.base_version_no }} → v{{ x.target_version_no }}</span>
-            <span v-if="x.stale" class="stale">已过期</span>
+            <span v-if="x.kind === 'STALE_CARD'" class="mono muted">
+              题 #{{ x.question_id }} · 引 v{{ x.ref_version_no }} → 卡 v{{ x.current_version_no }}
+            </span>
+            <template v-else>
+              <span class="mono muted">v{{ x.base_version_no }} → v{{ x.target_version_no }}</span>
+              <span v-if="x.stale" class="stale">已过期</span>
+            </template>
           </button>
           <EmptyState v-if="!items.length" text="没有待审核项" />
         </div>
