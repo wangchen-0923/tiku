@@ -67,9 +67,23 @@ async function loadDetail() {
     return
   }
   if (item.kind === 'NEW') {
-    const entry = await K.getEntry(item.entry_id)
+    const [entry, spans] = await Promise.all([
+      K.getEntry(item.entry_id),
+      K.listEntrySpans(item.entry_id),
+    ])
+    const first = spans[0]
     detail.value = {
-      item, before: '', after: entry.content, warnings: [],
+      item,
+      before: '',
+      after: entry.content,
+      warnings: item.warnings ?? [],
+      span: first
+        ? {
+            document_title: first.document_title || '原文出处',
+            heading_path: first.heading_path || '',
+            quote: first.quote || '',
+          }
+        : undefined,
     }
     return
   }
