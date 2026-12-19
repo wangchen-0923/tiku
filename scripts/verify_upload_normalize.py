@@ -2,9 +2,9 @@
 
 用一份临时 .txt 走 HTTP 上传，验证：
   1) 上传立即返回 normalize_run_id，而不是同步切块；
-  2) 后台整理完成后 normalize_status=DONE、blocks>0、full_text 保留原始文本；
-  3) 新块长度 ≤ MAX_SECTION_CHARS；
-  4) 测试资料/块/任务记录清理干净。
+   2) 后台整理完成后 normalize_status=DONE、当前修订段>0、full_text 保留原始文本；
+   3) 新段长度 ≤ MAX_SECTION_CHARS；
+   4) 测试资料/段/任务记录清理干净。
 
 运行：python scripts/verify_upload_normalize.py
 """
@@ -42,8 +42,10 @@ from apps.knowledge.import_service import (  # noqa: E402
 )
 from apps.knowledge.models import (  # noqa: E402
     KnowledgeDocument,
+    KnowledgeDocumentSegment,
     KnowledgeSourceBlock,
 )
+from apps.knowledge.segments import segments_of  # noqa: E402
 
 PASS = FAIL = 0
 
@@ -103,16 +105,13 @@ def main() -> int:
         check("整理任务到达终态", bool(doc) and doc.normalize_status == "DONE",
               f"{getattr(doc, 'normalize_status', None)}")
         if doc and doc.normalize_status == "DONE":
-            blocks = list(
-                KnowledgeSourceBlock.objects.filter(
-                    document=doc, revision=doc.current_revision,
-                    deleted_at__isnull=True,
-                )
-            )
-            check("整理后切出块", len(blocks) >= 1, str(len(blocks)))
-            check("块长度均 ≤ 上限",
-                  all(b.char_count <= MAX_SECTION_CHARS for b in blocks),
-                  str([b.char_count for b in blocks]))
+            # ★ 2026-12-06 起 extract_and_chunk 已停写原文块、只落知识点段。
+            #   旧脚本查 KnowledgeSourceBlock 永远为 0（不是切分失败）。
+            segments = segments_of(doc)
+            check("整理后切出段", len(segments) >= 1, str(len(segments)))
+            check("段长度均 ≤ 上限",
+                  all(s.char_count <= MAX_SECTION_CHARS for s in segments),
+                  str([s.char_count for s in segments]))
             check("full_text 保留原始抽取文本", "第 1 页" in (doc.full_text or ""))
             check("normalized_text 已落库", bool((doc.normalized_text or "").strip()))
             check("整理稿去掉了页眉页码",
@@ -121,16 +120,17 @@ def main() -> int:
             #   都不该再产出「只有标题层、没有可引用正文」的空壳块——
             #   真库曾出现 32 个（5 个真标题栈），引用压在上面等于引空。
             stacks = [
-                b for b in blocks
+                s for s in segments
                 if _is_heading_stack(Section(
-                    index=b.seq, heading_path=b.heading_path or "",
-                    text=b.text or "", chars=b.char_count))
+                    index=s.ordinal, heading_path=s.heading_path or "",
+                    text=s.text or "", chars=s.char_count))
             ]
-            check("新上传不产生标题栈空壳块", not stacks,
-                  str([(b.id, b.text[:30]) for b in stacks]))
+            check("新上传不产生标题栈空壳段", not stacks,
+                  str([(s.id, s.text[:30]) for s in stacks]))
     finally:
         if doc:
             KnowledgeSourceBlock._base_manager.filter(document=doc).delete()
+            KnowledgeDocumentSegment.objects.filter(document=doc).delete()
             TaskRun.objects.filter(biz_id=doc.pk, kind="KNOWLEDGE_NORMALIZE").delete()
             doc.hard_delete()
             left = KnowledgeDocument._base_manager.filter(pk=doc_id).count()

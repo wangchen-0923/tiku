@@ -1,4 +1,4 @@
-﻿"""A1–A42 验收标准执行器（`P4-07`）。
+"""A1–A42 验收标准执行器（`P4-07`）。
 
 ★★★ 这个脚本存在的理由，和我见过的「验收报告」不一样：
 
@@ -411,15 +411,15 @@ def _chk_a25() -> tuple[str, str]:
                     break
                 # 往返：卷面字母 → 原题字母 → 卷面字母
                 #
-                # ★ 填空题**没有选项**，`printed_labels` 返回空元组是正常的
-                #   （本项目记过一条同类坑：「判断题选项数合法为 0」，
-                #   把它与选择题一起查会让每张含判断题的卷子都判不通过）。
-                #   所以这里只有「**非填空题却没有标签**」才算缺陷。
+                # ★ 只有**有选项的题型**才要求卷面标签；填空、简答、计算本来
+                #   就没有 A/B/C/D。旧断言只豁免 FILL_BLANK，新人教版卷面加入
+                #   简答/计算后把“本来没有标签”误报成缺陷（A25 基线红）。
                 sheet_labels = list(ordering.printed_labels(pid))
                 if not sheet_labels:
-                    if (type_by_pid.get(pid) or "").upper() != "FILL_BLANK":
+                    qtype = (type_by_pid.get(pid) or "").upper()
+                    if qtype in {"SINGLE_CHOICE", "MULTIPLE_CHOICE", "TRUE_FALSE"}:
                         problems.append(
-                            f"{label} {who}: 第 {k} 位题型 {type_by_pid.get(pid)} 却没有卷面标签")
+                            f"{label} {who}: 第 {k} 位题型 {qtype} 却没有卷面标签")
                         break
                     continue
                 for lb in sheet_labels:
