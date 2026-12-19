@@ -1866,6 +1866,8 @@ export interface DocumentSegments {
   revision: number
   total: number
   actions: Record<string, number>
+  /** NEW/UPDATE 且尚未执行（applied_at 为空）的段数；已生成的不算 */
+  pending_actionable: number
   candidates: number
   page: number
   page_size: number

@@ -443,6 +443,7 @@ class KnowledgeDocumentParseView(APIView):
             operator_id=getattr(request.user, "id", None),
             node_hints=v.get("node_hints"),
             batch_ref=v.get("batch_ref") or "",
+            segment_ids=v.get("segment_ids"),
         )
         n = len(result.get("candidates") or [])
         message = (
@@ -483,6 +484,7 @@ class KnowledgeDocumentParseAsyncView(APIView):
             teacher_id=getattr(request.user, "id", None),
             node_hints=v.get("node_hints"),
             batch_ref=v.get("batch_ref") or "",
+            segment_ids=v.get("segment_ids"),
         )
         if not r.get("submitted"):
             raise ZfError(
@@ -1029,6 +1031,10 @@ class KnowledgeDocumentSegmentsView(APIView):
         actions: dict[str, int] = {}
         for s in segs:
             actions[s.action] = actions.get(s.action, 0) + 1
+        pending_actionable = sum(
+            1 for s in segs
+            if s.action in ("NEW", "UPDATE") and s.applied_at is None
+        )
         # ★ 分页（默认 200 段）：624 段 × 200 字正文 ≈ 470 KB，
         #   一次全给会让首屏渲染卡 6–12 秒（实测）。分页只切"渲染量"，
         #   上面的 total / actions 统计仍按**全量**算——数字必须是真的。
@@ -1047,6 +1053,7 @@ class KnowledgeDocumentSegmentsView(APIView):
             "revision": doc.current_revision,
             "total": len(segs),
             "actions": actions,
+            "pending_actionable": pending_actionable,
             "candidates": sum(s.candidate_count for s in segs),
             "page": page,
             "page_size": size,

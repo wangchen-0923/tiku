@@ -238,6 +238,141 @@ def segments_of(
     )
 
 
+_CN_DIGITS = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+_CN_NUMERAL_CHARS = "零〇一二两三四五六七八九十"
+_TASK_NUMBER_RE = re.compile(rf"^任务\s*([{_CN_NUMERAL_CHARS}]+)")
+
+
+def _cn_number(token: str) -> int | None:
+    """把「一」..「九十九」转整数；不能确定就返回 None，不猜。"""
+    if not token:
+        return None
+    if token in _CN_DIGITS:
+        return _CN_DIGITS[token]
+    if "十" not in token or token.count("十") != 1:
+        return None
+    left, right = token.split("十", 1)
+    tens = _CN_DIGITS.get(left) if left else 1
+    ones = _CN_DIGITS.get(right) if right else 0
+    if tens is None or ones is None or tens < 1 or tens > 9 or ones > 9:
+        return None
+    return tens * 10 + ones
+
+
+def _heading_parts(path: str) -> list[str]:
+    return [p.strip() for p in (path or "").split(" / ") if p.strip()]
+
+
+def segment_task_map(
+    doc: KnowledgeDocument, *, segments: list[KnowledgeDocumentSegment] | None = None,
+) -> dict[int, int]:
+    """把一份**归一版教材**的当前段映射到任务 id（只读、确定性）。
+
+    P0 需要「按任务分批」：错误只影响一个任务，抽检也能定位。段没有 task 外键，
+    但 heading_path 的第一段是章名、第二段以「任务一/二/…」开头；库里的 Task
+    同时有 chapter 与 seq。故按 **章名去空白相等 + 任务序号** 映射，不按相似度猜。
+
+    项目/章的导语段（heading_path 只有章名）按教材顺序属于该章第一个任务。
+    任何一段映射不上都抛 ValidationFailed（带 ordinal），绝不静默丢段。
+    不适用于没有「项目章 / 任务序号」结构的旧短资料——调用方会退回整份资料。
+    """
+    from .models import Task
+
+    segs = list(segments) if segments is not None else segments_of(doc)
+    if not segs:
+        return {}
+    if not doc.course_id:
+        raise ValidationFailed(
+            detail=f"资料 #{doc.pk} 未归属课程，无法按任务映射",
+        )
+    tasks = list(
+        Task.objects.filter(
+            course_id=doc.course_id, deleted_at__isnull=True,
+        )
+        .select_related("chapter")
+        .order_by("chapter__seq", "chapter_id", "seq", "id")
+    )
+    by_chapter: dict[str, dict[int, "Task"]] = {}
+    for task in tasks:
+        if task.chapter_id is None or task.chapter is None:
+            continue
+        by_chapter.setdefault(re.sub(r"\s+", "", task.chapter.name or ""), {}).setdefault(
+            task.seq, task,
+        )
+    if not by_chapter:
+        raise ValidationFailed(
+            detail=f"资料 #{doc.pk} 所属课程没有可用的章/任务结构",
+        )
+
+    mapping: dict[int, int] = {}
+    errors: list[str] = []
+    unmapped: list[int] = []
+    for seg in segs:
+        parts = _heading_parts(seg.heading_path)
+        chapter_key = re.sub(r"\s+", "", parts[0] if parts else "")
+        chapter_tasks = by_chapter.get(chapter_key)
+        if chapter_tasks is None:
+            errors.append(f"第 {seg.ordinal} 段章名「{(parts or [''])[0][:40]}」匹配不到任务")
+            unmapped.append(seg.ordinal)
+            continue
+        if len(parts) == 1:
+            # 项目/章导语：属于该章第一个任务（与旧原文块映射口径一致）。
+            task = chapter_tasks[min(chapter_tasks)]
+        else:
+            match = _TASK_NUMBER_RE.match(parts[1])
+            seq = _cn_number(match.group(1)) if match else None
+            task = chapter_tasks.get(seq) if seq is not None else None
+        if task is None:
+            errors.append(f"第 {seg.ordinal} 段任务标题「{parts[1][:50] if len(parts) > 1 else ''}」匹配不到任务")
+            unmapped.append(seg.ordinal)
+            continue
+        mapping[seg.pk] = task.pk
+    if errors:
+        raise ValidationFailed(
+            detail="；".join(errors[:4]) + (f"（共 {len(errors)} 段）" if len(errors) > 4 else ""),
+            extra={"unmapped_ordinals": unmapped[:50]},
+        )
+    return mapping
+
+
+def select_parse_segments(
+    doc: KnowledgeDocument,
+    segments: list[KnowledgeDocumentSegment],
+    segment_ids: list[int] | None,
+) -> list[KnowledgeDocumentSegment]:
+    """解析范围：None=整份资料；显式列表必须是非空、全属于当前修订的真实段。
+
+    ★ 不能把空列表/全是不存在的 id 当成「没传」而回落全量：那一次误传就可能
+      让 600 段全部调模型。坏范围一律 400 并带缺失 id；合法范围按 ordinal 排。
+    """
+    segs = list(segments)
+    if segment_ids is None:
+        return segs
+    if not isinstance(segment_ids, (list, tuple)) or not segment_ids:
+        raise ValidationFailed(
+            detail="segment_ids 必须是非空整数数组（不传才表示整份资料）",
+        )
+    try:
+        ids = [int(v) for v in segment_ids]
+    except (TypeError, ValueError):
+        raise ValidationFailed(detail="segment_ids 必须是整数数组") from None
+    by_id = {seg.pk: seg for seg in segs}
+    missing = [sid for sid in dict.fromkeys(ids) if sid not in by_id]
+    if missing:
+        raise ValidationFailed(
+            detail=(
+                f"segment_ids 有 {len(missing)} 个不存在或不属于资料 #{doc.pk} "
+                "当前修订的段"
+            ),
+            extra={"missing_segment_ids": missing[:50]},
+        )
+    wanted = set(ids)
+    return [seg for seg in segs if seg.pk in wanted]
+
+
 #: 允许老师手动改判的动作。`PENDING` 不是可设值——它是「还没判」的初始态。
 SETTABLE_ACTIONS = {
     KnowledgeSegmentAction.NEW.value,
@@ -322,7 +457,7 @@ def apply_parse_actions(
     candidates: list[dict[str, Any]],
     segments: list[KnowledgeDocumentSegment] | None = None,
 ) -> dict[str, Any]:
-    """把一次解析结果写回段落（状态 / 卡动作 / 匹配卡 / 候选数）。
+    """把一次解析结果写回段落（状态 / 卡动作 / 匹配卡 / 候选数 / 建议知识点）。
 
     ★ 只写**模型真的跑到**的段：`actions` 里没有的段保持 `PENDING`，
       这样「模型漏了这一段」和「模型判了跳过」在界面上是两件事
@@ -334,6 +469,7 @@ def apply_parse_actions(
     """
     segs = segments if segments is not None else segments_of(doc)
     per_seg: dict[int, int] = {}
+    nodes_per_seg: dict[int, list[int]] = {}
     for cand in candidates:
         try:
             sno = int(cand.get("section_no") or 0)
@@ -341,6 +477,16 @@ def apply_parse_actions(
             continue
         if sno:
             per_seg[sno] = per_seg.get(sno, 0) + 1
+            bucket = nodes_per_seg.setdefault(sno, [])
+            raw_nodes = cand.get("suggested_node_ids") or []
+            if isinstance(raw_nodes, (list, tuple)):
+                for raw_nid in raw_nodes:
+                    try:
+                        nid = int(raw_nid)
+                    except (TypeError, ValueError):
+                        continue
+                    if nid and nid not in bucket:
+                        bucket.append(nid)
 
     valid_entry_ids = set()
     wanted = {
@@ -410,6 +556,11 @@ def apply_parse_actions(
         seg.action = action
         seg.confidence = float(act.get("confidence") or 0)
         seg.candidate_count = per_seg.get(seg.ordinal, 0)
+        # ★ 段落上的建议知识点必须持久化：`apply` 的 NEW 生成只把
+        #   `seg.node_ids` / 资料挂点当 node_hints（`_node_ids_for`）。
+        #   只把建议留在 parse 的临时响应里，下一次调用就丢了，新建 DRAFT
+        #   会因为没有任何候选点而无挂点，审核过不了 D2 门禁。
+        seg.node_ids = list(nodes_per_seg.get(seg.ordinal, []))
         seg.warnings = warns[:10]
         seg.parsed_at = now
         # ★ `bulk_update` 不触发 `auto_now`：不显式赋值会写入旧时间戳
@@ -421,7 +572,8 @@ def apply_parse_actions(
         KnowledgeDocumentSegment.objects.bulk_update(
             touched,
             ["matched_entry", "status", "action", "confidence", "warnings",
-             "candidate_count", "parsed_at", "applied_at", "applied_result",
+             "node_ids", "candidate_count", "parsed_at", "applied_at",
+             "applied_result",
              "updated_at"],
         )
     counts["total"] = len(segs)

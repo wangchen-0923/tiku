@@ -18,8 +18,9 @@
   纠自己的错，成功率很低）。换一次独立调用、只带判 MATCH/MISMATCH 所需的信息，
   才有可能真纠错。
 
-★ 成本边界：只在**存在 UPDATE 段**时调用，每批 ≤10 段、一次调用。
-  整册 600 段里 UPDATE 通常十几条，最坏 2 次调用。
+★ 成本边界：只在**存在 UPDATE 段**时调用；每 10 段一次、遍历全部 UPDATE。
+  `review_document_update_actions(limit=...)` 是分块大小，不是总上限——
+  旧实现只审前 10 条，后面的 UPDATE 悄悄漏审仍落库。
 """
 
 from __future__ import annotations
@@ -49,11 +50,16 @@ MAX_SEGMENT_CHARS = 300
 def _build_payload(
     *, org_id: int, items: list[dict[str, Any]],
 ) -> tuple[dict[str, Any], dict[str, str], dict[str, str]]:
-    """拼 `match_items` / `match_entries` 两个文本块并脱敏。
+    """拼 `items` / `entries` 两个文本块并脱敏。
+
+    键名必须与 `MATCH_KB_ENTRY.user_prompt` 的 `{{items}}` / `{{entries}}`
+    占位符逐字一致！旧实现发 `match_items` / `match_entries`，渲染器只记录
+    missing 不抛错，模型实际收到字面量 `{{items}}`，于是永远回 `matches: []`
+    ——一次“调用成功、零复核结论”的静默空转（2026-12-19 真调用抓到）。
 
     ★ 必须是**字符串**而不是 list：脱敏层对 list 元素直接放行、对
-      `TEXT_KEYS` 里的字符串走正文扫描。拼成字符串并注册键名，
-      才能既保住 `GB/T 1800`、卡 id 这类数字，又扫得出夹在正文里的校名/人名。
+       `TEXT_KEYS` 里的字符串走正文扫描。拼成字符串并注册键名，
+       才能既保住 `GB/T 1800`、卡 id 这类数字，又扫得出夹在正文里的校名/人名。
     """
     seg_lines = [
         f"[S{it['ordinal']}] 判定：更新 E{it['entry_id']}「{it.get('entry_title') or ''}」\n"
@@ -75,8 +81,8 @@ def _build_payload(
     payload, mapping, fnames = sanitize(
         {
             "subject": "",
-            "match_items": "\n\n".join(seg_lines),
-            "match_entries": "\n".join(entry_lines),
+            "items": "\n\n".join(seg_lines),
+            "entries": "\n".join(entry_lines),
         },
         org_id=org_id,
         persist_mapping=False,
@@ -184,8 +190,9 @@ def review_document_update_actions(
 ) -> dict[str, Any]:
     """复核 `doc` 这一批 TEXT 段动作里所有 `UPDATE` 判定，就地改 `actions`。
 
-    `actions` 会被**原地修改**：判 MISMATCH 的段降为 `NEW`，
-    并在 `reason` 后追加复核结论。调用方无需再处理返回值即可落库。
+    `actions` 会被**原地修改**：判 MISMATCH、模型漏掉结论、或复核调用失败的
+    UPDATE 都降为 `NEW`，并在 `reason` 后追加原因（错配/无法确认）。
+    只有明确判 MATCH 的段保留 UPDATE；调用方无需再处理返回值即可落库。
 
     返回 `{checked, downgraded, error, missing}` 供日志与 warnings 使用。
     """
@@ -205,41 +212,60 @@ def review_document_update_actions(
             "text": seg.text,
             "entry_title": "",
         })
-        if len(items) >= limit:
-            break
 
     if not items:
         return {"checked": 0, "downgraded": 0, "error": "", "missing": []}
 
-    out = review_matches(
-        org_id=org_id, items=items, operator_id=operator_id, business_id=doc.pk,
-    )
-    if out.get("error"):
-        return {
-            "checked": 0, "downgraded": 0, "error": out["error"],
-            "missing": out.get("missing") or [],
-        }
-
+    # ★ 全量遍历：旧实现 `items[:limit]` + `break` 只送前 10 条，第 11 条起
+    #   悄悄没复核、仍按 UPDATE 落库。这里按 ≤BATCH_SIZE 分块逐块调用；
+    #   review_matches 自己也会截断到 BATCH_SIZE，所以分块大小必须受它约束。
+    step = max(1, min(int(limit or BATCH_SIZE), BATCH_SIZE))
+    checked = 0
     downgraded = 0
-    for it in items:
-        v = out["verdicts"].get(int(it["ordinal"]))
-        if v is None:
-            continue
-        if v["verdict"] == "MISMATCH":
-            act = actions[int(it["ordinal"])]
-            prev = str(act.get("reason") or "")
-            act["action"] = "NEW"
-            act["matched_entry_id"] = None
-            act["reason"] = (
-                (prev + "；" if prev else "")
-                + f"AI 复核认为与 E{it['entry_id']} 不是同一件事"
-                + (f"（{v['reason']}）" if v["reason"] else "")
-                + "，已按新建处理"
-            )
-            downgraded += 1
+    missing: list[int] = []
+    errors: list[str] = []
+
+    def _downgrade(it: dict[str, Any], why: str) -> None:
+        """未证实为 MATCH 的 UPDATE 一律退回 NEW——不静默保留未复核旧判。"""
+        nonlocal downgraded
+        act = actions[int(it["ordinal"])]
+        prev = str(act.get("reason") or "")
+        act["action"] = "NEW"
+        act["matched_entry_id"] = None
+        act["reason"] = (prev + "；" if prev else "") + why
+        downgraded += 1
+
+    for start in range(0, len(items), step):
+        batch = items[start:start + step]
+        out = review_matches(
+            org_id=org_id, items=batch, operator_id=operator_id, business_id=doc.pk,
+        )
+        if out.get("error"):
+            err = str(out["error"])
+            errors.append(err)
+            # ★ 旧设计“失败就保留原 UPDATE”在 P0 不可接受：未复核的 UPDATE
+            #   一旦 apply 会花一次 reforge 并产出依据可能错配的候选。
+            #   按方案默认降级为 NEW（最坏多一张可合并草稿，不会换错依据）。
+            for rest in items[start:]:
+                _downgrade(rest, f"AI 复核未完成（{err}），已按新建处理")
+            break
+        checked += len(batch)
+        missing.extend(int(x) for x in (out.get("missing") or []))
+        for it in batch:
+            v = out["verdicts"].get(int(it["ordinal"]))
+            if v is None:
+                _downgrade(it, "AI 复核未返回该段结论，无法确认匹配，已按新建处理")
+                continue
+            if v["verdict"] == "MISMATCH":
+                _downgrade(
+                    it,
+                    f"AI 复核认为与 E{it['entry_id']} 不是同一件事"
+                    + (f"（{v['reason']}）" if v["reason"] else "")
+                    + "，已按新建处理"
+                )
     return {
-        "checked": len(items),
+        "checked": checked,
         "downgraded": downgraded,
-        "error": "",
-        "missing": out.get("missing") or [],
+        "error": "；".join(errors)[:300],
+        "missing": sorted(set(missing)),
     }

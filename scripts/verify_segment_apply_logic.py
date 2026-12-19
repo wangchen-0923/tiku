@@ -14,7 +14,7 @@
   L6  _resolve_section_action：无动作 + 无候选 → SKIP
   L7  review_document_update_actions：MISMATCH → 段动作降 NEW、reason 追加
   L8  review_document_update_actions：MATCH → 动作不变
-  L9  review_document_update_actions：模型失败 → 不改动作，返回 error
+  L9  review_document_update_actions：模型失败/漏结论 → UPDATE 降 NEW（不保未证实匹配）
   L10 review_document_update_actions：只复核 UPDATE 段，SKIP/NEW 不送审
 
 用法：python scripts/verify_segment_apply_logic.py
@@ -109,6 +109,20 @@ def main() -> int:
     ]
     doc = SimpleNamespace(pk=1, title="机械基础", source_filename="jx.docx")
 
+    # L6c：复核 payload 的键名必须与 MATCH_KB_ENTRY 模板的 {{items}}/{{entries}}
+    #      一致。旧实现发 match_*，模型收到字面占位符，永远回 matches:[]。
+    payload, _mapping, _fnames = entry_review._build_payload(
+        org_id=1, items=[{
+            "ordinal": 1, "entry_id": 999_999_999,
+            "heading_path": "任务一 / 钢", "text": "碳素钢按含碳量分三类。",
+        }],
+    )
+    check(
+        {"subject", "items", "entries"} == set(payload.data)
+        and "match_items" not in payload.data and "match_entries" not in payload.data,
+        f"L6c 复核 payload 键与模板占位符一致（实际 {sorted(payload.data)}）",
+    )
+
     # 打桩：模型判第 1 段 MISMATCH、第 2 段 MATCH
     original = entry_review.review_matches
 
@@ -146,7 +160,7 @@ def main() -> int:
         check(actions[2]["action"] == "UPDATE", "L8 MATCH 不改动作")
         check(actions[3]["action"] == "SKIP", "L10b SKIP 段不被复核改动")
 
-        # L9：模型失败 → 不改动作
+        # L9：复核调用失败 → 未复核的 UPDATE 降 NEW（不再保留未证实匹配）
         entry_review.review_matches = lambda **_kw: {
             "verdicts": {}, "called": True, "error": "SCHEMA_INVALID",
         }
@@ -157,8 +171,26 @@ def main() -> int:
             doc, org_id=1, actions=actions2, segments=segs, operator_id=None,
         )
         check(
-            out2["error"] and actions2[1]["action"] == "UPDATE",
-            "L9 复核失败不改动作（宁可保留原判，也不静默降级）",
+            out2["error"] and actions2[1]["action"] == "NEW"
+            and actions2[1]["matched_entry_id"] is None
+            and "复核未完成" in actions2[1]["reason"],
+            "L9 复核失败 → UPDATE 降 NEW 并留痕（不静默换依据）",
+        )
+
+        # L9b：调用成功但模型漏了某段 → 同样降 NEW（missing 不是通过）
+        entry_review.review_matches = lambda **_kw: {
+            "verdicts": {}, "called": True, "error": "", "missing": [1],
+        }
+        actions3 = {
+            1: {"section_no": 1, "action": "UPDATE", "matched_entry_id": 11, "reason": ""},
+        }
+        out3 = entry_review.review_document_update_actions(
+            doc, org_id=1, actions=actions3, segments=segs, operator_id=None,
+        )
+        check(
+            actions3[1]["action"] == "NEW" and out3["missing"] == [1]
+            and "未返回该段结论" in actions3[1]["reason"],
+            "L9b 模型漏结论 → UPDATE 降 NEW，并回传 missing",
         )
     finally:
         entry_review.review_matches = original

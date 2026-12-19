@@ -100,7 +100,7 @@ async function loadCandidates() {
 
 /** 待生成的段数（NEW + UPDATE）。0 时按钮不可点。 */
 const actionable = computed(
-  () => (segMeta.value?.actions?.NEW ?? 0) + (segMeta.value?.actions?.UPDATE ?? 0),
+  () => segMeta.value?.pending_actionable ?? 0,
 )
 
 async function applyActions() {
@@ -120,6 +120,8 @@ async function applyActions() {
       failed += r.failed.length
       applyStep.value = `剩余 ${r.remaining} 段…`
       if (r.remaining === 0) break
+      // 有失败就停：失败段仍是 PENDING，立刻续批只会把同一段再送给模型。
+      if (r.failed.length) break
       // ★ 一批里一条都没落地（全跳过/全失败）→ 停。
       //   不停的话下一次会取到同样的段，永远 remaining>0。
       if (r.done === 0) {
@@ -129,7 +131,9 @@ async function applyActions() {
     }
     const parts = [`新建 ${created} 张草稿卡`, `生成 ${rewrites} 条重构候选`]
     if (failed) parts.push(`${failed} 段失败`)
-    ElMessage.success(parts.join('，') + '；到「审核」页逐条采纳')
+    const text = parts.join('，') + '；到「审核」页逐条采纳'
+    if (failed) ElMessage.warning(text)
+    else ElMessage.success(text)
     await selectDoc(selectedId.value)
   } catch (e) {
     ElMessage.error((e as Error).message || '生成失败')
@@ -309,7 +313,7 @@ watch(courseId, async () => { selectedId.value = null; await loadDocs() })
               <b>{{ segMeta?.candidates ?? 0 }}</b><span>候选卡</span>
             </div>
             <div class="metric">
-              <b>{{ (segMeta?.actions?.NEW ?? 0) + (segMeta?.actions?.UPDATE ?? 0) }}</b>
+              <b>{{ segMeta?.pending_actionable ?? 0 }}</b>
               <span>待生成</span>
             </div>
             <div class="metric">

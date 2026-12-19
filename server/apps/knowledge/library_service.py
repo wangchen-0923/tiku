@@ -397,6 +397,7 @@ class KnowledgeLibraryService:
         *, org_id: int, document_id: int, operator_id: int | None = None,
         node_hints: list[int] | None = None, batch_ref: str = "",
         progress_cb: Callable[[int, int], None] | None = None,
+        segment_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         """AI 拆解资料全文 → 候选知识卡（**不落库**，P4 主链第 3 环）。
 
@@ -413,7 +414,10 @@ class KnowledgeLibraryService:
            suggested_node_ids 只在 node_hints 里挑，空 hints 必然空建议，
            不把「入口没给范围」伪装成「AI 匹配不到知识点」。
         ④ **progress_cb 报的是全局块号**：跨批累加 `done_blocks`，
-           前端进度条按「已拆解 20/44 块」显示，不按批重置成 0。
+          前端进度条按「已拆解 20/44 块」显示，不按批重置成 0。
+        ⑤ `segment_ids=None` 解析当前修订全部段；显式列表只解析这些段
+          （P0 按任务分批 / 中断续跑用）。空列表、未知 id 直接 400，
+          绝不回落全量；未选中的段保持原状态与 applied 标记不动。
         """
         from apps.knowledge.import_service import (
             MAX_BLOCKS,
@@ -438,6 +442,7 @@ class KnowledgeLibraryService:
             from apps.knowledge.segments import (
                 ensure_segments,
                 segment_source_text,
+                select_parse_segments,
                 segments_of,
             )
 
@@ -469,7 +474,8 @@ class KnowledgeLibraryService:
             #   这是 S6「块表归档删除」的前置：改完之后解析链路不再依赖块。
             ensure_segments(doc)
             segs = segments_of(doc)
-            if not segs:
+            segs_for_run = select_parse_segments(doc, segs, segment_ids)
+            if not segs_for_run:
                 raise ValidationFailed(
                     detail="资料没有可解析的段落：请先完成 AI 整理与切段"
                 )
@@ -482,7 +488,7 @@ class KnowledgeLibraryService:
                     char_start=seg.char_start,
                     char_end=seg.char_end,
                 )
-                for seg in segs
+                for seg in segs_for_run
             ]
             max_total = MAX_BLOCKS * MAX_PARSE_BATCHES
             if len(sections) > max_total:
@@ -623,16 +629,6 @@ class KnowledgeLibraryService:
                 f"匹配复核：{match_review['downgraded']} 段被判为错配，已按新建处理"
             )
 
-        # ★★ 2026-12-06（方案 51 §五 第③环）：段级动作落库。
-        #   放在「课程内匹配兜底」之前：兜底会改候选的 suggested_node_ids，
-        #   但段动作只关心 NEW/UPDATE/SKIP 与匹配卡，先后不影响结果；
-        #   放前面是为了让「模型漏给的段」统计不被兜底逻辑干扰。
-        from apps.knowledge.segments import apply_parse_actions
-
-        segment_stats = apply_parse_actions(
-            doc, actions=merged_actions, candidates=merged_candidates,
-        )
-
         # ★ 没挂知识点的资料：用「课程内全部知识点」做确定性匹配兜底。
         #   只在有把握时自动填（分数达自动线且明显高于第二名），
         #   其余留给老师，入库后进入待匹配列表。
@@ -671,6 +667,17 @@ class KnowledgeLibraryService:
                         "未匹配到知识点：入库后进入「待匹配」，可稍后自动或手动挂点"
                     )
 
+        # ★★ 段级动作与建议知识点落库。必须放在「课程内匹配兜底」之后：
+        #   兜底会补候选的 suggested_node_ids，段上要存的就是补完后的值，
+        #   否则 apply 的 NEW 生成拿不到任何 node_hints（草稿卡无挂点）。
+        #   `segments=segs_for_run`：只改本次选中的段；分批解析绝不碰其它段。
+        from apps.knowledge.segments import apply_parse_actions
+
+        segment_stats = apply_parse_actions(
+            doc, actions=merged_actions, candidates=merged_candidates,
+            segments=segs_for_run,
+        )
+
         head = first or {}
         data: dict[str, Any] = {
             "task": head.get("task", ""),
@@ -683,6 +690,7 @@ class KnowledgeLibraryService:
             #   新代码读 `segments_total`。两个键同值，不给第三个口径。
             "blocks_total": len(sections),
             "segments_total": len(sections),
+            "segment_ids": [s.pk for s in segs_for_run],
             "blocks_called": blocks_called,
             "batch_count": len(batches),
             "blocks": merged_blocks,

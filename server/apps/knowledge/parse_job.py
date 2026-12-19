@@ -102,23 +102,28 @@ def submit(
     teacher_id: int | None = None,
     node_hints: list[int] | None = None,
     batch_ref: str = "",
+    segment_ids: list[int] | None = None,
 ) -> dict[str, Any]:
     """建凭据 + 投递线程，返回 `{run_id, submitted, blocks_total, error}`。
 
     ★ **先校验再建凭据**：状态不允许（正在解析 / 未抽取 / 已取消）时直接抛
       `ZfError`，不留下一条「刚建就失败」的 `TaskRun` —— 那会污染任务列表，
       而老师看到的是「我什么都没做，任务列表多了三条失败」。
-    ★ 空 node_hints 同理：`parse_document_candidates` 会在**线程里**抛
-      「请先挂 1–3 个知识点」。为了不让老师等 2 秒才看到这句，
-      这里先做一次同样的判定（解析资料已挂知识点，走同一判据来源）。
+    `node_hints` 为空是合法入口（服务层按课程内标题匹配兜底），不再在这里
+    提前拒绝。`segment_ids` 与同步端点共用 `select_parse_segments` 的校验；
+    坏范围在投递前就 400，不建一条注定失败的 TaskRun。
     """
     from apps.knowledge.models import (
         KnowledgeDocument,
         KnowledgeDocumentNode,
         KnowledgeNode,
-        KnowledgeSourceBlock,
     )
     from apps.knowledge.library_service import assert_parseable
+    from apps.knowledge.segments import (
+        ensure_segments,
+        select_parse_segments,
+        segments_of,
+    )
     from apps.common.exceptions import ValidationFailed
 
     doc = (
@@ -147,21 +152,9 @@ def submit(
         ).values_list("id", flat=True)
     )
     node_hints = [nid for nid in node_hints if nid in valid]
-    if not node_hints:
-        # ★ 与 service 里同一句话：这是老师最常撞到的一条，
-        #   出现在哪里都必须指向同一个动作（去挂知识点）。
-        raise ValidationFailed(
-            detail=(
-                "这份资料还没有可用知识点：AI 只会在你选的知识点里建议。"
-                "请先挂 1–3 个知识点，再回来拆解"
-            )
-        )
-
-    blocks_total = KnowledgeSourceBlock.objects.filter(
-        document_id=document_id,
-        revision=doc.current_revision,
-        deleted_at__isnull=True,
-    ).count()
+    ensure_segments(doc)
+    selected = select_parse_segments(doc, segments_of(doc), segment_ids)
+    blocks_total = len(selected)
 
     # ★★ 同一份资料只允许一条在跑的任务。
     #   没有这道闸门时：连续点两次（或两个标签页各点一次）会建两条 run，
@@ -209,12 +202,14 @@ def submit(
             "queue": QUEUE,
             "batch_ref": batch_ref or "",
             "node_hints": list(node_hints),
+            "segment_ids": list(segment_ids) if segment_ids is not None else None,
         },
     )
     try:
         fut = _EXECUTOR.submit(
             _run, run.id, org_id, document_id, teacher_id,
             list(node_hints), batch_ref or "",
+            list(segment_ids) if segment_ids is not None else None,
         )
     except Exception as exc:  # noqa: BLE001
         logger.exception("投递资料拆解任务失败 document=%s", document_id)
@@ -270,7 +265,7 @@ def _tick(run_id: int, done: int, total: int) -> None:
 
 def _run(
     run_id: int, org_id: int, document_id: int, teacher_id: int | None,
-    node_hints: list[int], batch_ref: str,
+    node_hints: list[int], batch_ref: str, segment_ids: list[int] | None = None,
 ) -> None:
     from django.db import close_old_connections
 
@@ -280,6 +275,7 @@ def _run(
         result = _execute(
             run_id=run_id, org_id=org_id, document_id=document_id,
             teacher_id=teacher_id, node_hints=node_hints, batch_ref=batch_ref,
+            segment_ids=segment_ids,
         )
         task_runs.finish(
             run_id,
@@ -308,7 +304,7 @@ def _run(
 
 def _execute(
     *, run_id: int, org_id: int, document_id: int, teacher_id: int | None,
-    node_hints: list[int], batch_ref: str,
+    node_hints: list[int], batch_ref: str, segment_ids: list[int] | None = None,
 ) -> dict[str, Any]:
     """线程体里的业务部分：**纯函数体**，管理命令可直接调。
 
@@ -329,6 +325,7 @@ def _execute(
         node_hints=node_hints,
         batch_ref=batch_ref,
         progress_cb=_cb,
+        segment_ids=segment_ids,
     )
     candidates = data.get("candidates") or []
     errors = data.get("errors") or []

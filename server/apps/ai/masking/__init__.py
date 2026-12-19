@@ -63,12 +63,12 @@ TEXT_KEYS: tuple[str, ...] = (
     #   必须当正文类处理：走 `text` 分支才不会被数字正则把 `GB/T 1800`
     #   token 掉，同时人名/校名仍会被正文扫描命中。
     "existing_entries",
-    # ★ 2026-12-07（方案 51 §五 第 ③ 环）：匹配复核的两块输入。
-    #   `match_items` 是「段号 + 判定 + 原文」，`match_entries` 是
-    #   「卡 id + 类型 + 标题 + 正文头」。两者都含卡 id 与标准号这类数字，
-    #   必须当正文类处理（走 text 分支才不被数字正则 token 掉）。
-    "match_items",
-    "match_entries",
+    # ★ 2026-12-19：匹配复核的两块输入。键名必须与
+    #   `MATCH_KB_ENTRY.user_prompt` 的 {{items}} / {{entries}} 一致
+    #   （旧名 match_items/match_entries 渲染不到，模型收到的是字面占位符）。
+    #   两块都含卡 id 与标准号这类数字，必须当正文类处理，才不被数字正则 token 掉。
+    "items",
+    "entries",
 )
 
 #: 选项列表所在的键

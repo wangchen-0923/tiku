@@ -1126,6 +1126,14 @@ class KnowledgeDocumentParseSerializer(serializers.Serializer):
         required=False, allow_blank=True, default="", max_length=200,
         error_messages={"max_length": "batch_ref 最长 200 个字符"},
     )
+    segment_ids = serializers.ListField(
+        child=serializers.IntegerField(
+            min_value=1,
+            error_messages={"invalid": "segment_ids 的元素必须是正整数段 id"},
+        ),
+        required=False, allow_null=True, default=None,
+        error_messages={"not_a_list": "segment_ids 必须是整数数组"},
+    )
 
     def validate_node_hints(self, value):
         if value is None:
@@ -1141,6 +1149,15 @@ class KnowledgeDocumentParseSerializer(serializers.Serializer):
                 f"node_hints 最多 {MAX_NODE_HINTS} 个知识点，收到 {len(out)} 个"
             )
         return out
+
+    def validate_segment_ids(self, value):
+        if value is None:
+            return None
+        if not value:
+            raise serializers.ValidationError(
+                "segment_ids 不能为空；解析整份资料请省略该字段"
+            )
+        return value
 
 
 class KnowledgeDocumentCommitSerializer(serializers.Serializer):

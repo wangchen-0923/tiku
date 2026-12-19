@@ -47,6 +47,8 @@ from apps.knowledge.models import (
     KnowledgeDocument,
     KnowledgeDocumentSegment,
     KnowledgeEntry,
+    KnowledgeEntryRewrite,
+    KnowledgeRewriteStatus,
     KnowledgeSegmentAction,
 )
 from apps.knowledge.services import KnowledgeEntryService
@@ -106,7 +108,7 @@ def _node_ids_for(doc: KnowledgeDocument, seg: KnowledgeDocumentSegment) -> list
 def _compose_new_card(
     doc: KnowledgeDocument, seg: KnowledgeDocumentSegment, *,
     org_id: int, operator_id: int | None,
-) -> dict[str, Any] | None:
+) -> dict[str, Any]:
     """按一段原文写一张**新**卡的内容（复用 `parse_kb_document`）。
 
     ★★ 为什么复用上传解析的那个场景，而不是新写一个「一段一卡」提示词：
@@ -118,7 +120,8 @@ def _compose_new_card(
 
       单段调用它完全跑得通：传 `sections=[该段]`，只取 `entries[0]`。
 
-    返回 `{title, content, entry_type, warnings}` 或 `None`（模型没写出内容）。
+    返回 `{title, content, entry_type, warnings}`；调用/产出失败一律抛异常，
+    由 apply 记进 `failed` 并保持段可重试（不再返回 None 伪装成 skipped）。
     """
     section = Section(
         index=1,
@@ -138,17 +141,28 @@ def _compose_new_card(
             batch_ref=f"apply-doc{doc.pk}-seg{seg.ordinal}",
             sections=[section],
         )
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         logger.exception("段落 %s 生成卡内容失败", seg.pk)
-        return None
+        raise RuntimeError(
+            f"第 {seg.ordinal} 段生成卡内容失败：{type(exc).__name__}: {exc}"
+        ) from exc
 
     cands = part.get("candidates") or []
     if not cands:
-        return None
+        errs = part.get("errors") or []
+        detail = "；".join(
+            f"段 {e.get('section_no', '?')} {e.get('code', '')} "
+            f"{str(e.get('detail') or '')[:120]}"
+            for e in errs[:3]
+        )
+        raise RuntimeError(
+            "模型没有产出可用卡正文"
+            + (f"（{detail}）" if detail else "")
+        )
     first = cands[0]
     content = (first.get("content") or "").strip()
     if not content:
-        return None
+        raise RuntimeError("模型返回的候选正文为空")
     return {
         "title": (first.get("title") or "")[:300],
         "content": content,
@@ -180,14 +194,11 @@ def apply_document_segments(
     """
     limit = max(1, min(20, int(limit or MAX_SEGMENTS_PER_BATCH)))
     segs = _pending_segments(doc, segment_ids=segment_ids, limit=limit)
-    remaining = _pending_segments(
-        doc, segment_ids=segment_ids, limit=10_000,
-    )
     result: dict[str, Any] = {
         "document_id": doc.pk,
         "requested": len(segs),
         "created": [], "rewrites": [], "skipped": [], "failed": [],
-        "remaining": max(0, len(remaining) - len(segs)),
+        "remaining": 0,
         "auto_published": 0,
     }
 
@@ -203,8 +214,9 @@ def apply_document_segments(
                 else:
                     result["skipped"].append(done)
             elif action == KnowledgeSegmentAction.UPDATE.value:
-                done = _apply_update(seg, doc=doc, org_id=org_id,
-                                     operator_id=operator_id)
+                with transaction.atomic():
+                    done = _apply_update(seg, doc=doc, org_id=org_id,
+                                         operator_id=operator_id)
                 if done["kind"] == "rewrite":
                     result["rewrites"].append(done)
                 else:
@@ -222,6 +234,14 @@ def apply_document_segments(
                 "action": action, "reason": str(exc)[:200],
             })
 
+    # ★ 不能按「批前总数 − 本批请求数」报 remaining：失败/未落标记的段还是
+    #   PENDING，那样会把失败也当成消化掉，前端以为完成、下一次又重挑同批。
+    #   以事务提交后的真实队列长度为准。
+    result["remaining"] = len(_pending_segments(
+        doc, segment_ids=segment_ids, limit=10_000,
+    ))
+    # 只数**已写终态标记**的段（created / rewrites / terminal skipped）。
+    # failed 不算 done；前端/调用方必须看 failed 并停止自动续批。
     result["done"] = (
         len(result["created"]) + len(result["rewrites"]) + len(result["skipped"])
     )
@@ -249,7 +269,9 @@ def _mark_applied(
         "title": (title or "")[:120],
         "reason": reason[:120],
     }
-    seg.save(update_fields=["applied_at", "applied_result", "updated_at"])
+    seg.save(update_fields=[
+        "applied_at", "applied_result", "candidate_count", "updated_at",
+    ])
 
 
 def _apply_new(
@@ -278,11 +300,6 @@ def _apply_new(
         }
 
     composed = _compose_new_card(doc, seg, org_id=org_id, operator_id=operator_id)
-    if composed is None:
-        return {
-            "segment_id": seg.pk, "ordinal": seg.ordinal, "kind": "skipped",
-            "reason": "模型没能从这一段写出可用的卡正文",
-        }
 
     node_ids = composed["node_ids"] or _node_ids_for(doc, seg)
     entry = KnowledgeEntryService.create_entry(
@@ -309,7 +326,14 @@ def _apply_new(
         heading_path=seg.heading_path or "",
         org_id=org_id,
     )
-    seg.candidate_count = 1
+    if not spans:
+        # DRAFT 没有出处就不能过审核门禁。若这里放行，界面显示「已生成」、
+        # 审核页却永远采纳不了。抛错让外层 atomic 把卡/版本/挂点一起回滚，
+        # applied_at 保持空，修好后再试。
+        raise RuntimeError(
+            f"第 {seg.ordinal} 段生成的卡未能绑定原文出处，草稿已回滚"
+        )
+    seg.candidate_count = max(1, int(seg.candidate_count or 0))
     _mark_applied(seg, kind="created", entry_id=entry.pk, title=entry.title)
     return {
         "segment_id": seg.pk, "ordinal": seg.ordinal, "kind": "created",
@@ -326,10 +350,46 @@ def _apply_update(
     """UPDATE 段：依据**这一段新原文**给匹配到的卡产重构候选。"""
     entry = seg.matched_entry
     if entry is None or entry.deleted_at is not None:
+        reason = "没有匹配到可更新的卡"
+        _mark_applied(seg, kind="skipped", reason=reason)
         return {
             "segment_id": seg.pk, "ordinal": seg.ordinal, "kind": "skipped",
-            "reason": "没有匹配到可更新的卡",
+            "reason": reason,
         }
+
+    # ★ 同一张卡同一 base 版本只有一个 PENDING 候选（DB 唯一约束）。
+    #   `create_candidate` 是 update_or_create：若另一个段也判 UPDATE 到这张卡，
+    #   后一段会静默覆盖前一段的候选正文/出处。这里先查：
+    #     · 同一段产生的候选 → 视为此前半途而废的重入，不重复扣钱，补标记；
+    #     · 别的来源已有 PENDING → 抛 failed，保留原候选等人先处理。
+    pending = (
+        KnowledgeEntryRewrite.objects.filter(
+            entry=entry, base_version_no=entry.current_version_no,
+            status=KnowledgeRewriteStatus.PENDING.value,
+        ).order_by("id").first()
+    )
+    if pending is not None:
+        pending_spans = pending.spans or []
+        same_source = any(
+            int(item.get("document_id") or 0) == doc.pk
+            and int(item.get("start") or -1) == int(seg.char_start)
+            and int(item.get("end") or -1) == int(seg.char_end)
+            for item in pending_spans if isinstance(item, dict)
+        )
+        if same_source:
+            reason = f"该段已有待审重构候选 #{pending.pk}，未重复调用模型"
+            _mark_applied(
+                seg, kind="skipped", entry_id=entry.pk,
+                rewrite_id=pending.pk, title=entry.title, reason=reason,
+            )
+            return {
+                "segment_id": seg.pk, "ordinal": seg.ordinal, "kind": "skipped",
+                "entry_id": entry.pk, "rewrite_id": pending.pk, "reason": reason,
+            }
+        raise RuntimeError(
+            f"卡 E{entry.pk} 已有待审重构候选 #{pending.pk}"
+            f"（基于 v{pending.base_version_no}），未覆盖；请先处理已有候选"
+        )
 
     # ★★ 依据是**这一段的原文**，不是卡的历史出处。
     #   场景是「新资料里有一段讲的就是这张老卡，用新表述更新老卡」，
