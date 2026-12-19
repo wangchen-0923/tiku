@@ -333,6 +333,11 @@ class QuestionEntryRefsView(APIView):
         q = self._question(request, qid, for_write=True)
         entry_id = int(request.data.get("entry_id") or 0)
         entry = _entry(_org_id(request), entry_id)
+        if entry.status != "ACTIVE":
+            raise ZfError(
+                ErrorCode.COMMON_IDEMPOTENT_CONFLICT,
+                detail="只有已发布的 ACTIVE 知识卡才能绑定为题目依据",
+            )
         # ★ P2：必须精确取卡声明的当前版本。找不到就是 current_version_no 与
         #   不可变版本行不同步——不能静默拿别的版本冒充，否则题会把不同内容
         #   记成“锁定当前版本”。返回冲突让人修数据，宁拒绝不写错依据。

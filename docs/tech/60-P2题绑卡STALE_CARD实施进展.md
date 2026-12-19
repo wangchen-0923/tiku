@@ -171,6 +171,16 @@ span 被换或 task 表删除而变化。旧 `locator_snapshot={}` 的2条现有
   `makemigrations --check`无变更；本地迁移0024已应用。
 - 旧2条 QUOTE_FOUND block-only 证据 verified_at 本来为空，属历史数据，本轮不伪造补写。
 
+## 仅 ACTIVE 卡可绑定（2026-12-20）
+
+- `QuestionEntryRefsView.POST` 增加状态门禁：`entry.status != ACTIVE` → **409**
+  「只有已发布的 ACTIVE 知识卡才能绑定为题目依据」；DRAFT/ARCHIVED 不再能被挂成依据。
+- `verify_card_level.py` 原夹具用 DRAFT 卡直接绑卡（掩盖了这个口子）。现改为：
+  先 POST 绑 DRAFT → 409 且无 current ref；再 `/publish/` 发布为 ACTIVE → 手工绑卡 200；
+  其余 accept/STALE/解绑断言继续。通过数 23→**28/0**。
+- `verify_card_ref_stale`11/0、`verify_card_search`8/0、`verify_p2_evidence`51/0；
+  水位线一致；无模型变更/无新迁移。本地服务已重启。
+
 ## 题详情依据卡 UI 可恢复性（2026-12-20）
 
 - `QuestionDetailDrawer` 依据卡读取异常不再静默清空后消失：新增 `cardError`，

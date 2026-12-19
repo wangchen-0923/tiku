@@ -173,7 +173,21 @@ def main() -> int:
         check("STALE 候选被标记", KnowledgeEntryRewrite.objects.get(pk=rw2.pk).status
               == KnowledgeRewriteStatus.STALE)
 
-        # 手工绑卡 → 解绑
+        # DRAFT 卡不可绑；先发布为 ACTIVE 再绑 → 解绑
+        r = ac.post(f"/api/v1/knowledge/questions/{q.pk}/entry-refs/",
+                    {"entry_id": entry.pk}, format="json")
+        check("DRAFT 知识卡不允许绑卡（409）", r.status_code == 409, f"HTTP {r.status_code}")
+        check(
+            "DRAFT 绑卡被拒后没有 current ref",
+            not QuestionEntryRef.objects.filter(
+                question_id=q.pk, entry_id=entry.pk, is_current=True).exists(),
+        )
+        entry.refresh_from_db()
+        check("此时卡仍为 DRAFT", entry.status == "DRAFT", entry.status)
+        r = ac.post(f"/api/v1/knowledge/entries/{entry.pk}/publish/")
+        check("发布 DRAFT 为 ACTIVE 200", r.status_code == 200, f"HTTP {r.status_code} {r.content[:100]}")
+        entry.refresh_from_db()
+        check("发布后状态 ACTIVE", entry.status == "ACTIVE", entry.status)
         r = ac.post(f"/api/v1/knowledge/questions/{q.pk}/entry-refs/",
                     {"entry_id": entry.pk}, format="json")
         check("手工绑卡 200", r.status_code == 200, f"HTTP {r.status_code} {r.content[:120]}")
