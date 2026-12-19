@@ -1021,7 +1021,7 @@ def _sibling_titles(
 
 
 def _existing_entries_text(
-    org_id: int, node_ids: list[int], *, limit: int = 12,
+    org_id: int, node_ids: list[int], *, limit: int = 100,
 ) -> str:
     """取「同一知识点下已有卡」的 id + 标题 + 正文头，供模型判断 UPDATE。
 
@@ -1036,13 +1036,32 @@ def _existing_entries_text(
     """
     if not node_ids:
         return ""
-    rows = (
-        KnowledgeEntry.objects.for_org(org_id)
-        .filter(deleted_at__isnull=True, entry_links__node_id__in=node_ids)
-        .values("id", "title", "content", "entry_type", "current_version_no")
-        .distinct()
-        .order_by("id")[:limit]
-    )
+    # ★ 2026-12-19（P0 真跑抓到）：旧上限 12 是按整张表前 12 条截断。
+    #   任务一 9 个知识点共 35 张卡，模型只看到前 12 张（到硬度定义），
+    #   后面的疲劳强度/工艺性能 4 组卡全看不到。它只在 `sibling_titles`
+    #   里看得到同名标题、却没有可填的卡 id，于是把「应更新」判成 NEW/SKIP
+    #   （真实 22 段里至少 6 段命中此坑）。知识库两门课单任务最多 97 张卡，
+    #   故把上限提到 100，并**按候选知识点优先级**逐个取、去重，而不是全局
+    #   order_by(id) 的前 12 条。
+    rows: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for node_id in dict.fromkeys(node_ids):
+        if len(rows) >= limit:
+            break
+        node_rows = (
+            KnowledgeEntry.objects.for_org(org_id)
+            .filter(deleted_at__isnull=True, entry_links__node_id=node_id)
+            .values("id", "title", "content", "entry_type", "current_version_no")
+            .distinct()
+            .order_by("id")
+        )
+        for row in node_rows:
+            if row["id"] in seen:
+                continue
+            seen.add(row["id"])
+            rows.append(row)
+            if len(rows) >= limit:
+                break
     lines: list[str] = []
     for row in rows:
         body = " ".join((row["content"] or "").split())[:120]

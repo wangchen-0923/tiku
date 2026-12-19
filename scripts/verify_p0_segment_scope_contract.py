@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import uuid
 from types import SimpleNamespace
@@ -89,6 +90,29 @@ def main() -> int:
         check(
             tid_counts[first] == first_task_count,
             f"S1 doc#{doc_id} 首任务含项目导语共 {first_task_count} 段（实际 {tid_counts[first]}）",
+        )
+
+    # ── S1b 匹配池不能再只给前 12 张卡：任务一的 35 张卡必须都能拿到 id ──
+    from apps.knowledge.import_service import _existing_entries_text
+    task1 = Task.objects.filter(code="JXJC-C01-T01", deleted_at__isnull=True).first()
+    if task1 is None:
+        print("  --  S1b skip：任务 JXJC-C01-T01 不存在")
+    else:
+        node_ids = list(
+            KnowledgeNode.objects.filter(task_id=task1.pk, deleted_at__isnull=True)
+            .order_by("id").values_list("id", flat=True)
+        )
+        expected_ids = set(
+            KnowledgeEntry.objects.filter(
+                entry_links__node_id__in=node_ids, deleted_at__isnull=True,
+            ).values_list("id", flat=True)
+        )
+        text = _existing_entries_text(task1.org_id, node_ids)
+        seen_ids = {int(x) for x in re.findall(r"\[E(\d+)\]", text)}
+        missing_ids = expected_ids - seen_ids
+        check(
+            len(expected_ids) > 12 and not missing_ids,
+            f"S1b 任务一的 {len(expected_ids)} 张已有卡全部进入匹配池（缺 {len(missing_ids)}）",
         )
 
     # ── S2 范围选择：非空、存在的当前修订段；非法不回落全量 ──
