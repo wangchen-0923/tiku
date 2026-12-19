@@ -241,9 +241,14 @@ def main() -> int:
         check("条目是 items/total 信封", "items" in d and "total" in d,
               str(list(d.keys())))
         items = d.get("items") or []
-        check(f"★ 节点 #{target['id']} 的条目数与 `entry_count` 一致",
-              len(items) == target["entry_count"],
-              f"{len(items)} vs {target['entry_count']}")
+        # `entry_count` 的定义是 **ACTIVE 生效条数**（KB 门禁口径，见
+        # selectors.count_active_for_node）；P0 的 NEW 产物是 DRAFT，列表
+        # 会连同 DRAFT 一起返回，所以比较时必须先滤出 ACTIVE。
+        active_items = [x for x in items if x.get("status") == "ACTIVE"]
+        draft_items = [x for x in items if x.get("status") == "DRAFT"]
+        check(f"★ 节点 #{target['id']} 的 ACTIVE 条目数与 `entry_count` 一致",
+              len(active_items) == target["entry_count"],
+              f"active={len(active_items)} vs entry_count={target['entry_count']} (draft={len(draft_items)})")
         if items:
             for f in ("id", "title", "content", "entry_type", "source_type",
                       "source_ref", "course_id", "node_ids", "status",

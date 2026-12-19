@@ -1,4 +1,4 @@
-﻿"""回归：知识库文档导入 · 文本抽取 **HTTP 端点**（需求 3 / `P1-18b` 接线）。
+"""回归：知识库文档导入 · 文本抽取 **HTTP 端点**（需求 3 / `P1-18b` 接线）。
 
 被测对象：
     `POST /api/v1/knowledge/import/extract/`
@@ -112,10 +112,11 @@ URL = KN + "/import/extract/"
 #:   （`org` 一度是 3：`verify_error_tags` 今天中断留下的 `ZFTEST 错因验收`
 #:    已硬删，别再改回 3。）
 EXPECTED_BASE = {
-    # ★ 2026-12-01 重新标定（3182 → 3255）：老师用 doc 63 真机确认入库 73 条。
+    # ★ 2026-12-19 重新标定：P0 首任务真实 apply 新增 6 张 DRAFT（ACTIVE 仍 3255）。
+    #   本表是 _base_manager 全行计数（含 DRAFT）；结构性变更后同步标定。
     #   与 `verify_knowledge_import_parse.py` 的同名常量必须同步，
     #   否则两个脚本会对同一张表给出两个基线。
-    "knowledge_entry": 3255,
+    "knowledge_entry": 3261,
     "knowledge_node": 730,
     "org": 2,
 }

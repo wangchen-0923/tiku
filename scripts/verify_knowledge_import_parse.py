@@ -1,4 +1,4 @@
-﻿"""回归：知识库文档导入 · AI 拆条归类（需求 3 / `P1-18c`）。
+"""回归：知识库文档导入 · AI 拆条归类（需求 3 / `P1-18c`）。
 
 被测对象：
     `POST /api/v1/knowledge/import/parse/`   → 候选条目（**不落库**）
@@ -115,10 +115,11 @@ COMMIT_URL = KN + "/import/commit/"
 #:   `verify_knowledge_import_extract_api.py` 同名常量处的原因说明
 #:   （一人一棵树后「挂载 = 复制整棵树」，副本节点/条目计入总数）。
 EXPECTED_BASE = {
-    # ★ 2026-12-01 重新标定（3182 → 3255）：老师用 doc 63 真机确认入库 73 条。
+    # ★ 2026-12-19 重新标定：P0 首任务真实 apply 新增 6 张 DRAFT（ACTIVE 仍 3255）。
+    #   本表是 _base_manager 全行计数（含 DRAFT）；结构性变更后同步标定。
     #   这是**结构性计数**（只随正式导入/真机入库变，任何 verify 脚本都不动它），
     #   所以它继续当尺子；下次正式导入后再同步改这里与交付报告。
-    "knowledge_entry": 3255,
+    "knowledge_entry": 3261,
     "knowledge_node": 730,
     "org": 2,
 }
