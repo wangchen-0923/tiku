@@ -97,7 +97,10 @@ let evidenceSeq = 0  // 切换题目时丢弃过期响应，避免旧题依据�
 // ★ 与上面的「依据」区不是一件事：那边是**引文证据**（某条引文在原文哪里），
 //   这里是**依据了哪几张卡**。两个都要，因为绑卡决定"该用哪些卡"，
 //   引文证据决定"引的那句话真的在教材里"。
-const cardRefs = ref<Array<{ id: number; entry_id: number; title: string; version_no: number; source: string }>>([])
+const cardRefs = ref<Array<{
+  id: number; entry_id: number; title: string; version_title: string; version_no: number
+  current_version_no: number; is_stale: boolean; stale_code: 'STALE_CARD' | null; source: string
+}>>([])
 const cardScope = ref<K.CardScope | null>(null)
 const cardLoading = ref(false)
 const cardPickOpen = ref(false)
@@ -1204,6 +1207,9 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
               <div v-for="r in cardRefs" :key="r.id" class="qd__card">
                 <span class="qd__card-t">{{ r.title || `卡 ${r.entry_id}` }}</span>
                 <span class="zf-dim">v{{ r.version_no }} · {{ r.source === 'AI' ? 'AI 引用' : '手工绑定' }}</span>
+                <el-tag v-if="r.is_stale" size="small" type="warning">
+                  待复核 · 卡已到 v{{ r.current_version_no }}
+                </el-tag>
                 <el-button link size="small" type="danger" @click="unbindCard(r.id)">解绑</el-button>
               </div>
             </div>

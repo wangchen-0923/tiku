@@ -219,10 +219,38 @@ class ReviewQueueView(APIView):
                     "spans": len(list(e.source_spans.all())),
                     "created_at": e.created_at.isoformat() if e.created_at else None,
                 })
+        # ★ P2：派生 STALE_CARD（不新增冗余状态列）。只列当前仍生效的引用；
+        #   是否过期由「引用的版本号」与「卡当前版本号」实时比较，卡升版后
+        #   旧题立即出现在独立 kind=stale 清单，重绑当前版即消失。不并入 all
+        #   是过渡期兼容：旧审核页只认识 NEW/REWRITE 两种 kind。
+        from django.db.models import F
+        from apps.knowledge.models import QuestionEntryRef
+        stale_items = []
+        if kind in ("stale", "all"):
+            stale_refs = (
+                QuestionEntryRef.objects.filter(
+                    entry__org_id=org_id, is_current=True,
+                ).exclude(entry_version__version_no=F("entry__current_version_no"))
+                .select_related("question", "entry", "entry_version")
+                .order_by("-id")[:100]
+            )
+            for r in stale_refs:
+                stale_items.append({
+                    "kind": "STALE_CARD", "id": r.pk, "question_id": r.question_id,
+                    "entry_id": r.entry_id,
+                    "title": r.entry_version.title if r.entry_version_id else r.entry.title,
+                    "ref_version_no": r.entry_version.version_no if r.entry_version_id else None,
+                    "current_version_no": r.entry.current_version_no,
+                    "stale": True, "stale_code": "STALE_CARD",
+                    "created_at": r.created_at.isoformat() if r.created_at else None,
+                })
+        if kind == "stale":
+            items = stale_items
         counts = {
             "all": len(items),
             "rewrite": sum(1 for x in items if x["kind"] == "REWRITE"),
             "new": sum(1 for x in items if x["kind"] == "NEW"),
+            "stale": len(stale_items),
         }
         # ★ 不分页：队列上限 200 条（两类各 100），分页只会让「全选采纳」变复杂。
         return ok({"items": items, "counts": counts, "total": len(items)})
@@ -274,12 +302,23 @@ class QuestionEntryRefsView(APIView):
             QuestionEntryRef.objects.filter(question_id=q.pk, is_current=True)
             .select_related("entry", "entry_version")
         )
-        return ok([{
-            "id": r.pk, "entry_id": r.entry_id,
-            "title": r.entry.title,
-            "version_no": r.entry_version.version_no,
-            "source": r.source,
-        } for r in refs])
+        out = []
+        for r in refs:
+            ref_version_no = r.entry_version.version_no if r.entry_version_id else None
+            current_version_no = r.entry.current_version_no
+            stale = ref_version_no != current_version_no
+            out.append({
+                "id": r.pk, "entry_id": r.entry_id,
+                # 保留旧字段语义；新 UI 应显示 version_title/version_no 的锁定版本。
+                "title": r.entry.title,
+                "version_title": r.entry_version.title if r.entry_version_id else r.entry.title,
+                "version_no": ref_version_no,
+                "current_version_no": current_version_no,
+                "is_stale": stale,
+                "stale_code": "STALE_CARD" if stale else None,
+                "source": r.source,
+            })
+        return ok(out)
 
     def post(self, request: Request, qid: int) -> Response:
         from apps.knowledge.entry_versions import EntryVersionService

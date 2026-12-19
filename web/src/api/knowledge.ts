@@ -1826,7 +1826,11 @@ export async function listQuestionEntryRefs(questionId: number): Promise<Array<{
   id: number
   entry_id: number
   title: string
+  version_title: string
   version_no: number
+  current_version_no: number
+  is_stale: boolean
+  stale_code: 'STALE_CARD' | null
   source: string
 }>> {
   return http.get(`/api/v1/knowledge/questions/${questionId}/entry-refs/`)
