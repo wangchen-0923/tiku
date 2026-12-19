@@ -16,7 +16,7 @@ from rest_framework.views import APIView
 from apps.common.exceptions import ErrorCode, ZfError
 from apps.common.permissions import IsTeacherAccount
 from apps.common.responses import ok
-from apps.common.scoping import can_read_question
+from apps.common.scoping import assert_content_writable, can_read_question
 from apps.knowledge.card_scope import question_card_scope
 from apps.knowledge.library_views import _assert_writable, _org_id
 from apps.knowledge.models import (
@@ -285,14 +285,18 @@ class QuestionEntryRefsView(APIView):
 
     permission_classes = [IsAuthenticated, IsTeacherAccount]
 
-    def _question(self, request: Request, qid: int):
+    def _question(self, request: Request, qid: int, *, for_write: bool = False):
         from apps.questionbank.models import Question
 
         org_id = _org_id(request)
         q = Question.objects.for_org(org_id).filter(pk=qid).first()
         if q is None:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="题目不存在")
-        if not can_read_question(request.user, q):
+        if for_write:
+            # ★ P2：绑/解依据卡会改变这道题的依据——必须与改题同写权限，
+            #   不能只凭“可读公共题”就动别人/公共库的题。
+            assert_content_writable(request.user, q, what="该题目", question_id=qid)
+        elif not can_read_question(request.user, q):
             raise ZfError(ErrorCode.AUTH_FORBIDDEN, detail="无权操作这道题")
         return q
 
@@ -323,7 +327,7 @@ class QuestionEntryRefsView(APIView):
     def post(self, request: Request, qid: int) -> Response:
         from apps.knowledge.entry_versions import EntryVersionService
 
-        q = self._question(request, qid)
+        q = self._question(request, qid, for_write=True)
         entry_id = int(request.data.get("entry_id") or 0)
         entry = _entry(_org_id(request), entry_id)
         # ★ 取「当前版本号对应的快照」，没有就用最新一条快照：
@@ -351,7 +355,7 @@ class QuestionEntryRefsView(APIView):
         return ok(data, message="已绑定知识卡")
 
     def delete(self, request: Request, qid: int, ref_id: int) -> Response:
-        q = self._question(request, qid)
+        q = self._question(request, qid, for_write=True)
         updated = QuestionEntryRef.objects.filter(
             pk=ref_id, question_id=q.pk, is_current=True,
         ).update(is_current=False)

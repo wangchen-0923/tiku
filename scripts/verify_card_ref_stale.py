@@ -67,5 +67,24 @@ if stale_refs:
     resp3 = c.get("/api/v1/knowledge/reviews/?kind=new")
     items3 = (resp3.data or {}).get("data") or {}
     check("legacy new queue still only NEW drafts", all(x.get("kind") == "NEW" for x in items3.get("items", [])))
+
+    # 写权限：公共库/别人的题只可读，不能借“绑卡”改依据。事务内验证并回滚。
+    from django.db import transaction
+    from apps.common.scoping import can_read_question, can_write_content
+    from apps.questionbank.models import Question
+    ro_q = None
+    for q in Question.objects.filter(status="APPROVED").exclude(created_by_id=admin.id).order_by("id")[:500]:
+        if can_read_question(admin, q) and not can_write_content(admin, q):
+            ro_q = q
+            break
+    check("readonly question sample exists", ro_q is not None)
+    if ro_q is not None:
+        before = QuestionEntryRef.objects.filter(question_id=ro_q.pk).count()
+        with transaction.atomic():
+            bad = c.post(f"/api/v1/knowledge/questions/{ro_q.pk}/entry-refs/", {"entry_id": r.entry_id}, format="json")
+            during = QuestionEntryRef.objects.filter(question_id=ro_q.pk).count()
+            transaction.set_rollback(True)
+        check("readonly question cannot bind another card", bad.status_code in (403, 409), str(bad.status_code))
+        check("readonly rejected request created no ref", during == before, f"{before}->{during}")
 print(f"PASS {ok} / FAIL {fail}")
 sys.exit(0 if fail == 0 else 1)

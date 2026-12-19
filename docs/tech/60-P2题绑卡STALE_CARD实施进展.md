@@ -93,3 +93,16 @@ span 被换或 task 表删除而变化。旧 `locator_snapshot={}` 的2条现有
 - 仅以 `current_version_no` 判断 STALE 已能覆盖 set_spans 升版的新数据；但旧版本空快照时
   不能据此恢复历史出处，需要后续只读兼容/必要时人工核。
 - P1 旧块写路径/接口/flag/prompt/归档、P2 审核页处理入口、全库搜卡、权限/并发校验仍未完成。
+
+## 绑卡/解绑写权限收口（2026-12-20）
+
+- `QuestionEntryRefsView` 原 `_question()` 只校验 `can_read_question`，任何能读公共题的教师
+  都可能 POST/DELETE 改题的依据。现拆 `for_write=True`：POST/DELETE 统一调用
+  `assert_content_writable(request.user, q, what="该题目")`（与题库改题同一权限事实源）；
+  GET 仍只要求可读，不扩大读限制。公共库只读题现在被 403/409 拒绝，不会产生 ref。
+- `verify_card_ref_stale.py` 增3断言（8→**11 PASS / 0 FAIL**）：动态找一道 admin 可读但不可写的
+  APPROVED 公共题 → POST 绑卡被拒（403/409）→ 事务内期间 ref 行数不变→回滚零污染。
+  `verify_card_level.py` 20/0；水位线一致。无新迁移。
+- 尚未处理：取消“current_version_no 查不到时取最新版本”的静默兜底；绑定 DRAFT/ARCHIVED 卡；
+  `add_reference` 的 question/version 同机构与证据 span/block 归属校验；证据唯一约束并发；
+  跨任务/跨知识点搜索及只读态 UI 隐藏按钮；审核页 STALE 列表。
