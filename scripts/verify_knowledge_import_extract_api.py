@@ -111,12 +111,10 @@ URL = KN + "/import/extract/"
 #:   把启动打印的实际计数抄回来。
 #:   （`org` 一度是 3：`verify_error_tags` 今天中断留下的 `ZFTEST 错因验收`
 #:    已硬删，别再改回 3。）
+#: ★ 2026-12-20：knowledge_entry 是可变业务事实（P0 bulk apply 合法新增 246 DRAFT），
+#:   不能再写死 3261 当「文档基线」。移除后仍由 finally 逐项核对启动 base→after；
+#:   节点/机构继续固定。`verify_knowledge_import_parse.py` 同一口径。
 EXPECTED_BASE = {
-    # ★ 2026-12-19 重新标定：P0 首任务真实 apply 新增 6 张 DRAFT（ACTIVE 仍 3255）。
-    #   本表是 _base_manager 全行计数（含 DRAFT）；结构性变更后同步标定。
-    #   与 `verify_knowledge_import_parse.py` 的同名常量必须同步，
-    #   否则两个脚本会对同一张表给出两个基线。
-    "knowledge_entry": 3261,
     "knowledge_node": 730,
     "org": 2,
 }
@@ -127,7 +125,7 @@ def _base_label() -> str:
     return "、".join(f"{k} {v}" for k, v in EXPECTED_BASE.items())
 
 #: 不参与断言、只打印出来对账的（会随回归/内容增长而变）
-LOOSE_BASE = ("question", "question_knowledge", "knowledge_entry_node", "user")
+LOOSE_BASE = ("knowledge_entry", "question", "question_knowledge", "knowledge_entry_node", "user")
 
 #: 本端点**不该**碰的表（SQL 文本子串判定）。
 #: ★ 它只做「字节 → 文本」，不查任何业务数据、也不写库。

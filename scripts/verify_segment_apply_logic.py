@@ -50,6 +50,20 @@ def check(cond: bool, label: str) -> None:
 def main() -> int:
     from apps.knowledge.import_service import _resolve_section_action
     from apps.knowledge.segments import excerpt_of
+    from apps.common.exceptions import ValidationFailed
+    from apps.knowledge.segment_apply import assert_new_entry_course
+
+    # L11：旧资料没有课程时，NEW 必须在调用模型前失败且给出可操作原因。
+    try:
+        assert_new_entry_course(SimpleNamespace(course_id=None))
+        check(False, "L11 未归属课程的 NEW 应被拦下")
+    except ValidationFailed as exc:
+        check(
+            "资料未归属课程" in str(exc) and "指定课程" in str(exc),
+            f"L11 未归属课程在生成前被拦并给出处理办法（{exc}）",
+        )
+    assert_new_entry_course(SimpleNamespace(course_id=764))
+    check(True, "L11b 已归属课程的 NEW 通过门禁")
 
     # ── L1：只取第一个自然段 ──
     merged = (

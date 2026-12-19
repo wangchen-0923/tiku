@@ -95,6 +95,10 @@ def main() -> int:
     ap.add_argument("--task-code", default="")
     ap.add_argument("--limit", type=int, default=5)
     ap.add_argument("--out", default=str(ROOT / "artifacts" / "p0_segment_actions" / "apply_runs.jsonl"))
+    ap.add_argument(
+        "--keep-going", action="store_true",
+        help="本批有失败段时，把失败 ID 留在 pending 并继续处理后面的段；结束仍返回 2 提示有未决",
+    )
     args = ap.parse_args()
     if not (1 <= args.limit <= 20):
         raise SystemExit("--limit 必须在 1..20（服务端硬上限）")
@@ -118,12 +122,20 @@ def main() -> int:
     )
     if not args.run or not pending:
         return 0
+    if doc.course_id is None:
+        print(
+            "  资料未归属课程，无法生成新卡；本次不调用模型。"
+            "请先在资料设置中指定课程，再重跑这一份。",
+            flush=True,
+        )
+        return 3
     token = _login()
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     totals = {"created": 0, "rewrites": 0, "skipped": 0, "failed": 0, "batches": 0}
+    deferred: set[int] = set()
     while True:
-        pending = _pending(doc, task)
+        pending = [sid for sid in _pending(doc, task) if sid not in deferred]
         if not pending:
             break
         ids = pending[:args.limit]
@@ -166,12 +178,21 @@ def main() -> int:
         for item in data.get("failed") or []:
             print(f"    ! 段 {item.get('ordinal')} {item.get('action')}: {item.get('reason')}", flush=True)
         if data.get("failed"):
-            print("有失败段，已停止自动续批；查清后重跑只处理仍未 applied 的段。", flush=True)
-            print("TOTALS", totals, flush=True)
-            return 2
+            deferred.update(int(item["segment_id"]) for item in data["failed"])
+            if not args.keep_going:
+                print("有失败段，已停止自动续批；查清后重跑只处理仍未 applied 的段。", flush=True)
+                print("TOTALS", totals, flush=True)
+                return 2
+            print(
+                f"本批 {len(data['failed'])} 段未解决，留在 pending；继续后面的段（本次已暂存排除 "
+                f"{len(deferred)} 段，结束再报）。",
+                flush=True,
+            )
+            continue
         if not any(data.get(k) for k in ("created", "rewrites", "skipped")):
             print("本批无任何落地产物，停止避免重复扣费。", flush=True)
             return 2
+    totals["deferred_failed"] = len(deferred)
     print("TOTALS", totals, flush=True)
     from django.db.models import Count
     from apps.knowledge.models import KnowledgeDocumentSegment as S
@@ -184,6 +205,12 @@ def main() -> int:
              .annotate(n=Count("id"), applied=Count("id", filter=django.db.models.Q(applied_at__isnull=False)))),
         flush=True,
     )
+    if deferred:
+        print(
+            f"有 {len(deferred)} 个未解决段仍为 pending，下次重跑会再检查：{sorted(deferred)}",
+            flush=True,
+        )
+        return 2
     return 0
 
 

@@ -40,6 +40,9 @@ check("水位线掉行会阻断整体成功退出", "return 0 if not bad and not
 orchestrator = (ROOT / "scripts" / "verify_ai_orchestrator.py").read_text(encoding="utf-8")
 check("orchestrator PG 默认不走真实机构", '_ENGINE != "sqlite" or os.environ.get("ZF_VERIFY_ISOLATED_ORG") == "1"' in orchestrator)
 check("orchestrator cleanup 只允许临时机构", "拒绝清理非测试机构" in orchestrator)
+parse_src = (ROOT / "scripts" / "verify_knowledge_import_parse.py").read_text(encoding="utf-8")
+check("parse 残留清理不能按 task 全选真实 AI 台账", "AICallLog._base_manager.filter(task=TASK))" not in parse_src)
+check("parse 残留清理按自己的 batch_ref 前缀认领", "request_payload__batch_ref__startswith=MARKER" in parse_src)
 
 print(f"PASS {ok} / FAIL {fail}")
 sys.exit(0 if fail == 0 else 1)

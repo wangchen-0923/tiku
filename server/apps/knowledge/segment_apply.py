@@ -38,6 +38,7 @@ from typing import Any
 from django.db import transaction
 
 from apps.common.constants import KnowledgeEntryType
+from apps.common.exceptions import ValidationFailed
 from apps.knowledge.import_service import (
     Section,
     _bind_entry_source_spans,
@@ -277,11 +278,24 @@ def _mark_applied(
     ])
 
 
+def assert_new_entry_course(doc: KnowledgeDocument) -> None:
+    """NEW 卡归课是硬约束：在付费生成之前拦住未归属课程的旧资料。"""
+    if doc.course_id is None:
+        raise ValidationFailed(
+            "资料未归属课程，无法生成新卡。请先在资料设置中指定课程，再重试这一段。"
+        )
+
+
 def _apply_new(
     seg: KnowledgeDocumentSegment, *, doc: KnowledgeDocument,
     org_id: int, operator_id: int | None,
 ) -> dict[str, Any]:
     """NEW 段：写一张 DRAFT 卡 + 出处区间（不发布）。"""
+    # ★ NEW 卡必须归到课程下（KnowledgeEntryService.create_entry 的硬约束）。
+    #   旧资料可能 course=None。若等到调用模型、写完结果后才被服务层拒绝，
+    #   一次失败批次会为每段白白付费却一张卡也不会产生。这里在模型调用前
+    #   就给可恢复的明确原因；老师补归课程后再重跑仍是 pending，不会被记为已执行。
+    assert_new_entry_course(doc)
     # ★ 幂等前置：该段已经有卡（出处区间落在这里）就不再建。
     #   判据用 `(document, start, end)` 而不是"标题相同"——标题会被老师改。
     from apps.knowledge.models import KnowledgeEntrySourceSpan

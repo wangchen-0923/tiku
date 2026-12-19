@@ -114,12 +114,12 @@ COMMIT_URL = KN + "/import/commit/"
 #: ★ 2026-11-23 重新标定（1998/468/2 → 3182/730/2）：见
 #:   `verify_knowledge_import_extract_api.py` 同名常量处的原因说明
 #:   （一人一棵树后「挂载 = 复制整棵树」，副本节点/条目计入总数）。
+#: ★ 2026-12-20：knowledge_entry 已从「固定基线」移除。P0 的 NEW apply 会合法
+#:   把 ACTIVE 之外再写入 DRAFT（首任务 6 → 全量已到 250+），若测试仍写死
+#:   3261，就会把真实业务进展误报成「文档过期」。清理是否干净仍由下面的
+#:   finally 逐项比较 **脚本启动时的 base**（entry 也在内），不放松残留检查。
+#:   节点/机构仍固定；条目总数是可变业务事实，不再由测试替它定格。
 EXPECTED_BASE = {
-    # ★ 2026-12-19 重新标定：P0 首任务真实 apply 新增 6 张 DRAFT（ACTIVE 仍 3255）。
-    #   本表是 _base_manager 全行计数（含 DRAFT）；结构性变更后同步标定。
-    #   这是**结构性计数**（只随正式导入/真机入库变，任何 verify 脚本都不动它），
-    #   所以它继续当尺子；下次正式导入后再同步改这里与交付报告。
-    "knowledge_entry": 3261,
     "knowledge_node": 730,
     "org": 2,
 }
@@ -294,7 +294,13 @@ def adopt_residue() -> int:
     orgs = list(Org._base_manager.filter(name=TEST_ORG_NAME))
     entries = list(KnowledgeEntry._base_manager.filter(
         source_ref__startswith=MARKER))
-    calls = list(AICallLog._base_manager.filter(task=TASK))
+    # ★ 2026-12-20：原实现按 task 全选，会把当天 196 条真实 P0 `parse_kb_document`
+    #   日志当测试残留删掉（水位线已抓到这个事故）。只准精确认领本脚本的
+    #   `ZFKBPC4` batch：payload 里的 batch_ref 是请求原样回显，不会撞 P0 的
+    #   `apply-doc...` 批次；残留清理与 finally 仍走同一个 MINE["ai_call"] 集合。
+    calls = list(AICallLog._base_manager.filter(
+        task=TASK, request_payload__batch_ref__startswith=MARKER,
+    ))
     nodes = list(KnowledgeNode._base_manager.filter(code__startswith=MARKER))
     total = len(users) + len(orgs) + len(entries) + len(calls) + len(nodes)
     if not total:
@@ -493,7 +499,7 @@ def main() -> int:  # noqa: C901 - 回归脚本，平铺更好读
                          for k, v in base.items() if after.get(k) != v)
         check("★★★ 清理后全部计数回到脚本启动基线（含 audit_log / "
               "ai_call_log / pii_mapping，无残留）", ok, diff or "全部一致")
-        check(f"★ 结构性三张表逐一回到基线（{_base_label()}）",
+        check(f"★ 结构基线逐一回到基线（{_base_label()}）",
               all(after.get(k) == v for k, v in EXPECTED_BASE.items()),
               "；".join(f"{k}:{after.get(k)}" for k in EXPECTED_BASE))
         check("★ `pii_mapping` 恒为 0（脱敏映射只留内存，未落库）",
