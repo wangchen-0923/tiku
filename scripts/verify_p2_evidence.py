@@ -345,7 +345,16 @@ def main() -> None:
                 "无定位证据返回 missing + 引文，不崩不丢",
             )
 
-            # ── P2-C：collect 从 BlockRef 取块 ──
+            # ★ P1：这张测试卡同时有 span 与旧 BlockRef 时，collect 必须先给 span。
+            #   原实现块优先且按已有块 entry 排除 span，1826 张双有卡仍只看旧块。
+            if old_block is not None:
+                from apps.knowledge.models import KnowledgeEntryBlockRef
+
+                KnowledgeEntryBlockRef.objects.get_or_create(
+                    entry=entry, block=old_block,
+                    defaults={"org_id": doc.org_id, "weight": 1, "seq": 1},
+                )
+            # ── P2-C：collect 从 span 优先取证据，旧块仅兜底 ──
             ctx = _Ctx()
             ctx.org_id = doc.org_id
             ctx.user = None
@@ -354,6 +363,12 @@ def main() -> None:
             check(
                 any(c["entry_id"] == entry.pk for c in collected),
                 "collect 取到该卡的证据（块或出处区间）",
+            )
+            mine_collected = [c for c in collected if c["entry_id"] == entry.pk]
+            check(
+                bool(mine_collected)
+                and any(c.get("span_id") == span0.pk and not c.get("block_id") for c in mine_collected),
+                "collect 在同时有 span+BlockRef 时优先给 span（旧块不再遮蔽）",
             )
 
             # ── P2-D：trace 读 block.text ──
@@ -423,6 +438,13 @@ def main() -> None:
             check(
                 all("source_quotes" in e for e in kb_entries),
                 "解析条目注入 source_quotes（模型可见教材原文）",
+            )
+            mapped = kb_block_map.get(entry.pk, [])
+            check(
+                old_block is not None
+                and any(x.get("span_id") == span0.pk for x in mapped)
+                and not any(x.get("block_id") == old_block.pk for x in mapped),
+                "解析注入图也 span 优先，旧块不遮蔽",
             )
             from apps.ai.generation import _kb_payload
 

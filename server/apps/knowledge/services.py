@@ -2136,6 +2136,15 @@ class EvidenceService:
 
         # ★ R21：ctx = (user_id, org_id)，两值都从显式上下文取，不在服务内隐式取 request。
         org_id = getattr(ctx, "org_id", None)
+        # ★ P1：有源出处的卡先走 span（新唯一事实源）；block 仅作无 span
+        #   历史卡的兜底。原顺序相反：1826 张同时有块/span 的卡只暴露旧块，
+        #   新生成即使按 span 校验，拿到的仍是旧块文本与 block_id。
+        span_items = EvidenceService._collect_from_spans(
+            ctx, node_ids=node_ids, exclude_entry_ids=set(), budget=budget,
+        )
+        span_entry_ids = {x["entry_id"] for x in span_items}
+        if budget is not None and len(span_items) >= budget:
+            return span_items[:budget]
         # ★ KnowledgeEntryNode 的 related_name 是 `entry_links`（不是 node_links），
         #   关联字段是 `node_id`（db_column=knowledge_node_id 不影响 ORM 查询名）。
         qs = KnowledgeEntryBlockRef.objects.filter(
@@ -2149,11 +2158,13 @@ class EvidenceService:
         )
         if org_id is not None:
             qs = qs.filter(entry__org_id=org_id, block__org_id=org_id)
+        if span_entry_ids:
+            qs = qs.exclude(entry_id__in=span_entry_ids)
         rows = qs.select_related("block", "block__document", "entry").values(
             "block_id", "block__text", "block__page_no", "block__sha256",
             "entry_id", "weight",
         )
-        out: list[dict[str, Any]] = []
+        out: list[dict[str, Any]] = list(span_items)
         for r in rows:
             if budget is not None and len(out) >= budget:
                 break
@@ -2169,17 +2180,8 @@ class EvidenceService:
                 "weight": float(r["weight"]),
             })
 
-        # ★★ 2026-12-06（方案 51 §S3）：**卡级兜底**。
-        #   2026-12-06 起新建/重新解析的卡不再写 `KnowledgeEntryBlockRef`
-        #   （写路径已切到 `KnowledgeEntrySourceSpan`），只查块会让
-        #   「新卡有出处却查不到证据」——接口 200、列表空，最难发现的那种错。
-        #   这里按 span 补一条等价证据：`text` = 该卡主出处摘录。
-        if budget is None or len(out) < budget:
-            out.extend(EvidenceService._collect_from_spans(
-                ctx, node_ids=node_ids,
-                exclude_entry_ids={r["entry_id"] for r in out},
-                budget=None if budget is None else budget - len(out),
-            ))
+        # ★★ 2026-12-20：span 已是主路径，不再「先完整查块、后补 span」。
+        #   上面先取 span 并从块查询排除这些卡；out 的第一个来源就是 span。
         return out
 
     @staticmethod

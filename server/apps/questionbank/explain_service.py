@@ -192,6 +192,7 @@ def _kb_entries(
             for ev in EvidenceService.collect(ctx, node_ids):
                 block_map.setdefault(ev["entry_id"], []).append({
                     "block_id": ev["block_id"],
+                    "span_id": ev.get("span_id"),
                     "text": (ev.get("text") or "")[:MAX_KB_ENTRY_CHARS],
                     "page_no": ev.get("page_no"),
                 })
@@ -550,15 +551,22 @@ def generate_explanation(
                 version = EntryVersionService.latest_version_of(entry_id)
                 if version is None:
                     continue
-                evidences = [
-                    {
-                        "block_id": blk["block_id"],
-                        "evidence_quote": "",
-                        "verify_state": "UNVERIFIED",
-                        "verify_method": "explanation_cited_block",
-                    }
-                    for blk in block_map.get(entry_id, [])
-                ]
+                evidences = []
+                for ev in block_map.get(entry_id, []):
+                    if ev.get("span_id"):
+                        evidences.append({
+                            "span_id": ev["span_id"],
+                            "evidence_quote": "",
+                            "verify_state": "UNVERIFIED",
+                            "verify_method": "explanation_cited_span",
+                        })
+                    elif ev.get("block_id"):
+                        evidences.append({
+                            "block_id": ev["block_id"],
+                            "evidence_quote": "",
+                            "verify_state": "UNVERIFIED",
+                            "verify_method": "explanation_cited_block",
+                        })
                 EntryVersionService.add_reference(
                     org_id=org_id, question_id=q.id,
                     entry_version_id=version.pk,
