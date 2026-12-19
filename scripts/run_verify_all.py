@@ -94,6 +94,10 @@ def _env() -> dict[str, str]:
     # 校验脚本输出 UTF-8 → UnicodeDecodeError（2026-12-19 基线实测两处）。
     # 显式开 UTF-8 mode，让所有被调度的 Python 及其子进程用同一编码。
     e["PYTHONUTF8"] = "1"
+    # ★ 全量的默认环境也必须是隔离机构：verify_ai_orchestrator 的 cleanup 会按
+    #   org_id 清 AICallLog；如果继承到外部空值/0，它会退回复用「测试学校」，
+    #   把真实调用台账当测试垃圾删掉。这里显式覆盖，不能 setdefault。
+    e["ZF_VERIFY_ISOLATED_ORG"] = "1"
     e.pop("ZF_TASK_MODE", None)  # 用默认 inline，别让外部环境改变行为
     return e
 
@@ -172,6 +176,11 @@ WATERLINE_MODELS = (
     #   931 行，而前四张表纹丝不动 —— 只盯源数据会漏掉「界面直接用的派生数据」。
     #   派生表允许被**重算**（行数可能变），但**掉到 0** 一定是被清了。
     ("KnowledgeMastery", "analytics", "掌握度"),
+    # ★ 2026-12-19 补：当天 1251 条真实 P0 parse 台账在全量后被验证清空，
+    #   而旧水位线只盯教学数据，完全没报警。台账/挂接/出处也不允许被测试删。
+    ("AICallLog", "ai", "AI 调用台账"),
+    ("KnowledgeEntryNode", "knowledge", "知识卡知识点挂接"),
+    ("KnowledgeEntrySourceSpan", "knowledge", "知识卡原文出处"),
 )
 
 
@@ -188,7 +197,7 @@ def _waterline(env: dict[str, str]) -> dict[str, int] | None:
         "from django.apps import apps\n"
         "out = {}\n"
         f"for name, app, _label in {WATERLINE_MODELS!r}:\n"
-        "    out[name] = apps.get_model(app, name).objects.count()\n"
+        "    out[name] = apps.get_model(app, name)._base_manager.count()\n"
         "print('WATERLINE=' + json.dumps(out))\n"
     )
     try:
@@ -407,7 +416,7 @@ def main() -> int:
             print("数据水位线：跑前跑后一致")
     print(f"证据：{out_path}")
     print("=" * 72)
-    return 0 if not bad else 1
+    return 0 if not bad and not dropped else 1
 
 
 if __name__ == "__main__":

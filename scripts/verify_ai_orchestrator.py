@@ -118,7 +118,10 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 
 def main() -> int:
-    if os.environ.get("ZF_VERIFY_ISOLATED_ORG") == "1":
+    # PG 真库永远不允许走复用「测试学校」的分支：即使外部把环境变量继承成
+    # 空串/0，也不能让清理逻辑删真实机构的 AICallLog。旧 SQLite 开发副本
+    # 没有隔离诉求，才保留历史路径。
+    if _ENGINE != "sqlite" or os.environ.get("ZF_VERIFY_ISOLATED_ORG") == "1":
         return _run_isolated()
     org = Org._base_manager.filter(name="测试学校").first()
     if org is None:
@@ -154,6 +157,14 @@ def _run_isolated() -> int:
 
 
 def cleanup(org_id: int) -> None:
+    # 最后一道保险：PG 真库只允许清理本轮自建的临时机构。误传真实 org_id
+    # 时要立刻报错，绝不能先删日志再解释。
+    if _ENGINE != "sqlite":
+        from apps.org.models import Org
+
+        org_name = Org._base_manager.filter(pk=org_id).values_list("name", flat=True).first()
+        if not (org_name or "").startswith("ZFTEST 编排器自检"):
+            raise RuntimeError(f"拒绝清理非测试机构 org_id={org_id} name={org_name!r}")
     AICallLog._base_manager.filter(org_id=org_id).delete()
     # ★ 顺序很重要：`CreditAccount.user` 是 `PROTECT`，
     #   「有账本的账号不能被物理删」——这个约束是对的，但它要求
