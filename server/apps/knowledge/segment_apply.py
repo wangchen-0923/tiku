@@ -214,9 +214,12 @@ def apply_document_segments(
                 else:
                     result["skipped"].append(done)
             elif action == KnowledgeSegmentAction.UPDATE.value:
-                with transaction.atomic():
-                    done = _apply_update(seg, doc=doc, org_id=org_id,
-                                         operator_id=operator_id)
+                # ★ 模型调用不要包进外层事务：失败时 AICallLog（以及已发生的
+                #   计费/限流记录）会一起回滚，线上只剩一句报错、无法对账。
+                #   幂等由 `_apply_update` 的 PENDING 同源判定兜住：候选已落、
+                #   `_mark_applied` 没落时，重入会补标记而不重复调模型。
+                done = _apply_update(seg, doc=doc, org_id=org_id,
+                                     operator_id=operator_id)
                 if done["kind"] == "rewrite":
                     result["rewrites"].append(done)
                 else:
