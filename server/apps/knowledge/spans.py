@@ -75,6 +75,7 @@ def _assert_quote_in_range(document: KnowledgeDocument, start: int, end: int,
 def set_spans(
     entry: KnowledgeEntry, spans: Iterable[dict[str, Any]], *,
     user_id: int | None = None,
+    bump_version: bool = True,
 ) -> list[KnowledgeEntrySourceSpan]:
     """替换式设置出处。`spans` 每项：
     `{document_id, start, end, heading_path, quote, primary}`。
@@ -135,6 +136,15 @@ def set_spans(
             ]},
             reason="设置知识卡出处",
         )
+        # ★ P1/P2：改出处就是改卡的依据，必须留下版本且正文/出处一起冻结。
+        #   rewrite accept 自己会在同事务里创建升版快照，传 bump_version=False
+        #   避免升两次；普通 POST /entries/{id}/spans 默认升一版。
+        if bump_version:
+            from apps.knowledge.services import KnowledgeEntryService
+
+            KnowledgeEntryService.snapshot_version(
+                entry, change_note="设置知识卡出处", operator_id=user_id,
+            )
     return rows
 
 

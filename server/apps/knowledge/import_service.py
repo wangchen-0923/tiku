@@ -1903,6 +1903,9 @@ def _bind_entry_source_spans(
             verified_at=timezone.now(),
         )
     recompute_entry_visibility(entry)
+    from apps.knowledge.services import KnowledgeEntryService
+
+    KnowledgeEntryService.fill_unreferenced_current_version_spans(entry)
     return [span.pk]
 
 

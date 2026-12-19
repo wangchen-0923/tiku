@@ -1523,17 +1523,49 @@ class KnowledgeEntryService:
         from apps.knowledge.models import KnowledgeEntryVersion
 
         next_no = int(getattr(entry, "current_version_no", 0) or 0) + 1
+        from apps.knowledge.evidence_locator import snapshot_locator
+
+        source_spans = [
+            snapshot_locator(span=s)
+            for s in entry.source_spans.select_related("document").order_by("-primary", "start")
+        ]
         version = KnowledgeEntryVersion.objects.create(
             entry=entry,
             version_no=next_no,
             title=entry.title,
             content_snapshot=entry.content or "",
+            # ★ P1/P2：正文和当时出处一起冻结，不再只有 rewrite accept 写 source_spans。
+            source_spans=source_spans,
             change_note=(change_note or "")[:300],
             created_by_id=operator_id,
         )
         entry.current_version_no = next_no
         entry.save(update_fields=["current_version_no", "updated_at"])
         return version
+
+    @staticmethod
+    def fill_unreferenced_current_version_spans(entry: KnowledgeEntry) -> int:
+        """新建卡先快照 v1、调用方之后才绑 span：无引用时补全 v1 出处。
+
+        ★ 只允许补「当前版本、尚无 QuestionEntryRef 指向」的新版本；新建卡在
+          bind 前刚建的 v1 尚未被任何题引用，重复 bind 也须刷新成最终 live spans。
+          已有题引用的旧版本绝不回写，避免改写已冻结的历史。
+        """
+        from apps.knowledge.evidence_locator import snapshot_locator
+        from apps.knowledge.models import KnowledgeEntryVersion, QuestionEntryRef
+
+        version = KnowledgeEntryVersion.objects.filter(
+            entry=entry, version_no=entry.current_version_no).first()
+        if version is None:
+            return 0
+        if QuestionEntryRef.objects.filter(entry_version_id=version.pk).exists():
+            return 0
+        rows = list(entry.source_spans.select_related("document").order_by("-primary", "start"))
+        if not rows:
+            return 0
+        version.source_spans = [snapshot_locator(span=s) for s in rows]
+        version.save(update_fields=["source_spans"])
+        return len(rows)
 
     @staticmethod
     @transaction.atomic

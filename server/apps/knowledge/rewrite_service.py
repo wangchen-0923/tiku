@@ -47,14 +47,9 @@ class RewriteError(Exception):
 
 
 def _span_snapshot(rows) -> list[dict[str, Any]]:
-    return [
-        {
-            "document_id": s.document_id, "start": s.start, "end": s.end,
-            "heading_path": s.heading_path, "quote": s.quote,
-            "primary": s.primary,
-        }
-        for s in rows
-    ]
+    from apps.knowledge.evidence_locator import snapshot_locator
+
+    return [snapshot_locator(span=s) for s in rows]
 
 
 class RewriteService:
@@ -132,7 +127,7 @@ class RewriteService:
         # 1) 出处：候选带 spans 就替换；不带就沿用当前出处（版本快照仍要冻结）
         if rw.spans:
             try:
-                set_spans(entry, rw.spans, user_id=user_id)
+                set_spans(entry, rw.spans, user_id=user_id, bump_version=False)
             except SpanError as exc:
                 raise RewriteError("INVALID", str(exc)) from exc
         current_spans = list(entry.source_spans.order_by("-primary", "start"))

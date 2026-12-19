@@ -152,6 +152,16 @@ def main() -> None:
             span0 = KnowledgeEntrySourceSpan.objects.filter(
                 entry=entry, document=doc,
             ).first()
+            from apps.knowledge.models import KnowledgeEntryVersion
+
+            entry.refresh_from_db()
+            v1 = KnowledgeEntryVersion.objects.filter(entry=entry, version_no=entry.current_version_no).first()
+            check(
+                v1 is not None and len(v1.source_spans or []) == 1
+                and v1.source_spans[0].get("span_id") == span0.pk
+                and v1.source_spans[0].get("text") == (doc.normalized_text or "")[span0.start:span0.end],
+                "新建卡绑定 span 后 v1 出处快照被补全（含 span_id 与原文）",
+            )
 
             # ── P2-A②：heading_path 不符 → 不绑 ──
             s1 = segs[1]
@@ -480,10 +490,24 @@ def main() -> None:
                 "证据写入时冻结 locator_snapshot（span 原文）",
             )
             new_quote = excerpt_of(s1.text)
+            before_set_version = entry.current_version_no
             set_spans(entry, [{
                 "document_id": doc.pk, "start": s1.char_start, "end": s1.char_end,
                 "heading_path": s1.heading_path, "quote": new_quote, "primary": True,
             }], user_id=1)
+            entry.refresh_from_db()
+            vnew = KnowledgeEntryVersion.objects.filter(
+                entry=entry, version_no=entry.current_version_no).first()
+            check(
+                entry.current_version_no == before_set_version + 1 and vnew is not None,
+                f"set_spans 改出处会升版本（v{before_set_version}→v{entry.current_version_no}）",
+            )
+            check(
+                vnew is not None and len(vnew.source_spans or []) == 1
+                and vnew.source_spans[0].get("start") == s1.char_start
+                and vnew.source_spans[0].get("text") == (doc.normalized_text or "")[s1.char_start:s1.char_end],
+                "set_spans 升版快照冻结新出处原文",
+            )
             er.refresh_from_db()
             check(er.span_id is None, "替换出处后旧 span 被删，旧证据 FK 置 NULL（真实风险）")
             after_replace = question_evidences(org_id=doc.org_id, question=question)

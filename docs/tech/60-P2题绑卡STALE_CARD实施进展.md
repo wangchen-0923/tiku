@@ -58,3 +58,38 @@ span 被换或 task 表删除而变化。旧 `locator_snapshot={}` 的2条现有
 6336条旧版本快照仍空；普通 create/PATCH 不冻结版本级出处、set_spans 不升版本。当前只冻结
 **已存在的逐条题目证据**，让它们不再随 live span 删除而失真；没有新证据写入的旧卡仍无锁。
 生产也没有应用0023迁移（仍3e42903）。
+
+## 版本级出处快照（2026-12-20 01:20–01:25）
+
+补上上一节指出的「普通创建/编辑不写版本级出处」：
+
+- `KnowledgeEntryService.snapshot_version()` 建版本时同时把当前 `source_spans`
+  以 `evidence_locator.snapshot_locator()` 写进 `KnowledgeEntryVersion.source_spans`
+  （含 span_id/document/start/end/heading_path/完整原文切片等）；普通 PATCH 后的新版本不再空。
+- 新建卡 v1 起初先于 span 绑定创建；`_bind_entry_source_spans` 完成后调用
+  `fill_unreferenced_current_version_spans`，只补**当前版本且尚无 QuestionEntryRef 引用**的 v1；
+  重复 bind 刷新成最终 live spans；已被题引用的版本绝不被回写。
+- `set_spans` 默认 **bump_version=True**：普通 `POST /entries/{id}/spans` 改出处时升一版，
+  快照同时冻结新正文/新出处。`RewriteService.accept` 自己会建升版快照，改为
+  `bump_version=False` 避免一次改出处升两版；`_span_snapshot` 也改用同一 `snapshot_locator`，
+  以后 rewrite accept 的版本快照含完整原文而不只是 quote。
+
+### 验证
+
+- `verify_p2_evidence.py` **50 PASS / 0 FAIL**：
+  - 新建卡绑定 span 后 v1.source_spans 被补全（span_id+完整原文）；
+  - `set_spans` 替换出处令版本 N→N+1，新版本快照的 start/text 等于新段；
+  - 替换后旧证据仍读 `locator_snapshot` 的旧原文（既有断言）。
+- 同跑 `verify_card_level.py` 20/0（rewrite accept 仍只升一版且 v2 带出处）、
+  `verify_knowledge_entry_crud.py` 101/0、`verify_p0_segment_scope_contract.py`37/0、
+  `verify_segment_apply.py`19/0、`verify_segment_apply_logic.py`18/0、
+  `verify_ai_generation.py`56/0、`verify_ai_explanation.py`19/0；水位线一致；
+  `makemigrations --check`无变更；本地服务重启 code_stamp=1797701039.61。
+
+### 边界
+
+- **旧存量不能追认**：本地6336条旧版本的 source_spans 仍为空，2条旧证据 locator_snapshot
+  仍为空；本次只保证此后新建/升版/写证据自带快照，没有把 live 内容伪造成历史快照。
+- 仅以 `current_version_no` 判断 STALE 已能覆盖 set_spans 升版的新数据；但旧版本空快照时
+  不能据此恢复历史出处，需要后续只读兼容/必要时人工核。
+- P1 旧块写路径/接口/flag/prompt/归档、P2 审核页处理入口、全库搜卡、权限/并发校验仍未完成。
