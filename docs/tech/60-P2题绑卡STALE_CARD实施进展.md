@@ -153,3 +153,14 @@ span 被换或 task 表删除而变化。旧 `locator_snapshot={}` 的2条现有
 - `verify_card_ref_stale.py` 11/0（核对 stale API 与旧 new 队列）、`verify_card_level.py` 23/0；
   水位线一致；`pnpm typecheck` + Vite build通过；本地服务重启 code_stamp=1797702100.626。
 - 尚无自动化浏览器截图回归；题详情只读态、loadCardScope失败重试、审核页直接重绑/解绑处理仍未做。
+
+## 题详情依据卡 UI 可恢复性（2026-12-20）
+
+- `QuestionDetailDrawer` 依据卡读取异常不再静默清空后消失：新增 `cardError`，
+  单独显示「依据卡加载失败：原因 + 重试」，重试仍走带序号的 `loadCardScope`（旧响应丢弃）；
+  成功/下次加载开始时清空错误。属于错误+可操作自救信息，未加说明性文案。
+- `readonly` 时不再渲染解绑按钮，也不渲染绑定入口（`cardPick`）；依据卡和版本/STALE
+  状态仍可读。后端写权限仍是最终边界（上轮已加）。
+- `pnpm typecheck`、Vite build通过；无后端模型/接口改动、无迁移。
+- 未做自动化 UI 行为/截图回归（可访问只读样例和失败注入仍需真浏览器另验）；审核页
+  STALE 行目前只跳题，不提供直接重绑/解绑。

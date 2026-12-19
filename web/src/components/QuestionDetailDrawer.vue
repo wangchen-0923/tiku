@@ -103,6 +103,7 @@ const cardRefs = ref<Array<{
 }>>([])
 const cardScope = ref<K.CardScope | null>(null)
 const cardLoading = ref(false)
+const cardError = ref('')
 const cardPickOpen = ref(false)
 const cardPickQ = ref('')
 /** 当前题目 id（`load(id)` 写入）：绑/解绑要用它，不能从 props 直接读 */
@@ -167,6 +168,7 @@ onBeforeUnmount(() => {
 async function loadCardScope(id: number): Promise<void> {
   const seq = ++cardSeq
   cardLoading.value = true
+  cardError.value = ''
   try {
     const [refs, scope] = await Promise.all([
       K.listQuestionEntryRefs(id), K.getQuestionCardScope(id),
@@ -174,14 +176,19 @@ async function loadCardScope(id: number): Promise<void> {
     if (seq !== cardSeq) return
     cardRefs.value = refs
     cardScope.value = scope
-  } catch {
+  } catch (e) {
     if (seq !== cardSeq) return
-    // 依据卡是增强信息，失败不打断详情
+    // 依据卡是增强信息，失败不打断详情；但要保留可恢复的提示与重试。
     cardRefs.value = []
     cardScope.value = null
+    cardError.value = e instanceof Error ? e.message : '加载失败'
   } finally {
     if (seq === cardSeq) cardLoading.value = false
   }
+}
+
+function retryCardScope(): void {
+  if (currentId.value) void loadCardScope(currentId.value)
 }
 
 async function bindCard(entryId: number): Promise<void> {
@@ -1236,6 +1243,13 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
         </section>
 
         <!-- ── 依据卡（方案 51）：这张题依据了哪几张卡 ── -->
+        <section v-if="cardError" class="qd__sec">
+          <h4 class="qd__h">依据卡</h4>
+          <div class="zf-dim">
+            依据卡加载失败：{{ cardError }}
+            <el-button link size="small" @click="retryCardScope">重试</el-button>
+          </div>
+        </section>
         <section v-if="cardScope" class="qd__sec">
           <h4 class="qd__h">
             依据卡
@@ -1256,7 +1270,7 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
                 <el-tag v-if="r.is_stale" size="small" type="warning">
                   待复核 · 卡已到 v{{ r.current_version_no }}
                 </el-tag>
-                <el-button link size="small" type="danger" @click="unbindCard(r.id)">解绑</el-button>
+                <el-button v-if="!readonly" link size="small" type="danger" @click="unbindCard(r.id)">解绑</el-button>
               </div>
             </div>
             <p v-else class="zf-dim">
@@ -1264,7 +1278,7 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
                 ? `；它绑的知识点覆盖 ${cardScope.from_nodes.length} 张卡，那 ${cardScope.from_nodes.length} 张都会作为依据`
                 : '，也没有绑知识点' }}
             </p>
-            <div class="qd__cardpick">
+            <div v-if="!readonly" class="qd__cardpick">
               <el-button link size="small" @click="cardPickOpen = !cardPickOpen">
                 {{ cardPickOpen ? '收起' : '绑定卡' }}
               </el-button>
