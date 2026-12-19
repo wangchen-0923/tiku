@@ -181,6 +181,12 @@ span 被换或 task 表删除而变化。旧 `locator_snapshot={}` 的2条现有
 - `verify_card_ref_stale`11/0、`verify_card_search`8/0、`verify_p2_evidence`51/0；
   水位线一致；无模型变更/无新迁移。本地服务已重启。
 
+## 外卡证据归属的显式负向回归（2026-12-20）
+
+- `verify_p2_evidence.py` 新增：取另一张卡的真实 span，调用 `add_reference` 给本题；
+  必须抛 `ZfError`（detail 含「不属于被引用的知识卡」），且事务内没有新增证据行。
+  加上存在性检查共+3断言，PASS 51→**54 / 0**；无生产代码改动/无迁移。
+
 ## 题详情依据卡 UI 可恢复性（2026-12-20）
 
 - `QuestionDetailDrawer` 依据卡读取异常不再静默清空后消失：新增 `cardError`，

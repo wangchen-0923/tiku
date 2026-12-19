@@ -272,6 +272,26 @@ def main() -> None:
                     question_ref_id=er.question_ref_id, span=span0).count() == 1,
                 "同一 question_ref+span 的重复证据被数据库唯一约束拦住",
             )
+            # 证据归属负向：把另一张卡的 span 塞进本题引用必须被拒，且不留下半截 ref/证据。
+            from apps.knowledge.models import KnowledgeEntrySourceSpan as _Span
+            foreign_span = _Span.objects.exclude(entry_id=entry.pk).select_related("document").first()
+            check(foreign_span is not None, "存在其他卡的 span 作为负向样本")
+            if foreign_span is not None:
+                before_neg = QuestionEvidenceRef.objects.filter(question_ref_id=ref["id"]).count()
+                try:
+                    EntryVersionService.add_reference(
+                        org_id=doc.org_id, question_id=question.pk,
+                        entry_version_id=version.pk,
+                        evidences=[{"span_id": foreign_span.pk, "evidence_quote": "错卡",
+                                    "verify_state": "UNVERIFIED", "verify_method": "neg_test"}],
+                    )
+                    check(False, "外卡 span 写入应被拒")
+                except Exception as exc:  # noqa: BLE001
+                    check("不属于被引用的知识卡" in str(exc), f"外卡 span 被归属校验拒绝（{type(exc).__name__}）")
+                check(
+                    QuestionEvidenceRef.objects.filter(question_ref_id=ref["id"]).count() == before_neg,
+                    "外卡证据被拒后没有新增证据行",
+                )
 
             # 幂等：同参重复 add_reference 不追加 evidence
             EntryVersionService.add_reference(
