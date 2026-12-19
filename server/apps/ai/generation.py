@@ -826,6 +826,41 @@ def _block_evidence(
     return out
 
 
+def _citation_evidences_for_entry(
+    entry_id: int, quote: str, *, span_map: dict[int, list[dict]],
+    block_map: dict[int, list[dict]],
+) -> list[dict[str, Any]]:
+    """给一条被引用卡生成 QuestionEvidenceRef 入参：有出处区间就不再写块证据。
+
+    返回值直接交 EntryVersionService.add_reference。span-only 是新 P1 口径；
+    没有 span 的历史卡才退回旧块；验证规则仍用同一个纯函数 verify_quote。
+    """
+    from apps.knowledge.services import QUOTE_FOUND, verify_quote
+
+    spans = span_map.get(int(entry_id)) or []
+    if spans:
+        out: list[dict[str, Any]] = []
+        for sp in spans:
+            found = verify_quote(quote, sp.get("quote") or "") == QUOTE_FOUND
+            out.append({
+                "span_id": int(sp["span_id"]),
+                "evidence_quote": quote,
+                "verify_state": "QUOTE_FOUND" if found else "QUOTE_NOT_FOUND",
+                "verify_method": "quote_in_span" if found else "quote_not_found",
+            })
+        return out
+    blocks: list[dict[str, Any]] = []
+    for blk in block_map.get(int(entry_id), []):
+        found = verify_quote(quote, blk.get("text") or "") == QUOTE_FOUND
+        blocks.append({
+            "block_id": blk["block_id"],
+            "evidence_quote": quote,
+            "verify_state": "QUOTE_FOUND" if found else "QUOTE_NOT_FOUND",
+            "verify_method": "quote_in_source_block" if found else "quote_not_found",
+        })
+    return blocks
+
+
 def _flag_suspect_blocks(org_id: int, flags: list[dict], operator_id: int | None) -> None:
     """把「疑似块错字」写成 `KnowledgeBlockFlag`（同块同因只保留一条）。
 
@@ -2308,43 +2343,19 @@ def generate_questions(
             #   追溯是派生能力，题目才是产物。
             try:
                 from apps.knowledge.entry_versions import EntryVersionService
-                from apps.knowledge.services import (
-                    QUOTE_FOUND,
-                    verify_quote as _verify_quote_pure,
-                )
-
                 question_evidence_count = 0
                 for entry_id in citation["entry_ids"]:
                     version = EntryVersionService.latest_version_of(int(entry_id))
                     if version is None:
                         # 存量条目若还没回填空版本，跳过而不是报错
                         continue
-                    # ★★ P2：逐条证据回写（判据 4/5）。
-                    #   对这条自报条目绑定的**每一个原文块**独立校验引文，
-                    #   各自落一条 QuestionEvidenceRef。预算内注入的每条块
-                    #   证据都留痕；校验失败不丢题，只把 verify_state 记成
-                    #   NOT_FOUND 供审计/降权（模型自报引文不可信）。
-                    #   存量无 BlockRef 的条目 → evidences 为空，行为同 P1
-                    #   （只写 QuestionEntryRef），老题不受影响。
-                    evidences: list[dict[str, Any]] = []
-                    for blk in block_map.get(int(entry_id), []):
-                        ev_state = (
-                            "QUOTE_FOUND"
-                            if _verify_quote_pure(citation["quote"], blk["text"])
-                            == QUOTE_FOUND else "QUOTE_NOT_FOUND"
-                        )
-                        evidences.append({
-                            "block_id": blk["block_id"],
-                            "evidence_quote": citation["quote"],
-                            "verify_state": ev_state,
-                            # ★ 检查修复：verify_method 必须与 verify_state 自洽——
-                            #   NOT_FOUND 时写"引文在原文块"会误导 trace 阅读者。
-                            "verify_method": (
-                                "quote_in_source_block"
-                                if ev_state == "QUOTE_FOUND"
-                                else "quote_not_found"
-                            ),
-                        })
+                    # ★ P1：有出处 span 的卡写 span-only 证据；没有 span 才回退旧块。
+                    #   若仍按 block_map 写，校验走 span 的题会出现「SUPPORTED
+                    #   却没有任何 span 证据 / 只挂旧块」的分叉。
+                    evidences = _citation_evidences_for_entry(
+                        int(entry_id), citation["quote"],
+                        span_map=span_map, block_map=block_map,
+                    )
                     question_evidence_count += len(evidences)
                     EntryVersionService.add_reference(
                         org_id=org_id, question_id=q.id,

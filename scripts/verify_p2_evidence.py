@@ -291,6 +291,21 @@ def main() -> None:
                 org_id=doc.org_id, deleted_at__isnull=True,
             ).order_by("id").first()
             check(old_block is not None, "存在旧块用于 block-only 兼容")
+            from apps.ai.generation import _citation_evidences_for_entry
+
+            generated_ev = _citation_evidences_for_entry(
+                entry.pk, span0.quote,
+                span_map={entry.pk: [{"span_id": span0.pk, "quote": span0.quote}]},
+                block_map={entry.pk: [{"block_id": old_block.pk, "text": old_block.text}]} if old_block else {},
+            )
+            check(
+                len(generated_ev) == 1
+                and generated_ev[0].get("span_id") == span0.pk
+                and "block_id" not in generated_ev[0]
+                and generated_ev[0].get("verify_state") == "QUOTE_FOUND"
+                and generated_ev[0].get("verify_method") == "quote_in_span",
+                "生成回写优先产出 span-only 证据（有 span 不写 block）",
+            )
             extra = {}
             if old_block is not None:
                 extra["block"] = QuestionEvidenceRef.objects.create(
