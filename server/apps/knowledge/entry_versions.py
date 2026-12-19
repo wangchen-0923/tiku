@@ -137,6 +137,12 @@ class EntryVersionService:
             由调用方给出 `{block_id, evidence_quote, verify_state, ...}`。
           - `entry` 冗余字段由 `QuestionEntryRef.save()` 从版本派生（R69）。
         """
+        from apps.questionbank.models import Question
+
+        if not Question.objects.filter(
+            pk=question_id, org_id=org_id, deleted_at__isnull=True,
+        ).exists():
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="题目不存在或不属于本机构")
         version = KnowledgeEntryVersion.objects.filter(
             pk=entry_version_id, entry__org_id=org_id,
         ).first()
@@ -194,10 +200,24 @@ class EntryVersionService:
                     lookup["span_id"] = int(span_id)
                     span_obj = KnowledgeEntrySourceSpan.objects.filter(
                         pk=int(span_id)).select_related("document").first()
+                    if span_obj is None or span_obj.entry_id != version.entry_id or span_obj.org_id != org_id:
+                        raise ZfError(
+                            ErrorCode.COMMON_VALIDATION_ERROR,
+                            detail="出处区间不存在或不属于被引用的知识卡",
+                        )
                 else:
                     lookup["block_id"] = int(block_id)
                     block_obj = KnowledgeSourceBlock._base_manager.filter(
                         pk=int(block_id)).select_related("document").first()
+                    from apps.knowledge.models import KnowledgeEntryBlockRef
+
+                    if block_obj is None or not KnowledgeEntryBlockRef.objects.filter(
+                        entry_id=version.entry_id, block_id=block_obj.pk,
+                    ).exists():
+                        raise ZfError(
+                            ErrorCode.COMMON_VALIDATION_ERROR,
+                            detail="原文块不存在或不属于被引用的知识卡",
+                        )
                 evidence, _ = QuestionEvidenceRef.objects.update_or_create(
                     **lookup,
                     defaults={

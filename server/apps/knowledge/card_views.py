@@ -330,18 +330,19 @@ class QuestionEntryRefsView(APIView):
         q = self._question(request, qid, for_write=True)
         entry_id = int(request.data.get("entry_id") or 0)
         entry = _entry(_org_id(request), entry_id)
-        # ★ 取「当前版本号对应的快照」，没有就用最新一条快照：
-        #   存量迁移/数据修复后可能出现 current_version_no 与版本行不同步，
-        #   此时报「没有可用版本」会让绑卡整条路不可用；用最新快照并如实记录版本号。
-        version = (
-            KnowledgeEntryVersion.objects.filter(
-                entry=entry, version_no=entry.current_version_no).first()
-            or KnowledgeEntryVersion.objects.filter(entry=entry)
-            .order_by("-version_no").first()
-        )
+        # ★ P2：必须精确取卡声明的当前版本。找不到就是 current_version_no 与
+        #   不可变版本行不同步——不能静默拿别的版本冒充，否则题会把不同内容
+        #   记成“锁定当前版本”。返回冲突让人修数据，宁拒绝不写错依据。
+        version = KnowledgeEntryVersion.objects.filter(
+            entry=entry, version_no=entry.current_version_no).first()
         if version is None:
-            raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR,
-                          detail="该卡没有可用版本")
+            raise ZfError(
+                ErrorCode.COMMON_IDEMPOTENT_CONFLICT,
+                detail=(
+                    f"知识卡版本记录不一致：当前标识 v{entry.current_version_no} "
+                    "没有对应版本快照，请先修复版本后再绑定"
+                ),
+            )
         try:
             data = EntryVersionService.add_reference(
                 org_id=entry.org_id, question_id=q.pk,

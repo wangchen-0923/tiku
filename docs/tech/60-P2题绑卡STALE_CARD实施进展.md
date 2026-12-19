@@ -106,3 +106,23 @@ span 被换或 task 表删除而变化。旧 `locator_snapshot={}` 的2条现有
 - 尚未处理：取消“current_version_no 查不到时取最新版本”的静默兜底；绑定 DRAFT/ARCHIVED 卡；
   `add_reference` 的 question/version 同机构与证据 span/block 归属校验；证据唯一约束并发；
   跨任务/跨知识点搜索及只读态 UI 隐藏按钮；审核页 STALE 列表。
+
+## 版本精确匹配与引用证据归属（2026-12-20）
+
+- `QuestionEntryRefsView.POST` 不再在找不到 `version_no=current_version_no` 时静默取最新版本：
+  无对应版本行返回 **409** 并提示先修版本；绑定只能锁卡声明的当前不可变版本。
+- `EntryVersionService.add_reference()` 写入前增加约束：
+  - question 必须存在且属于传入 org（不能用跨机构 id 写 QER）；
+  - evidence.span 必须属于被引用的 entry 且同 org；
+  - block-only 兜底时 block 必须通过 `KnowledgeEntryBlockRef` 真实挂在该 entry 上；
+    不符合抛 `COMMON_VALIDATION_ERROR`，不会写出张冠李戴的证据。
+- 原 `verify_card_level.py` 为造 STALE 只 `.update(current_version_no=3)` 不建 v3 行（依赖旧兜底，
+  属测试假状态）；现改为调用 `snapshot_version` 真实升到 v3 并断言版本行存在。再增事务回滚断言：
+  把 current_version_no 改为99（无v99快照）→ POST 绑卡 409 → 没有新建 current ref。
+  该脚本 PASS 由20→**23/0**。
+- `verify_p2_evidence.py` 50/0、`verify_card_ref_stale.py`11/0、
+  `verify_ai_generation.py`56/0、`verify_ai_explanation.py`19/0、
+  `verify_p0_segment_scope_contract.py`37/0；水位线一致；无模型变更/迁移。
+
+剩余：错误证据未归属的显式负向用例尚未写；仍可绑定 DRAFT/ARCHIVED；证据唯一约束/并发、
+跨点搜卡、只读态按钮、审核页 STALE 列表、旧块退场、生产未部署。

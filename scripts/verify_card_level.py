@@ -153,8 +153,19 @@ def main() -> int:
         rw2 = RewriteService.create_candidate(
             entry, title="x", content="y", spans=[],
         )
+        # ★ 用真实升版生成 v3 快照，不能只改 current_version_no 造假状态；
+        #   绑卡现在精确要求当前版本快照存在（不再静默拿最新版兜底）。
+        from apps.knowledge.services import KnowledgeEntryService
         with transaction.atomic():
-            KnowledgeEntry.objects.filter(pk=entry.pk).update(current_version_no=3)
+            KnowledgeEntryService.snapshot_version(
+                entry, change_note="STALE 验证：真实升到 v3",
+            )
+        entry.refresh_from_db()
+        check(
+            entry.current_version_no == 3
+            and KnowledgeEntryVersion.objects.filter(entry=entry, version_no=3).exists(),
+            "STALE 场景真实生成 v3（current_version_no 与版本行一致）",
+        )
         r = ac.post(f"/api/v1/knowledge/entries/{entry.pk}/rewrites/{rw2.pk}/accept/")
         check("STALE 409", r.status_code == 409, f"HTTP {r.status_code}")
         entry.refresh_from_db()
@@ -174,6 +185,20 @@ def main() -> int:
             check("解绑 200", r.status_code == 200, f"HTTP {r.status_code}")
             ref.refresh_from_db()
             check("解绑保留行且 is_current=False", ref.is_current is False)
+        # 版本行与 current_version_no 不同步时：不许静默拿最新版冒充绑定。
+        with transaction.atomic():
+            KnowledgeEntry.objects.filter(pk=entry.pk).update(current_version_no=99)
+            bad_bind = ac.post(
+                f"/api/v1/knowledge/questions/{q.pk}/entry-refs/",
+                {"entry_id": entry.pk}, format="json",
+            )
+            check("current_version_no 无对应版本快照 → 绑卡被拒 409", bad_bind.status_code == 409, f"HTTP {bad_bind.status_code}")
+            check(
+                "版本不一致被拒后没有新建 current ref",
+                not QuestionEntryRef.objects.filter(
+                    question_id=q.pk, entry_id=entry.pk, is_current=True).exists(),
+            )
+            transaction.set_rollback(True)
     finally:
         if entry is not None:
             QuestionEntryRef.objects.filter(entry_id=entry.pk).delete()
