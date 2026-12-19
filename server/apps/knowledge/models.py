@@ -2099,6 +2099,9 @@ class QuestionEvidenceRef(models.Model):
         related_name="question_evidences", verbose_name=_("依据出处区间"),
     )
     evidence_quote = models.TextField(_("引文"), default="")
+    #: ★ P1/P2 出处锁：证据写入时冻结当次的定位与原文（不随 live span/block 删除或改版而变化）。
+    #:   span_id/block_id 只是指向当前物；历史可读正文以本快照为准。旧行为空 = 尚未快照。
+    locator_snapshot = models.JSONField(_("证据定位快照"), default=dict, blank=True)
     verify_state = models.CharField(
         _("校验状态"), max_length=24, default="UNVERIFIED", db_default="UNVERIFIED",
     )  # QUOTE_FOUND / QUOTE_NOT_FOUND / UNVERIFIED

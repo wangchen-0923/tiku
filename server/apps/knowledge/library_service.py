@@ -1368,6 +1368,53 @@ def question_evidences(*, org_id: int, question: Any) -> dict[str, Any]:
             "verified_at": ev.verified_at.isoformat() if ev.verified_at else None,
             "verify_method": ev.verify_method,
         }
+        snapshot = ev.locator_snapshot or {}
+        snap_type = snapshot.get("locator_type")
+        if snap_type == "span":
+            items.append({
+                **common, "locator_type": "span",
+                "span_id": snapshot.get("span_id", ev.span_id),
+                "document_id": snapshot.get("document_id"),
+                "document_title": snapshot.get("document_title") or "",
+                "heading_path": snapshot.get("heading_path") or "",
+                "start": snapshot.get("start"), "end": snapshot.get("end"),
+                "text": snapshot.get("text") or "",
+                "char_count": snapshot.get("char_count", len(snapshot.get("text") or "")),
+                "span_quote": snapshot.get("span_quote") or "",
+                "span_verify_state": snapshot.get("span_verify_state") or "",
+                "flags": [], "historical_flags": [],
+            })
+            sid = snapshot.get("document_id")
+            if sid and sid not in documents:
+                documents[sid] = {
+                    "id": sid, "title": snapshot.get("document_title") or "",
+                    "visibility": "ORG", "current_revision": None,
+                }
+            continue
+        if snap_type == "block" and ev.block_id is None:
+            items.append({
+                **common, "locator_type": "block",
+                "id": snapshot.get("block_id", ev.block_id),
+                "block_id": snapshot.get("block_id", ev.block_id),
+                "block_text": snapshot.get("text") or "", "text": snapshot.get("text") or "",
+                "document_id": snapshot.get("document_id"),
+                "seq": snapshot.get("seq"), "revision": snapshot.get("revision"),
+                "occurrence": snapshot.get("occurrence"), "page_no": snapshot.get("page_no"),
+                "heading_path": snapshot.get("heading_path") or "",
+                "char_count": snapshot.get("char_count", len(snapshot.get("text") or "")),
+                "sha256": snapshot.get("sha256") or "", "stable_key": snapshot.get("stable_key") or "",
+                "start_offset": snapshot.get("start_offset"), "end_offset": snapshot.get("end_offset"),
+                "lifecycle": snapshot.get("lifecycle") or "ACTIVE",
+                "error_msg": snapshot.get("error_msg") or "",
+                "flags": [], "historical_flags": [],
+            })
+            sid = snapshot.get("document_id")
+            if sid and sid not in documents:
+                documents[sid] = {
+                    "id": sid, "title": snapshot.get("document_title") or "",
+                    "visibility": "ORG", "current_revision": snapshot.get("revision"),
+                }
+            continue
         doc = None
         if ev.span_id is not None:
             span = ev.span

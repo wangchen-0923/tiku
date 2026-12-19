@@ -171,6 +171,9 @@ class EntryVersionService:
                         is_current=True)
                     obj.refresh_from_db(fields=["is_current"])
             evidence_ids: list[int] = []
+            from apps.knowledge.evidence_locator import snapshot_locator
+            from apps.knowledge.models import KnowledgeEntrySourceSpan, KnowledgeSourceBlock
+
             for ev in evidences or []:
                 # ★ 2026-12-06（方案 51 §S6）：证据的定位键优先 `span_id`
                 #   （卡级出处区间），`block_id` 只作存量兜底。
@@ -186,10 +189,15 @@ class EntryVersionService:
                 #   同一道题对同一块只应有一条证据——按 (question_ref, block)
                 #   update_or_create，重复调用更新引文/状态/时间而非追加。
                 lookup: dict[str, Any] = {"question_ref": obj}
+                span_obj = block_obj = None
                 if span_id:
                     lookup["span_id"] = int(span_id)
+                    span_obj = KnowledgeEntrySourceSpan.objects.filter(
+                        pk=int(span_id)).select_related("document").first()
                 else:
                     lookup["block_id"] = int(block_id)
+                    block_obj = KnowledgeSourceBlock._base_manager.filter(
+                        pk=int(block_id)).select_related("document").first()
                 evidence, _ = QuestionEvidenceRef.objects.update_or_create(
                     **lookup,
                     defaults={
@@ -199,6 +207,9 @@ class EntryVersionService:
                         "verify_state": str(ev.get("verify_state") or "UNVERIFIED"),
                         "verify_method": str(ev.get("verify_method") or ""),
                         "verified_at": timezone.now(),
+                        # ★ P1/P2：冻结写入当下的原文和定位；之后 set_spans 删旧 span
+                        #   （FK SET_NULL）也不会丢历史依据。空 dict = 旧行待下一次写入补。
+                        "locator_snapshot": snapshot_locator(span=span_obj, block=block_obj),
                     },
                 )
                 evidence_ids.append(evidence.pk)

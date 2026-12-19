@@ -469,6 +469,40 @@ def main() -> None:
                 bool(gen_kb) and "source_quotes" in gen_kb[0],
                 "生题条目注入 source_quotes（引文可按出处复核）",
             )
+            # ── P1/P2：出处锁版本——替换 live span 后，旧证据仍读写入当时的快照 ──
+            from apps.knowledge.spans import set_spans
+
+            er.refresh_from_db()
+            snap0 = er.locator_snapshot or {}
+            check(
+                snap0.get("locator_type") == "span"
+                and snap0.get("text") == expected_span_text,
+                "证据写入时冻结 locator_snapshot（span 原文）",
+            )
+            new_quote = excerpt_of(s1.text)
+            set_spans(entry, [{
+                "document_id": doc.pk, "start": s1.char_start, "end": s1.char_end,
+                "heading_path": s1.heading_path, "quote": new_quote, "primary": True,
+            }], user_id=1)
+            er.refresh_from_db()
+            check(er.span_id is None, "替换出处后旧 span 被删，旧证据 FK 置 NULL（真实风险）")
+            after_replace = question_evidences(org_id=doc.org_id, question=question)
+            old_item = next((x for x in after_replace["items"] if x["evidence_id"] == er.pk), {})
+            check(
+                old_item.get("locator_type") == "span"
+                and old_item.get("text") == expected_span_text
+                and old_item.get("span_id") == span0.pk
+                and old_item.get("start") == span0.start
+                and old_item.get("end") == span0.end,
+                "替换 live span 后依据区仍读旧快照原文与区间",
+            )
+            old_trace = next((x for x in EvidenceService.trace(ctx, ref["id"]) if x["evidence_id"] == er.pk), {})
+            check(
+                old_trace.get("locator_type") == "span"
+                and old_trace.get("block_text") == expected_span_text
+                and old_trace.get("from_snapshot") is True,
+                "替换 live span 后 trace 仍读旧快照原文",
+            )
 
             # ── 第3轮检查：软删资料后 DERIVED 卡可见性必须重算 ──
             #   构造：把 entry（DERIVED）绑的块所属资料临时切 PERSONAL，

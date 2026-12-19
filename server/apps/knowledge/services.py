@@ -2263,32 +2263,51 @@ class EvidenceService:
         for ref in refs:
             block = ref.block
             span = ref.span
-            if span is not None:
+            snapshot = ref.locator_snapshot or {}
+            snap_type = snapshot.get("locator_type")
+            if snap_type in ("span", "block"):
+                # ★ P1/P2：证据写入时已冻结的出处永远优先，哪怕 live span 被替换
+                #   （FK SET_NULL）或资料重建；这是「出处锁版本」的可读事实。
+                text = snapshot.get("text") or ""
+                locator_type = snap_type
+                document_id = snapshot.get("document_id")
+                span_id = snapshot.get("span_id") if snap_type == "span" else (span.pk if span is not None else None)
+                block_id = snapshot.get("block_id") if snap_type == "block" else (block.pk if block is not None else None)
+                start = snapshot.get("start") if snap_type == "span" else None
+                end = snapshot.get("end") if snap_type == "span" else None
+            elif span is not None:
                 # ★ P1：与 question_evidences 同口径，有 span 时优先它；
                 #   旧 block 即使还在，也不得遮蔽新的唯一事实源。
                 text = (span.document.normalized_text or "")[span.start:span.end]
                 locator_type = "span"
                 document_id = span.document_id
+                span_id, block_id = span.pk, None
+                start, end = span.start, span.end
             elif block is not None:
                 text = block.text
                 locator_type = "block"
                 document_id = block.document_id
+                block_id, span_id = block.pk, None
+                start = end = None
             else:
                 # 两个定位键都没了（资料与块都被物理删）：保留引文本身，
                 # 让人能看到「当时引了什么」，而不是整条消失。
                 text = ""
                 locator_type = "missing"
                 document_id = None
+                block_id = span_id = None
+                start = end = None
             out.append({
                 "evidence_id": ref.pk,
                 "locator_type": locator_type,
                 "document_id": document_id,
-                "block_id": block.pk if block is not None else None,
-                "span_id": span.pk if span is not None else None,
+                "block_id": block_id,
+                "span_id": span_id,
                 "block_text": text,
-                "span_text": text if span is not None else "",
-                "start": span.start if span is not None else None,
-                "end": span.end if span is not None else None,
+                "span_text": text if locator_type == "span" else "",
+                "start": start,
+                "end": end,
+                "from_snapshot": bool(snap_type),
                 "evidence_quote": ref.evidence_quote,
                 "verify_state": ref.verify_state,
                 "verified_at": (

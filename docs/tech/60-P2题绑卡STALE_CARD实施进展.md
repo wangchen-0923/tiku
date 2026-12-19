@@ -34,3 +34,27 @@
 - `QuestionEvidenceRef` 无唯一约束，并发重复证据待收口；无审计日志。
 
 P0/P1边界见 [57](57-P0批量执行与验证安全修复报告.md)、[59](59-P1块退场实施进展.md)。
+
+## 后续增量（2026-12-20 01:17–01:20）：证据加载时冻结定位快照
+
+为堵住「`set_spans` 先删旧 span → `QuestionEvidenceRef.span` SET_NULL → 旧题证据无法读原文」，
+新增 `QuestionEvidenceRef.locator_snapshot` JSON（迁移 `knowledge.0023_evidence_locator_snapshot`，
+仅加可空默认列，无存量回填）。模型 `evidence_locator.snapshot_locator()` 在证据写入时记录：
+- span：原 span_id、document_id/title、start/end、heading_path、完整 normalized 原文切片、
+  span_quote/verify_state；
+- block 兜底：原 block_id、文本、seq/page/revision/offset/lifecycle等。
+`EntryVersionService.add_reference`（当前唯一生产写证据路径）在 `update_or_create` 的 defaults
+写入快照；`question_evidences` 与 `EvidenceService.trace` 有快照时优先读快照原文，绝不因 live
+span 被换或 task 表删除而变化。旧 `locator_snapshot={}` 的2条现有证据仍按原 block 兜底读，不伪造历史。
+
+`verify_p2_evidence.py` 在同一回滚事务新增4断言：写入即冻结 span 原文 → `set_spans` 替换后
+旧 evidence.span_id 确实变 NULL → 依据区仍返回旧 span_id/旧区间/旧原文 → trace 也读旧快照
+（`from_snapshot=true`）。总 PASS 43→**47 / 0**。同跑 `verify_card_level`20/0、
+`verify_card_ref_stale`8/0、`verify_ai_generation`56/0、`verify_ai_explanation`19/0、
+`verify_segment_quality_contract`18/0；水位线一致；`makemigrations --check`/`migrate --check`通过；
+本地服务重启 code_stamp=1797700715.845。
+
+★ 仍不是完整的「版本出处锁」：`KnowledgeEntryVersion.source_spans` 仍只有 rewrite accept 写入，
+6336条旧版本快照仍空；普通 create/PATCH 不冻结版本级出处、set_spans 不升版本。当前只冻结
+**已存在的逐条题目证据**，让它们不再随 live span 删除而失真；没有新证据写入的旧卡仍无锁。
+生产也没有应用0023迁移（仍3e42903）。
