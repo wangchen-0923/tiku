@@ -30,7 +30,8 @@ const router = useRouter()
 
 const courses = ref<K.Course[]>([])
 const courseId = ref<number | undefined>(undefined)
-const viewMode = ref<'tree' | 'graph'>('tree')
+// ★ 支持 `?view=graph` 直达「知识图谱」（JSON 建课完成后的「去知识图谱查看」）
+const viewMode = ref<'tree' | 'graph'>(route.query.view === 'graph' ? 'graph' : 'tree')
 const graphCanvasRef = ref<InstanceType<typeof CourseGraphCanvas> | null>(null)
 const graphData = ref<K.CourseGraphData | null>(null)
 const tree = ref<K.CourseTree | null>(null)

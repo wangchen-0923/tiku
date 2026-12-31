@@ -1,0 +1,105 @@
+{
+  "chapter_seq": 1,
+  "chapter_name": "制图基本知识与技能",
+  "tasks": [
+    {
+      "seq": 1,
+      "name": "认识机械图样与制图标准",
+      "knowledge": [
+        {
+          "seq": 1,
+          "name": "图样与图线",
+          "exam_weight": 1.0,
+          "entries": [
+            { "content": "机械图样是依据投影原理表达机器零件形状、大小和技术要求的图。", "entry_type": "CONCEPT", "source_ref": "教材 P2" },
+            { "content": "粗实线用于绘制可见轮廓线，细实线用于绘制尺寸线和尺寸界线。", "entry_type": "CONCEPT", "source_ref": "教材 P5" },
+            { "content": "细点画线用于绘制轴线和对称中心线，虚线用于表达不可见轮廓。", "entry_type": "CONCEPT", "source_ref": "教材 P6" }
+          ]
+        },
+        {
+          "seq": 2,
+          "name": "图纸幅面与比例",
+          "exam_weight": 1.0,
+          "entries": [
+            { "content": "基本幅面代号有A0、A1、A2、A3和A4，A0幅面面积为1平方米。", "entry_type": "CONCEPT", "source_ref": "教材 P8" },
+            { "content": "比例是图样中图形与实物相应要素的线性尺寸之比。", "entry_type": "CONCEPT", "source_ref": "教材 P10" },
+            { "content": "原值比例记为1:1，放大比例比值大于1，缩小比例比值小于1。", "entry_type": "CONCEPT", "source_ref": "教材 P10" }
+          ]
+        },
+        {
+          "seq": 3,
+          "name": "尺寸标注基本规则",
+          "exam_weight": 1.2,
+          "entries": [
+            { "content": "机件的真实大小应以图样上所注尺寸数值为依据，与绘图比例无关。", "entry_type": "THEOREM", "source_ref": "教材 P12" },
+            { "content": "图样中的线性尺寸以毫米为单位时，不需要标注计量单位符号。", "entry_type": "CONCEPT", "source_ref": "教材 P12" },
+            { "content": "尺寸数字不可被任何图线通过，否则必须断开该图线。", "entry_type": "CONCEPT", "source_ref": "教材 P13" }
+          ]
+        },
+        {
+          "seq": 4,
+          "name": "尺寸界线与尺寸线",
+          "exam_weight": 1.0,
+          "entries": [
+            { "content": "尺寸界线用细实线绘制，由图形的轮廓线或轴线处引出。", "entry_type": "CONCEPT", "source_ref": "教材 P13" },
+            { "content": "尺寸线用细实线绘制，终端可采用实心箭头或斜线形式。", "entry_type": "CONCEPT", "source_ref": "教材 P14" },
+            { "content": "尺寸界线一般应与尺寸线垂直，并超出尺寸线终端约2毫米至3毫米。", "entry_type": "METHOD", "source_ref": "教材 P14" }
+          ]
+        }
+      ]
+    },
+    {
+      "seq": 2,
+      "name": "绘制平面图形",
+      "knowledge": [
+        {
+          "seq": 1,
+          "name": "等分圆周",
+          "exam_weight": 1.0,
+          "entries": [
+            { "content": "用圆规作圆周的三等分时，以圆半径为弦长依次截取即可。", "entry_type": "METHOD", "source_ref": "教材 P20" },
+            { "content": "用丁字尺与三角板配合可把圆周分为六等分，也可用圆规截取。", "entry_type": "METHOD", "source_ref": "教材 P20" },
+            { "content": "圆内接正五边形常用的作图方法是先用圆规求出边长再截取。", "entry_type": "METHOD", "source_ref": "教材 P21" }
+          ]
+        },
+        {
+          "seq": 2,
+          "name": "斜度与锥度",
+          "exam_weight": 1.0,
+          "entries": [
+            { "content": "斜度是一直线对另一直线或一平面对另一平面的倾斜程度。", "entry_type": "CONCEPT", "source_ref": "教材 P22" },
+            { "content": "锥度是正圆锥底圆直径与圆锥高度之比，符号方向应与圆锥方向一致。", "entry_type": "THEOREM", "source_ref": "教材 P23" },
+            { "content": "斜度和锥度通常以1:n的形式标注在图样上，符号线宽为h/10。", "entry_type": "CONCEPT", "source_ref": "教材 P23" }
+          ]
+        },
+        {
+          "seq": 3,
+          "name": "圆弧连接",
+          "exam_weight": 1.2,
+          "entries": [
+            { "content": "圆弧连接的关键是准确求出连接圆弧的圆心位置和切点位置。", "entry_type": "METHOD", "source_ref": "教材 P25" },
+            { "content": "两圆外切时，连接圆弧的圆心轨迹是以已知圆圆心为圆心、半径之和为半径的圆弧。", "entry_type": "THEOREM", "source_ref": "教材 P25" },
+            { "content": "两圆内切时，连接圆弧的圆心轨迹半径等于两已知圆半径之差。", "entry_type": "THEOREM", "source_ref": "教材 P26" }
+          ]
+        },
+        {
+          "seq": 4,
+          "name": "平面图形线段分析",
+          "exam_weight": 1.2,
+          "entries": [
+            { "content": "平面图形的线段分为已知线段、中间线段和连接线段三种类型。", "entry_type": "CONCEPT", "source_ref": "教材 P28" },
+            { "content": "已知线段定形尺寸和定位尺寸齐全，可以首先直接画出。", "entry_type": "METHOD", "source_ref": "教材 P28" },
+            { "content": "连接线段只有定形尺寸没有定位尺寸，需要在中间线段画出后再确定。", "entry_type": "METHOD", "source_ref": "教材 P29" }
+          ]
+        }
+      ]
+    }
+  ],
+  "edges": [
+    { "from": "图样与图线", "to": "尺寸标注基本规则", "relation": "RELATED" },
+    { "from": "图纸幅面与比例", "to": "尺寸界线与尺寸线", "relation": "PREREQUISITE" },
+    { "from": "等分圆周", "to": "圆弧连接", "relation": "PREREQUISITE" },
+    { "from": "斜度与锥度", "to": "平面图形线段分析", "relation": "PREREQUISITE" },
+    { "from": "圆弧连接", "to": "平面图形线段分析", "relation": "PREREQUISITE" }
+  ]
+}

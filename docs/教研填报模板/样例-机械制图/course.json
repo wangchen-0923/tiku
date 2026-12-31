@@ -1,0 +1,28 @@
+{
+  "course": {
+    "name": "机械制图",
+    "code": "JXZT",
+    "grade_band": "SECONDARY_VOCATIONAL",
+    "level": "SECONDARY",
+    "textbook": {
+      "name": "机械制图（第2版）",
+      "publisher": "高等教育出版社",
+      "edition": "第2版",
+      "isbn": ""
+    },
+    "style_config": {
+      "context_required": true,
+      "context_examples": [
+        "在车间识读减速器输出轴的零件图",
+        "按工艺卡绘制支架零件的三视图",
+        "依据装配图核对螺栓连接的画法"
+      ],
+      "context_rule": "命题必须嵌入真实机械制图与车间识图情境，不得使用去情境化表述",
+      "question_style": "TASK_DRIVEN"
+    }
+  },
+  "chapters": [
+    { "seq": 1, "name": "制图基本知识与技能" },
+    { "seq": 2, "name": "投影基础与三视图" }
+  ]
+}

@@ -61,6 +61,11 @@ from apps.knowledge.views import (
     TaskDetailView,
     TaskListCreateView,
 )
+from apps.knowledge.pack_views import (
+    PackImportCommitView,
+    PackImportDocsView,
+    PackImportPreviewView,
+)
 from apps.knowledge.card_views import (
     EntryMasteryView,
     EntryPublishView,
@@ -238,6 +243,13 @@ urlpatterns: list = [
          name="public-review-queue"),
     path("public-review/<int:pk>/", CourseReviewView.as_view(),
          name="course-review"),
+    # ── 分章 JSON 建课（Web 导入向导）：静态段必须在 `courses/<int:pk>/` 之前 ──
+    path("courses/import-pack/preview/", PackImportPreviewView.as_view(),
+         name="course-import-pack-preview"),
+    path("courses/import-pack/commit/", PackImportCommitView.as_view(),
+         name="course-import-pack-commit"),
+    path("courses/import-pack/docs/", PackImportDocsView.as_view(),
+         name="course-import-pack-docs"),
     path("courses/", CourseListView.as_view(), name="courses"),
     path("courses/<int:pk>/", CourseDetailView.as_view(), name="course-detail"),
     path("courses/<int:pk>/tree/", CourseTreeView.as_view(), name="course-tree"),

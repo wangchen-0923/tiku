@@ -1,0 +1,108 @@
+{
+  "chapter_seq": 2,
+  "chapter_name": "投影基础与三视图",
+  "tasks": [
+    {
+      "seq": 1,
+      "name": "认识投影与三视图",
+      "knowledge": [
+        {
+          "seq": 1,
+          "name": "投影的基本特性",
+          "exam_weight": 1.2,
+          "entries": [
+            { "content": "投影法分为中心投影法和平行投影法两大类，正投影属于平行投影。", "entry_type": "CONCEPT", "source_ref": "教材 P34" },
+            { "content": "正投影的投射线相互平行且垂直于投影面，能真实反映平面实形。", "entry_type": "THEOREM", "source_ref": "教材 P35" },
+            { "content": "积聚性是指线段或平面垂直于投影面时，投影积聚为一点或一直线。", "entry_type": "THEOREM", "source_ref": "教材 P36" }
+          ]
+        },
+        {
+          "seq": 2,
+          "name": "三视图的形成",
+          "exam_weight": 1.2,
+          "entries": [
+            { "content": "三视图由主视图、俯视图和左视图组成，分别反映机件的三个方向。", "entry_type": "CONCEPT", "source_ref": "教材 P38" },
+            { "content": "主视图是机件由前向后投射所得的视图，反映长和高两个方向。", "entry_type": "CONCEPT", "source_ref": "教材 P38" },
+            { "content": "俯视图是机件由上向下投射所得的视图，左视图由左向右投射得到。", "entry_type": "CONCEPT", "source_ref": "教材 P39" }
+          ]
+        },
+        {
+          "seq": 3,
+          "name": "三视图的投影规律",
+          "exam_weight": 1.5,
+          "entries": [
+            { "content": "主视图与俯视图长对正，主视图与左视图高平齐，俯视图与左视图宽相等。", "entry_type": "THEOREM", "source_ref": "教材 P40" },
+            { "content": "三视图的投影规律可概括为长对正、高平齐、宽相等九个字。", "entry_type": "THEOREM", "source_ref": "教材 P40" },
+            { "content": "画三视图时必须保持三个视图之间统一的比例和对应关系。", "entry_type": "METHOD", "source_ref": "教材 P41" }
+          ]
+        },
+        {
+          "seq": 4,
+          "name": "三视图方位关系",
+          "exam_weight": 1.0,
+          "entries": [
+            { "content": "主视图反映机件的上下和左右方位关系，不反映前后方位。", "entry_type": "CONCEPT", "source_ref": "教材 P42" },
+            { "content": "俯视图反映机件的左右和前后方位关系，不反映上下方位。", "entry_type": "CONCEPT", "source_ref": "教材 P42" },
+            { "content": "左视图反映机件的上下和前后方位关系，不反映左右方位。", "entry_type": "CONCEPT", "source_ref": "教材 P43" }
+          ]
+        }
+      ]
+    },
+    {
+      "seq": 2,
+      "name": "绘制基本体三视图",
+      "knowledge": [
+        {
+          "seq": 1,
+          "name": "平面立体的三视图",
+          "exam_weight": 1.2,
+          "entries": [
+            { "content": "平面立体表面由若干平面组成，常见有棱柱和棱锥两类。", "entry_type": "CONCEPT", "source_ref": "教材 P48" },
+            { "content": "正六棱柱的主视图和左视图为矩形，俯视图为正六边形。", "entry_type": "CONCEPT", "source_ref": "教材 P49" },
+            { "content": "正四棱锥的俯视图为带对角线的正方形，反映底面实形。", "entry_type": "CONCEPT", "source_ref": "教材 P50" }
+          ]
+        },
+        {
+          "seq": 2,
+          "name": "回转体的三视图",
+          "exam_weight": 1.2,
+          "entries": [
+            { "content": "回转体由一条母线绕轴线旋转而成，常见有圆柱、圆锥和圆球。", "entry_type": "CONCEPT", "source_ref": "教材 P52" },
+            { "content": "圆柱由矩形绕其一边旋转形成，圆锥由直角三角形绕直角边旋转形成。", "entry_type": "CONCEPT", "source_ref": "教材 P52" },
+            { "content": "回转体的轴线用细点画线绘制，三视图中至少有一个视图为圆。", "entry_type": "CONCEPT", "source_ref": "教材 P53" }
+          ]
+        },
+        {
+          "seq": 3,
+          "name": "圆柱体的投影特征",
+          "exam_weight": 1.2,
+          "entries": [
+            { "content": "轴线垂直于水平面的圆柱，俯视图积聚为圆，主视图和左视图为矩形。", "entry_type": "THEOREM", "source_ref": "教材 P54" },
+            { "content": "圆柱面上点的投影可利用积聚性在俯视图上直接求出。", "entry_type": "METHOD", "source_ref": "教材 P55" },
+            { "content": "圆柱被平面截切后，截交线的投影需要按特殊位置点逐一求出。", "entry_type": "METHOD", "source_ref": "教材 P56" }
+          ]
+        },
+        {
+          "seq": 4,
+          "name": "球体的投影特征",
+          "exam_weight": 1.0,
+          "entries": [
+            { "content": "圆球的三视图均为等直径的圆，且三个圆分别反映球的轮廓。", "entry_type": "THEOREM", "source_ref": "教材 P58" },
+            { "content": "球面上点的投影没有积聚性，需借助辅助纬圆法求得。", "entry_type": "METHOD", "source_ref": "教材 P59" },
+            { "content": "球体被平面截切后的截交线在投影中表现为圆或圆弧。", "entry_type": "THEOREM", "source_ref": "教材 P60" }
+          ]
+        }
+      ]
+    }
+  ],
+  "edges": [
+    { "from": "投影的基本特性", "to": "三视图的形成", "relation": "PREREQUISITE" },
+    { "from": "三视图的形成", "to": "三视图的投影规律", "relation": "PREREQUISITE" },
+    { "from": "三视图的投影规律", "to": "三视图方位关系", "relation": "PREREQUISITE" },
+    { "from": "三视图的投影规律", "to": "平面立体的三视图", "relation": "PREREQUISITE" },
+    { "from": "平面立体的三视图", "to": "回转体的三视图", "relation": "PREREQUISITE" },
+    { "from": "回转体的三视图", "to": "圆柱体的投影特征", "relation": "PREREQUISITE" },
+    { "from": "回转体的三视图", "to": "球体的投影特征", "relation": "PREREQUISITE" },
+    { "from": "圆柱体的投影特征", "to": "球体的投影特征", "relation": "RELATED" }
+  ]
+}

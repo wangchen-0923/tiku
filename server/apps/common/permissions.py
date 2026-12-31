@@ -219,6 +219,30 @@ def require_teacher(request):
 
 
 # ══════════════════════════════════════════════════════════════
+#  能力名（与前端 `web/src/constants/permissions.ts:RULES` 对齐）
+# ══════════════════════════════════════════════════════════════
+
+#: 后端需要显式判定的能力 → 最低角色等级。
+#: ★ 只登记后端真正用来拦截的能力；未登记的能力名直接抛 KeyError，
+#:   不静默放行（否则拼错能力名＝悄悄少了一道权限）。
+CAPABILITY_MIN_LEVEL: dict[str, int] = {
+    # 课程与知识树管理（前端同名能力 `'knowledge.node.manage'`）
+    "knowledge.node.manage": LEVEL_TEACHER,
+}
+
+
+def has_capability(user, capability: str) -> bool:
+    """该用户是否具备某能力。能力名未登记时抛 `KeyError`（不静默降级）。"""
+    if capability not in CAPABILITY_MIN_LEVEL:
+        raise KeyError(f"未登记的能力名：{capability!r}")
+    if not (user and getattr(user, "is_authenticated", False)):
+        return False
+    if not getattr(user, "is_active", True):
+        return False
+    return role_rank(user) >= CAPABILITY_MIN_LEVEL[capability]
+
+
+# ══════════════════════════════════════════════════════════════
 #  DRF 权限类
 # ══════════════════════════════════════════════════════════════
 

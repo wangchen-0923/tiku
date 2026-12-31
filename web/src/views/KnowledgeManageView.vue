@@ -39,6 +39,7 @@ import { useAuthStore } from '@/stores/auth'
 import KnowledgeEntryEditor from '@/components/KnowledgeEntryEditor.vue'
 import NodeTagPanel from '@/components/NodeTagPanel.vue'
 import NodeOpsPanel from '@/components/NodeOpsPanel.vue'
+import PackImportDrawer from '@/components/knowledge/PackImportDrawer.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
 
@@ -213,6 +214,24 @@ onMounted(async () => {
     error.value = errMsg(e)
   }
 })
+
+// ── JSON 批量建课（挂在本页页头的向导抽屉）──
+const packImportOpen = ref(false)
+
+async function onPackImported(payload: { courseId: number; kind: string }): Promise<void> {
+  try {
+    if (payload.kind === 'PUBLIC') {
+      switchTab('public')
+      await loadPublicCourses()
+    } else {
+      switchTab('mine')
+      await loadCourses()
+      courseId.value = payload.courseId
+    }
+  } catch (e) {
+    error.value = errMsg(e)
+  }
+}
 
 watch(courseId, () => {
   clearSelection()
@@ -902,6 +921,13 @@ function onCourseCommand(command: string): void {
       desc="课程 → 章 → 任务 → 知识点"
     >
       <template #actions>
+        <el-button
+          v-if="auth.can('knowledge.node.manage')"
+          data-testid="open-pack-import"
+          @click="packImportOpen = true"
+        >
+          JSON 批量建课
+        </el-button>
         <template v-if="tab === 'mine'">
           <el-dropdown trigger="click" @command="onCourseCommand">
             <el-button>课程操作</el-button>
@@ -940,6 +966,8 @@ function onCourseCommand(command: string): void {
         </template>
       </template>
     </PageHeader>
+
+    <PackImportDrawer v-model="packImportOpen" @imported="onPackImported" />
 
     <div class="km__bar">
       <el-radio-group

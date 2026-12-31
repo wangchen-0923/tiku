@@ -2049,3 +2049,145 @@ export async function autoBuildCourseGraph(
 }> {
   return http.post(`/api/v1/knowledge/courses/${courseId}/graph/auto-build/`, body || {})
 }
+
+// ══════════════════════════════════════════════════════════════
+//  分章 JSON 建课导入（Web 向导）· 后端单一事实源
+//  `POST /api/v1/knowledge/courses/import-pack/{preview,commit}/`
+// ══════════════════════════════════════════════════════════════
+
+export interface PackImportCheckItem {
+  code: string
+  state: 'PASS' | 'WARN' | 'FAIL'
+  detail: string
+  /** 仅解析/结构类错误带文件定位（前端据此标红文件与行号） */
+  file?: string
+  line?: number
+  col?: number
+}
+
+export interface PackImportChecks {
+  items: PackImportCheckItem[]
+  total: number
+  pass: number
+  warn: number
+  fail: number
+}
+
+export interface PackImportCounts {
+  parts: number
+  chapters: number
+  tasks: number
+  knowledge_nodes: number
+  knowledge_entries: number
+  edges: number
+}
+
+export interface PackImportFile {
+  name: string
+  role: 'course' | 'chapter' | 'pack' | string
+  ok: boolean
+  error?: string | null
+  line?: number | null
+}
+
+export interface PackImportOutlineNode {
+  seq?: number
+  code?: string
+  name?: string
+  entries?: number
+}
+
+export interface PackImportOutlineTask {
+  seq?: number
+  code?: string
+  name?: string
+  knowledge: PackImportOutlineNode[]
+}
+
+export interface PackImportOutlineChapter {
+  seq?: number
+  code?: string
+  name?: string
+  tasks: PackImportOutlineTask[]
+}
+
+export interface PackImportPreview {
+  can_commit: boolean
+  error: string | null
+  course: {
+    name: string
+    code: string
+    grade_band: string
+    level: string
+    textbook: Record<string, unknown>
+    style_config: Record<string, unknown>
+  } | null
+  counts: PackImportCounts
+  files: PackImportFile[]
+  checks: PackImportChecks
+  outline: PackImportOutlineChapter[]
+  outline_total_chapters: number
+  outline_truncated: boolean
+}
+
+export interface PackImportCommitResult {
+  course_id: number
+  course: { id: number; code: string; name: string; kind: 'PUBLIC' | 'PERSONAL'; major_id: number }
+  counts: PackImportCounts
+  checks: PackImportChecks
+  stats: {
+    course: number
+    chapter: number
+    task: number
+    node: number
+    entry: number
+    version: number
+    edge_ok: number
+    edge_skipped: number
+    created: Record<string, number>
+    skipped: Record<string, number>
+    warnings: string[]
+    course_id: number
+  }
+  sync_edges: boolean
+}
+
+function packForm(files: File[]): FormData {
+  const fd = new FormData()
+  // ★ 多文件必须用重复的 `files` 键（后端 request.FILES.getlist("files")）
+  for (const f of files) fd.append('files', f, f.name)
+  return fd
+}
+
+/** 质检预览（不写库）：上传 course.json + 分章 JSON，或单个已合并知识体系包。 */
+export async function previewPackImport(files: File[]): Promise<PackImportPreview> {
+  return http.upload<PackImportPreview>(
+    '/api/v1/knowledge/courses/import-pack/preview/',
+    packForm(files),
+  )
+}
+
+/** 确认入库：后端口径 26 项质检 0 FAIL 才放行，单事务幂等写入。 */
+export async function commitPackImport(
+  files: File[],
+  params: { major_id: number; kind: 'PUBLIC' | 'PERSONAL'; sync_edges?: boolean },
+): Promise<PackImportCommitResult> {
+  const fd = packForm(files)
+  fd.append('major_id', String(params.major_id))
+  fd.append('kind', params.kind)
+  fd.append('sync_edges', params.sync_edges === false ? 'false' : 'true')
+  return http.upload<PackImportCommitResult>(
+    '/api/v1/knowledge/courses/import-pack/commit/',
+    fd,
+  )
+}
+
+/** 取提示词模板与操作指南正文（服务端随代码部署，前端不另抄一份）。 */
+export function getPackImportDocs(): Promise<{
+  template: string
+  guide: string
+  template_filename: string
+  guide_filename: string
+}> {
+  return http.get('/api/v1/knowledge/courses/import-pack/docs/')
+}
