@@ -308,12 +308,12 @@ watch(() => props.modelValue, (open) => {
 .mcd__empty {
   padding: 48px 0;
   text-align: center;
-  color: var(--zf-text-muted);
+  color: var(--zf-text-tertiary);
   border: 1px dashed var(--zf-border-subtle);
   border-radius: var(--zf-radius-md);
 }
 .mcd__hint {
-  color: var(--zf-text-muted);
+  color: var(--zf-text-tertiary);
   font-size: 12px;
   margin: var(--zf-space-1) 0 0;
   line-height: 1.6;
@@ -341,7 +341,7 @@ watch(() => props.modelValue, (open) => {
   margin: 0;
   font-size: 12px;
 }
-.mcd__kv dt { color: var(--zf-text-muted); }
+.mcd__kv dt { color: var(--zf-text-tertiary); }
 .mcd__kv dd { margin: 0; color: var(--zf-text-primary); }
 .mcd__stem { white-space: pre-wrap; word-break: break-word; }
 .mcd__opt { display: block; }

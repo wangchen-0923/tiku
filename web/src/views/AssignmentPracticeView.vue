@@ -26,7 +26,9 @@ import * as P from '@/api/practice'
 import { getRoster, type GradingRosterRow } from '@/api/grading'
 import { getAssignment } from '@/api/assignment'
 import { downloadBlob } from '@/api/sheet'
+import { failureSummary, runBatch } from '@/utils/batch'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import MathText from '@/components/MathText.vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
 
 const route = useRoute()
@@ -34,6 +36,8 @@ const assignmentId = computed(() => Number(route.params.id))
 
 const assignmentTitle = ref('')
 const classroomId = ref<number | null>(null)
+const canEdit = ref(true)
+const loadError = ref('')
 const roster = ref<GradingRosterRow[]>([])
 const loading = ref(false)
 
@@ -55,9 +59,16 @@ const publishedLink = ref<{ name: string; url: string } | null>(null)
 
 const busy = ref(false)
 const exporting = ref(false)
+const statusFilter = ref<'ALL' | 'GENERATED' | 'TEACHER_APPROVED' | 'PUBLISHED'>('ALL')
 
-const selectedRow = computed(() =>
-  roster.value.find((r) => r.student_id === selectedStudent.value) ?? null)
+const pendingApproveSets = computed(() =>
+  sets.value.filter((s) => s.status === 'GENERATED'))
+const pendingPublishSets = computed(() =>
+  sets.value.filter((s) => s.status === 'TEACHER_APPROVED'))
+const filteredSets = computed(() =>
+  statusFilter.value === 'ALL'
+    ? sets.value
+    : sets.value.filter((s) => s.status === statusFilter.value))
 
 /** 已下发过的练习集 —— 打印包只导这些（草稿还没发给学生）。 */
 const issuedSets = computed(() =>
@@ -74,6 +85,7 @@ function nameOf(studentId: number): string {
 
 async function load(): Promise<void> {
   loading.value = true
+  loadError.value = ''
   try {
     const [a, r, list] = await Promise.all([
       getAssignment(assignmentId.value),
@@ -82,11 +94,14 @@ async function load(): Promise<void> {
     ])
     assignmentTitle.value = a.title
     classroomId.value = a.classroom_id
+    canEdit.value = a.can_edit !== false
     roster.value = (r.items ?? []).filter((x) => x.student_id)
     sets.value = list.items ?? []
     if (!selectedStudent.value && roster.value.length) {
       selectedStudent.value = roster.value[0].student_id
     }
+  } catch (e) {
+    loadError.value = (e as Error).message || '加载巩固练习失败'
   } finally {
     loading.value = false
   }
@@ -115,12 +130,16 @@ async function doPreview(): Promise<void> {
 
 /** 真生成 + 审阅。 */
 async function doGenerate(): Promise<void> {
-  if (!selectedStudent.value) return
-  await ElMessageBox.confirm(
-    '确认按当前学情生成专属练习卷？生成后进入待审核，该生未下发的旧草稿会作废。',
-    '生成练习',
-    { type: 'info' },
-  )
+  if (!selectedStudent.value || !canEdit.value) return
+  try {
+    await ElMessageBox.confirm(
+      '确认按当前学情生成专属练习卷？生成后进入待审核，该生未下发的旧草稿会作废。',
+      '生成练习',
+      { type: 'info' },
+    )
+  } catch {
+    return
+  }
   busy.value = true
   try {
     const res = await P.generatePractice({
@@ -140,6 +159,7 @@ async function doGenerate(): Promise<void> {
 
 /** 批量：名单内每人一份，逐生独立，部分成功。 */
 async function doBatchGenerate(): Promise<void> {
+  if (!canEdit.value) return
   const ids = roster.value
     .map((r) => r.student_id)
     .filter((x): x is number => typeof x === 'number')
@@ -147,12 +167,16 @@ async function doBatchGenerate(): Promise<void> {
     ElMessage.warning('名单为空，无法批量生成')
     return
   }
-  await ElMessageBox.confirm(
-    `将为名单内 ${ids.length} 名学生各生成一份练习。` +
-      '已有但尚未下发的草稿会被作废重出；已下发的不受影响。',
-    '批量生成',
-    { type: 'warning' },
-  )
+  try {
+    await ElMessageBox.confirm(
+      `将为名单内 ${ids.length} 名学生各生成一份练习。` +
+        '已有但尚未下发的草稿会被作废重出；已下发的不受影响。',
+      '批量生成',
+      { type: 'warning' },
+    )
+  } catch {
+    return
+  }
   busy.value = true
   try {
     batchResult.value = await P.generatePracticeBatch({
@@ -168,11 +192,65 @@ async function doBatchGenerate(): Promise<void> {
   }
 }
 
-async function openDetail(id: number): Promise<void> {
+async function batchApprove(): Promise<void> {
+  const targets = pendingApproveSets.value
+  if (!targets.length || !canEdit.value) return
+  try {
+    await ElMessageBox.confirm(
+      `确认批量审核通过 ${targets.length} 份待审核练习？`,
+      '批量确认',
+      { type: 'info' },
+    )
+  } catch {
+    return
+  }
+  busy.value = true
+  try {
+    const r = await runBatch(targets.map((t) => t.id), (sid) =>
+      P.approvePractice(sid, { approve: true }))
+    ElMessage[r.failed.length ? 'warning' : 'success'](
+      r.failed.length
+        ? `已确认 ${r.ok} 份，失败 ${r.failed.length} 份：${failureSummary(r.failed)}`
+        : `已批量确认 ${r.ok} 份`,
+    )
+    await load()
+  } finally {
+    busy.value = false
+  }
+}
+
+async function batchPublish(): Promise<void> {
+  const targets = pendingPublishSets.value
+  if (!targets.length || !canEdit.value) return
+  try {
+    await ElMessageBox.confirm(
+      `确认批量下发 ${targets.length} 份已确认练习？下发后学生即可在「我的练习」看到。`,
+      '批量下发',
+      { type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  busy.value = true
+  try {
+    const r = await runBatch(targets.map((t) => t.id), (sid) =>
+      P.publishPractice(sid, { valid_days: 14 }))
+    ElMessage[r.failed.length ? 'warning' : 'success'](
+      r.failed.length
+        ? `已下发 ${r.ok} 份，失败 ${r.failed.length} 份：${failureSummary(r.failed)}`
+        : `已批量下发 ${r.ok} 份`,
+    )
+    await load()
+  } finally {
+    busy.value = false
+  }
+}
+
+async function openDetail(id: number, preserveLink = false): Promise<void> {
   busy.value = true
   try {
     detail.value = await P.getPracticeSet(id)
-    publishedLink.value = null
+    if (!preserveLink) publishedLink.value = null
   } catch (e) {
     ElMessage.error((e as Error).message || '读取详情失败')
   } finally {
@@ -181,6 +259,7 @@ async function openDetail(id: number): Promise<void> {
 }
 
 async function approve(id: number): Promise<void> {
+  if (!canEdit.value) return
   busy.value = true
   try {
     await P.approvePractice(id, { approve: true })
@@ -195,11 +274,16 @@ async function approve(id: number): Promise<void> {
 }
 
 async function publish(id: number): Promise<void> {
-  await ElMessageBox.confirm(
-    '确认下发？下发后该生即可在「我的练习」中看到并完成。',
-    '下发练习',
-    { type: 'warning' },
-  )
+  if (!canEdit.value) return
+  try {
+    await ElMessageBox.confirm(
+      '确认下发？下发后该生即可在「我的练习」中看到并完成。',
+      '下发练习',
+      { type: 'warning' },
+    )
+  } catch {
+    return
+  }
   busy.value = true
   try {
     const res = await P.publishPractice(id, { valid_days: 14 })
@@ -210,7 +294,7 @@ async function publish(id: number): Promise<void> {
     }
     ElMessage.success('已下发（有效期 14 天）')
     await load()
-    await openDetail(id)
+    await openDetail(id, true)
   } catch (e) {
     ElMessage.error((e as Error).message || '下发失败')
   } finally {
@@ -278,25 +362,34 @@ onMounted(load)
 
 <template>
   <div class="practice-page">
-    <PageHeader title="精准练习 · 一生一卷">
+    <PageHeader title="巩固练习">
       <template #desc>来源作业：{{ assignmentTitle || '—' }}</template>
       <template #actions>
         <el-button :loading="busy" @click="loadEntryCode">班级练习码</el-button>
-        <el-button
-          @click="$router.push({ name: 'AssignmentDetail', params: { id: assignmentId } })"
-        >
-          返回作业
-        </el-button>
       </template>
     </PageHeader>
+
+    <el-alert
+      v-if="loadError"
+      type="error"
+      :closable="false"
+      show-icon
+      :title="loadError"
+      style="margin-bottom: 12px"
+    >
+      <template #default>
+        <el-button size="small" style="margin-top: 6px" @click="load">重试</el-button>
+      </template>
+    </el-alert>
 
     <!-- 班级练习码：发到班级群供学生长期进入「我的练习」 -->
     <el-alert
       v-if="entryCode"
       class="entry-code"
       type="success"
-      :closable="false"
+      :closable="true"
       show-icon
+      @close="entryCode = null"
     >
       <template #title>
         {{ entryCode.classroom_name }} 班级练习码（{{ entryCode.valid_days }} 天有效）
@@ -314,8 +407,9 @@ onMounted(load)
       v-if="batchResult"
       class="entry-code"
       :type="batchResult.skipped_count ? 'warning' : 'success'"
-      :closable="false"
+      :closable="true"
       show-icon
+      @close="batchResult = null"
     >
       <template #title>
         批量生成：成功 {{ batchResult.created_count }} 名，
@@ -345,23 +439,44 @@ onMounted(load)
             :value="r.student_id ?? 0"
           />
         </el-select>
-        <p class="hint">
-          当前：<b>{{ selectedRow ? `${selectedRow.student_no} ${selectedRow.student_name}` : '未选择' }}</b>
-        </p>
 
         <div class="actions">
           <el-button :loading="busy" @click="doPreview">预演</el-button>
-          <el-button type="primary" :loading="busy" @click="doGenerate">生成练习卷</el-button>
+          <el-button v-if="canEdit" type="primary" :loading="busy" @click="doGenerate">
+            生成练习卷
+          </el-button>
         </div>
-        <div class="actions">
+        <div v-if="canEdit" class="actions">
           <el-button :loading="busy" @click="doBatchGenerate">
             名单批量生成（{{ roster.length }} 人）
           </el-button>
         </div>
 
         <h2 class="panel-title mt">该作业的练习集</h2>
-        <div class="list-head">
-          <span class="zf-dim">已下发 {{ issuedSets.length }} 份</span>
+        <div class="list-head" style="gap: 6px; flex-wrap: wrap">
+          <el-select v-model="statusFilter" size="small" style="width: 108px">
+            <el-option label="全部状态" value="ALL" />
+            <el-option label="待审核" value="GENERATED" />
+            <el-option label="已确认" value="TEACHER_APPROVED" />
+            <el-option label="已下发" value="PUBLISHED" />
+          </el-select>
+          <el-button
+            v-if="canEdit && pendingApproveSets.length"
+            size="small"
+            :loading="busy"
+            @click="batchApprove"
+          >
+            批量确认({{ pendingApproveSets.length }})
+          </el-button>
+          <el-button
+            v-if="canEdit && pendingPublishSets.length"
+            size="small"
+            type="primary"
+            :loading="busy"
+            @click="batchPublish"
+          >
+            批量下发({{ pendingPublishSets.length }})
+          </el-button>
           <el-button
             size="small"
             :loading="exporting"
@@ -371,10 +486,10 @@ onMounted(load)
             导出打印包
           </el-button>
         </div>
-        <EmptyState v-if="!sets.length" text="暂无练习集" />
+        <EmptyState v-if="!filteredSets.length" text="暂无练习集" />
         <ul v-else class="set-list">
           <li
-            v-for="s in sets"
+            v-for="s in filteredSets"
             :key="s.id"
             :class="{ active: detail?.id === s.id }"
             @click="openDetail(s.id)"
@@ -407,10 +522,10 @@ onMounted(load)
             目标知识点：{{ (detail.target_nodes ?? []).join(' / ') || '—' }}
           </p>
 
-          <div class="actions">
+          <div v-if="canEdit" class="actions">
             <el-button
               v-if="detail.status === 'GENERATED'"
-              type="warning"
+              type="primary"
               :loading="busy"
               @click="approve(detail.id)"
             >
@@ -418,7 +533,7 @@ onMounted(load)
             </el-button>
             <el-button
               v-if="detail.status === 'TEACHER_APPROVED'"
-              type="success"
+              type="primary"
               :loading="busy"
               @click="publish(detail.id)"
             >
@@ -449,7 +564,7 @@ onMounted(load)
           <ol class="item-list">
             <li v-for="it in detail.items ?? []" :key="it.id">
               <span class="seq">#{{ it.seq }}</span>
-              <span class="stem">{{ it.stem_preview || `题 ${it.question_id}` }}</span>
+              <MathText tag="span" class="stem" :source="it.stem_preview || `题 ${it.question_id}`" />
               <span class="node">{{ it.node_name || '' }}</span>
               <span class="reason">{{ it.reason }}</span>
             </li>
@@ -478,7 +593,7 @@ onMounted(load)
           <ol class="item-list">
             <li v-for="s in preview.slots ?? []" :key="s.seq">
               <span class="seq">#{{ s.seq }}</span>
-              <span class="stem">题 {{ s.question_id }}</span>
+              <MathText tag="span" class="stem" :source="s.stem_preview || `题 ${s.question_id}`" />
               <span class="node">{{ s.qtype }} · {{ s.score }} 分</span>
               <span class="reason">{{ s.reason }}</span>
             </li>
@@ -504,7 +619,7 @@ onMounted(load)
 .code-body code { font-size: 12px; word-break: break-all; }
 .skip-list { margin: 6px 0 0; padding-left: 18px; font-size: var(--zf-text-sm); }
 .grid { display: grid; grid-template-columns: minmax(280px, 340px) 1fr; gap: var(--zf-space-4); }
-.panel { background: var(--zf-surface); border: 1px solid var(--zf-border); border-radius: var(--zf-radius); padding: var(--zf-space-4); min-height: 360px; }
+.panel { background: var(--zf-bg-surface); border: 1px solid var(--zf-border); border-radius: var(--zf-radius-md); padding: var(--zf-space-4); min-height: 360px; }
 .panel-title { margin: 0 0 var(--zf-space-3); font-size: var(--zf-text-lg); font-weight: var(--zf-weight-semibold); }
 .panel-title.mt { margin-top: var(--zf-space-5); }
 .detail-who { font-size: var(--zf-text-sm); font-weight: var(--zf-weight-normal); color: var(--zf-text-secondary); margin-left: var(--zf-space-2); }
@@ -514,8 +629,9 @@ onMounted(load)
 .actions { display: flex; gap: var(--zf-space-2); margin: var(--zf-space-3) 0; flex-wrap: wrap; }
 .list-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: var(--zf-space-2); }
 .set-list, .item-list { list-style: none; margin: 0; padding: 0; }
+.set-list { max-height: 60vh; overflow-y: auto; }
 .set-list li { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border: 1px solid var(--zf-border); border-radius: 6px; margin-bottom: 6px; cursor: pointer; }
-.set-list li.active { border-color: var(--zf-brand); background: var(--zf-brand-weak, transparent); }
+.set-list li.active { border-color: var(--zf-brand); background: var(--zf-brand-subtle, transparent); }
 .serial { font-size: 13px; flex: 1; }
 .set-meta { font-size: 11px; color: var(--zf-text-secondary); }
 .item-list li { display: flex; gap: var(--zf-space-2); padding: 7px 0; border-bottom: 1px dashed var(--zf-border); font-size: var(--zf-text-sm); }

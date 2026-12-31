@@ -339,22 +339,312 @@ const BLANK_RE = /_{3,}|＿{2,}/g
 const BLANK_HTML = '<span class="zf-blank" aria-label="填空"></span>'
 
 /**
- * 纯文本 → 可直接 `v-html` 的安全 HTML（文本转义 + 公式渲染）。
+ * 财务会计分录多行网格渲染（借顶格、贷缩进、借贷金额分列右对齐）。
  *
- * 用于「没有富文本，只有纯文本」的场景：题干快照、答案、解析。
+ * 仅当文本为多行且同时包含行首 `借：` 与 `贷：` 时触发，避免误伤普通财会叙述题。
  */
-export function renderMathText(text: string | null | undefined): string {
+export function renderAccountingEntryHtml(text: string | null | undefined): string | null {
+  const s = String(text ?? '').trim()
+  if (!s || !s.includes('\n')) return null
+  const lines = s.split(/\r?\n/).map((l) => l.replace(/\s+$/g, '')).filter((l) => l.trim().length > 0)
+  if (lines.length < 2) return null
+
+  const hasDebit = lines.some((l) => /^[\s\u3000]*借\s*[:：]/.test(l))
+  const hasCredit = lines.some((l) => /^[\s\u3000]*贷\s*[:：]/.test(l))
+  if (!hasDebit || !hasCredit) return null
+
+  let side: 'debit' | 'credit' = 'debit'
+  const rows: string[] = []
+  for (const rawLine of lines) {
+    const trimmed = rawLine.replace(/^[\s\u3000]+/, '')
+    let isLead = false
+    if (/^借\s*[:：]/.test(trimmed)) {
+      side = 'debit'
+      isLead = true
+    } else if (/^贷\s*[:：]/.test(trimmed)) {
+      side = 'credit'
+      isLead = true
+    }
+
+    // 拆分行尾金额（如 "56 500"、"1 318"、"900"、"44 100.00"）
+    const mAmt = /^(.*?)(?:\s+)(\d[\d\s,]*\d(?:\.\d+)?|\d+(?:\.\d+)?)(?:\s*元?)?$/.exec(trimmed)
+    const subj = (mAmt ? mAmt[1] : trimmed).trim()
+    const amt = mAmt ? mAmt[2].trim() : ''
+
+    const indentCls = side === 'debit' ? (isLead ? 'is-d1' : 'is-d2') : (isLead ? 'is-c1' : 'is-c2')
+    const dAmtHtml = side === 'debit' && amt ? escapeHtml(amt) : ''
+    const cAmtHtml = side === 'credit' && amt ? escapeHtml(amt) : ''
+    rows.push(
+      `<div class="zf-acct-row ${indentCls}">` +
+        `<span class="zf-acct-subj">${escapeHtml(subj)}</span>` +
+        `<span class="zf-acct-amt is-d">${dAmtHtml}</span>` +
+        `<span class="zf-acct-amt is-c">${cAmtHtml}</span>` +
+      `</div>`,
+    )
+  }
+  return `<div class="zf-acct-entry">${rows.join('')}</div>`
+}
+
+const EMPHASIS_DOT_RE = /\[\.([^\[\]\n]{1,20})\.\]/g
+
+function renderPlainWithEmphasisAndBlank(raw: string): string {
+  return escapeHtml(raw)
+    .replace(EMPHASIS_DOT_RE, '<span class="zf-em-dot">$1</span>')
+    .replace(BLANK_RE, BLANK_HTML)
+    .replace(/\n/g, '<br>')
+}
+
+function renderInlineCodeAndMath(text: string): string {
+  const src = String(text ?? '')
+  if (!src) return ''
+  // 先切分反引号行内代码，代码内部不做公式或着重号解析
+  const parts: string[] = []
+  const inlineCodeRe = /`([^`\n]+)`/g
+  let last = 0
+  let m: RegExpExecArray | null
+  while ((m = inlineCodeRe.exec(src)) !== null) {
+    if (m.index > last) {
+      parts.push(renderMathOnlyInline(src.slice(last, m.index)))
+    }
+    parts.push(`<code class="zf-code-inline">${escapeHtml(m[1])}</code>`)
+    last = m.index + m[0].length
+  }
+  if (last < src.length) {
+    parts.push(renderMathOnlyInline(src.slice(last)))
+  }
+  return parts.join('')
+}
+
+function renderMathOnlyInline(text: string): string {
   const segs = scanMath(String(text ?? ''))
   if (!segs.length) return ''
   return segs
     .map((seg) =>
       seg.type === 'math'
         ? renderTex(seg.value, seg.display)
-        : escapeHtml(seg.value)
-            .replace(BLANK_RE, BLANK_HTML)
-            .replace(/\n/g, '<br>'),
+        : renderPlainWithEmphasisAndBlank(seg.value),
     )
     .join('')
+}
+
+const BARE_CODE_LINE_RE =
+  /^\s*(?:(?:def|class|for|while|if|elif|else|return|print|import|from|try|except|with|break|continue)\b|[a-zA-Z_][a-zA-Z0-9_]*\s*(?:=|\+=|-=|\*=|\()|<[a-zA-Z!/]|SELECT\b|CREATE\b|INSERT\b|DELETE\b)/
+
+function looksLikeBareCodeBlock(src: string): boolean {
+  if (!src.includes('\n') || src.includes('```')) return false
+  const lines = src.split(/\r?\n/).filter((l) => l.trim().length > 0)
+  if (lines.length < 2) return false
+  if (lines.some((l) => /^\s*借\s*[:：]/.test(l)) && lines.some((l) => /^\s*贷\s*[:：]/.test(l))) return false
+  if (lines.some((l) => /^\s*[①②③④⑤]/.test(l))) return false
+  const hasIndent = lines.some((l) => /^[ \t]{2,}\S/.test(l))
+  const codeHits = lines.filter((l) => BARE_CODE_LINE_RE.test(l)).length
+  if (!(hasIndent && codeHits >= 1) && codeHits < 2) return false
+  const cjkLen = (src.match(/[\u4e00-\u9fff]/g) || []).length
+  return !(cjkLen > src.length * 0.45 && codeHits < 2)
+}
+
+function renderBlocksWithFences(text: string): string {
+  const src = String(text ?? '')
+  if (!src.includes('```')) {
+    if (looksLikeBareCodeBlock(src)) {
+      const codeBody = src.replace(/\r?\n$/, '')
+      const codeHtml = escapeHtml(codeBody).replace(
+        BLANK_RE,
+        (blank) => `<span class="zf-code-blank">${blank}</span>`,
+      )
+      return `<pre class="zf-code-block"><code>${codeHtml}</code></pre>`
+    }
+    return renderInlineCodeAndMath(src)
+  }
+  const fenceRe = /```([a-zA-Z0-9_+-]*)[ \t]*\r?\n([\s\S]*?)```/g
+  const out: string[] = []
+  let last = 0
+  let m: RegExpExecArray | null
+  while ((m = fenceRe.exec(src)) !== null) {
+    if (m.index > last) {
+      const before = src.slice(last, m.index).replace(/\r?\n$/, '')
+      if (before) out.push(renderInlineCodeAndMath(before))
+    }
+    const lang = (m[1] || '').trim()
+    const codeBody = m[2].replace(/\r?\n$/, '')
+    const codeHtml = escapeHtml(codeBody).replace(
+      BLANK_RE,
+      (blank) => `<span class="zf-code-blank">${blank}</span>`,
+    )
+    out.push(
+      `<pre class="zf-code-block"${lang ? ` data-lang="${escapeHtml(lang)}"` : ''}><code>${codeHtml}</code></pre>`,
+    )
+    last = m.index + m[0].length
+    // 跳过代码块后紧跟的单个换行，避免额外空行
+    if (src[last] === '\r' && src[last + 1] === '\n') last += 2
+    else if (src[last] === '\n') last += 1
+  }
+  if (last < src.length) {
+    out.push(renderInlineCodeAndMath(src.slice(last)))
+  }
+  return out.join('')
+}
+
+function renderInlineSegments(text: string): string {
+  return renderInlineCodeAndMath(text)
+}
+
+const MATCH_LEFT_ITEM_RE = /^[①②③④⑤⑥⑦⑧⑨⑩]\s*\S+/
+const MATCH_RIGHT_ITEM_RE = /^([A-Ha-h])\s*([.．、])\s*(.+)$/
+const MATCH_BLANK_LINE_RE = /_{3,}|＿{2,}/
+
+/**
+ * 左右配对题无框双栏排版（左栏 ①~⑤ 对照右栏 A.~E.，尾部 ①____ ②____ 作答空）。
+ *
+ * 复刻职教电商/管理等学科配对题原卷视觉：引言与题号紧接，中间左右两栏无边框对齐
+ * （右栏带字母悬挂缩进），底部作答序号空独立成行。
+ */
+export function renderMatchingPairsHtml(text: string | null | undefined): string | null {
+  const s = String(text ?? '').trim()
+  if (!s || !s.includes('\n')) return null
+  const lines = s
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0)
+  if (lines.length < 5) return null
+
+  // 1. 定位连续的左栏 ①②③... 块（排除含下划线的尾部答题空）
+  let leftStart = -1
+  let leftEnd = -1
+  for (let i = 0; i < lines.length; i++) {
+    if (MATCH_LEFT_ITEM_RE.test(lines[i]) && !MATCH_BLANK_LINE_RE.test(lines[i])) {
+      let j = i
+      while (j + 1 < lines.length && MATCH_LEFT_ITEM_RE.test(lines[j + 1]) && !MATCH_BLANK_LINE_RE.test(lines[j + 1])) {
+        j++
+      }
+      if (j - i + 1 >= 2) {
+        leftStart = i
+        leftEnd = j
+        break
+      }
+      i = j
+    }
+  }
+  if (leftStart < 0) return null
+
+  // 2. 在左栏块之后（允许间隔 0~1 行右栏标题）定位连续右栏 A. B. C. 块
+  let rightStart = -1
+  let rightEnd = -1
+  for (let k = leftEnd + 1; k < Math.min(lines.length, leftEnd + 3); k++) {
+    if (MATCH_RIGHT_ITEM_RE.test(lines[k])) {
+      let m = k
+      while (m + 1 < lines.length && MATCH_RIGHT_ITEM_RE.test(lines[m + 1])) {
+        m++
+      }
+      if (m - k + 1 >= 2) {
+        rightStart = k
+        rightEnd = m
+        break
+      }
+    }
+  }
+  if (rightStart < 0) return null
+
+  const isColTitle = (ln: string): boolean =>
+    ln.length > 0 &&
+    ln.length <= 22 &&
+    !/[。？！?!：:]$/.test(ln) &&
+    !MATCH_LEFT_ITEM_RE.test(ln) &&
+    !MATCH_RIGHT_ITEM_RE.test(ln)
+
+  let introEnd = leftStart
+  let leftHeader = ''
+  if (leftStart > 0 && isColTitle(lines[leftStart - 1])) {
+    leftHeader = lines[leftStart - 1]
+    introEnd = leftStart - 1
+  }
+
+  let rightHeader = ''
+  if (rightStart === leftEnd + 2 && isColTitle(lines[leftEnd + 1])) {
+    rightHeader = lines[leftEnd + 1]
+  } else if (rightStart > leftEnd + 1) {
+    return null
+  }
+
+  const introLines = lines.slice(0, introEnd)
+  const leftItems = lines.slice(leftStart, leftEnd + 1)
+  const rightItems = lines.slice(rightStart, rightEnd + 1)
+  const tailLines = lines.slice(rightEnd + 1)
+
+  const parts: string[] = []
+  if (introLines.length) {
+    parts.push(`<span class="zf-match-intro">${renderInlineSegments(introLines.join('\n'))}</span>`)
+  }
+
+  const rowCount = Math.max(leftItems.length, rightItems.length)
+  const gridRows: string[] = []
+  if (leftHeader || rightHeader) {
+    gridRows.push(
+      `<div class="zf-match-row is-head">` +
+        `<div class="zf-match-left">${escapeHtml(leftHeader)}</div>` +
+        `<div class="zf-match-right"><span class="zf-match-htxt">${escapeHtml(rightHeader)}</span></div>` +
+      `</div>`,
+    )
+  }
+
+  for (let idx = 0; idx < rowCount; idx++) {
+    const lTxt = leftItems[idx] ?? ''
+    const rTxt = rightItems[idx] ?? ''
+    let rightInner = ''
+    const rm = MATCH_RIGHT_ITEM_RE.exec(rTxt)
+    if (rm) {
+      rightInner =
+        `<span class="zf-match-lbl">${escapeHtml(rm[1].toUpperCase() + rm[2])}</span>` +
+        `<span class="zf-match-txt">${renderInlineSegments(rm[3].trim())}</span>`
+    } else if (rTxt) {
+      rightInner = `<span class="zf-match-txt">${renderInlineSegments(rTxt)}</span>`
+    }
+    gridRows.push(
+      `<div class="zf-match-row">` +
+        `<div class="zf-match-left">${renderInlineSegments(lTxt)}</div>` +
+        `<div class="zf-match-right">${rightInner}</div>` +
+      `</div>`,
+    )
+  }
+  parts.push(`<div class="zf-match-grid">${gridRows.join('')}</div>`)
+
+  if (tailLines.length) {
+    parts.push(`<div class="zf-match-tail">${renderInlineSegments(tailLines.join('\n'))}</div>`)
+  }
+  return parts.join('')
+}
+
+/**
+ * 纯文本 → 可直接 `v-html` 的安全 HTML（文本转义 + 公式渲染）。
+ *
+ * 用于「没有富文本，只有纯文本」的场景：题干快照、答案、解析。
+ */
+export function renderMathText(text: string | null | undefined): string {
+  const acctHtml = renderAccountingEntryHtml(text)
+  if (acctHtml) return acctHtml
+  const matchHtml = renderMatchingPairsHtml(text)
+  if (matchHtml) return matchHtml
+  return renderBlocksWithFences(String(text ?? ''))
+}
+
+/** 判断纯文本是否需要走 MathText 富格式渲染（公式 / 代码块 / 行内代码 / 着重号 / 填空 / 换行 / 分录 / 配对）。 */
+export function hasRichFormatting(text: string | null | undefined): boolean {
+  const s = String(text ?? '')
+  if (!s) return false
+  if (
+    s.includes('$')
+    || s.includes('`')
+    || s.includes('[.')
+    || s.includes('\n')
+    || s.includes('\\(')
+    || s.includes('\\[')
+    || BLANK_RE.test(s)
+  ) {
+    BLANK_RE.lastIndex = 0
+    return true
+  }
+  BLANK_RE.lastIndex = 0
+  return renderMatchingPairsHtml(s) !== null || renderAccountingEntryHtml(s) !== null
 }
 
 /**
@@ -432,8 +722,17 @@ const KNOWN_TAGS = new Set([
 ])
 
 export function looksLikeHtml(v: string | null | undefined): boolean {
-  const s = String(v ?? '')
+  const s = String(v ?? '').trim()
   if (!s.includes('<')) return false
+  // 代码围栏/反引号文本绝不当 HTML 执行
+  if (s.includes('```') || s.includes('`')) return false
+  // 空标签片段（如 `<div style="clear:both"></div>`、`<div id="dm"></div>`）或中文列举标签（如 `如<div>、<h2>`）属代码文本，不当富文本吞掉
+  if (/^<(?:div|span|p|h[1-6]|article|section|meta|link|video|audio|img)\b[^>]*>\s*(?:<\/[a-zA-Z0-9]+>)?$/i.test(s)) {
+    return false
+  }
+  if (/[\u4e00-\u9fff][“"「]?\s*<[a-zA-Z]/.test(s) || /<[a-zA-Z][^>]*>\s*[、，,]/.test(s)) {
+    return false
+  }
   const m = TAG_SHAPE.exec(s)
   return !!m && KNOWN_TAGS.has(m[1].toLowerCase())
 }
@@ -536,6 +835,35 @@ export function unclosedMath(text: string | null | undefined): number {
   return bad
 }
 
+/** 修复 JSON 单反斜杠转义造成的破损 LaTeX（\x0c/rac -> \frac、\t/imes -> \times 等）。 */
+export function repairBrokenTex(input: string): string {
+  const src = String(input ?? '')
+  if (!src) return ''
+  let s = src
+    .replace(/\f(?=(?:rac|orall|lat|rown))/g, '\\f')
+    .replace(/\t(?=(?:imes|ext|heta|au|an|o(?![a-zA-Z])|riangle|ilde|op|iny|hick))/g, '\\t')
+    .replace(/\x08(?=(?:eta|ar|egin|ig|inom|ot|ullet|oldsymbol|oxed))/g, '\\b')
+    .replace(/\r(?!\n)(?=(?:ho|ight|angle|m(?![a-zA-Z])|ound))/g, '\\r')
+
+  const segs = scanMath(s)
+  return segs
+    .map((seg) => {
+      if (seg.type !== 'math') {
+        return seg.value.replace(/[\f\x08]/g, '')
+      }
+      let m = seg.value
+        .replace(/\f/g, '\\f')
+        .replace(/\t/g, '\\t')
+        .replace(/\x08/g, '\\b')
+        .replace(/\r/g, '\\r')
+        .replace(/(?<![\\a-zA-Z])rac\{/g, '\\frac{')
+        .replace(/(?<![\\a-zA-Z])imes(?![a-zA-Z])/g, '\\times')
+        .replace(/(?<![\\a-zA-Z])ext\{/g, '\\text{')
+      return seg.display ? `$$${m}$$` : `$${m}$`
+    })
+    .join('')
+}
+
 /** 光标位置是否已经在某个公式里（决定插入时要不要补定界符）。 */
 export function inMathAt(text: string, pos: number): boolean {
   const s = String(text ?? '')
@@ -611,11 +939,11 @@ export const MATH_SNIPPETS: MathSection[] = [
     //   · 单位必须正体 → 微米写成 `\mu \mathrm{m}`，不是斜体 `\mu m`。
     name: '机械制图',
     items: [
-      { label: '\\varphi', snippet: '\\varphi ', title: '直径 φ（φ50）' },
+      { label: '\\phi', snippet: '\\phi ', title: '直径 φ（φ50）' },
       { label: '\\Phi', snippet: '\\Phi ', title: '直径 Φ（部分教材写法，同 φ）' },
       { label: 'R', snippet: 'R§', title: '半径 R（R20）' },
       { label: 'SR', snippet: 'SR§', title: '球面半径 SR' },
-      { label: '{}^{+}_{-}', snippet: '^{+§}_{-}', title: '上/下偏差（φ50^{+0.025}_{0}）' },
+      { label: '{}^{+}_{-}', snippet: '^{+§}_{\\phantom{+}0}', title: '上/下偏差（φ50^{+0.025}_{\\phantom{+}0}）' },
       { label: 'H7/g6', snippet: 'H7/g6', title: '配合代号（φ50H7/g6）' },
       { label: '\\square', snippet: '\\square ', title: '正方形 □（方孔 / 方钢）' },
       { label: 'M\\times', snippet: 'M§\\times', title: '螺纹 M（M20×1.5）' },

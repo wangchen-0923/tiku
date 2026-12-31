@@ -60,6 +60,26 @@ class IngestUploadSerializer(serializers.Serializer):
         required=False, default=list,
         help_text="AI 推荐知识点的候选科目 id 列表；空 = 全部科目",
     )
+    engine = serializers.ChoiceField(
+        choices=["LOCAL", "VISION"], required=False, default="LOCAL",
+    )
+    target_collection_id = serializers.IntegerField(
+        required=False, allow_null=True, default=None, min_value=1,
+    )
+    default_tags = serializers.ListField(
+        child=serializers.CharField(max_length=32),
+        required=False, default=list,
+    )
+    auto_approve = serializers.BooleanField(required=False, default=True)
+    page_roles = serializers.JSONField(required=False, default=None)
+
+    def validate_page_roles(self, value):  # noqa: ANN001
+        from apps.ingest import page_classifier
+
+        try:
+            return page_classifier.normalize_page_roles_override(value)
+        except ValueError as exc:
+            raise serializers.ValidationError(str(exc)) from exc
 
     def validate_course_id(self, value):  # noqa: ANN001
         if value in (None, ""):
@@ -169,6 +189,10 @@ class IngestItemPatchSerializer(serializers.Serializer):
     #:  不再「先留空后补」——留空会让练习题池继续选不出题。
     difficulty = serializers.IntegerField(
         required=False, allow_null=True, min_value=1, max_value=5)
+    option_layout = serializers.ChoiceField(
+        required=False, choices=["", "1x4", "2x2", "1x1"], allow_blank=True)
+    figure_layout = serializers.ChoiceField(
+        required=False, choices=["", "below", "right", "grid2"], allow_blank=True)
     review_note = serializers.CharField(required=False, allow_blank=True)
     status = serializers.ChoiceField(
         required=False, choices=["CONFIRMED", "DISCARDED"])
@@ -205,17 +229,41 @@ class IngestFigureScaleSerializer(serializers.Serializer):
     scale = serializers.FloatField()
 
 
+class IngestExamMetaSerializer(serializers.Serializer):
+    """导题批次的真题备份标记。"""
+
+    enabled = serializers.BooleanField(required=False, default=True)
+    year = serializers.IntegerField(required=False, allow_null=True, default=None, min_value=1980, max_value=2100)
+    exam_type = serializers.ChoiceField(
+        choices=["GAOKAO", "PROVINCE", "CITY", "SCHOOL", "OTHER"], required=False, default="GAOKAO",
+    )
+    region = serializers.CharField(required=False, allow_blank=True, default="", max_length=64)
+    title = serializers.CharField(required=False, allow_blank=True, default="", max_length=200)
+    course_id = serializers.IntegerField(required=False, allow_null=True, default=None, min_value=1)
+    mode = serializers.ChoiceField(
+        choices=["BOTH", "EXAM_ONLY"], required=False, default="BOTH",
+    )
+
+
 class IngestApplySerializer(serializers.Serializer):
-    """入库入参。
-
-    ★★ 不再要 `task_id`（2026-10-17 需求方口径）：
-      任务是**每道题选的知识点反推**出来的 —— 选了知识点就等于确定了任务。
-      让老师先猜一个任务、再逐题挂点，反而容易出现「点挂对了、任务不一致」。
-
-    ★ 每道题必须已确认**知识点**与**难度**，否则入库时会被 `failed` 逐条列出。
-    """
+    """入库入参。"""
 
     explain_missing = serializers.BooleanField(required=False, default=True)
+    target_collection_id = serializers.IntegerField(
+        required=False, allow_null=True, default=None, min_value=1,
+    )
+    auto_create_collection_name = serializers.CharField(
+        required=False, allow_blank=True, default="", max_length=80,
+    )
+    default_tags = serializers.ListField(
+        child=serializers.CharField(max_length=32),
+        required=False, default=None, allow_null=True,
+    )
+    auto_approve = serializers.BooleanField(
+        required=False, default=None, allow_null=True,
+    )
+    partial = serializers.BooleanField(required=False, default=False)
+    exam_meta = IngestExamMetaSerializer(required=False, allow_null=True, default=None)
 
 
 class IngestRecognizeSerializer(serializers.Serializer):
@@ -322,6 +370,7 @@ class IngestFigureAttachSerializer(serializers.Serializer):
     replace_index = serializers.IntegerField(
         required=False, allow_null=True, default=None, min_value=0,
     )
+    replace_by_attach_point = serializers.BooleanField(required=False, default=False)
 
     def validate_figures(self, value):  # noqa: ANN001
         allowed = {"STEM", "MATERIAL"} | {f"OPTION_{c}" for c in "ABCDEFGH"}

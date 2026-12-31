@@ -254,30 +254,73 @@ FIGURE_CROP_DPI = 300
 VISION_MAX_SIDE = 1600
 
 
-def clip_png_for_vision(batch, page_no: int, rect, *, dpi: int = OCR_DPI) -> bytes:
-    """按框渲染一块 PNG，**不落库**，专供多模态模型使用。
+def _crop_page_rect_png(
+    batch,
+    page_no: int,
+    rect,
+    *,
+    dpi: int = FIGURE_CROP_DPI,
+    purpose: str = "裁剪配图",
+) -> tuple[bytes, int, int]:
+    """按页图 px 坐标裁剪区域 PNG（单一事实源：同时服务 crop_figure 与 clip_png_for_vision）。
 
-    ★ 与 `crop_figure()` 的区别只有两条：不建 Asset、长边压到
-      `VISION_MAX_SIDE`。渲染仍走 `render_clip_png` —— 全项目唯一的
-      「页面 → PNG」入口，白底、无 alpha 的口径不许在这里另立一份。
-
-    ★ 为什么从**源 PDF** 渲染而不是拿 200dpi 页图再裁：页图已经是一次
-      降采样，`φ` 的开口、上下偏差的小数位就在那一步丢掉了 ——
-      而「公式识别不准」正是这条路要解决的问题。
-
-    ★ 取哪一份 PDF 由 `paper_pdf_bytes()` 决定（与页图同一份），
-      否则框坐标（按页图量的 px）会落到另一份页尺寸不同的 PDF 上，
-      框内图**整块切到旁边**且不报错（V-162 同族）。
+    当批次经过横版拆页（IngestPage 总页数 != 源 PDF 页数）或 IngestPage 像素尺寸
+    与源 PDF OCR_DPI 渲染尺寸不一致时，直接从对应的 IngestPage.asset 按 1:1 像素坐标
+    裁剪，杜绝框选第 N 页却裁到原始未拆页 PDF 另一页的错位问题。
     """
     import io
 
     import pymupdf
+    from PIL import Image
 
-    data = paper_pdf_bytes(batch, purpose="取框内图像")
+    from apps.ingest.models import IngestPage
+    from apps.media.services import MediaService
 
     x0, y0, x1, y1 = [float(v) for v in rect]
     if x1 <= x0 or y1 <= y0:
-        raise ValueError("框的右下角必须大于左上角")
+        raise ValueError("裁剪框的右下角必须大于左上角")
+
+    ingest_page = IngestPage.objects.filter(batch=batch, page_no=page_no).first()
+    page_total = IngestPage.objects.filter(batch=batch).count()
+
+    data: bytes | None = None
+    try:
+        data = paper_pdf_bytes(batch, purpose=purpose)
+    except Exception:
+        data = None
+
+    need_page_asset = False
+    if ingest_page and ingest_page.asset_id:
+        if data is None:
+            need_page_asset = True
+        else:
+            doc_probe = pymupdf.open(stream=data, filetype="pdf")
+            try:
+                if page_total != doc_probe.page_count or not (1 <= page_no <= doc_probe.page_count):
+                    need_page_asset = True
+                elif ingest_page.width and ingest_page.height:
+                    pr = doc_probe[page_no - 1].rect
+                    exp_w = pr.width * px_per_pt(OCR_DPI)
+                    exp_h = pr.height * px_per_pt(OCR_DPI)
+                    if abs(float(ingest_page.width) - exp_w) > 12 or abs(float(ingest_page.height) - exp_h) > 12:
+                        need_page_asset = True
+            finally:
+                doc_probe.close()
+
+    if need_page_asset and ingest_page and ingest_page.asset_id:
+        page_bytes = MediaService.read_bytes(org_id=batch.org_id, asset_id=ingest_page.asset_id)
+        im = Image.open(io.BytesIO(page_bytes)).convert("RGB")
+        cx0 = max(0, min(im.width - 2, int(round(x0))))
+        cy0 = max(0, min(im.height - 2, int(round(y0))))
+        cx1 = max(cx0 + 2, min(im.width, int(round(x1))))
+        cy1 = max(cy0 + 2, min(im.height, int(round(y1))))
+        crop = im.crop((cx0, cy0, cx1, cy1))
+        buf = io.BytesIO()
+        crop.save(buf, format="PNG")
+        return buf.getvalue(), crop.width, crop.height
+
+    if data is None:
+        raise ValueError("缺少源文件且无对应页图，无法裁剪")
 
     clip = pymupdf.Rect(
         px_to_pts(x0, OCR_DPI), px_to_pts(y0, OCR_DPI),
@@ -287,16 +330,22 @@ def clip_png_for_vision(batch, page_no: int, rect, *, dpi: int = OCR_DPI) -> byt
     try:
         if not (1 <= page_no <= doc.page_count):
             raise ValueError(f"源文件只有 {doc.page_count} 页")
-        png, width, height = render_clip_png(doc[page_no - 1], clip, dpi=dpi)
+        return render_clip_png(doc[page_no - 1], clip, dpi=dpi)
     finally:
         doc.close()
+
+
+def clip_png_for_vision(batch, page_no: int, rect, *, dpi: int = OCR_DPI) -> bytes:
+    """按框渲染一块 PNG，**不落库**，专供多模态模型使用。"""
+    import io
+
+    png, width, height = _crop_page_rect_png(
+        batch, page_no, rect, dpi=dpi, purpose="取框内图像",
+    )
 
     longest = max(width, height)
     if longest <= VISION_MAX_SIDE:
         return png
-    # ★ 用 PIL 缩：`Image.thumbnail` 只缩不放，且保持长宽比。
-    #   不用 `render_clip_png(dpi=更低)` 再渲染一次 —— 那会连白底/裁剪
-    #   求交都重算一遍，等于两套口径。
     try:
         from PIL import Image
     except Exception:  # noqa: BLE001 - 没装 PIL 时宁可发原图，也不静默返回空
@@ -323,50 +372,12 @@ def px_to_pts(value: float, dpi: int = OCR_DPI) -> float:
 
 
 def crop_figure(batch, page_no: int, rect, *, dpi: int = FIGURE_CROP_DPI):
-    """按框裁剪配图，落 `QUESTION_FIGURE`，返回 `(asset, width, height)`。
-
-    ★ 裁的是**源文件**（`file_keys` 里的原卷 PDF）而不是 200dpi 页图：
-      页图本身已经是对原卷的一次降采样，再放大回去只会更糊。
-      这也是 P0-1 必须先把源文件留档的原因。
-
-    ★★ 但「源文件」不等于 `paper_asset_ids()[0]`：Word 批次有两份
-      （原件 + 渲染件 `PAPER_PDF`），**页图是拿渲染件渲的**，所以
-      `bbox_px` 只在渲染件上成立。取哪份一律交给 `paper_pdf_bytes()`，
-      否则就是 V-162：同一块 322px 宽的框在 400×600pt 那份上裁出 61px，
-      静默产出一张窄条配图。
-
-    ★★ 「按内嵌图对象的 bbox 精裁」这次**不做**，理由：
-      · 扫描件整页就是一张位图，对象精裁给不出更高分辨率；
-      · 文本层 PDF 的内嵌图本来就 ≥300dpi，按框渲染 300dpi 几乎无损；
-      · 而做它要把 `_pdf_images` 的**点** bbox 与框做匹配，多一处换算就多一个静默错点。
-      真需要时再补，那时应当连同「矢量图矢量化」一起做（那是另一期）。
-
-    图归属**以框为准**，不跑 `bind_figures()` 的空间推断 —— 老师已经用框
-    说明了"这张图属于这道题"，再让算法按坐标猜，两套判据必然打架。
-    """
-    import pymupdf
-
+    """按框裁剪配图，落 `QUESTION_FIGURE`，返回 `(asset, width, height)`。"""
     from apps.media.services import MediaService
 
-    data = paper_pdf_bytes(batch, purpose="裁剪配图")
-
-    x0, y0, x1, y1 = [float(v) for v in rect]
-    if x1 <= x0 or y1 <= y0:
-        raise ValueError("裁剪框的右下角必须大于左上角")
-
-    clip = pymupdf.Rect(
-        px_to_pts(x0, OCR_DPI), px_to_pts(y0, OCR_DPI),
-        px_to_pts(x1, OCR_DPI), px_to_pts(y1, OCR_DPI),
+    png, width, height = _crop_page_rect_png(
+        batch, page_no, rect, dpi=dpi, purpose="裁剪配图",
     )
-    doc = pymupdf.open(stream=data, filetype="pdf")
-    try:
-        if not (1 <= page_no <= doc.page_count):
-            raise ValueError(f"源文件只有 {doc.page_count} 页")
-        page = doc[page_no - 1]
-        # ★ 与页图共用同一个渲染函数：clip 求交、alpha=False、白底兜底
-        png, width, height = render_clip_png(page, clip, dpi=dpi)
-    finally:
-        doc.close()
 
     asset = MediaService.upload_directly(
         org_id=batch.org_id,

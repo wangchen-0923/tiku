@@ -1104,7 +1104,7 @@ async function onSeatChanged(): Promise<void> {
           <!-- ══════ 收交登记（P1）：把「本子收到没有」标在座位表上 ══════
                ★ 不新建页面：这一层要的正是空间位置（谁坐哪、谁没交），
                  离开座位表就没意义。 -->
-          <div class="cls__collect">
+          <div class="cls__collect" :class="{ 'cls__collect--open': collectOpen }">
             <el-button
               size="small"
               :type="collectOpen ? 'primary' : 'default'"
@@ -1142,7 +1142,6 @@ async function onSeatChanged(): Promise<void> {
                     <el-radio-button value="MISSING">标为未交</el-radio-button>
                     <el-radio-button value="UNKNOWN">清除登记</el-radio-button>
                   </el-radio-group>
-                  <span class="cls__collect-tip">点座位逐个登记，或按住划过去批量选</span>
                 </template>
                 <template v-else>
                   <span class="cls__picked">
@@ -1633,7 +1632,7 @@ async function onSeatChanged(): Promise<void> {
 /* 学业进度条与座位表之间留一档间距：两者是同一屏的两个区块 */
 .cls__progress { margin-bottom: var(--zf-space-3); }
 
-/* 收交工具条：紧邻座位表，因为它改的是座位的含义 */
+/* 收交工具条：未展开时干净一行，展开后包成精致工具卡片 */
 .cls__collect {
   display: flex;
   align-items: center;
@@ -1642,19 +1641,21 @@ async function onSeatChanged(): Promise<void> {
   flex-wrap: wrap;
 }
 
+.cls__collect--open {
+  margin-bottom: var(--zf-space-3);
+  padding: var(--zf-space-2) var(--zf-space-3);
+  background: var(--zf-bg-surface);
+  border: 1px solid var(--zf-border);
+  border-radius: var(--zf-radius-md);
+}
+
 .cls__collect-stat {
   font-size: var(--zf-text-sm);
   color: var(--zf-text-secondary);
   font-variant-numeric: tabular-nums;
 }
 
-.cls__collect-warn { color: var(--zf-danger, #d9453d); }
-
-/* 提示只在「还没框选」时出现一次，不重复解释手势 */
-.cls__collect-tip {
-  color: var(--zf-text-tertiary);
-  font-size: var(--zf-text-xs);
-}
+.cls__collect-warn { color: var(--zf-danger); }
 
 .cls__picked {
   padding: 2px 8px;

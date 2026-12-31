@@ -36,7 +36,7 @@ const items = computed(() => MATH_SNIPPETS[tab.value]?.items ?? [])
 /** 是否已经有聚焦的输入框（没有时按钮置灰，避免点了没反应） */
 const hasTarget = useHasMathTarget()
 
-function onInsert(snippet: string, wrap?: 'inline' | 'block'): void {
+function onInsert(snippet: string, wrap?: 'inline' | 'block' | 'dot' | 'code'): void {
   insertMath(snippet, wrap)
 }
 
@@ -91,6 +91,26 @@ function onStrip(): void {
         @click="onStrip()"
       >
         转纯文本
+      </button>
+      <button
+        type="button"
+        class="zf-mtbar__act"
+        title="为选中词添加下方着重号 [.词.]"
+        :disabled="!hasTarget"
+        @mousedown.prevent
+        @click="onInsert('§', 'dot')"
+      >
+        着重号
+      </button>
+      <button
+        type="button"
+        class="zf-mtbar__act"
+        title="把选中内容包成行内代码或代码块"
+        :disabled="!hasTarget"
+        @mousedown.prevent
+        @click="onInsert('§', 'code')"
+      >
+        代码
       </button>
     </div>
 

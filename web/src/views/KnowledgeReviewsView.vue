@@ -7,13 +7,15 @@
  *   - REWRITE → 采纳后写 vN+1（版本快照含出处）；
  *   - 过期候选（卡已升版）禁用采纳，只能重新生成。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import * as K from '@/api/knowledge'
+import MathText from '@/components/MathText.vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import SkeletonBlock from '@/components/ui/SkeletonBlock.vue'
 
 type Filter = 'all' | 'new' | 'rewrite' | 'stale'
 
@@ -208,15 +210,29 @@ function next() {
   if (nxt) select(nxt)
 }
 
+function prev() {
+  const list = items.value
+  const i = list.findIndex((x) => keyOf(x) === selectedKey.value)
+  const prv = list[i - 1] ?? list[list.length - 1]
+  if (prv) select(prv)
+}
+
 function onKey(e: KeyboardEvent) {
+  const tag = (e.target as HTMLElement | null)?.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || (e.target as HTMLElement | null)?.isContentEditable) return
   if (e.key === 'j' || e.key === 'J') next()
-  if (e.key === 'a' || e.key === 'A') acceptCurrent()
-  if (e.key === 'r' || e.key === 'R') rejectCurrent()
+  else if (e.key === 'k' || e.key === 'K') prev()
+  else if (e.key === 'a' || e.key === 'A') void acceptCurrent()
+  else if (e.key === 'r' || e.key === 'R') void rejectCurrent()
 }
 
 onMounted(() => {
-  load()
+  void load()
   window.addEventListener('keydown', onKey)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKey)
 })
 </script>
 
@@ -230,23 +246,28 @@ onMounted(() => {
     </PageHeader>
 
     <div class="kbr__bar">
-      <div class="seg">
+      <div class="zf-segmented">
         <button
           v-for="f in (['all', 'new', 'rewrite', 'stale'] as Filter[])"
           :key="f"
-          class="segbtn"
-          :class="{ active: filter === f }"
+          type="button"
+          class="zf-segmented__btn"
+          :class="{ 'is-active': filter === f }"
           @click="filter = f; load()"
         >
           {{ f === 'all' ? '全部' : f === 'new' ? '新卡' : f === 'rewrite' ? '重构' : '依据待复核' }}
-          <span class="cnt">{{ counts[f] }}</span>
+          <span class="zf-segmented__cnt">{{ counts[f] }}</span>
         </button>
       </div>
       <span class="spacer" />
-      <span class="muted mono">J / K 切换 · A 采纳 · R 驳回</span>
+      <span class="kbr__keys">
+        <kbd class="zf-kbd">J</kbd><kbd class="zf-kbd">K</kbd> 切换
+        <kbd class="zf-kbd">A</kbd> 采纳
+        <kbd class="zf-kbd">R</kbd> 驳回
+      </span>
     </div>
 
-    <div v-if="loading" class="muted">加载中…</div>
+    <SkeletonBlock v-if="loading" variant="split" />
     <div v-else class="kbr__grid">
       <section class="panel">
         <header class="panel__head"><h2>待审核</h2><span class="spacer" /><span class="muted">{{ items.length }} 项</span></header>
@@ -297,7 +318,9 @@ onMounted(() => {
                 <div class="ch">{{ detail.item.kind === 'NEW' ? '（新建，无旧稿）' : `旧稿 v${detail.item.base_version_no}` }}</div>
                 <div class="cb">
                   <template v-if="detail.before">
-                    <span v-for="(s, i) in diff.old" :key="i" :class="{ del: s.changed }">{{ s.text }}</span>
+                    <span v-for="(s, i) in diff.old" :key="i" :class="{ del: s.changed }">
+                      <MathText mode="text" :source="s.text" />
+                    </span>
                   </template>
                   <span v-else class="muted">—</span>
                 </div>
@@ -305,7 +328,9 @@ onMounted(() => {
               <div class="col">
                 <div class="ch">候选 v{{ detail.item.target_version_no }}</div>
                 <div class="cb">
-                  <span v-for="(s, i) in diff.neu" :key="i" :class="{ add: s.changed }">{{ s.text }}</span>
+                  <span v-for="(s, i) in diff.neu" :key="i" :class="{ add: s.changed }">
+                    <MathText mode="text" :source="s.text" />
+                  </span>
                 </div>
               </div>
             </div>
@@ -313,7 +338,7 @@ onMounted(() => {
             <div v-if="detail.span" class="spanbox">
               <div class="field__label">出处</div>
               <div class="muted">{{ detail.span.heading_path || '（无标题路径）' }}</div>
-              <blockquote>{{ detail.span.quote }}</blockquote>
+              <MathText tag="blockquote" :source="detail.span.quote" />
             </div>
 
             <div v-if="detail.warnings.length" class="warnbox">
@@ -346,17 +371,14 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.kbr { padding: 0 0 24px; }
-.kbr__bar { display: flex; align-items: center; gap: 10px; padding: 0 24px 12px; }
-.seg { display: flex; gap: 6px; }
-.segbtn { height: 28px; padding: 0 10px; border: 1px solid var(--zf-border); background: #fff; border-radius: var(--zf-radius-sm); font-size: 13px; color: var(--zf-text-secondary); cursor: pointer; }
-.segbtn.active { border-color: var(--zf-brand-border); background: var(--zf-brand-subtle); color: var(--zf-brand); font-weight: 500; }
-.cnt { font-family: var(--zf-font-mono); font-size: 11px; margin-left: 4px; opacity: .75; }
+.kbr { display: flex; flex-direction: column; gap: var(--zf-space-3); }
+.kbr__bar { display: flex; align-items: center; gap: var(--zf-space-3); flex-wrap: wrap; }
+.kbr__keys { display: inline-flex; align-items: center; gap: 6px; font-size: var(--zf-text-xs); color: var(--zf-text-tertiary); }
 .spacer { flex: 1; }
 .muted { color: var(--zf-text-tertiary); }
 .mono { font-family: var(--zf-font-mono); font-size: 11.5px; }
-.kbr__grid { display: grid; grid-template-columns: 360px minmax(0, 1fr); gap: 12px; padding: 0 24px; align-items: start; }
-.panel { background: #fff; border: 1px solid var(--zf-border); border-radius: var(--zf-radius-lg); overflow: hidden; }
+.kbr__grid { display: grid; grid-template-columns: 360px minmax(0, 1fr); gap: var(--zf-space-3); align-items: start; }
+.panel { background: var(--zf-bg-surface); border: 1px solid var(--zf-border); border-radius: var(--zf-radius-lg); overflow: hidden; }
 .panel__head { height: 42px; display: flex; align-items: center; gap: 8px; padding: 0 12px; border-bottom: 1px solid var(--zf-border-subtle); }
 .panel__head h2 { margin: 0; font-size: 13px; font-weight: 500; color: var(--zf-text-secondary); }
 .panel__body { padding: 8px; max-height: calc(100vh - 220px); overflow: auto; }
@@ -368,8 +390,8 @@ onMounted(() => {
 .stale { font-size: 11px; color: var(--zf-danger); }
 .tag { font-size: 11px; padding: 0 5px; line-height: 16px; border-radius: 2px; border: 1px solid var(--zf-border); color: var(--zf-text-tertiary); }
 .tag.brand { color: var(--zf-brand); background: var(--zf-brand-subtle); border-color: var(--zf-brand-border); }
-.tag.warn { color: var(--zf-warning); background: var(--zf-warning-bg); border-color: #f3ddb8; }
-.tag.bad { color: var(--zf-danger); background: var(--zf-danger-bg); border-color: #f0c9c6; }
+.tag.warn { color: var(--zf-warning); background: var(--zf-warning-bg); border-color: var(--zf-warning-bg); }
+.tag.bad { color: var(--zf-danger); background: var(--zf-danger-bg); border-color: var(--zf-danger-bg); }
 .detail__head { padding: 14px 16px 10px; border-bottom: 1px solid var(--zf-border-subtle); }
 .detail__title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .detail__title h2 { margin: 0; font-size: 16px; font-weight: 600; }
@@ -379,12 +401,12 @@ onMounted(() => {
 .diff .col + .col { border-left: 1px solid var(--zf-border); }
 .ch { padding: 8px 12px; background: var(--zf-bg-subtle); border-bottom: 1px solid var(--zf-border-subtle); font-size: 12px; color: var(--zf-text-secondary); }
 .cb { padding: 12px; font-size: 13.5px; line-height: 1.85; max-height: 300px; overflow: auto; white-space: pre-wrap; }
-.del { background: var(--zf-danger-bg); color: #b4342d; text-decoration: line-through; }
-.add { background: var(--zf-success-bg); color: #0f7a55; }
+.del { background: var(--zf-danger-bg); color: var(--zf-danger); text-decoration: line-through; }
+.add { background: var(--zf-success-bg); color: var(--zf-success); }
 .spanbox { margin-top: 14px; }
 .field__label { font-size: 12px; color: var(--zf-text-tertiary); margin-bottom: 6px; }
 .spanbox blockquote { margin: 6px 0 0; padding-left: 8px; border-left: 2px solid var(--zf-brand-border); font-size: 13px; line-height: 1.7; }
-.warnbox { margin-top: 12px; padding: 9px 12px; border: 1px solid #f3ddb8; background: var(--zf-warning-bg); color: #8a5a00; border-radius: var(--zf-radius-md); font-size: 12.5px; }
-.warnbox.bad { border-color: #f0c9c6; background: var(--zf-danger-bg); color: #8f2a24; }
+.warnbox { margin-top: 12px; padding: 9px 12px; border: 1px solid var(--zf-warning); background: var(--zf-warning-bg); color: var(--zf-warning); border-radius: var(--zf-radius-md); font-size: 12.5px; }
+.warnbox.bad { border-color: var(--zf-danger); background: var(--zf-danger-bg); color: var(--zf-danger); }
 .actions { display: flex; align-items: center; gap: 8px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--zf-border-subtle); }
 </style>

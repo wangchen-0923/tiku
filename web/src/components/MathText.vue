@@ -67,4 +67,158 @@ const html = computed(() => {
   border-radius: 3px;
   padding: 0 2px;
 }
+
+/* 填空位统一下划线（配合 math.ts 的 BLANK_HTML） */
+.zf-math :deep(.zf-blank) {
+  display: inline-block;
+  min-width: 3.4em;
+  height: 1em;
+  border-bottom: 1.5px solid currentColor;
+  vertical-align: -0.15em;
+  margin: 0 3px;
+}
+
+/* 财务会计分录三列对齐排版（借顶格、贷缩进、借贷金额错列右对齐） */
+.zf-math :deep(.zf-acct-entry) {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  max-width: 540px;
+  line-height: 1.65;
+}
+
+.zf-math :deep(.zf-acct-row) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(56px, auto) minmax(56px, auto);
+  column-gap: 14px;
+  align-items: baseline;
+}
+
+.zf-math :deep(.zf-acct-row.is-d2) .zf-acct-subj {
+  padding-left: 2em;
+}
+
+.zf-math :deep(.zf-acct-row.is-c1) .zf-acct-subj {
+  padding-left: 2em;
+}
+
+.zf-math :deep(.zf-acct-row.is-c2) .zf-acct-subj {
+  padding-left: 4em;
+}
+
+.zf-math :deep(.zf-acct-amt) {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 左右配对题无框双栏排版（复刻原卷左右对照 + 右栏悬挂缩进） */
+.zf-math :deep(.zf-match-grid) {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  margin: 8px 0;
+}
+
+.zf-math :deep(.zf-match-row) {
+  display: grid;
+  grid-template-columns: minmax(120px, 26%) minmax(0, 1fr);
+  column-gap: 24px;
+  align-items: start;
+  line-height: 1.65;
+}
+
+.zf-math :deep(.zf-match-row.is-head) {
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+
+.zf-math :deep(.zf-match-left) {
+  padding-left: 1.2em;
+  word-break: break-word;
+}
+
+.zf-math :deep(.zf-match-right) {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
+.zf-math :deep(.zf-match-lbl) {
+  flex-shrink: 0;
+}
+
+.zf-math :deep(.zf-match-txt) {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.zf-math :deep(.zf-match-htxt) {
+  display: block;
+  width: 100%;
+  padding-left: 2em;
+}
+
+.zf-math :deep(.zf-match-tail) {
+  margin-top: 6px;
+  padding-left: 1.2em;
+}
+
+/* 重点词下方着重号 */
+.zf-math :deep(.zf-em-dot) {
+  text-emphasis: filled dot;
+  text-emphasis-position: under;
+  -webkit-text-emphasis: filled dot;
+  -webkit-text-emphasis-position: under;
+  padding-bottom: 2px;
+}
+
+/* 极简代码块（保留缩进与等宽字体，兼容题干与选项） */
+.zf-math :deep(.zf-code-block) {
+  margin: 6px 0;
+  padding: 8px 12px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-size: 13px;
+  line-height: 1.55;
+  color: #0f172a;
+  white-space: pre;
+  overflow-x: auto;
+  tab-size: 4;
+  text-align: left;
+}
+
+.zf-math :deep(.zf-code-block:first-child) {
+  margin-top: 2px;
+}
+
+.zf-math :deep(.zf-code-block code) {
+  font-family: inherit;
+  white-space: pre;
+}
+
+.zf-math :deep(.zf-code-inline) {
+  padding: 1px 5px;
+  margin: 0 2px;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-size: 0.92em;
+  color: #0f172a;
+}
+
+.zf-math :deep(.zf-code-blank) {
+  display: inline-block;
+  min-width: 2.6em;
+  border-bottom: 1.5px solid #334155;
+  color: transparent;
+  line-height: 1;
+  vertical-align: -2px;
+}
 </style>

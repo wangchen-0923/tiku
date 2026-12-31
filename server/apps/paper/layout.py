@@ -104,12 +104,26 @@ DEFAULT_LAYOUT: dict[str, Any] = {
     "answer_bracket": True,
     "show_score": True,
     "option_font_pt": None,
+    "option_cols_default": None,
+    "option_indent_mm": 4.0,
+    "section_space_before_mm": 4.0,
+    "section_space_after_mm": 2.0,
+    "question_gap_mm": 1.5,
+    "column_count": 1,
+    "column_gap_mm": 12.0,
+    "show_column_divider": True,
+    "show_binding_line": False,
+    "binding_width_mm": 22.0,
+    "subjective_blank_mm": 0.0,
+    "show_running_head": False,
     "option_cols_by_seq": {},
     "blank_blocks": [],
 }
 
 #: 选项排列的合法值（行 × 列的口径：4=一行四列，2=两行两列，1=四行一列）
 OPTION_COLS_VALUES: tuple[int, ...] = (4, 2, 1)
+#: 分栏数合法值
+COLUMN_COUNT_VALUES: tuple[int, ...] = (1, 2, 3)
 
 #: 题干与选项之间的间隙（mm）
 STEM_OPTION_GAP_MM = 1.0
@@ -223,6 +237,49 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     cfg["line_spacing"] = _clamp_num(cfg.get("line_spacing"), 1.0, 3.0, 1.5)
     cfg["base_font_pt"] = _clamp_num(cfg.get("base_font_pt"), 6.0, 24.0, 10.5)
     cfg["title_font_pt"] = _clamp_num(cfg.get("title_font_pt"), 10.0, 36.0, 16.0)
+    cfg["option_indent_mm"] = _clamp_num(
+        cfg.get("option_indent_mm"), 0.0, 15.0, 4.0)
+    cfg["section_space_before_mm"] = _clamp_num(
+        cfg.get("section_space_before_mm"), 0.0, 20.0, 4.0)
+    cfg["section_space_after_mm"] = _clamp_num(
+        cfg.get("section_space_after_mm"), 0.0, 15.0, 2.0)
+    cfg["question_gap_mm"] = _clamp_num(
+        cfg.get("question_gap_mm"), 0.0, 12.0, 1.5)
+    cfg["column_gap_mm"] = _clamp_num(
+        cfg.get("column_gap_mm"), 4.0, 30.0, 12.0)
+    cfg["binding_width_mm"] = _clamp_num(
+        cfg.get("binding_width_mm"), 16.0, 32.0, 22.0)
+    cfg["subjective_blank_mm"] = _clamp_num(
+        cfg.get("subjective_blank_mm"), 0.0, 120.0, 0.0)
+
+    raw_col_cnt = cfg.get("column_count", 1)
+    try:
+        col_cnt = int(raw_col_cnt)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"column_count 只支持 {list(COLUMN_COUNT_VALUES)}，"
+            f"收到 {raw_col_cnt!r}")
+    if col_cnt not in COLUMN_COUNT_VALUES:
+        raise ValueError(
+            f"column_count 只支持 {list(COLUMN_COUNT_VALUES)}，"
+            f"收到 {raw_col_cnt!r}")
+    cfg["column_count"] = col_cnt
+
+    raw_opt_default = cfg.get("option_cols_default")
+    if raw_opt_default is None or raw_opt_default == "":
+        cfg["option_cols_default"] = None
+    else:
+        try:
+            opt_def = int(raw_opt_default)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"option_cols_default 只支持 4/2/1 或 null，"
+                f"收到 {raw_opt_default!r}")
+        if opt_def not in OPTION_COLS_VALUES:
+            raise ValueError(
+                f"option_cols_default 只支持 4/2/1 或 null，"
+                f"收到 {raw_opt_default!r}")
+        cfg["option_cols_default"] = opt_def
 
     # ★ 选项字号：null / 缺省 = 跟随正文；数字夹到 6–24；未知类型 → None
     raw_opt_font = cfg.get("option_font_pt")
@@ -262,7 +319,9 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     cfg["student_fields"] = [f for f in STUDENT_FIELD_OPTIONS if f in fields]
 
     for k in ("show_title", "show_notes", "show_page_number",
-              "answer_bracket", "show_score"):
+              "answer_bracket", "show_score",
+              "show_column_divider", "show_binding_line",
+              "show_running_head"):
         cfg[k] = _as_bool(cfg.get(k), bool(DEFAULT_LAYOUT[k]))
 
     # ── 逐题选项列数 ──
@@ -600,9 +659,13 @@ class PlacedBlock:
     caption_line_h_mm: float = 0.0
     missing: bool = False
 
-    # ── blank 块 ──
+    #: 空白块：指定题号之后
     blank_id: str = ""
     after_seq: int = 0
+    #: 分栏所属列（0-indexed）、列左起点与列宽（mm）
+    col_index: int = 0
+    col_x_mm: float = 0.0
+    col_width_mm: float = 0.0
 
 
 @dataclass
@@ -627,6 +690,7 @@ class PaperLayout:
     issues: list[dict[str, Any]] = field(default_factory=list)
     header_height_mm: float = 0.0
     header: dict[str, Any] = field(default_factory=dict)
+    col_layout: dict[str, Any] = field(default_factory=dict)
 
 
 def _issue(code: str, message: str, *, blocking: bool = False) -> dict:
@@ -682,18 +746,84 @@ def _student_line_items(
     return items, line_h
 
 
+def _compute_col_layout(
+    pw: float,
+    ph: float,
+    margin: float,
+    cfg: dict[str, Any],
+) -> dict[str, Any]:
+    """计算水平分栏与左侧密封装订线几何（唯一入口）。"""
+    binding_line: dict[str, Any] | None = None
+    if cfg.get("show_binding_line"):
+        zone_left = round(max(margin * 0.4, 5.0), 2)
+        binding_w = float(cfg.get("binding_width_mm") or 22.0)
+        # 至少保留 60mm 正文宽
+        max_binding_w = max(pw - zone_left - 5.0 - margin - 60.0, 12.0)
+        binding_w = round(min(binding_w, max_binding_w), 2)
+        line_x = round(zone_left + binding_w, 2)
+        content_left_mm = round(line_x + 5.0, 2)
+        usable_width_mm = round(max(pw - content_left_mm - margin, 40.0), 2)
+        selected = [f for f in STUDENT_FIELD_OPTIONS
+                    if f in (cfg.get("student_fields") or [])]
+        binding_line = {
+            "enabled": True,
+            "zone_left_mm": zone_left,
+            "zone_width_mm": binding_w,
+            "line_x_mm": line_x,
+            "text_x_mm": round(zone_left + binding_w / 2.0, 2),
+            "fields": [{"name": f, "label": f"{f}："} for f in selected],
+            "extra_text": str(cfg.get("student_line_extra") or ""),
+            "seal_text": "密封线内不要答题",
+        }
+    else:
+        content_left_mm = round(margin, 2)
+        usable_width_mm = round(pw - 2 * margin, 2)
+
+    n_cols = int(cfg.get("column_count") or 1)
+    if n_cols not in COLUMN_COUNT_VALUES:
+        n_cols = 1
+    col_gap = float(cfg.get("column_gap_mm") or 12.0) if n_cols > 1 else 0.0
+    col_width_mm = round((usable_width_mm - (n_cols - 1) * col_gap) / n_cols, 2)
+    col_xs = [
+        round(content_left_mm + c * (col_width_mm + col_gap), 2)
+        for c in range(n_cols)
+    ]
+    divider_xs = (
+        [
+            round(col_xs[c] + col_width_mm + col_gap / 2.0, 2)
+            for c in range(n_cols - 1)
+        ]
+        if (n_cols > 1 and cfg.get("show_column_divider", True))
+        else []
+    )
+    return {
+        "count": n_cols,
+        "gap_mm": col_gap,
+        "col_width_mm": col_width_mm,
+        "content_left_mm": content_left_mm,
+        "usable_width_mm": usable_width_mm,
+        "col_xs": col_xs,
+        "divider_xs": divider_xs,
+        "binding_line": binding_line,
+    }
+
+
 def measure_header(
     *,
     title: str,
     subtitle: str = "",
     config: dict[str, Any],
     usable_width_mm: float,
+    header_x_mm: float | None = None,
+    hide_student_fields: bool = False,
 ) -> dict[str, Any]:
     """算卷头几何，返回可直接进 JSON 的 header。
 
     结构：
 
         {
+          "x_mm":        float,
+          "width_mm":    float,
           "title":       {"text","lines","y_mm","font_pt","line_h_mm"},
           "subtitle":    {"text","y_mm","font_pt"},
           "student_items": [{label,x_mm,underline_x_mm,underline_w_mm,y_mm,...}],
@@ -706,6 +836,7 @@ def measure_header(
     """
     cfg = config
     margin = cfg["margin_mm"]
+    hx = round(margin if header_x_mm is None else header_x_mm, 2)
     uw = usable_width_mm
     base = float(cfg["base_font_pt"])
     title_pt = float(cfg["title_font_pt"])
@@ -729,9 +860,13 @@ def measure_header(
     rules.append(round(y + 1.2, 2))
     y += 2.4
 
-    # ── 考生信息（固定顺序、两端对齐；不够则 gap 收到 2mm，再不够折两行）──
-    selected = [f for f in STUDENT_FIELD_OPTIONS
-                if f in (cfg.get("student_fields") or [])]
+    # ── 考生信息（固定顺序、两端对齐；开启左侧密封装订线时改放到左栏）──
+    selected = (
+        []
+        if hide_student_fields
+        else [f for f in STUDENT_FIELD_OPTIONS
+              if f in (cfg.get("student_fields") or [])]
+    )
     student_items: list[dict[str, Any]] = []
     student_line_count = 0
     if selected:
@@ -768,7 +903,8 @@ def measure_header(
         rules.append(round(y + 0.8, 2))
         y += 1.6
 
-    extra_text = str(cfg.get("student_line_extra") or "")
+    extra_text = "" if hide_student_fields else str(
+        cfg.get("student_line_extra") or "")
     student_extra = None
     if extra_text:
         extra_baseline = round(y + base * 0.9 * _PT_TO_MM, 2)
@@ -792,6 +928,8 @@ def measure_header(
 
     height = round(y - margin + 4.0, 2)
     return {
+        "x_mm": hx,
+        "width_mm": uw,
         "title": {
             "text": title_text,
             "lines": title_lines,
@@ -862,16 +1000,19 @@ def build_option_cells(
     font_pt: float,
     line_h_mm: float,
     force_letter: bool = False,
+    indent_mm: float = 0.0,
 ) -> tuple[list[dict[str, Any]], list[float], float]:
     """按 **行 × 列** 生成选项单元。
 
     返回 `(cells, row_heights, option_w_mm)`。
 
-    ★ 等宽列网格：x = col × (W / cols)，不做「按文字宽度均分」。
+    ★ 等宽列网格：x = indent_mm + col × (inner_w / cols)，不做「按文字宽度均分」。
     ★ 4 列 = 1 行 × 4；2 列 = 2 行 × 2；1 列 = 4 行 × 1。
     """
     cols = cols if cols in OPTION_COLS_VALUES else 1
-    col_w = width_mm / cols
+    indent = max(float(indent_mm or 0.0), 0.0)
+    inner_w = max(width_mm - indent, 10.0)
+    col_w = inner_w / cols
     rows_count = max(int(math.ceil(len(texts) / cols)), 1)
     fulls = [
         option_text(i, t, force_letter=force_letter)
@@ -901,7 +1042,7 @@ def build_option_cells(
                 "lines": lines,
                 "row": r,
                 "col": c,
-                "x_mm": round(c * col_w, 3),
+                "x_mm": round(indent + c * col_w, 3),
                 "y_mm": round(y_off, 3),
                 "width_mm": round(col_w, 3),
             })
@@ -1100,18 +1241,30 @@ def plan_layout(
 
     pw, ph = page_size_mm(cfg["page_size"], cfg["orientation"])
     margin = cfg["margin_mm"]
-    uw = round(pw - 2 * margin, 2)
+    col_layout = _compute_col_layout(pw, ph, margin, cfg)
+    uw = col_layout["usable_width_mm"]
     uh = round(ph - 2 * margin, 2)
+    n_cols = int(col_layout["count"])
+    col_w = float(col_layout["col_width_mm"])
+    col_xs = list(col_layout["col_xs"])
+    content_left_mm = float(col_layout["content_left_mm"])
 
     layout = PaperLayout(
         config=cfg, page_width_mm=pw, page_height_mm=ph,
         margin_mm=margin, usable_width_mm=uw, usable_height_mm=uh,
+        col_layout=col_layout,
     )
 
+    # ★ 分栏时采用「传统左栏顶置」：卷头宽度 = 第 1 栏宽，位于第 1 栏顶部；
+    #   开启左侧密封装订线时，考生信息移至左侧密封栏，标题/副标题/注意事项保持不变。
     header = measure_header(
         title=cfg.get("title_text") or title or "试卷",
-        subtitle=subtitle, config=cfg, usable_width_mm=uw,
+        subtitle=subtitle, config=cfg, usable_width_mm=col_w,
+        header_x_mm=content_left_mm,
+        hide_student_fields=bool(cfg.get("show_binding_line")),
     )
+    if col_layout.get("binding_line"):
+        header["binding_line"] = col_layout["binding_line"]
     layout.header = header
     layout.header_height_mm = header["height_mm"]
     if layout.header_height_mm > uh:
@@ -1140,6 +1293,8 @@ def plan_layout(
     subs_by_seq: dict[int, list[dict[str, Any]]] = {}
     scores_by_seq: dict[int, Any] = {}
     types_by_seq: dict[int, str] = {}
+    option_layouts_by_seq: dict[int, str] = {}
+    figure_layouts_by_seq: dict[int, str] = {}
     figures_by_seq: dict[int, list[dict[str, Any]]] = {}
     for sec in sections:
         for sq in (sec.get("seqs") or []):
@@ -1165,6 +1320,16 @@ def plan_layout(
         for k, v in (sec.get("types") or {}).items():
             try:
                 types_by_seq[int(k)] = str(v or "").upper()
+            except (TypeError, ValueError):
+                continue
+        for k, v in (sec.get("option_layouts_by_seq") or {}).items():
+            try:
+                option_layouts_by_seq[int(k)] = str(v or "").strip()
+            except (TypeError, ValueError):
+                continue
+        for k, v in (sec.get("figure_layouts_by_seq") or {}).items():
+            try:
+                figure_layouts_by_seq[int(k)] = str(v or "").strip()
             except (TypeError, ValueError):
                 continue
         for k, v in (sec.get("figures_by_seq") or {}).items():
@@ -1200,28 +1365,48 @@ def plan_layout(
         else:
             blanks_by_after.setdefault(after, []).append(b)
 
-    # ── 页面与游标 ──
+    # ── 页面与游标（支持多栏）──
     page = PagePlan(page_no=1)
+    col_idx = 0
     y = content_top_1
+    col_has_content = False
     wrapped_seqs: list[int] = []
     too_tall_seqs: list[int] = []
 
-    def new_page() -> None:
-        nonlocal page, y
-        layout.pages.append(page)
-        page = PagePlan(page_no=page.page_no + 1)
-        y = content_top_n
+    opt_indent = float(cfg.get("option_indent_mm") or 0.0)
+    sec_before_cfg = float(cfg.get("section_space_before_mm") or 0.0)
+    sec_after_cfg = float(cfg.get("section_space_after_mm") or 0.0)
+    q_gap_cfg = float(cfg.get("question_gap_mm") or 0.0)
+    subj_blank_cfg = float(cfg.get("subjective_blank_mm") or 0.0)
+    opt_default_cols = cfg.get("option_cols_default")
+
+    def advance_col() -> None:
+        nonlocal page, col_idx, y, col_has_content
+        if col_idx + 1 < n_cols:
+            col_idx += 1
+            y = content_top_n
+            col_has_content = False
+        else:
+            page.used_mm = round(y, 2)
+            layout.pages.append(page)
+            page = PagePlan(page_no=page.page_no + 1)
+            col_idx = 0
+            y = content_top_n
+            col_has_content = False
 
     def ensure(h: float) -> None:
-        nonlocal y
         if y + h > bottom_limit + 0.01:
-            new_page()
+            advance_col()
 
     def emit(block: PlacedBlock) -> None:
-        nonlocal y
+        nonlocal y, col_has_content
         block.y_mm = round(y, 2)
+        block.col_index = col_idx
+        block.col_x_mm = col_xs[col_idx]
+        block.col_width_mm = col_w
         page.blocks.append(block)
         y = round(y + block.height_mm, 2)
+        col_has_content = True
 
     def place_blank(b: dict[str, Any]) -> None:
         nonlocal y
@@ -1233,7 +1418,7 @@ def plan_layout(
                 f"{uh:.1f}mm，已夹到 {uh:.1f}mm",
             ))
             h = uh
-        ensure(h)          # ★ 放不下整块 → 整块移到下一页
+        ensure(h)          # ★ 放不下整块 → 整块移到下一栏/页
         emit(PlacedBlock(
             kind="blank", y_mm=y, height_mm=round(h, 2),
             blank_id=str(b.get("id") or ""),
@@ -1243,11 +1428,10 @@ def plan_layout(
         *, kind: str, seq: int, lines: list[str], block_line_h: float,
         first_label: str = "", text: str = "", title_mode: bool = False,
     ) -> None:
-        """把若干行按页拆开（题干允许跨页）。"""
+        """把若干行按栏/页拆开（题干允许跨栏跨页）。"""
         nonlocal y
         remaining = list(lines)
         first = True
-        # 没有正文时也要出一块（如只印题号 / 分节标题）
         if not remaining:
             h = block_line_h if first_label or text else 0.0
             if h <= 0:
@@ -1264,11 +1448,13 @@ def plan_layout(
             avail = bottom_limit - y - label_h
             fit = int((avail + 1e-9) // block_line_h) if block_line_h else 0
             if fit <= 0:
-                if not page.blocks:
+                if not col_has_content and not (
+                    page.page_no == 1 and col_idx == 0 and layout.header_height_mm > 0
+                ):
                     # 单行都放不下（纸太小）—— 仍画一行，避免死循环
                     fit = 1
                 else:
-                    new_page()
+                    advance_col()
                     continue
             chunk = remaining[:fit]
             remaining = remaining[fit:]
@@ -1286,13 +1472,55 @@ def plan_layout(
     def place_figures(
         figs: list[dict[str, Any]], seq: int, *,
         issues: list[dict[str, Any]],
+        fig_layout: str = "",
     ) -> None:
-        nonlocal y
+        nonlocal y, col_has_content
+        if fig_layout == "grid2" and len(figs) >= 2 and col_w >= 80.0:
+            cell_w = round((col_w - 4.0) / 2.0, 2)
+            idx = 0
+            while idx + 1 < len(figs):
+                f_left = figs[idx]
+                f_right = figs[idx + 1]
+                g_l = figure_geometry(
+                    f_left, seq=seq, config=cfg, usable_width_mm=cell_w,
+                    usable_height_mm=uh, margin_mm=col_xs[col_idx],
+                    issues=issues)
+                g_r = figure_geometry(
+                    f_right, seq=seq, config=cfg, usable_width_mm=cell_w,
+                    usable_height_mm=uh, margin_mm=col_xs[col_idx] + cell_w + 4.0,
+                    issues=issues)
+                row_h = round(max(g_l["height_mm"], g_r["height_mm"]), 2)
+                ensure(row_h)
+                y0 = round(y, 2)
+                for g, offset_x in ((g_l, 0.0), (g_r, cell_w + 4.0)):
+                    page.blocks.append(PlacedBlock(
+                        kind="figure", y_mm=y0, height_mm=g["height_mm"],
+                        seq=seq, asset_id=g["asset_id"], image_id=g["image_id"],
+                        attach_point=g["attach_point"],
+                        x_mm=round(col_xs[col_idx] + offset_x + (cell_w - g["width_mm"]) / 2.0, 2),
+                        width_mm=g["width_mm"], image_h_mm=g["image_h_mm"],
+                        caption=g["caption"], caption_lines=g["caption_lines"],
+                        caption_line_h_mm=g["caption_line_h_mm"],
+                        missing=g["missing"],
+                        col_index=col_idx, col_x_mm=col_xs[col_idx], col_width_mm=col_w))
+                y = round(y0 + row_h, 2)
+                col_has_content = True
+                if y + FIGURE_GAP_MM <= bottom_limit:
+                    y = round(y + FIGURE_GAP_MM, 2)
+                idx += 2
+            if idx < len(figs):
+                place_figures([figs[idx]], seq, issues=issues, fig_layout="below")
+            return
+
         for f in figs:
             g = figure_geometry(
-                f, seq=seq, config=cfg, usable_width_mm=uw,
-                usable_height_mm=uh, margin_mm=margin, issues=issues)
+                f, seq=seq, config=cfg, usable_width_mm=col_w,
+                usable_height_mm=uh, margin_mm=col_xs[col_idx],
+                issues=issues)
             ensure(g["height_mm"])
+            # 若 ensure 触发换栏，重算图在当前栏的 x_mm
+            g["x_mm"] = round(
+                col_xs[col_idx] + (col_w - g["width_mm"]) / 2.0, 2)
             emit(PlacedBlock(
                 kind="figure", y_mm=y, height_mm=g["height_mm"],
                 seq=seq, asset_id=g["asset_id"], image_id=g["image_id"],
@@ -1303,6 +1531,58 @@ def plan_layout(
                 missing=g["missing"]))
             if y + FIGURE_GAP_MM <= bottom_limit:
                 y = round(y + FIGURE_GAP_MM, 2)
+
+    def place_stem_with_right_figures(
+        *, kind: str, seq: int, full_text: str, figs: list[dict[str, Any]],
+        block_line_h: float, issues: list[dict[str, Any]],
+    ) -> bool:
+        """题干左侧折行 + 配图右置；单栏放不下时回退到常规下方排版。"""
+        nonlocal y, col_has_content
+        if not figs or col_w < 95.0:
+            return False
+        fig_max_w = min(round(col_w * 0.36, 2), 62.0)
+        text_w = round(col_w - fig_max_w - 4.0, 2)
+        lines = wrap_text_lines(full_text, text_w, base)
+        stem_h = round(max(len(lines), 1) * block_line_h, 2)
+        right_x0 = round(col_xs[col_idx] + text_w + 4.0, 2)
+        geos = [
+            figure_geometry(
+                f, seq=seq, config=cfg, usable_width_mm=fig_max_w,
+                usable_height_mm=uh, margin_mm=right_x0, issues=issues)
+            for f in figs
+        ]
+        figs_h = round(
+            sum(g["height_mm"] for g in geos)
+            + max(0, len(geos) - 1) * FIGURE_GAP_MM,
+            2,
+        )
+        row_h = max(stem_h, figs_h)
+        if row_h > uh:
+            return False
+        ensure(row_h)
+        y0 = round(y, 2)
+        page.blocks.append(PlacedBlock(
+            kind=kind, y_mm=y0, height_mm=stem_h, seq=seq,
+            text=full_text, stem_lines=lines, line_h_mm=block_line_h,
+            col_index=col_idx, col_x_mm=col_xs[col_idx], col_width_mm=text_w))
+        fy = y0
+        for g in geos:
+            page.blocks.append(PlacedBlock(
+                kind="figure", y_mm=round(fy, 2), height_mm=g["height_mm"],
+                seq=seq, asset_id=g["asset_id"], image_id=g["image_id"],
+                attach_point=g["attach_point"],
+                x_mm=round(right_x0 + (fig_max_w - g["width_mm"]) / 2.0, 2),
+                width_mm=g["width_mm"], image_h_mm=g["image_h_mm"],
+                caption=g["caption"], caption_lines=g["caption_lines"],
+                caption_line_h_mm=g["caption_line_h_mm"],
+                missing=g["missing"],
+                col_index=col_idx, col_x_mm=col_xs[col_idx], col_width_mm=col_w))
+            fy += g["height_mm"] + FIGURE_GAP_MM
+        y = round(y0 + row_h, 2)
+        if y + FIGURE_GAP_MM <= bottom_limit:
+            y = round(y + FIGURE_GAP_MM, 2)
+        col_has_content = True
+        return True
 
     # 卷首空白块（after_seq=0）
     for b in blanks_by_after.pop(0, []):
@@ -1317,14 +1597,32 @@ def plan_layout(
         sec_title = str(sec.get("title") or "")
         sec_scores = [scores_by_seq.get(sq) for sq in seqs]
         title_lines, title_line_h = section_title_lines(
-            sec_title, sec_scores, cfg, uw)
+            sec_title, sec_scores, cfg, col_w)
         if title_lines:
+            title_h = len(title_lines) * title_line_h
+            # ★ 大题防孤行 + 段前间距：若本栏剩余空间不够「标题 + 至少 2 行正文」，整块移到下一栏/页
+            sec_before = sec_before_cfg if col_has_content else 0.0
+            min_next_h = sec_after_cfg + line_h * 2
+            if col_has_content and y + sec_before + title_h + min_next_h > bottom_limit + 0.01 and (
+                title_h + min_next_h <= uh
+            ):
+                advance_col()
+                sec_before = 0.0
+            if sec_before > 0 and y + sec_before <= bottom_limit:
+                y = round(y + sec_before, 2)
             place_lines(
                 kind="stem", seq=0, lines=title_lines,
                 block_line_h=title_line_h, text=sec_title,
                 title_mode=True)
+            if sec_after_cfg > 0 and y + sec_after_cfg <= bottom_limit:
+                y = round(y + sec_after_cfg, 2)
 
-        for seq in seqs:
+        for q_idx, seq in enumerate(seqs):
+            if q_idx > 0 and col_has_content and q_gap_cfg > 0:
+                if y + q_gap_cfg + line_h > bottom_limit + 0.01:
+                    advance_col()
+                else:
+                    y = round(y + q_gap_cfg, 2)
             qtype = str(types_by_seq.get(seq) or stype).upper()
             is_choice = qtype in CHOICE_TYPES
             is_tf = qtype == TRUE_FALSE
@@ -1337,10 +1635,6 @@ def plan_layout(
             stem = stem.strip("\r\n")
 
             figs = figures_by_seq.get(seq) or []
-            # ★★ 三类分开（2026-11-16 · V-163）：选项图跟选项走、**小问图跟小问走**、
-            #   其余跟题干走。原来只有两类（OPTION / 其余），于是 `SUB_3` 的图
-            #   和材料图一起印在题干下面 —— 挂点存下来了，卷面上没人用，
-            #   老师看到的还是「所有图挤在题干下」，且不报任何错。
             stem_figs: list[dict[str, Any]] = []
             opt_figs: list[dict[str, Any]] = []
             sub_figs: dict[int, list[dict[str, Any]]] = {}
@@ -1353,45 +1647,43 @@ def plan_layout(
                     try:
                         _no = int(_point[len("SUB_"):])
                     except ValueError:
-                        # `SUB_x` 认不出序号：不丢，按题干图排（下面无告警，
-                        # 因为它的挂点本来就是坏值，后端 move_figure 拦得住）
                         stem_figs.append(_f)
                         continue
                     sub_figs.setdefault(_no, []).append(_f)
                     continue
                 stem_figs.append(_f)
 
+            fig_layout = figure_layouts_by_seq.get(seq, "")
+
             if is_subjective:
                 label = seq_label(seq, cfg, bracket=False)
                 full = f"{label} {stem}".rstrip() if stem else label
-                # ★★ 整题的小问连排在材料题干下面（2026-11-07）。
-                #   不展开 = 卷面上只剩材料，问题一个都不印，而且不报错。
-                # ★ 2026-11-16：小问的图**跟着小问排**，顺序是
-                #   「材料段 → 材料图 →（第 n 问 → 第 n 问的图）× N」。
-                #   图不能提前到材料段后面（会印成上一问的图），
-                #   也不能攒到最后（会全部跑到最后一问下面）。
                 subs = [s for s in (subs_by_seq.get(seq) or [])
                         if isinstance(s, dict)]
-                body_lines = wrap_text_lines(full, uw, base)
-                place_lines(
-                    kind="subjective", seq=seq, lines=body_lines,
-                    block_line_h=line_h)
-                place_figures(stem_figs, seq, issues=layout.issues)
+                placed_right = False
+                if fig_layout == "right" and stem_figs:
+                    placed_right = place_stem_with_right_figures(
+                        kind="subjective", seq=seq, full_text=full,
+                        figs=stem_figs, block_line_h=line_h,
+                        issues=layout.issues)
+                if not placed_right:
+                    body_lines = wrap_text_lines(full, col_w, base)
+                    place_lines(
+                        kind="subjective", seq=seq, lines=body_lines,
+                        block_line_h=line_h)
+                    place_figures(
+                        stem_figs, seq, issues=layout.issues,
+                        fig_layout=fig_layout)
                 for s in subs:
                     _no = int(s.get("no") or 0)
-                    para = sub_question_para(s, uw, base)
+                    para = sub_question_para(s, col_w, base)
                     if para:
                         place_lines(
                             kind="subjective", seq=seq, lines=para,
                             block_line_h=line_h)
-                    # ★ 小问**没有文字**也照样排它的图：
-                    #   「无字但有图」（看图作答）在机械制图题里很常见。
                     place_figures(sub_figs.pop(_no, []), seq,
                                   issues=layout.issues)
                 if sub_figs:
-                    # ★★ 挂点比小问多（`SUB_5` 但只有 3 问）**不许静默丢图**：
-                    #   丢掉的表现是预览里少一张零件图、卷面上也少，
-                    #   而老师只会以为「导入时那张没抽到」。
                     _bad = sorted(sub_figs)
                     layout.issues.append(_issue(
                         "PAPER.SUB_FIGURE_NO_MATCH",
@@ -1402,14 +1694,17 @@ def plan_layout(
                     for _no in _bad:
                         place_figures(sub_figs[_no], seq,
                                       issues=layout.issues)
+                if subj_blank_cfg > 0:
+                    place_blank({
+                        "id": f"auto-subj-{seq}",
+                        "after_seq": seq,
+                        "height_mm": subj_blank_cfg,
+                    })
                 for b in blanks_by_after.pop(seq, []):
                     place_blank(b)
                 continue
 
             if sub_figs:
-                # 选择题/判断题/填空题挂小问图 = 数据错（后端 `move_figure`
-                # 会拦，历史数据可能有）。不许丢，按题干图印并记告警 ——
-                # 静默丢掉等于「老师挂上去的图在卷面上不见了」。
                 _nos = sorted(sub_figs)
                 layout.issues.append(_issue(
                     "PAPER.SUB_FIGURE_WRONG_HOST",
@@ -1419,15 +1714,23 @@ def plan_layout(
                 for _no in _nos:
                     stem_figs.extend(sub_figs.pop(_no))
 
-            # 选择题/判断题/填空题：题干独占全宽，以 `12.` 起排
-            # ★ 填空题不加 `（　　）`；只有选择题/判断题加
+            # 选择题/判断题/填空题：题干独占当前栏全宽，以 `12.` 起排
             label = seq_label(seq, cfg, bracket=(False if is_fill else None))
             full = f"{label} {stem}".rstrip() if stem else label
-            stem_lines = wrap_text_lines(full, uw, base)
-            place_lines(
-                kind="q_stems", seq=seq, lines=stem_lines,
-                block_line_h=line_h)
-            place_figures(stem_figs, seq, issues=layout.issues)
+            placed_right = False
+            if fig_layout == "right" and stem_figs:
+                placed_right = place_stem_with_right_figures(
+                    kind="q_stems", seq=seq, full_text=full,
+                    figs=stem_figs, block_line_h=line_h,
+                    issues=layout.issues)
+            if not placed_right:
+                stem_lines = wrap_text_lines(full, col_w, base)
+                place_lines(
+                    kind="q_stems", seq=seq, lines=stem_lines,
+                    block_line_h=line_h)
+                place_figures(
+                    stem_figs, seq, issues=layout.issues,
+                    fig_layout=fig_layout)
 
             if is_choice and not is_tf:
                 texts = _option_texts_for(seq, sec)
@@ -1441,34 +1744,42 @@ def plan_layout(
                     ))
                 else:
                     manual = overrides.get(seq)
+                    preset_cols = {"1x4": 4, "2x2": 2, "1x1": 1}.get(
+                        option_layouts_by_seq.get(seq, "")
+                    )
+                    opt_avail_w = max(col_w - opt_indent, 10.0)
                     if manual is not None:
                         cols = manual
                         wrapped = False
+                    elif opt_default_cols is not None:
+                        cols = int(opt_default_cols)
+                        wrapped = False
+                    elif preset_cols is not None:
+                        cols = preset_cols
+                        wrapped = False
                     else:
                         cols, wrapped = _auto_option_cols(
-                            texts, width_mm=uw, font_pt=opt_font)
-                    cells, row_heights, col_w = build_option_cells(
-                        seq=seq, texts=texts, cols=cols, width_mm=uw,
+                            texts, width_mm=opt_avail_w, font_pt=opt_font)
+                    cells, row_heights, opt_cell_w = build_option_cells(
+                        seq=seq, texts=texts, cols=cols, width_mm=col_w,
                         font_pt=opt_font, line_h_mm=opt_line_h,
-                        force_letter=force)
+                        force_letter=force, indent_mm=opt_indent)
                     wrapped = wrapped or any(
                         len(c["lines"]) > 1 for c in cells)
                     if wrapped:
                         wrapped_seqs.append(seq)
                     option_h = round(sum(row_heights), 2)
-                    # 选项块不拆：放不下就整块下移。
-                    # ★ 若题干是本页最后一块，把题干一起移到下一页，
-                    #   保证「选项首行紧接题干末行」。
                     if y + STEM_OPTION_GAP_MM + option_h > bottom_limit:
                         if (page.blocks
                                 and page.blocks[-1].kind == "q_stems"
-                                and page.blocks[-1].seq == seq):
+                                and page.blocks[-1].seq == seq
+                                and page.blocks[-1].col_index == col_idx):
                             last = page.blocks.pop()
                             y = last.y_mm
-                            new_page()
+                            advance_col()
                             emit(last)
                         else:
-                            new_page()
+                            advance_col()
                     else:
                         y = round(y + STEM_OPTION_GAP_MM, 2)
                     if option_h > uh:
@@ -1476,12 +1787,11 @@ def plan_layout(
                     emit(PlacedBlock(
                         kind="choice_row", y_mm=y, height_mm=option_h,
                         seq=seq, option_cols=cols,
-                        option_w_mm=col_w, option_font_pt=opt_font,
+                        option_w_mm=opt_cell_w, option_font_pt=opt_font,
                         option_row_heights=row_heights,
                         option_cells=cells, force_letter=force))
                     place_figures(opt_figs, seq, issues=layout.issues)
             else:
-                # 判断题/填空题：无选项块；OPTION 图也按题干后处理
                 place_figures(opt_figs, seq, issues=layout.issues)
 
             for b in blanks_by_after.pop(seq, []):
@@ -1569,6 +1879,10 @@ def layout_to_json(layout: PaperLayout) -> dict[str, Any]:
             # blank
             "blank_id": b.blank_id,
             "after_seq": b.after_seq,
+            # column
+            "col_index": b.col_index,
+            "col_x_mm": b.col_x_mm,
+            "col_width_mm": b.col_width_mm,
         }
 
     return {
@@ -1580,6 +1894,7 @@ def layout_to_json(layout: PaperLayout) -> dict[str, Any]:
         "usable_height_mm": layout.usable_height_mm,
         "header_height_mm": layout.header_height_mm,
         "header": layout.header,
+        "col_layout": layout.col_layout,
         "page_count": len(layout.pages),
         "issues": layout.issues,
         "figure_gap_mm": FIGURE_GAP_MM,

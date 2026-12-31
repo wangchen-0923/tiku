@@ -27,6 +27,10 @@ export const FIGURE_TYPE_OPTIONS: Option[] = [
   { value: 'KINEMATIC', label: '机构简图' },
   { value: 'TOLERANCE', label: '公差标注' },
   { value: 'PROCESS', label: '工艺流程图' },
+  { value: 'INSTRUMENT', label: '仪器读数' },
+  { value: 'SCHEMATIC', label: '原理/电路图' },
+  { value: 'CHART', label: '图表曲线' },
+  { value: 'OTHER', label: '通用配图' },
 ]
 
 export const FIGURE_TYPE_LABEL: Record<string, string> = Object.fromEntries(

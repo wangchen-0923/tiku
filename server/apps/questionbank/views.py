@@ -248,7 +248,8 @@ class QuestionListCreateView(APIView):
         """题库列表。
 
         支持的筛选（都可组合）：
-          `type` / `status` / `difficulty_band` / `task_id` / `node_id`
+          `type` / `status` / `difficulty_band` / `course_id` / `chapter_id`
+          / `task_id` / `node_id`
           / `keyword`（题干模糊）/ `source_type` / `has_figure`
           / `figure_pending=1`（配上图待确认的题，见下）
           / `bank=private|public`（双轨，默认 private）
@@ -306,21 +307,22 @@ class QuestionListCreateView(APIView):
         if only_usable:
             qs = QuestionSelector.usable_for_paper(
                 org_id,
+                course_id=_int_or_none(q.get("course_id")),
+                chapter_ids=_int_list(q.get("chapter_id")),
                 task_ids=_int_list(q.get("task_id")),
                 node_ids=_int_list(q.get("node_id")),
                 question_types=_str_list(q.get("type")),
                 difficulty_bands=_str_list(q.get("difficulty_band")),
                 cognitive_levels=_str_list(q.get("cognitive_level")),
-                # ★★ `keyword` 必须传下来。
-                #   原来漏了这一行，于是 `only_usable=true` 时关键词被
-                #   **静默忽略**、返回全库（实测 1945 条）。而题库列表页
-                #   **默认开着** only_usable —— 所以「只显示可组卷的题」
-                #   状态下的搜索一直是坏的。
                 keyword=(q.get("keyword") or "").strip(),
+                has_figure=_bool_or_none(q.get("has_figure")),
+                quality_issue=(q.get("quality_issue") or "").strip(),
             )
         else:
             qs = QuestionSelector.list_questions(
                 org_id,
+                course_id=_int_or_none(q.get("course_id")),
+                chapter_ids=_int_list(q.get("chapter_id")),
                 question_types=_str_list(q.get("type")),
                 statuses=_str_list(q.get("status")),
                 difficulty_bands=_str_list(q.get("difficulty_band")),
@@ -331,6 +333,7 @@ class QuestionListCreateView(APIView):
                 keyword=(q.get("keyword") or "").strip(),
                 has_figure=_bool_or_none(q.get("has_figure")),
                 bank_kind="PUBLIC" if is_public else "PRIVATE",
+                quality_issue=(q.get("quality_issue") or "").strip(),
             )
 
         if not is_public:
@@ -418,20 +421,80 @@ class QuestionListCreateView(APIView):
         #   · `options` / `knowledge_links` 一次 prefetch（卡片视图渲染选项与知识点）
         #   · `task` / `bank` 一次 join：它们由 `task_name` / `bank_kind` 的
         #     `source=` 直接取属性，原来每行各查一次（5 行 6 次查询，实测）
+        # ── 新增筛选：题夹 / 自由标签 / 星标 / 排序 ──
+        col_id = _int_or_none(q.get("collection_id"))
+        if col_id is not None:
+            from apps.questionbank.collections import QuestionCollectionService
+            from apps.questionbank.models import QuestionCollectionItem
+
+            QuestionCollectionService.get_readable(org_id, request.user, col_id)
+            col_qids = list(
+                QuestionCollectionItem.objects.filter(collection_id=col_id)
+                .order_by("seq", "id")
+                .values_list("question_id", flat=True)
+            )
+            qs = qs.filter(pk__in=col_qids) if col_qids else qs.none()
+
+        if q.get("starred") in ("1", "true", "True"):
+            qs = qs.filter(is_starred=True)
+
+        tag_filter = (q.get("tag") or "").strip()
+        if tag_filter:
+            matched_ids = [
+                qid
+                for qid, tlist in qs.values_list("id", "tags")
+                if isinstance(tlist, list) and any(str(t) == tag_filter for t in tlist)
+            ]
+            qs = qs.filter(pk__in=matched_ids) if matched_ids else qs.none()
+
+        ordering = (q.get("ordering") or "-id").strip()
+        if ordering == "-updated_at":
+            qs = qs.order_by("-updated_at", "-id")
+        elif ordering == "difficulty_asc":
+            qs = qs.order_by("difficulty_effective", "-id")
+        elif ordering == "difficulty_desc":
+            qs = qs.order_by("-difficulty_effective", "-id")
+        else:
+            qs = qs.order_by("-id")
+
         qs = qs.select_related("task", "bank").annotate(
             _has_img=Exists(
                 QuestionImage.objects.filter(
                     question_id=OuterRef("pk"), deleted_at__isnull=True)
             )
-        ).prefetch_related("options", "knowledge_links__knowledge_node")
+        ).prefetch_related(
+            "options",
+            "knowledge_links__knowledge_node",
+            "images",
+            "collection_items__collection",
+        )
 
         paginator = StandardPagination()
         page = paginator.paginate_queryset(qs, request, view=self)
+        from apps.media.services import MediaService
+
+        asset_ids: list[int] = []
+        col_map: dict[int, list[dict]] = {}
+        for row in page:
+            for img in row.images.all():
+                if img.deleted_at is None and img.asset_id:
+                    asset_ids.append(img.asset_id)
+            col_map[row.id] = [
+                {"id": it.collection_id, "name": it.collection.name}
+                for it in row.collection_items.all()
+                if it.collection.owner_id == request.user.id
+                and it.collection.deleted_at is None
+            ]
+        public_fig_ids = (
+            MediaService.public_figure_asset_ids(asset_ids) if asset_ids else set()
+        )
         data = QuestionListSerializer(
             page, many=True,
             context={
                 "request": request,
                 "usage_map": _usage_map(_org_id(request), [q.id for q in page]),
+                "public_figure_ids": public_fig_ids,
+                "collection_map": col_map,
             },
         ).data
         return paginator.get_paginated_response(data)
@@ -463,11 +526,20 @@ class QuestionListCreateView(APIView):
             source_ref=v.get("source_ref") or {},
             created_by_id=request.user.id,
             check_duplicate=v.get("check_duplicate", True),
-            # ★ 整题化（2026-11-07）：这里曾经漏传 —— `create_question` 早就
-            #   支持 `sub_questions`，序列化器也收，就这一行不传，于是
-            #   「新建分析题带小问」变成「小问被丢掉、题建成单问」，接口照样 201。
             sub_questions=v.get("sub_questions") or None,
+            tags=v.get("tags") or [],
+            is_starred=bool(v.get("is_starred", False)),
+            option_layout=v.get("option_layout", ""),
+            figure_layout=v.get("figure_layout", ""),
+            auto_approve=bool(v.get("auto_approve", False)),
         )
+        col_id = v.get("collection_id")
+        if col_id:
+            from apps.questionbank.collections import QuestionCollectionService
+
+            QuestionCollectionService.add_questions(
+                org_id, request.user, int(col_id), [q.id]
+            )
         detail = QuestionSelector.get(org_id, q.id)
         return created(QuestionDetailSerializer(detail, context={"request": request}).data)
 
@@ -528,6 +600,13 @@ class QuestionDetailView(APIView):
             node_ids=v.get("node_ids"),
             primary_node_id=v.get("primary_node_id"),
             operator_id=request.user.id,
+            tags=v.get("tags"),
+            sub_questions=v.get("sub_questions"),
+            figure_order=v.get("figure_order"),
+            is_starred=v.get("is_starred"),
+            option_layout=v.get("option_layout"),
+            figure_layout=v.get("figure_layout"),
+            allow_approved_in_place=bool(v.get("in_place", False)),
         )
         q = QuestionSelector.get(org_id, pk)
         return ok(QuestionDetailSerializer(q, context={"request": request}).data)

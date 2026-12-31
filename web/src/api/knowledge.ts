@@ -1493,22 +1493,6 @@ export async function setDocumentNodes(
   return http.put(`/api/v1/knowledge/documents/${id}/nodes/`, { node_ids: nodeIds })
 }
 
-/** 原文块详情（含前后上下文与标记历史）。 */
-export async function getKnowledgeBlock(id: number): Promise<KnowledgeSourceBlockItem> {
-  return http.get(`/api/v1/knowledge/blocks/${id}/`)
-}
-
-/** 标记切块错误。返回完整块形态（含新旗标），界面一次刷新到位。 */
-export async function markSegmentError(
-  blockId: number, reason: string,
-): Promise<{
-  block_id: number; lifecycle: string; flag_count: number
-  block: KnowledgeSourceBlockItem
-  historical_flags: KnowledgeBlockFlagItem[]
-}> {
-  return http.post(`/api/v1/knowledge/blocks/${blockId}/mark-segment-error/`, { reason })
-}
-
 /** 证据追溯（题目读权限，软删资料仍可读）。 */
 export async function traceEvidence(refId: number): Promise<{
   question_id: number; ref_id: number
@@ -1604,18 +1588,6 @@ export async function listQuestionEvidences(
   return http.get(`/api/v1/knowledge/questions/${questionId}/evidences/`)
 }
 
-/** P3 · 原文块 → 反向题目导航。 */
-export async function listBlockQuestions(blockId: number): Promise<{
-  block_id: number
-  items: Array<{
-    id: number; stem_text: string; status: string
-    question_ref_id: number; verify_state: string; entry_title: string
-  }>
-  total: number
-}> {
-  return http.get(`/api/v1/knowledge/blocks/${blockId}/questions/`)
-}
-
 /** P3 · 证据池诊断（按知识点取原文块）。 */
 export async function collectEvidence(nodeIds: number[]): Promise<{
   items: Array<{
@@ -1659,57 +1631,6 @@ export async function getBlockQuality(
 ): Promise<BlockQualityOverview> {
   return http.get<BlockQualityOverview>(
     `/api/v1/knowledge/documents/${id}/quality/`)
-}
-
-/** AI 修订建议（只出建议，不写库）。 */
-export type BlockReviseResult = {
-  document_id: number
-  candidates: number
-  accepted: number
-  items: Array<{
-    block_id: number
-    seq: number
-    page_no: number | null
-    grade: string
-    accepted: boolean
-    /** 整块校验没过、按单条落地了若干条 */
-    partial: boolean
-    changes: Array<{ before: string; after: string; basis: string }>
-    rejected: Array<{ reason: string; preview: string }>
-    uncertain: string[]
-    before: string
-    after: string
-    status: string | null
-  }>
-}
-
-export async function reviseDocumentBlocks(
-  id: number, body?: { limit?: number },
-): Promise<BlockReviseResult> {
-  return http.post(`/api/v1/knowledge/documents/${id}/revise/`, body || {})
-}
-
-/** AI 语义回挂（只写 SUPPORT 且证据可反查的）。 */
-export type SemanticMountResult = {
-  document_id: number
-  pending: number
-  supported: number
-  errors: number
-  written: number
-  dry_run: boolean
-  results: Array<{
-    entry_id: number
-    verdict: string
-    block_ids: number[]
-    reason?: string
-  }>
-}
-
-export async function mountDocumentSemantic(
-  id: number, body?: { limit?: number; dry_run?: boolean },
-): Promise<SemanticMountResult> {
-  return http.post(
-    `/api/v1/knowledge/documents/${id}/mount-semantic/`, body || {})
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -1858,21 +1779,6 @@ export async function bindQuestionEntry(questionId: number, entryId: number): Pr
 export async function unbindQuestionEntry(questionId: number, refId: number): Promise<{ id: number }> {
   return http.del(`/api/v1/knowledge/questions/${questionId}/entry-refs/${refId}/`)
 }
-
-// ══════════════════════════════════════════════════════════════
-//  ⚠ 块（KnowledgeSourceBlock）相关接口：**已无任何视图调用**
-//
-//  本文件下方仍保留 `getKnowledgeBlock` / `markSegmentError` /
-//  `listBlockQuestions` / `getBlockQuality` / `reviseDocumentBlocks` /
-//  `mountDocumentSemantic` 六个函数，是因为**后端端点还没下线**
-//  （方案 51 §S6 要求 S3 观察期 ≥5 个工作日后，与删表同批）。
-//  在 S6 之前删前端函数只会让"谁还在调"变得不可查；保留 + 本注释更安全。
-//
-//  ★ 判据（可 grep）：`grep -rn "getBlockQuality\|reviseDocumentBlocks\
-//    \|mountDocumentSemantic" web/src --include=*.vue` 应无结果。
-//  ★ S6 执行时：这六个函数与后端 `blocks/*`、
-//    `documents/{id}/quality|revise|mount-semantic` 一并删除。
-// ══════════════════════════════════════════════════════════════
 
 // ══════════════════════════════════════════════════════════════
 //  方案 51 §7.3 资料页：知识点段（块退场后的唯一粒度）
@@ -2024,4 +1930,122 @@ export async function applyDocumentSegments(
   body?: { segment_ids?: number[]; limit?: number },
 ): Promise<ApplyResult> {
   return http.post<ApplyResult>(`/api/v1/knowledge/documents/${id}/apply/`, body || {})
+}
+
+// ══════════════════════════════════════════════════════════════
+//  课程知识图谱（KnowledgeEdge + KnowledgeMastery）
+// ══════════════════════════════════════════════════════════════
+
+export type MasteryLevel = 'MASTERED' | 'LEARNING' | 'WEAK' | 'UNTESTED'
+export type GraphRelationType = 'PREREQUISITE' | 'RELATED'
+
+export interface CourseGraphNode {
+  id: number
+  code: string
+  name: string
+  chapter_id: number | null
+  chapter_name: string
+  task_id: number | null
+  task_name: string
+  exam_weight: number
+  entry_count: number
+  question_count: number
+  mastery: number | null
+  confidence: number | null
+  mastery_level: MasteryLevel
+}
+
+export interface CourseGraphEdge {
+  id: number
+  from_node_id: number
+  to_node_id: number
+  relation: GraphRelationType
+  weight: number
+}
+
+export interface CourseGraphData {
+  course: { id: number; code: string; name: string }
+  chapters: Array<{ id: number; seq: number; name: string }>
+  nodes: CourseGraphNode[]
+  edges: CourseGraphEdge[]
+  stats: {
+    node_count: number
+    edge_count: number
+    lacking_kb_count: number
+    lacking_question_count: number
+    weak_count: number
+  }
+}
+
+export interface GraphEdgeSuggestion {
+  from_node_id: number
+  from_name: string
+  to_node_id: number
+  to_name: string
+  relation: GraphRelationType
+  reason: string
+}
+
+export interface TraceWeakResult {
+  target_node_id: number
+  node_ids: number[]
+  edge_ids: number[]
+  nodes: Array<{
+    id: number
+    name: string
+    is_target: boolean
+    mastery: number | null
+    confidence: number | null
+    mastery_level: MasteryLevel
+  }>
+}
+
+export async function getCourseGraph(
+  courseId: number,
+  params?: { classroom_id?: number; student_id?: number },
+): Promise<CourseGraphData> {
+  return http.get<CourseGraphData>(`/api/v1/knowledge/courses/${courseId}/graph/`, params)
+}
+
+export async function createKnowledgeEdge(body: {
+  from_node_id: number
+  to_node_id: number
+  relation: GraphRelationType
+  weight?: number
+}): Promise<CourseGraphEdge> {
+  return http.post<CourseGraphEdge>('/api/v1/knowledge/edges/', body)
+}
+
+export async function bulkCreateKnowledgeEdges(
+  courseId: number,
+  edges: Array<{
+    from_node_id: number
+    to_node_id: number
+    relation: GraphRelationType
+    weight?: number
+  }>,
+): Promise<{ created: number; created_ids: number[]; skipped: Array<{ reason: string }> }> {
+  return http.post('/api/v1/knowledge/edges/bulk/', { course_id: courseId, edges })
+}
+
+export async function deleteKnowledgeEdge(edgeId: number): Promise<{ id: number }> {
+  return http.del<{ id: number }>(`/api/v1/knowledge/edges/${edgeId}/`)
+}
+
+export async function traceWeakPrerequisites(
+  nodeId: number,
+  params?: { classroom_id?: number; student_id?: number; max_depth?: number },
+): Promise<TraceWeakResult> {
+  return http.get<TraceWeakResult>(`/api/v1/knowledge/nodes/${nodeId}/trace-weak/`, params)
+}
+
+export async function autoBuildCourseGraph(
+  courseId: number,
+  body?: { chapter_id?: number; apply?: boolean },
+): Promise<{
+  suggestions: GraphEdgeSuggestion[]
+  dropped_cycles: Array<{ from_name: string; to_name: string }>
+  applied: number
+}> {
+  return http.post(`/api/v1/knowledge/courses/${courseId}/graph/auto-build/`, body || {})
 }

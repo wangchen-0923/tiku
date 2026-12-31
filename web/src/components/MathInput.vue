@@ -35,7 +35,7 @@
 import { ElInput } from 'element-plus'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 
-import { inMathAt, scanMath, unclosedMath, validateTex } from '@/utils/math'
+import { inMathAt, repairBrokenTex, scanMath, unclosedMath, validateTex } from '@/utils/math'
 import {
   clearMathTarget,
   setActiveMathTarget,
@@ -77,6 +77,10 @@ const props = withDefaults(
     toolbar?: 'none' | 'popover'
     /** 登记表里的标识，只用于调试与提示 */
     label?: string
+    /** 失焦时对含公式字段直接展示 KaTeX 卷面渲染态，点击进入编辑（默认 false 保持既有组件兼容） */
+    renderWhenBlurred?: boolean
+    /** Notion 风格无边框纸面态：失焦始终呈纯纸面阅读排版，点击无缝进入极简编辑（默认 false） */
+    paperMode?: boolean
   }>(),
   {
     modelValue: '',
@@ -90,16 +94,20 @@ const props = withDefaults(
     compact: false,
     toolbar: 'none',
     label: '输入框',
+    renderWhenBlurred: false,
+    paperMode: false,
   },
 )
 
 const emit = defineEmits<{
   'update:modelValue': [v: string]
   blur: []
+  'paste-image': [file: File]
 }>()
 
 const inputRef = ref<InstanceType<typeof ElInput>>()
 const popOpen = ref(false)
+const isFocused = ref(false)
 
 const mathCount = computed(
   () => scanMath(props.modelValue || '').filter((s) => s.type === 'math').length,
@@ -131,8 +139,57 @@ const previewOff = ref(false)
  *     φ、上下偏差、分数的排版对不对。
  */
 const showPreview = computed(
-  () => props.preview && !previewOff.value && (!props.compact || mathCount.value > 0),
+  () =>
+    props.preview &&
+    !previewOff.value &&
+    (props.paperMode || props.renderWhenBlurred
+      ? isFocused.value && mathCount.value > 0
+      : !props.compact || mathCount.value > 0),
 )
+
+const showBlurredRender = computed(
+  () =>
+    !isFocused.value &&
+    !props.disabled &&
+    (props.paperMode ||
+      (props.renderWhenBlurred && mathCount.value > 0 && Boolean((props.modelValue || '').trim()))),
+)
+
+function onFocus(): void {
+  isFocused.value = true
+  setActiveMathTarget(target)
+}
+
+function onBlur(): void {
+  isFocused.value = false
+  emit('blur')
+}
+
+function enterEdit(): void {
+  if (props.disabled) return
+  isFocused.value = true
+  void nextTick(() => {
+    const el = textarea()
+    if (el) {
+      el.focus()
+      setActiveMathTarget(target)
+    }
+  })
+}
+
+function onPaste(e: ClipboardEvent): void {
+  if (props.disabled) return
+  const files = e.clipboardData?.files
+  if (!files || !files.length) return
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i]
+    if (f && f.type.startsWith('image/')) {
+      e.preventDefault()
+      emit('paste-image', f)
+      return
+    }
+  }
+}
 
 watch(
   () => props.preview,
@@ -163,7 +220,7 @@ function emitValue(v: string, caret?: number): void {
 }
 
 /** 插入片段（`§` = 选中内容 / 光标位置） */
-function applySnippet(snippet: string, wrap?: 'inline' | 'block'): void {
+function applySnippet(snippet: string, wrap?: 'inline' | 'block' | 'dot' | 'code'): void {
   if (props.disabled) return
   const raw = props.modelValue || ''
   const el = textarea()
@@ -176,6 +233,11 @@ function applySnippet(snippet: string, wrap?: 'inline' | 'block'): void {
     tpl = `$${snippet}$`
   } else if (wrap === 'block') {
     tpl = `$$${snippet}$$`
+  } else if (wrap === 'dot') {
+    tpl = `[.${snippet}.]`
+  } else if (wrap === 'code') {
+    const isMulti = selected.includes('\n') || (!selected && (start === 0 || raw[start - 1] === '\n'))
+    tpl = isMulti ? `\`\`\`python\n${snippet}\n\`\`\`` : `\`${snippet}\``
   } else if (!inMathAt(raw, start)) {
     // 光标不在公式里 → 自动补定界符；方程组这类块级用 `$$`
     tpl = snippet.includes('\\begin{') ? `$$${snippet}$$` : `$${snippet}$`
@@ -219,6 +281,14 @@ onBeforeUnmount(() => clearMathTarget(target))
 
 const unbalanced = computed(() => unclosedMath(props.modelValue || ''))
 
+function repairFormula(): void {
+  const fixed = repairBrokenTex(props.modelValue || '')
+  if (fixed !== (props.modelValue || '')) {
+    emitValue(fixed)
+  }
+  enterEdit()
+}
+
 /** 第一条语法错的公式（只报一条，避免刷屏） */
 const firstError = computed(() => {
   for (const seg of scanMath(props.modelValue || '')) {
@@ -231,8 +301,23 @@ const firstError = computed(() => {
 </script>
 
 <template>
-  <div class="zf-minput" :class="{ 'is-disabled': disabled, 'is-autosize': !!autosize }">
-    <div class="zf-minput__field">
+  <div
+    class="zf-minput"
+    :class="{ 'is-disabled': disabled, 'is-autosize': !!autosize, 'is-paper': paperMode }"
+    @paste="onPaste"
+  >
+    <div
+      v-if="showBlurredRender"
+      class="zf-minput__rendered"
+      :class="{ 'is-paper': paperMode, 'is-empty': !(modelValue || '').trim() }"
+      tabindex="0"
+      @click="enterEdit"
+      @focus="enterEdit"
+    >
+      <MathText v-if="(modelValue || '').trim()" :source="modelValue || ''" mode="text" />
+      <span v-else class="zf-minput__paper-ph">{{ placeholder || '点击输入…' }}</span>
+    </div>
+    <div v-show="!showBlurredRender" class="zf-minput__field">
       <el-input
         ref="inputRef"
         :id="id"
@@ -244,9 +329,9 @@ const firstError = computed(() => {
         :disabled="disabled"
         :maxlength="maxlength"
         :resize="autosize ? 'none' : 'vertical'"
-        @focus="setActiveMathTarget(target)"
+        @focus="onFocus"
         @update:model-value="(v: string | number) => emit('update:modelValue', String(v))"
-        @blur="emit('blur')"
+        @blur="onBlur"
       />
 
       <!-- 自带弹出工具条（页面没有共享工具条时用） -->
@@ -289,11 +374,11 @@ const firstError = computed(() => {
         </button>
       </div>
       <div v-if="modelValue?.trim()" class="zf-minput__body">
-        <MathText :source="modelValue" />
+        <MathText :source="modelValue" mode="text" />
       </div>
       <div v-else class="zf-minput__empty">还没有内容</div>
     </div>
-    <div v-else-if="!compact || mathCount > 0" class="zf-minput__foot">
+    <div v-else-if="!paperMode && !renderWhenBlurred && (!compact || mathCount > 0)" class="zf-minput__foot">
       <button
         type="button"
         class="zf-minput__link"
@@ -308,7 +393,10 @@ const firstError = computed(() => {
       有 {{ unbalanced }} 处公式定界符没闭合（`$` 或 `\(` / `\[` 少了一半），
       这一段会按原文显示。
     </div>
-    <div v-else-if="firstError" class="zf-minput__warn">{{ firstError }}</div>
+    <div v-else-if="firstError" class="zf-minput__warn">
+      <span>{{ firstError }}</span>
+      <button type="button" class="zf-minput__fix" @click="repairFormula">一键修复公式</button>
+    </div>
   </div>
 </template>
 
@@ -323,6 +411,81 @@ const firstError = computed(() => {
 .zf-minput__field {
   position: relative;
   width: 100%;
+}
+
+.zf-minput__rendered {
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 1px solid var(--zf-border);
+  border-radius: var(--zf-radius-sm);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-primary);
+  font-size: 14px;
+  line-height: 1.65;
+  cursor: text;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+
+.zf-minput__rendered:hover {
+  border-color: var(--zf-brand-border);
+  background: var(--zf-bg-subtle);
+}
+
+.zf-minput__rendered.is-paper {
+  min-height: 26px;
+  padding: 2px 6px;
+  border-color: transparent;
+  background: transparent;
+  border-radius: var(--zf-radius-sm);
+}
+
+.zf-minput__rendered.is-paper:hover {
+  background: var(--zf-bg-subtle);
+  border-color: transparent;
+}
+
+.zf-minput__rendered :deep(.zf-math) {
+  display: block;
+  width: 100%;
+}
+
+.zf-minput__paper-ph {
+  color: var(--zf-text-tertiary);
+  font-size: 13px;
+}
+
+.zf-minput.is-paper :deep(.el-textarea__inner) {
+  box-shadow: none !important;
+  border: 1px solid var(--zf-brand-border);
+  background: var(--zf-bg-surface);
+  padding: 4px 8px;
+  line-height: 1.65;
+}
+
+.zf-minput :deep(.katex .arraycolsep) {
+  width: 0.25em;
+}
+
+.zf-minput__warn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.zf-minput__fix {
+  flex-shrink: 0;
+  border: 1px solid var(--zf-brand-border);
+  background: var(--zf-bg-surface);
+  color: var(--zf-brand);
+  border-radius: var(--zf-radius-sm);
+  padding: 2px 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.zf-minput__fix:hover {
+  background: var(--zf-brand-bg);
 }
 
 /* ★ autosize（2026-11-09）：超过 maxRows 之后要能**内部滚动**。

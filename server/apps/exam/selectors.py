@@ -403,3 +403,165 @@ class ExamProfile:
         elif trend == "NEW":
             parts.append("近 3 年才开始考")
         return "，".join(parts)
+
+
+class ExamLearningSelector:
+    """AI 生题 · 真题学习上下文召回（4 级降级 + 规范 + 画像）。"""
+
+    @staticmethod
+    def _serialize_exemplar(item: ExamItem, *, tier: str) -> dict[str, Any]:
+        return {
+            "id": item.id,
+            "paper_id": item.paper_id,
+            "paper_title": item.paper.title,
+            "year": item.paper.year,
+            "region": item.paper.region,
+            "seq": item.seq,
+            "question_type": item.question_type,
+            "stem_text": item.stem_text,
+            "options": item.options or [],
+            "answer_text": item.answer_text or "",
+            "analysis_text": item.analysis_text or "",
+            "cognitive_level": item.cognitive_level or "",
+            "is_exemplar": bool(item.is_exemplar),
+            "exemplar_note": item.exemplar_note or "",
+            "tier": tier,
+        }
+
+    @staticmethod
+    def pick_exemplars(
+        *,
+        org_id: int,
+        course_id: int,
+        node_ids: list[int] | None = None,
+        question_type: str = "",
+        limit: int = 3,
+        pinned_ids: list[int] | None = None,
+    ) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit or 3), 6))
+        nids = [int(x) for x in (node_ids or []) if x]
+        base_qs = (
+            ExamItem.objects.for_org(org_id)
+            .filter(paper__verified=True, paper__course_id=course_id)
+            .select_related("paper")
+        )
+
+        picked: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
+
+        def _take(qs, tier: str) -> None:
+            if len(picked) >= limit:
+                return
+            for it in qs.order_by("-is_exemplar", "-paper__year", "-id")[: limit * 2]:
+                if it.id in seen_ids:
+                    continue
+                seen_ids.add(it.id)
+                picked.append(ExamLearningSelector._serialize_exemplar(it, tier=tier))
+                if len(picked) >= limit:
+                    break
+
+        if pinned_ids:
+            pids = [int(x) for x in pinned_ids if x]
+            pinned_qs = base_qs.filter(id__in=pids)
+            by_id = {it.id: it for it in pinned_qs}
+            for pid in pids:
+                if pid in by_id and pid not in seen_ids:
+                    seen_ids.add(pid)
+                    picked.append(
+                        ExamLearningSelector._serialize_exemplar(by_id[pid], tier="PINNED")
+                    )
+                    if len(picked) >= limit:
+                        return picked
+
+        # T1: 标杆 + 同知识点 + 同题型
+        if nids:
+            t1 = base_qs.filter(is_exemplar=True, node_links__knowledge_node_id__in=nids)
+            if question_type:
+                t1 = t1.filter(question_type=question_type)
+            _take(t1.distinct(), "T1")
+
+        # T2: 标杆 + 同课程 + 同题型
+        if len(picked) < limit:
+            t2 = base_qs.filter(is_exemplar=True)
+            if question_type:
+                t2 = t2.filter(question_type=question_type)
+            _take(t2, "T2")
+
+        # T3: 普通已校真题 + 同知识点 + 同题型
+        if len(picked) < limit and nids:
+            t3 = base_qs.filter(node_links__knowledge_node_id__in=nids)
+            if question_type:
+                t3 = t3.filter(question_type=question_type)
+            _take(t3.distinct(), "T3")
+
+        # T4: 同知识点任意题型 -> 同课程同题型 -> 同课程任意已校真题
+        if len(picked) < limit and nids:
+            t4a = base_qs.filter(node_links__knowledge_node_id__in=nids).distinct()
+            _take(t4a, "T4")
+        if len(picked) < limit and question_type:
+            t4b = base_qs.filter(question_type=question_type)
+            _take(t4b, "T4")
+        if len(picked) < limit:
+            _take(base_qs, "T4")
+
+        return picked
+
+    @staticmethod
+    def learning_context(
+        *,
+        org_id: int,
+        course_id: int,
+        node_ids: list[int] | None = None,
+        question_type: str = "",
+        limit: int = 3,
+        pinned_ids: list[int] | None = None,
+    ) -> dict[str, Any]:
+        from .models import ExamPaper
+        from .services import ExamSpecService
+
+        nids = [int(x) for x in (node_ids or []) if x]
+        exemplars = ExamLearningSelector.pick_exemplars(
+            org_id=org_id,
+            course_id=course_id,
+            node_ids=nids,
+            question_type=question_type,
+            limit=limit,
+            pinned_ids=pinned_ids,
+        )
+        spec = ExamSpecService.get(org_id=org_id, course_id=course_id)
+        verified_paper_count = ExamPaper.objects.for_org(org_id).filter(
+            course_id=course_id, verified=True
+        ).count()
+        verified_items_qs = ExamItem.objects.for_org(org_id).filter(
+            paper__course_id=course_id, paper__verified=True
+        )
+        verified_item_count = verified_items_qs.count()
+        exemplar_count = verified_items_qs.filter(is_exemplar=True).count()
+
+        profile_summary: list[dict[str, Any]] = []
+        for nid in nids[:3]:
+            prof = ExamProfile.node_profile(
+                org_id=org_id,
+                node_id=nid,
+                course_id=course_id,
+                verified_only=True,
+            )
+            profile_summary.append({
+                "node_id": nid,
+                "total": prof["total"],
+                "top_level": prof["top_level"],
+                "top_type": prof["top_type"],
+                "figure_ratio": prof["figure"]["ratio"],
+                "trend": prof["trend"],
+                "hint": prof["hint"],
+            })
+
+        return {
+            "course_id": course_id,
+            "verified_paper_count": verified_paper_count,
+            "verified_item_count": verified_item_count,
+            "exemplar_count": exemplar_count,
+            "exemplars": exemplars,
+            "spec": spec,
+            "profile_summary": profile_summary,
+        }

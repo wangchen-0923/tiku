@@ -162,8 +162,8 @@ const shownWeak = computed(() => props.weakNodes.slice(0, 2))
   border-radius: var(--zf-radius-pill);
 }
 
-.hc__bind--on { color: var(--zf-success-deep, #1a7f52); background: var(--zf-success-bg, #e8f7ef); }
-.hc__bind--off { color: var(--zf-warning-deep, #a06a00); background: #fff5e0; }
+.hc__bind--on { color: var(--zf-success, #1a7f52); background: var(--zf-success-bg, #e8f7ef); }
+.hc__bind--off { color: var(--zf-warning, #a06a00); background: #fff5e0; }
 
 .hc__sub {
   margin-top: 2px;

@@ -11,8 +11,8 @@
  * 时，题干/选项/解析会从它**下面穿过去**，被它压住。真实使用里症状是：
  * 「打开 Σ 公式后，上面飘着一条，正编辑的输入框被挡住一截」。
  *
- * 本组件的判据只有一条：**任何时刻都不压住正在编辑的那个输入框**。
- * 做法是按当前聚焦的 `<textarea>` 的 `getBoundingClientRect()` 定位：
+ * 本组件的判据只有一条：**任何时刻都不压住正在编辑的那个输入框及其实时预览区**。
+ * 做法是按当前聚焦的 `<textarea>` 外层 `.zf-minput` 容器的 `getBoundingClientRect()` 定位：
  *
  *   · 优先贴在它的**上方**（上方放得下就上方）；
  *   · 上方放不下 → 贴到它的**下方**；
@@ -32,7 +32,17 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import MathToolbar from '@/components/MathToolbar.vue'
-import { getActiveMathTarget } from '@/utils/mathInsert'
+import { getActiveMathTarget, insertMath, useHasMathTarget } from '@/utils/mathInsert'
+
+const MECH_SYMBOLS = ['Φ', 'R', '°', '±', '∠', '⊥', '∥', '△', 'Ra', 'μm', '≥', '≤']
+const QUICK_TEMPLATES = [
+  { label: '公差 ±', snippet: '^{+§}_{}' },
+  { label: '分数 a/b', snippet: '\\frac{§}{}' },
+  { label: '根号 √', snippet: '\\sqrt{§}' },
+  { label: '上标 x²', snippet: '^{§}' },
+  { label: '下标 x₁', snippet: '_{§}' },
+]
+const hasTarget = useHasMathTarget()
 
 const emit = defineEmits<{ (e: 'close'): void }>()
 
@@ -40,8 +50,25 @@ const padRef = ref<HTMLElement | null>(null)
 const padW = ref(520)
 const padH = ref(120)
 
-/** 上一次贴靠的输入框矩形：失焦后仍按它定位（见文件头注释） */
+/** 上一次贴靠的整块输入容器矩形（含预览区）：失焦后仍按它定位 */
 let lastRect: DOMRect | null = null
+let activeAnchor: HTMLElement | null = null
+let anchorRo: ResizeObserver | null = null
+
+function resolveAnchor(field: HTMLTextAreaElement): HTMLElement {
+  return (field.closest('.zf-minput') as HTMLElement) || field
+}
+
+function observeAnchor(el: HTMLElement | null): void {
+  if (el === activeAnchor) return
+  anchorRo?.disconnect()
+  anchorRo = null
+  activeAnchor = el
+  if (el) {
+    anchorRo = new ResizeObserver(() => place())
+    anchorRo.observe(el)
+  }
+}
 
 const pos = ref<{ top: number; left: number; above: boolean }>({
   top: 64, left: 24, above: true,
@@ -70,7 +97,13 @@ function activeField(): HTMLTextAreaElement | null {
 /** 重新算位置。**唯一**的定位实现：mount / 聚焦 / 滚动 / 改尺寸都走它。 */
 function place(): void {
   const field = activeField()
-  if (field) lastRect = field.getBoundingClientRect()
+  if (field) {
+    const anchor = resolveAnchor(field)
+    observeAnchor(anchor)
+    lastRect = anchor.getBoundingClientRect()
+  } else if (activeAnchor && activeAnchor.isConnected) {
+    lastRect = activeAnchor.getBoundingClientRect()
+  }
   const rect = lastRect
   const vw = window.innerWidth
   const vh = window.innerHeight
@@ -156,6 +189,9 @@ onBeforeUnmount(() => {
   if (raf) window.cancelAnimationFrame(raf)
   ro?.disconnect()
   ro = null
+  anchorRo?.disconnect()
+  anchorRo = null
+  activeAnchor = null
 })
 </script>
 
@@ -172,7 +208,32 @@ onBeforeUnmount(() => {
       <button type="button" class="zf-mathpad__x" title="关闭公式工具条"
         @click="emit('close')">×</button>
     </div>
-    <MathToolbar />
+    <div class="zf-mathpad__quick">
+      <button
+        v-for="t in QUICK_TEMPLATES"
+        :key="t.label"
+        type="button"
+        class="zf-mathpad__tpl"
+        :disabled="!hasTarget"
+        @mousedown.prevent
+        @click="insertMath(t.snippet, 'inline')"
+      >
+        {{ t.label }}
+      </button>
+      <span class="zf-mathpad__sep" />
+      <button
+        v-for="sym in MECH_SYMBOLS"
+        :key="sym"
+        type="button"
+        class="zf-mathpad__sym"
+        :disabled="!hasTarget"
+        @mousedown.prevent
+        @click="insertMath(sym)"
+      >
+        {{ sym }}
+      </button>
+    </div>
+    <MathToolbar compact />
   </div>
 </template>
 
@@ -220,4 +281,40 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .zf-mathpad__x:hover { color: var(--zf-text-primary); }
+.zf-mathpad__quick {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 6px var(--zf-space-2);
+  border-bottom: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-surface);
+}
+.zf-mathpad__tpl,
+.zf-mathpad__sym {
+  border: 1px solid var(--zf-border);
+  border-radius: var(--zf-radius-xs);
+  background: var(--zf-bg-subtle);
+  color: var(--zf-text-primary);
+  font-size: 12px;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+.zf-mathpad__tpl:hover:not(:disabled),
+.zf-mathpad__sym:hover:not(:disabled) {
+  border-color: var(--zf-brand-border);
+  color: var(--zf-brand);
+  background: var(--zf-brand-subtle);
+}
+.zf-mathpad__tpl:disabled,
+.zf-mathpad__sym:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.zf-mathpad__sep {
+  width: 1px;
+  height: 14px;
+  background: var(--zf-border);
+  margin: 0 2px;
+}
 </style>

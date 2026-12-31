@@ -1,65 +1,81 @@
 /* ══════════════════════════════════════════════════════════════════
-   知否 · 设计令牌（唯一值来源）
+   知否 · 设计令牌（唯一事实源）
    ══════════════════════════════════════════════════════════════════
 
-   ★★ 本文件是**生成物**，逐字来自 docs/tech/11-前端实现规范与设计令牌.md
-   第二节。文档原文：
-
-     「色值、圆角、间距、阴影、字体、字号、行高、字重、动效曲线
-       一律不得改值、不得删减。」
-
-   ★★ 不要手工编辑本文件。要改变量：
-     1. 改 11 文档第二节（并走评审）
-     2. 跑 node scripts/sync-tokens.mjs
-     3. 跑 node scripts/sync-tokens.mjs --check 确认已同步
-
-   生成命令：node scripts/sync-tokens.mjs
+   修改色值、字阶、对比度后，必须执行 `pnpm lint:style`
+   （含 contrast-check.mjs WCAG 对比度断言与 style-ratchet.mjs），
+   并同步更新 docs/tech/11-前端实现规范与设计令牌.md。
    ══════════════════════════════════════════════════════════════════ */
 
 /* ============ 知否设计令牌 · 色彩 ============ */
 :root {
-  /* —— 品牌色 —— */
-  --zf-brand:            #4D6BFE;  /* 主品牌蓝，来自 DeepSeek */
-  --zf-brand-hover:      #3F5CE8;
-  --zf-brand-active:     #3550D2;
-  --zf-brand-deep:       #3A65C2;  /* 深蓝，用于标题强调 */
-  --zf-brand-subtle:     #EEF2FF;  /* 极浅蓝底，用于选中行/标签底 */
-  --zf-brand-border:     #C7D2FE;
+  /* —— 品牌色（精密工科制图蓝：克制、沉稳、不刺眼）—— */
+  --zf-brand:            #2F5BEA;  /* 主品牌蓝，仅用于当前焦点与唯一主动作 */
+  --zf-brand-hover:      #244CD6;
+  --zf-brand-active:     #1D3EC0;
+  --zf-brand-deep:       #203EA8;  /* 深蓝，用于标题强调 */
+  --zf-brand-subtle:     #EEF3FF;  /* 极浅蓝底，用于选中行/标签底 */
+  --zf-brand-border:     #C5D4FE;
+
+  /* —— 深墨激活态（用于分段切换器、筛选激活态，消除满屏刺眼蓝块）—— */
+  --zf-accent-ink:       #181C24;
+  --zf-accent-ink-hover: #272E3B;
 
   /* —— 中性灰阶（层级主要靠它建立）—— */
-  --zf-text-primary:     #1E232C;  /* 正文与标题 */
-  --zf-text-secondary:   #5A6172;  /* 次要说明 */
-  --zf-text-tertiary:    #8A90A0;  /* 占位、辅助 */
-  --zf-text-disabled:    #B9BEC9;
+  --zf-text-primary:     #181C24;  /* 正文与标题 */
+  --zf-text-secondary:   #454C5C;  /* 次要说明（与 primary 1.98、与 tertiary 1.68） */
+  --zf-text-tertiary:    #656E82;  /* 可读辅助信息（白 5.11 / page 4.73 / subtle 4.89 / hover 4.52） */
+  --zf-text-placeholder: #828B9E;  /* 仅输入框占位符与装饰分隔符，不承载必读信息 */
+  --zf-text-disabled:    #B5BCC9;
   --zf-text-inverse:     #FFFFFF;
 
-  --zf-bg-page:          #F7F8FA;  /* 页面底 */
+  --zf-bg-page:          #F5F6F8;  /* 暖石板灰页面底，更耐看 */
   --zf-bg-surface:       #FFFFFF;  /* 卡片/表格 */
-  --zf-bg-subtle:        #FAFBFC;  /* 表头、斑马纹 */
-  --zf-bg-hover:         #F2F4F7;
-  --zf-bg-active:        #EEF2FF;
+  --zf-bg-subtle:        #F9FAFB;  /* 表头、侧栏、斑马纹 */
+  --zf-bg-hover:         #EFF1F5;
+  --zf-bg-active:        #EEF3FF;
 
-  --zf-border:           #E5E7EB;  /* 主边框 */
-  --zf-border-strong:    #D1D5DB;  /* 输入框 */
-  --zf-border-subtle:    #F0F1F3;  /* 表格行分割 */
+  --zf-border:           #E4E7EC;  /* 主边框 */
+  --zf-border-strong:    #CFD5DF;  /* 输入框 */
+  --zf-border-subtle:    #EDF0F4;  /* 表格行分割 */
 
-  /* —— 语义色（克制度：只用在中低饱和，不用亮原色）—— */
-  --zf-success:          #17A673;
-  --zf-success-bg:       #E8F6F1;
-  --zf-warning:          #E08700;
-  --zf-warning-bg:       #FDF3E2;
-  --zf-danger:           #D9453D;
-  --zf-danger-bg:        #FCEDEC;
-  --zf-info:             #4D6BFE;
-  --zf-info-bg:          #EEF2FF;
+  /* —— 语义色（图形元素保留中低饱和；文字与实心底各取达标档 ≥4.5:1）—— */
+  --zf-success:          #15996A;
+  --zf-success-bg:       #E7F6F0;
+  --zf-success-text:     #117E57;  /* 文字色（白 5.07 / 浅底 4.54） */
+  --zf-success-solid:    #13875E;  /* 实心标签底色（配白字 4.51） */
+  --zf-warning:          #D98200;
+  --zf-warning-bg:       #FDF3E1;
+  --zf-warning-text:     #A16000;  /* 文字色（白 5.01 / 浅底 4.56） */
+  --zf-warning-solid:    #AA6600;  /* 实心标签底色（配白字 4.56） */
+  --zf-danger:           #D63F38;
+  --zf-danger-bg:        #FCECEB;
+  --zf-danger-text:      #CC312A;  /* 文字色（白 5.20 / 浅底 4.54） */
+  --zf-danger-solid:     #D63F38;  /* 实心标签底色（配白字 4.54） */
+  --zf-info:             #2F5BEA;
+  --zf-info-bg:          #EEF3FF;
+
+  /* —— 数据可视化分类色（5 色，色相避开语义红/橙/绿，对白 ≥ 3:1）—— */
+  --zf-viz-1:            #2F5BEA;  /* 品牌蓝 226° */
+  --zf-viz-2:            #0E8C99;  /* 青     186° */
+  --zf-viz-3:            #7B55C7;  /* 紫     260° */
+  --zf-viz-4:            #B8487A;  /* 玫红   333° */
+  --zf-viz-5:            #5B6B86;  /* 石板灰 218° */
+
+  /* —— 数据可视化顺序色阶（单变量强弱，品牌蓝浅→深）—— */
+  --zf-seq-1:            #EEF3FF;
+  --zf-seq-2:            #C5D4FE;
+  --zf-seq-3:            #8FA8F8;
+  --zf-seq-4:            #5A7DF0;
+  --zf-seq-5:            #2F5BEA;
 
   /* —— 学情热力图专用色阶（低饱和，避免"圣诞树"）—— */
-  --zf-mastery-0:        #D9453D;  /* 严重薄弱 0–0.30 */
-  --zf-mastery-1:        #E8794A;  /* 薄弱     0.30–0.50 */
-  --zf-mastery-2:        #E0A030;  /* 不熟练   0.50–0.70 */
-  --zf-mastery-3:        #4D6BFE;  /* 基本掌握 0.70–0.85 */
-  --zf-mastery-4:        #17A673;  /* 已掌握   0.85–1.0 */
-  --zf-mastery-na:       #E5E7EB;  /* 数据不足 */
+  --zf-mastery-0:        #D63F38;  /* 严重薄弱 0–0.30 */
+  --zf-mastery-1:        #E67647;  /* 薄弱     0.30–0.50 */
+  --zf-mastery-2:        #DE9C2C;  /* 不熟练   0.50–0.70 */
+  --zf-mastery-3:        #2F5BEA;  /* 基本掌握 0.70–0.85 */
+  --zf-mastery-4:        #15996A;  /* 已掌握   0.85–1.0 */
+  --zf-mastery-na:       #E4E7EC;  /* 数据不足 */
 }
 
 :root {
@@ -88,6 +104,7 @@
   --zf-shadow-xs: 0 1px 2px rgba(16, 24, 40, 0.04);
   --zf-shadow-sm: 0 1px 3px rgba(16, 24, 40, 0.06), 0 1px 2px rgba(16, 24, 40, 0.04);
   --zf-shadow-md: 0 4px 12px rgba(16, 24, 40, 0.08);   /* 弹窗、抽屉 */
+  --zf-shadow-lg: 0 12px 32px rgba(16, 24, 40, 0.10), 0 4px 10px rgba(16, 24, 40, 0.05);
   --zf-shadow-glass: 0 8px 32px rgba(16, 24, 40, 0.06); /* 仅玻璃卡 */
 
   /* —— 玻璃材质（仅登录页/首页/报告封面）—— */
@@ -114,6 +131,7 @@
   --zf-text-hero: 46px;  /* 仅首页 Hero 标语（DeepSeek 同规格） */
 
   --zf-leading-tight:  1.25;
+  --zf-leading-snug:   1.4;
   --zf-leading-normal: 1.5;
   --zf-leading-loose:  1.75;
 
@@ -145,16 +163,12 @@
   --zf-layout-topbar:         56px;    /* 顶部栏高，白底 + 1px 底边框，无阴影 */
   --zf-layout-table-row:      40px;    /* 表格紧凑模式行高 */
   --zf-layout-page-padding:   var(--zf-space-6); /* 24px */
-  /* —— 层叠（z-index）——
-     ★★ 只用这四档，页内**禁止裸写 z-index**。
-     修前是 `topbar: 10` / `imp__topbar: 20` 的倒挂：导入页滚动时
-     页内粘性条盖住了顶栏，老师看不到自己在哪个模块（D3）。
-     ★ 需要「贴在顶栏之下」时用 `top: var(--zf-layout-topbar)` 避让，
-       不要靠调 z-index 硬叠 —— 硬叠会让整条页面永远差 56px。 */
+  --zf-layout-ctxbar:         44px;    /* 上下文顶栏（面包屑 / 分段切换 / 快捷命令） */
+  /* —— 层叠（z-index）—— */
   --zf-z-topbar:  100;   /* 全局顶栏，恒在最上（对话框除外） */
   --zf-z-sticky:   90;   /* 页内粘性条（批次头、表格表头） */
   --zf-z-overlay: 200;   /* 抽屉 / 遮罩 / 悬浮操作条 */
-  --zf-z-dialog: 2100;   /* 我们自己的自定义弹层（Element Plus 自管自己的） */
+  --zf-z-dialog: 2100;   /* 自定义弹层（看图器、命令面板等） */
   --zf-layout-breakpoint-mobile: 768px;
   --zf-layout-design-mobile:  375px;   /* 学生端与扫描端设计基准 */
   --zf-layout-touch-min:      44px;    /* 移动端最小触控区（14.3） */

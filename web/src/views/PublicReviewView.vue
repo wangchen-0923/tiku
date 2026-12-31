@@ -24,6 +24,7 @@ import { useAuthStore } from '@/stores/auth'
 import type { PublicReviewItem, PublicReviewQueue, QuestionDetail } from '@/api/questionbank'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
+import StatTile from '@/components/ui/StatTile.vue'
 
 const auth = useAuthStore()
 
@@ -272,14 +273,19 @@ function fmtHours(h: number | null): string {
  *   模板里的类型断言不会报错、也不会生效，取值容易变成 `undefined`，
  *   而界面只是安静地显示空白（这类"不报错的错"最难查）。
  */
-const statCards = computed(() => {
+const statCards = computed<Array<{
+  key: string
+  label: string
+  tone: 'default' | 'brand' | 'success' | 'warning' | 'danger'
+  value: number
+}>>(() => {
   const s = queue.value?.stats
   if (!s) return []
   return [
     { key: 'pending', label: '待审核', tone: 'warning', value: s.pending },
     { key: 'approved', label: '已通过', tone: 'success', value: s.approved },
     { key: 'rejected', label: '已驳回', tone: 'danger', value: s.rejected },
-    { key: 'archived', label: '已下架', tone: 'info', value: s.archived },
+    { key: 'archived', label: '已下架', tone: 'default', value: s.archived },
   ]
 })
 
@@ -295,20 +301,20 @@ onMounted(() => void load())
     </PageHeader>
 
     <!-- ★ 积压数字（R7 的可视化抓手） -->
-    <section v-if="queue" class="stat-row">
-      <div v-for="s in statCards" :key="s.key" class="stat-card">
-        <div class="stat-card__num" :class="`is-${s.tone}`">{{ s.value }}</div>
-        <div class="stat-card__label">{{ s.label }}</div>
-      </div>
-      <div class="stat-card stat-card--wide">
-        <div class="stat-card__num">{{ queue.stats.total }}</div>
-        <!-- ★ 数字一样、口径不同：系统管理员看到的是全平台，
-             学校平台账户看到的是本校。标签必须跟着变 ——
-             否则 admin 会把「本校 12 道」读成「全平台才 12 道」。 -->
-        <div class="stat-card__label">
-          {{ isSystemAdmin ? '公共库总题数' : '本校提交总数' }}
-        </div>
-      </div>
+    <section v-if="queue" class="pr-kpis">
+      <StatTile
+        v-for="s in statCards"
+        :key="s.key"
+        density="md"
+        :label="s.label"
+        :value="s.value"
+        :tone="s.tone"
+      />
+      <StatTile
+        density="md"
+        :label="isSystemAdmin ? '公共库总题数' : '本校提交总数'"
+        :value="queue.stats.total"
+      />
     </section>
 
     <section class="zf-card">
@@ -549,39 +555,10 @@ onMounted(() => void load())
   margin: var(--zf-space-1) 0 0;
   font-size: var(--zf-text-sm);
 }
-.stat-row {
-  display: flex;
+.pr-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   gap: var(--zf-space-3);
-  flex-wrap: wrap;
-}
-.stat-card {
-  flex: 1 1 0;
-  padding: var(--zf-space-4);
-  background: var(--zf-bg-surface);
-  border: 1px solid var(--zf-border-subtle);
-  border-radius: var(--zf-radius-lg);
-}
-.stat-card--wide {
-  flex: 1 1 0;
-}
-.stat-card__num {
-  font-size: var(--zf-text-2xl);
-  font-weight: var(--zf-weight-semibold);
-  color: var(--zf-text-primary);
-}
-.stat-card__num.is-warning {
-  color: var(--zf-warning, #d97706);
-}
-.stat-card__num.is-success {
-  color: var(--zf-success, #16a34a);
-}
-.stat-card__num.is-danger {
-  color: var(--zf-danger, #dc2626);
-}
-.stat-card__label {
-  margin-top: 2px;
-  font-size: var(--zf-text-xs);
-  color: var(--zf-text-secondary);
 }
 .filter-bar {
   display: flex;

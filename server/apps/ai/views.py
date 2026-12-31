@@ -222,6 +222,8 @@ def _enqueue_generation(
         stem_hint=payload.get("stem_hint") or "",
         chapter_id=payload.get("chapter_id"),
         max_cost_yuan=payload.get("max_cost_yuan"),
+        use_exam_learning=bool(payload.get("use_exam_learning", True)),
+        exam_exemplar_ids=[int(x) for x in (payload.get("exam_exemplar_ids") or [])],
     )
     summary = res.get("summary") or {}
     queued = bool(res.get("queued"))

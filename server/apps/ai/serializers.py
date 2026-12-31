@@ -202,6 +202,11 @@ class GenerateQuestionSerializer(serializers.Serializer):
     #: 单次调用成本上限（元）。0 表示不限。
     max_cost_yuan = serializers.FloatField(
         required=False, allow_null=True, min_value=0.0)
+    use_exam_learning = serializers.BooleanField(required=False, default=True)
+    exam_exemplar_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1),
+        required=False, default=list,
+    )
 
     def validate_question_type(self, v: str) -> str:
         from apps.common.constants import QuestionType

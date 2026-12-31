@@ -143,6 +143,11 @@ class QuestionListSerializer(ContentPermissionMixin, serializers.ModelSerializer
     source_question_id = serializers.IntegerField(read_only=True, allow_null=True)
     source_drift = serializers.SerializerMethodField()
 
+    tags = serializers.ListField(child=serializers.CharField(), read_only=True)
+    is_starred = serializers.BooleanField(read_only=True)
+    figures = serializers.SerializerMethodField()
+    collections = serializers.SerializerMethodField()
+
     class Meta:
         model = Question
         fields = [
@@ -154,15 +159,64 @@ class QuestionListSerializer(ContentPermissionMixin, serializers.ModelSerializer
             "usage", "missing_figure",
             "difficulty_effective", "difficulty_band", "difficulty_source",
             "cognitive_level",
-            "has_figure", "figure_count",
+            "has_figure", "figure_count", "figures",
+            "tags", "is_starred", "collections",
             # ★ 列表只给小问**数量**（一列，无 N+1）；小问内容在详情里。
             #   没有它，列表上「整题」与「独立题」长得完全一样。
             "sub_count",
             "answer_count", "correct_rate",
             "task_id", "task_name", "created_at",
             "bank_id", "bank_kind", "source_question_id", "source_drift",
+            "option_layout",
+            "figure_layout",
             # ★ 列表就要给：卡片上的「编辑」按钮据此显示/隐藏
             "can_edit",
+        ]
+
+    def get_figures(self, obj) -> list[dict]:
+        """列表卡片缩略图：非选项图取前 4 张，并保留全部 OPTION_* 选项图。"""
+        public_ids = self.context.get("public_figure_ids") or set()
+        imgs = [
+            img for img in obj.images.all()
+            if getattr(img, "deleted_at", None) is None
+        ]
+        imgs.sort(key=lambda x: (x.seq_in_question, x.id))
+        non_opt = [
+            img for img in imgs
+            if not str(img.attach_point or "").upper().startswith("OPTION_")
+        ][:4]
+        opt_imgs = [
+            img for img in imgs
+            if str(img.attach_point or "").upper().startswith("OPTION_")
+        ]
+        out = []
+        for img in [*non_opt, *opt_imgs]:
+            url = (
+                f"/api/v1/media/public-figures/{img.asset_id}/content/"
+                if img.asset_id in public_ids
+                else f"/api/v1/media/assets/{img.asset_id}/content/"
+            )
+            out.append({
+                "id": img.id,
+                "asset_id": img.asset_id,
+                "content_url": url,
+                "attach_point": img.attach_point,
+                "review_status": img.review_status,
+            })
+        return out
+
+    def get_collections(self, obj) -> list[dict]:
+        """该题所属题夹（由视图 prefetch）。"""
+        col_map = self.context.get("collection_map")
+        if col_map is not None:
+            return col_map.get(obj.id, [])
+        items = getattr(obj, "collection_items", None)
+        if items is None:
+            return []
+        return [
+            {"id": it.collection_id, "name": it.collection.name}
+            for it in items.all()
+            if getattr(it.collection, "deleted_at", None) is None
         ]
 
     def get_knowledge(self, obj) -> list[dict]:
@@ -257,6 +311,7 @@ class QuestionDetailSerializer(ContentPermissionMixin, serializers.ModelSerializ
     #   等于把一题多问拆成了没有上下文的碎句。
     #   ★ 只在**详情**里给：列表页只显示题干片段，逐行查组会 N+1。
     group = serializers.SerializerMethodField()
+    figure_spec = serializers.SerializerMethodField()
 
     class Meta:
         model = Question
@@ -277,10 +332,11 @@ class QuestionDetailSerializer(ContentPermissionMixin, serializers.ModelSerializ
             "has_figure", "figure_count", "figures",
             "quality_warnings",
             "knowledge_links",
-            "correct_rate", "source_type", "source_ref",
+            "correct_rate", "source_type", "source_ref", "figure_spec",
             "status", "ai_evidence",
             "group",
             "reviewed_at", "created_at", "updated_at",
+            "tags", "is_starred", "option_layout", "figure_layout",
             # ★ 详情页的「编辑 / 撤回 / 删除」按钮都认这个字段
             "can_edit",
         ]
@@ -304,6 +360,14 @@ class QuestionDetailSerializer(ContentPermissionMixin, serializers.ModelSerializ
             MediaService.public_figure_asset_ids(asset_ids)
         )
         return super().to_representation(instance)
+
+    def get_figure_spec(self, obj) -> dict | None:
+        """AI 声明或题干提及的配图需求（无需求返回 None）。"""
+        ref = obj.source_ref or {}
+        if not isinstance(ref, dict):
+            return None
+        spec = ref.get("figure_spec")
+        return spec if isinstance(spec, dict) else None
 
     def get_group(self, obj) -> dict | None:
         """小题所属题组（材料 + 组内序号）。不是小题时返回 null。
@@ -410,6 +474,17 @@ class QuestionCreateSerializer(serializers.Serializer):
         required=False, default="TEACHER_INPUT", max_length=30)
     source_ref = serializers.JSONField(required=False, default=dict)
     check_duplicate = serializers.BooleanField(required=False, default=True)
+    tags = serializers.ListField(
+        child=serializers.CharField(max_length=24), required=False, default=list)
+    is_starred = serializers.BooleanField(required=False, default=False)
+    option_layout = serializers.ChoiceField(
+        choices=["", "1x4", "2x2", "1x1"], required=False, allow_blank=True, default="",
+    )
+    figure_layout = serializers.ChoiceField(
+        choices=["", "below", "right", "grid2"], required=False, allow_blank=True, default="",
+    )
+    auto_approve = serializers.BooleanField(required=False, default=False)
+    collection_id = serializers.IntegerField(required=False, allow_null=True)
 
     def validate_question_type(self, v: str) -> str:
         """只校验「是不是已知题型」。
@@ -447,6 +522,20 @@ class QuestionUpdateSerializer(serializers.Serializer):
     #: 主知识点；不传「保留原主」（不会被列表顺序悄悄改掉）。
     primary_node_id = serializers.IntegerField(
         required=False, allow_null=True, min_value=1)
+    tags = serializers.ListField(
+        child=serializers.CharField(max_length=24), required=False)
+    sub_questions = serializers.ListField(
+        child=serializers.DictField(), required=False)
+    figure_order = serializers.ListField(
+        child=serializers.IntegerField(min_value=1), required=False)
+    is_starred = serializers.BooleanField(required=False)
+    option_layout = serializers.ChoiceField(
+        choices=["", "1x4", "2x2", "1x1"], required=False, allow_blank=True,
+    )
+    figure_layout = serializers.ChoiceField(
+        choices=["", "below", "right", "grid2"], required=False, allow_blank=True,
+    )
+    in_place = serializers.BooleanField(required=False, default=False)
 
 
 class QuestionApproveSerializer(serializers.Serializer):

@@ -59,6 +59,10 @@ class FigureType(models.TextChoices):
     TOLERANCE = "TOLERANCE", "公差标注"
     PROCESS = "PROCESS", "工艺流程图"
     THREE_VIEW = "THREE_VIEW", "三视图"
+    INSTRUMENT = "INSTRUMENT", "仪器读数"
+    SCHEMATIC = "SCHEMATIC", "原理/电路图"
+    CHART = "CHART", "图表曲线"
+    OTHER = "OTHER", "通用配图"
 
 
 class ViewKind(models.TextChoices):
@@ -314,7 +318,8 @@ class FigureAsset(SoftDeleteModel):
     figure_type = models.CharField(_("图形类型"), max_length=20, choices=FigureType.choices)
     view_kind = models.CharField(
         _("视图种类"), max_length=20, choices=ViewKind.choices,
-        help_text=_("★ 入族时必须与族一致"),
+        blank=True, default="", db_default="",
+        help_text=_("★ 可选（仅F1/F2单图可留空）；入族时必填且须与族一致"),
     )
     subject_shape = models.CharField(
         _("形体"), max_length=100, blank=True, default="",

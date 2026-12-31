@@ -67,6 +67,8 @@ interface AnswerSlot {
   labels: string[]
   /** 填空题存逐空文本 */
   blanks: string[]
+  /** 独立主观题原文 */
+  text: string
   /** ★ 整题（材料 + N 个小问）逐问作答，键是小问序号 */
   subs: Record<number, SubSlot>
   /** ★ 本题累计作答用时（毫秒），不含切后台时间 */
@@ -78,6 +80,16 @@ const index = ref(0)
 const submitting = ref(false)
 const savedTip = ref('')
 const studentName = ref('')
+
+// ── 配图缓存与放大预览 ──
+const figureUrls = reactive<Record<number, string>>({})
+const zoomImageUrl = ref('')
+const cardOpen = ref(false)
+
+// ── 交卷结果（按可见性策略返回） ──
+const submitResult = ref<S.StudentResult | null>(null)
+const resultLoading = ref(false)
+const resultError = ref('')
 
 // ── 倒计时 ──
 const now = ref(Date.now())
@@ -114,21 +126,22 @@ const current = computed<StudentQuestion | null>(
   () => questions.value[index.value] ?? null,
 )
 const total = computed(() => questions.value.length)
+function isQuestionAnswered(q: StudentQuestion): boolean {
+  const a = answers[q.sheet_seq]
+  if (!a) return false
+  // ★ 整题：任一小问有内容就算「答了」——不要求每问都答，
+  //   学生可能确实只会第一问；未答的小问由判分按 0 分计并在明细里写明。
+  const subs = q.sub_questions || []
+  if (subs.length) {
+    return subs.some((sq) => subHasAnswer(sq, a.subs[sq.no]))
+  }
+  if (S.isOptionType(q.type)) return a.labels.length > 0
+  if (S.isFillBlankType(q.type)) return a.blanks.some((x) => x.trim() !== '')
+  return a.text.trim() !== ''
+}
+
 const answeredCount = computed(
-  () =>
-    questions.value.filter((q) => {
-      const a = answers[q.sheet_seq]
-      if (!a) return false
-      // ★ 整题：任一小问有内容就算「答了」——不要求每问都答，
-      //   学生可能确实只会第一问；未答的小问由判分按 0 分计并在明细里写明。
-      const subs = q.sub_questions || []
-      if (subs.length) {
-        return subs.some((sq) => subHasAnswer(sq, a.subs[sq.no]))
-      }
-      return S.isOptionType(q.type)
-        ? a.labels.length > 0
-        : a.blanks.some((x) => x.trim() !== '')
-    }).length,
+  () => questions.value.filter(isQuestionAnswered).length,
 )
 
 /** 一个小问是否已有作答内容。 */
@@ -149,9 +162,10 @@ function ensureSlots(): void {
     if (!answers[q.sheet_seq]) {
       answers[q.sheet_seq] = {
         labels: [],
-        blanks: S.isOptionType(q.type)
-          ? []
-          : new Array(S.countBlanks(q.stem_text || q.stem_html || '')).fill(''),
+        blanks: S.isFillBlankType(q.type)
+          ? new Array(S.countBlanks(q.stem_text || q.stem_html || '')).fill('')
+          : [],
+        text: '',
         subs: {},
         elapsedMs: 0,
       }
@@ -188,6 +202,9 @@ function applyDrafts(): void {
       d.blanks.forEach((v, i) => {
         if (i < slot.blanks.length) slot.blanks[i] = v
       })
+    }
+    if (typeof d.text === 'string') {
+      slot.text = d.text
     }
     if (d.subs) {
       for (const [noStr, sub] of Object.entries(d.subs)) {
@@ -235,8 +252,9 @@ async function loadPaper(): Promise<boolean> {
     // ★ 后端会在绑定返回里带 `has_submitted`；这里再判一次，
     //   覆盖「绑定后离开、再回来」的情况。
     const st = paper.value.status
-    if (st === 'SUBMITTED' || st === 'GRADED') {
+    if (st === 'SUBMITTED' || st === 'SCANNED' || st === 'GRADED') {
       phase.value = 'done'
+      void loadResult()
       return true
     }
     if (st === 'NOT_STARTED' || st === 'IN_PROGRESS') {
@@ -276,11 +294,67 @@ onMounted(async () => {
   document.addEventListener('visibilitychange', onVisibilityChange)
 })
 
-// 切题时结算上一题用时、开始新题计时（覆盖所有切题入口）
+async function loadResult(): Promise<void> {
+  resultLoading.value = true
+  resultError.value = ''
+  try {
+    submitResult.value = await S.getResult(token.value)
+  } catch (e) {
+    submitResult.value = null
+    resultError.value = e instanceof Error ? e.message : '获取成绩与解析失败'
+  } finally {
+    resultLoading.value = false
+  }
+}
+
 watch(index, () => {
-  const q = current.value
-  if (q && phase.value === 'answering') startTiming(q.sheet_seq)
+  window.scrollTo({ top: 0 })
 })
+
+function stemFigures(q: StudentQuestion): number[] {
+  const ids: number[] = []
+  for (const fig of q.figures || []) {
+    const ap = String(fig.attach_point || '').toUpperCase()
+    if (ap.startsWith('OPTION')) continue
+    const aid = Number(fig.asset_id)
+    if (Number.isFinite(aid) && aid > 0) ids.push(aid)
+  }
+  return ids
+}
+
+async function ensureQuestionFigures(q: StudentQuestion | null): Promise<void> {
+  if (!q) return
+  const ids = new Set<number>(stemFigures(q))
+  for (const o of q.options || []) {
+    if (o.image_asset_id) ids.add(o.image_asset_id)
+  }
+  for (const sq of q.sub_questions || []) {
+    for (const o of sq.options || []) {
+      if (o.image_asset_id) ids.add(o.image_asset_id)
+    }
+  }
+  for (const aid of ids) {
+    if (figureUrls[aid]) continue
+    try {
+      const blob = await S.getFigureBlob(token.value, aid)
+      figureUrls[aid] = URL.createObjectURL(blob)
+    } catch {
+      /* 单张配图拉取失败不阻塞作答 */
+    }
+  }
+}
+
+// 切题时结算上一题用时、开始新题计时（覆盖所有切题入口）并懒加载本题配图
+watch(
+  [current, phase],
+  () => {
+    const q = current.value
+    if (q && phase.value === 'answering') {
+      startTiming(q.sheet_seq)
+      void ensureQuestionFigures(q)
+    }
+  },
+)
 
 // 页面隐藏时暂停计时、回来继续（切后台不算作答时间）
 function onVisibilityChange(): void {
@@ -302,6 +376,7 @@ onBeforeUnmount(() => {
   if (autoSaveTimer) window.clearInterval(autoSaveTimer)
   settleTiming()
   document.removeEventListener('visibilitychange', onVisibilityChange)
+  for (const url of Object.values(figureUrls)) URL.revokeObjectURL(url)
 })
 
 // ══════════════════════════════════════════════════
@@ -327,6 +402,7 @@ async function handleBind(): Promise<void> {
     studentName.value = bindForm.name.trim()
     if (r.has_submitted) {
       phase.value = 'done'
+      void loadResult()
       return
     }
     await loadPaper()
@@ -444,7 +520,7 @@ function buildPayload(): AnswerPayload[] {
       if (a.labels.length) {
         out.push({ sheet_seq: q.sheet_seq, labels: [...a.labels] })
       }
-    } else {
+    } else if (S.isFillBlankType(q.type)) {
       if (a.blanks.some((x) => x.trim() !== '')) {
         out.push({
           sheet_seq: q.sheet_seq,
@@ -452,6 +528,10 @@ function buildPayload(): AnswerPayload[] {
           //   中间留空不能把后面的空往前挤。
           blanks: a.blanks.map((x) => x.trim()),
         })
+      }
+    } else {
+      if (a.text.trim() !== '') {
+        out.push({ sheet_seq: q.sheet_seq, text: a.text.trim() })
       }
     }
   }
@@ -467,9 +547,12 @@ function buildPayload(): AnswerPayload[] {
  */
 async function saveProgress(silent = false): Promise<void> {
   if (submitting.value) return
-  if (!silent) submitting.value = true
   const payload = buildPayload()
-  if (!payload.length) return
+  if (!payload.length) {
+    if (!silent) ElMessage.info('还没有可保存的作答内容')
+    return
+  }
+  if (!silent) submitting.value = true
   try {
     const r = await S.submit(token.value, payload, false)
     savedTip.value = r.draft_saved_at
@@ -512,6 +595,7 @@ async function handleSubmit(): Promise<void> {
       )
     }
     phase.value = 'done'
+    void loadResult()
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '交卷失败')
   } finally {
@@ -562,7 +646,6 @@ async function handleSubmit(): Promise<void> {
         <input
           v-model="bindForm.student_no"
           class="sa__input"
-          inputmode="numeric"
           autocomplete="off"
           placeholder="如 2026001"
         />
@@ -581,31 +664,113 @@ async function handleSubmit(): Promise<void> {
         >
           {{ binding ? '正在进入…' : '进入答题' }}
         </button>
-        <p class="zf-dim sa__hint">
-          学号与姓名都要填对——只填学号的话，
-          别人用你的学号就能替你答题。
-        </p>
       </div>
       </template>
     </div>
 
     <!-- ── 交卷完成 ── -->
-    <div v-else-if="phase === 'done'" class="sa__center">
-      <div class="sa__ok">✓</div>
-      <h2 class="sa__title">已交卷</h2>
-      <p class="zf-muted sa__msg">
-        {{ studentName ? studentName + '，' : '' }}你的作答已提交，可以关闭页面了。
+    <div v-else-if="phase === 'done'" class="sa__done">
+      <div class="sa__done-head">
+        <div class="sa__ok">✓</div>
+        <h2 class="sa__title">已交卷</h2>
+        <p class="zf-muted sa__msg">
+          {{ studentName ? studentName + '，' : '' }}你的作答已提交。
+        </p>
+      </div>
+
+      <div v-if="resultLoading" class="sa__result-card">
+        <p class="zf-dim" style="margin: 0">正在获取成绩与结果…</p>
+      </div>
+
+      <div v-else-if="resultError" class="sa__result-card">
+        <p class="sa__binderr" style="margin: 0 0 10px">{{ resultError }}</p>
+        <button class="sa__btn sa__btn--sm" @click="loadResult">重试</button>
+      </div>
+
+      <template v-else-if="submitResult">
+        <div v-if="submitResult.show_score && submitResult.summary" class="sa__result-card">
+          <template v-if="submitResult.summary.pending_grade || submitResult.summary.total_score === null">
+            <b>等待批改出分</b>
+            <p class="zf-dim" style="margin: 6px 0 0; font-size: var(--zf-text-xs)">
+              满分 {{ submitResult.summary.max_score }} 分，待老师批改后即可查看成绩。
+            </p>
+          </template>
+          <template v-else>
+            <div class="sa__score-row">
+              <span class="sa__score-big">{{ submitResult.summary.total_score }}</span>
+              <span class="zf-dim">/ {{ submitResult.summary.max_score }} 分</span>
+              <el-tag
+                v-if="submitResult.summary.passed !== null"
+                size="small"
+                :type="submitResult.summary.passed ? 'success' : 'warning'"
+              >
+                {{ submitResult.summary.passed ? '已及格' : '待提高' }}
+              </el-tag>
+            </div>
+            <p class="zf-dim" style="margin: 8px 0 0; font-size: var(--zf-text-xs)">
+              对 {{ submitResult.summary.correct_count }} ·
+              错 {{ submitResult.summary.wrong_count }} ·
+              空 {{ submitResult.summary.blank_count }}
+            </p>
+          </template>
+        </div>
+
+        <p
+          v-if="!submitResult.show_score && !submitResult.show_answer"
+          class="zf-dim sa__hint"
+          style="text-align: center"
+        >
+          成绩由老师批改后公布，可以关闭页面了。
+        </p>
+
+        <div
+          v-if="(submitResult.show_score_detail || submitResult.show_answer) && submitResult.items.length"
+          class="sa__review-list"
+        >
+          <div v-for="it in submitResult.items" :key="it.sheet_seq" class="sa__review-item">
+            <div class="sa__review-top">
+              <b>
+                第 {{ it.sheet_seq }} 题 · {{ S.typeLabel(it.type) }}
+                <el-tag
+                  v-if="it.is_correct === true"
+                  size="small"
+                  type="success"
+                  style="margin-left: 6px"
+                >正确</el-tag>
+                <el-tag
+                  v-else-if="it.is_correct === false"
+                  size="small"
+                  type="danger"
+                  style="margin-left: 6px"
+                >错误</el-tag>
+              </b>
+              <span v-if="submitResult.show_score_detail" class="sa__review-score">
+                {{ it.score ?? '—' }} / {{ it.max_score }} 分
+              </span>
+            </div>
+            <MathText tag="div" class="sa__review-stem" :source="it.stem_text" />
+            <p v-if="submitResult.show_answer && it.answer_text" class="sa__review-ans">
+              参考答案：{{ it.answer_text }}
+            </p>
+            <p v-if="submitResult.show_answer && it.explanation_text" class="zf-dim sa__review-exp">
+              解析：{{ it.explanation_text }}
+            </p>
+          </div>
+        </div>
+      </template>
+
+      <p v-else class="zf-dim sa__hint" style="text-align: center">
+        成绩由老师批改后公布，可以关闭页面了。
       </p>
-      <p class="zf-dim sa__hint">成绩由老师批改后公布。</p>
     </div>
 
     <!-- ── 答题 ── -->
     <template v-else-if="phase === 'answering' && current">
       <header class="sa__bar">
-        <div class="sa__barleft">
+        <button type="button" class="sa__barleft sa__bartrigger" @click="cardOpen = true">
           <span class="sa__prog">{{ index + 1 }} / {{ total }}</span>
-          <span class="zf-dim">已答 {{ answeredCount }}</span>
-        </div>
+          <span class="zf-dim">已答 {{ answeredCount }} ▾</span>
+        </button>
         <div class="sa__barright" :class="{ 'sa__barright--urgent': remain < 300000 }">
           <span class="zf-dim">剩余</span> {{ timeText }}
         </div>
@@ -624,11 +789,19 @@ async function handleSubmit(): Promise<void> {
           </span>
         </div>
 
-        <!-- ★ 题干用后端给的 `stem_html`（快照）。含图题本轮不渲染配图。
-             ★★ 走 MathText 而不是 v-html：公式要在这里也渲染出来，
-                否则会出现「老师在题库里看到的是分数、学生在答题页看到的是
-                `$\frac{1}{2}$`」这种最尴尬的不一致。 -->
         <MathText tag="div" class="sa__stem" :source="current.stem_html" />
+
+        <!-- 题干配图 -->
+        <div v-if="stemFigures(current).length" class="sa__figs">
+          <img
+            v-for="aid in stemFigures(current)"
+            :key="aid"
+            :src="figureUrls[aid]"
+            alt="题目配图"
+            class="sa__figimg"
+            @click="figureUrls[aid] && (zoomImageUrl = figureUrls[aid])"
+          />
+        </div>
 
         <!-- ═════════ 整题（材料 + N 个小问）：逐问作答 ═════════
              ★★ 一整道题在卷面上只有一个答题区，但学生要**分问写**。
@@ -677,10 +850,26 @@ async function handleSubmit(): Promise<void> {
                 @click="pickSubOption(sq, subSlot(sq), o.position_label)"
               >
                 <span class="sa__optlabel">{{ o.sheet_label }}</span>
-                <MathText
-                  class="sa__opttext"
-                  :source="o.content_html || o.content_text"
-                />
+                <div class="sa__optbody">
+                  <MathText
+                    v-if="o.content_html || o.content_text"
+                    class="sa__opttext"
+                    :source="o.content_html || o.content_text"
+                  />
+                  <div v-if="o.image_asset_id && figureUrls[o.image_asset_id]" class="sa__optimg-wrap">
+                    <img
+                      :src="figureUrls[o.image_asset_id]"
+                      alt="选项配图"
+                      class="sa__optimg"
+                    />
+                    <span
+                      role="button"
+                      tabindex="0"
+                      class="sa__optzoom"
+                      @click.stop="zoomImageUrl = figureUrls[o.image_asset_id]"
+                    >放大</span>
+                  </div>
+                </div>
               </button>
               <p v-if="!sq.options.length" class="sa__noopt">
                 第 ({{ sq.no }}) 问没有选项数据，请联系老师
@@ -714,12 +903,9 @@ async function handleSubmit(): Promise<void> {
               />
             </div>
           </div>
-          <p class="zf-dim sa__hint">
-            本题有 {{ currentSubs.length }} 个小问，按小问分别作答。
-          </p>
         </div>
 
-        <!-- ═════════ 独立题：选项 / 填空 ═════════ -->
+        <!-- ═════════ 独立题：选项 / 填空 / 主观 ═════════ -->
         <template v-else>
           <!-- 选项题 -->
           <div v-if="S.isOptionType(current.type)" class="sa__opts">
@@ -732,10 +918,26 @@ async function handleSubmit(): Promise<void> {
             >
               <!-- ★ 显示 `sheet_label`（判断题印 T/F），提交 `position_label`（A/B 位置） -->
               <span class="sa__optlabel">{{ o.sheet_label }}</span>
-              <MathText
-                class="sa__opttext"
-                :source="o.content_html || o.content_text"
-              />
+              <div class="sa__optbody">
+                <MathText
+                  v-if="o.content_html || o.content_text"
+                  class="sa__opttext"
+                  :source="o.content_html || o.content_text"
+                />
+                <div v-if="o.image_asset_id && figureUrls[o.image_asset_id]" class="sa__optimg-wrap">
+                  <img
+                    :src="figureUrls[o.image_asset_id]"
+                    alt="选项配图"
+                    class="sa__optimg"
+                  />
+                  <span
+                    role="button"
+                    tabindex="0"
+                    class="sa__optzoom"
+                    @click.stop="zoomImageUrl = figureUrls[o.image_asset_id]"
+                  >放大</span>
+                </div>
+              </div>
             </button>
             <p v-if="!current.options.length" class="sa__noopt">
               这道题没有选项数据，请联系老师（题号 {{ current.sheet_seq }}）
@@ -743,7 +945,7 @@ async function handleSubmit(): Promise<void> {
           </div>
 
           <!-- 填空题 -->
-          <div v-else class="sa__blanks">
+          <div v-else-if="S.isFillBlankType(current.type)" class="sa__blanks">
             <div
               v-for="(_, i) in answers[current.sheet_seq]?.blanks ?? []"
               :key="i"
@@ -757,9 +959,16 @@ async function handleSubmit(): Promise<void> {
                 :placeholder="`请输入第 ${i + 1} 空的答案`"
               />
             </div>
-            <p class="zf-dim sa__hint">
-              按空的顺序填写。不会的空可以跳过，不要填错位。
-            </p>
+          </div>
+
+          <!-- 独立主观题（简答 / 计算 / 作图 / 论述 / 分析） -->
+          <div v-else class="sa__blanks">
+            <textarea
+              v-model="answers[current.sheet_seq].text"
+              class="sa__textarea"
+              rows="5"
+              placeholder="请输入你的解答过程或结论"
+            />
           </div>
         </template>
       </main>
@@ -773,6 +982,12 @@ async function handleSubmit(): Promise<void> {
           上一题
         </button>
         <button
+          class="sa__btn"
+          @click="cardOpen = true"
+        >
+          答题卡 ({{ answeredCount }}/{{ total }})
+        </button>
+        <button
           v-if="index < total - 1"
           class="sa__btn sa__btn--primary"
           @click="index = Math.min(total - 1, index + 1)"
@@ -780,8 +995,8 @@ async function handleSubmit(): Promise<void> {
           下一题
         </button>
         <button
-          v-else
-          class="sa__btn sa__btn--primary"
+          class="sa__btn"
+          :class="{ 'sa__btn--primary': index === total - 1 }"
           :disabled="submitting"
           @click="handleSubmit"
         >
@@ -789,39 +1004,56 @@ async function handleSubmit(): Promise<void> {
         </button>
       </footer>
 
-      <!-- ★ 答题卡：一屏一题时必须能一眼看到「哪些没答」 -->
-      <div class="sa__card">
-        <div class="sa__cardhead">
-          <span>答题卡</span>
-          <span class="zf-dim">{{ answeredCount }}/{{ total }}</span>
-        </div>
-        <div class="sa__grid">
-          <button
-            v-for="(q, i) in questions"
-            :key="q.sheet_seq"
-            class="sa__cell"
-            :class="{
-              'sa__cell--on': i === index,
-              'sa__cell--done': (answers[q.sheet_seq]?.labels.length ?? 0) > 0
-                || (answers[q.sheet_seq]?.blanks.some((x) => x.trim()) ?? false),
-            }"
-            @click="index = i"
-          >
-            {{ i + 1 }}
-          </button>
-        </div>
-        <div class="sa__cardfoot">
-          <span v-if="savedTip" class="zf-dim">{{ savedTip }}</span>
-          <button
-            class="sa__btn sa__btn--sm"
-            :disabled="submitting"
-            @click="saveProgress()"
-          >
-            保存进度
-          </button>
+      <!-- ★ 答题卡弹层：随点随开，不沉在页面底部 -->
+      <div v-if="cardOpen" class="sa__sheetmask" @click.self="cardOpen = false">
+        <div class="sa__card sa__sheet">
+          <div class="sa__cardhead">
+            <span>答题卡</span>
+            <span class="zf-dim">{{ answeredCount }}/{{ total }}</span>
+            <button type="button" class="sa__closex" @click="cardOpen = false">关闭</button>
+          </div>
+          <div class="sa__grid">
+            <button
+              v-for="(q, i) in questions"
+              :key="q.sheet_seq"
+              class="sa__cell"
+              :class="{
+                'sa__cell--on': i === index,
+                'sa__cell--done': isQuestionAnswered(q),
+              }"
+              @click="index = i; cardOpen = false"
+            >
+              {{ i + 1 }}
+            </button>
+          </div>
+          <div class="sa__cardfoot">
+            <span v-if="savedTip" class="zf-dim">{{ savedTip }}</span>
+            <div style="display: flex; gap: 8px; margin-left: auto">
+              <button
+                class="sa__btn sa__btn--sm"
+                :disabled="submitting"
+                @click="saveProgress()"
+              >
+                保存进度
+              </button>
+              <button
+                class="sa__btn sa__btn--sm sa__btn--primary"
+                :disabled="submitting"
+                @click="cardOpen = false; handleSubmit()"
+              >
+                交卷
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     </template>
+
+    <!-- 配图全屏预览 -->
+    <div v-if="zoomImageUrl" class="sa__zoom" @click.self="zoomImageUrl = ''">
+      <button type="button" class="sa__zoom-close" @click="zoomImageUrl = ''">关闭</button>
+      <img :src="zoomImageUrl" alt="放大预览" />
+    </div>
   </div>
 </template>
 
@@ -831,7 +1063,18 @@ async function handleSubmit(): Promise<void> {
 .sa {
   min-height: 100vh;
   background: var(--zf-bg-page);
-  padding-bottom: 220px; /* 给底部按钮 + 答题卡留位置 */
+  padding-bottom: 84px; /* 给底部固定栏留位置 */
+}
+.sa__bartrigger {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
 }
 
 .sa__center,
@@ -888,7 +1131,7 @@ async function handleSubmit(): Promise<void> {
   padding: var(--zf-space-3);
   border-radius: var(--zf-radius-md);
   background: var(--zf-warning-bg);
-  color: #7a4a00;
+  color: var(--zf-warning);
   font-size: var(--zf-text-xs);
   line-height: var(--zf-leading-loose);
 }
@@ -898,8 +1141,8 @@ async function handleSubmit(): Promise<void> {
   margin: 20px 0;
   padding: 20px;
   border: 1px solid var(--zf-border);
-  border-radius: 12px;
-  background: #fff;
+  border-radius: var(--zf-radius-xl);
+  background: var(--zf-bg-surface);
   color: var(--zf-text-primary);
   font-size: var(--zf-text-sm);
   line-height: 1.7;
@@ -980,7 +1223,8 @@ async function handleSubmit(): Promise<void> {
   align-items: center;
   justify-content: space-between;
   padding: var(--zf-space-3) var(--zf-space-4);
-  background: var(--zf-bg-surface);
+  background: color-mix(in srgb, var(--zf-bg-surface) 94%, transparent);
+  backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--zf-border);
 }
 .sa__barleft,
@@ -1008,9 +1252,24 @@ async function handleSubmit(): Promise<void> {
   font-size: var(--zf-text-sm);
 }
 
-/* ── 题目区 ── */
+/* ── 题目区（手机满宽、平板/桌面限宽居中卡片） ── */
 .sa__q {
-  padding: var(--zf-space-5) var(--zf-space-4);
+  max-width: 680px;
+  margin: var(--zf-space-4) auto;
+  padding: var(--zf-space-5) var(--zf-space-5);
+  background: var(--zf-bg-surface);
+  border: 1px solid var(--zf-border);
+  border-radius: var(--zf-radius-xl);
+  box-shadow: var(--zf-shadow-xs);
+}
+@media (max-width: 680px) {
+  .sa__q {
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    padding: var(--zf-space-5) var(--zf-space-4);
+  }
 }
 .sa__qmeta {
   display: flex;
@@ -1092,7 +1351,7 @@ async function handleSubmit(): Promise<void> {
 /* 选项数据缺失时的兜底提示（不该出现；出现说明题目数据有问题） */
 .sa__noopt {
   color: var(--zf-text-tertiary, #909399);
-  font-size: var(--zf-font-sm, 13px);
+  font-size: var(--zf-text-sm, 13px);
 }
 
 .sa__blanks {
@@ -1130,6 +1389,7 @@ async function handleSubmit(): Promise<void> {
 /* 主观小问的作答框：手机上要够大，否则学生写不了几步 */
 .sa__textarea {
   width: 100%;
+  box-sizing: border-box;
   padding: var(--zf-space-2);
   border: 1px solid var(--zf-border);
   border-radius: var(--zf-radius-sm);
@@ -1161,8 +1421,8 @@ async function handleSubmit(): Promise<void> {
   bottom: 0;
   z-index: 6;
   display: flex;
-  gap: var(--zf-space-3);
-  padding: var(--zf-space-3) var(--zf-space-4);
+  gap: var(--zf-space-2);
+  padding: var(--zf-space-3) var(--zf-space-4) calc(var(--zf-space-3) + env(safe-area-inset-bottom));
   background: var(--zf-bg-surface);
   border-top: 1px solid var(--zf-border);
 }
@@ -1212,5 +1472,168 @@ async function handleSubmit(): Promise<void> {
   outline: 2px solid var(--zf-brand);
   outline-offset: 1px;
   font-weight: var(--zf-weight-semibold);
+}
+
+.sa__figs {
+  display: flex;
+  flex-direction: column;
+  gap: var(--zf-space-2);
+  margin-top: var(--zf-space-3);
+}
+.sa__figimg {
+  max-width: 100%;
+  max-height: 280px;
+  object-fit: contain;
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-sm);
+  background: #fff;
+  cursor: zoom-in;
+}
+.sa__optbody {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sa__optimg-wrap {
+  position: relative;
+  display: inline-block;
+  align-self: flex-start;
+}
+.sa__optimg {
+  max-width: 100%;
+  max-height: 160px;
+  object-fit: contain;
+  display: block;
+  border-radius: var(--zf-radius-xs);
+}
+.sa__optzoom {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  padding: 2px 6px;
+  border-radius: var(--zf-radius-xs);
+  background: rgba(15, 23, 42, 0.72);
+  color: #fff;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.sa__sheetmask {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: rgba(15, 23, 42, 0.45);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+.sa__sheet {
+  width: 100%;
+  max-width: 680px;
+  margin: 0;
+  border-radius: var(--zf-radius-xl) var(--zf-radius-xl) 0 0;
+  max-height: 76vh;
+  overflow-y: auto;
+  padding-bottom: calc(var(--zf-space-4) + env(safe-area-inset-bottom));
+}
+.sa__closex {
+  border: 0;
+  background: none;
+  color: var(--zf-brand);
+  font-size: var(--zf-text-sm);
+  cursor: pointer;
+}
+.sa__zoom {
+  position: fixed;
+  inset: 0;
+  z-index: 99;
+  background: rgba(0, 0, 0, 0.85);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.sa__zoom-close {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  z-index: 100;
+  padding: 6px 14px;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  border-radius: var(--zf-radius-pill);
+  background: rgba(15, 23, 42, 0.75);
+  color: #fff;
+  font-size: var(--zf-text-sm);
+  cursor: pointer;
+}
+.sa__zoom img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+.sa__done {
+  max-width: 560px;
+  margin: 0 auto;
+  padding: 36px var(--zf-space-4);
+}
+.sa__done-head {
+  text-align: center;
+  margin-bottom: var(--zf-space-5);
+}
+.sa__result-card {
+  padding: var(--zf-space-4);
+  background: var(--zf-bg-surface);
+  border: 1px solid var(--zf-border);
+  border-radius: var(--zf-radius-lg);
+  margin-bottom: var(--zf-space-4);
+}
+.sa__score-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--zf-space-2);
+}
+.sa__score-big {
+  font-size: 32px;
+  font-weight: var(--zf-weight-semibold);
+  color: var(--zf-brand);
+  font-variant-numeric: tabular-nums;
+}
+.sa__review-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--zf-space-3);
+}
+.sa__review-item {
+  padding: var(--zf-space-3) var(--zf-space-4);
+  background: var(--zf-bg-surface);
+  border: 1px solid var(--zf-border);
+  border-radius: var(--zf-radius-md);
+}
+.sa__review-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: var(--zf-text-sm);
+  margin-bottom: 6px;
+}
+.sa__review-score {
+  font-weight: var(--zf-weight-semibold);
+  color: var(--zf-brand);
+}
+.sa__review-stem {
+  margin: 0 0 6px;
+  font-size: var(--zf-text-sm);
+  line-height: 1.6;
+}
+.sa__review-ans {
+  margin: 0 0 4px;
+  font-size: var(--zf-text-sm);
+  color: var(--zf-success);
+}
+.sa__review-exp {
+  margin: 0;
+  font-size: var(--zf-text-xs);
+  line-height: 1.5;
 }
 </style>

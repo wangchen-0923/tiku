@@ -18,13 +18,22 @@
  */
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { TableInstance } from 'element-plus'
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import QuestionCreateDrawer from '@/components/QuestionCreateDrawer.vue'
 import QuestionDetailDrawer from '@/components/QuestionDetailDrawer.vue'
 import AiGenerateDrawer from '@/components/AiGenerateDrawer.vue'
 import MySharesPanel from '@/components/MySharesPanel.vue'
+import FigureImage from '@/components/FigureImage.vue'
+import MediaLightbox from '@/components/ui/MediaLightbox.vue'
+import QuickPasteDrawer from '@/components/question/QuickPasteDrawer.vue'
+import { layoutToCols, resolveOptionLayout } from '@/utils/optionLayout'
+import { resolveFigureLayout } from '@/utils/figureLayout'
+import QuestionStudioDrawer from '@/components/question/QuestionStudioDrawer.vue'
+import CollectionSidebar from '@/components/question/CollectionSidebar.vue'
+import SharedPacksPanel from '@/components/question/SharedPacksPanel.vue'
+import QuestionExportDialog from '@/components/question/QuestionExportDialog.vue'
+import { loadFigureImage } from '@/utils/figureImage'
 import { ApiError } from '@/api/http'
 import * as Q from '@/api/questionbank'
 import MathText from '@/components/MathText.vue'
@@ -32,11 +41,18 @@ import type { QuestionBrief } from '@/api/questionbank'
 // ★ 知识点下拉（`P1-25b`）要用到课程与知识点列表
 import * as K from '@/api/knowledge'
 import { flattenNodes, getCourseTree } from '@/api/knowledge'
-import type { TreeNode } from '@/api/knowledge'
+import type { CourseTree, TreeNode } from '@/api/knowledge'
 import { useAuthStore } from '@/stores/auth'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import FilterBar from '@/components/ui/FilterBar.vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import SelectionBar, { type BatchAction } from '@/components/ui/SelectionBar.vue'
+import SkeletonBlock from '@/components/ui/SkeletonBlock.vue'
+import StatTile from '@/components/ui/StatTile.vue'
+import StatusTag from '@/components/ui/StatusTag.vue'
+import KnowledgeSidebarTree from '@/components/question/KnowledgeSidebarTree.vue'
+import PaperCartDock from '@/components/question/PaperCartDock.vue'
+import { usePaperCartStore } from '@/stores/paperCart'
 import { failureSummary, runBatch } from '@/utils/batch'
 
 const route = useRoute()
@@ -54,14 +70,17 @@ const auth = useAuthStore()
  *   这样「分享一个链接说『这道公共题不错』」是可用的，
  *   刷新也不会跳回私有 Tab。
  */
-const bank = ref<'private' | 'public' | 'shared'>(
+const bank = ref<'private' | 'packs' | 'public' | 'shared'>(
   route.query.bank === 'public'
     ? 'public'
     : route.query.bank === 'shared'
       ? 'shared'
-      : 'private',
+      : route.query.bank === 'packs'
+        ? 'packs'
+        : 'private',
 )
 const isPublic = computed(() => bank.value === 'public')
+const isPacks = computed(() => bank.value === 'packs')
 /**
  * 「我的共享」（批次 E）。
  *
@@ -80,6 +99,7 @@ const filters = reactive({
   /** ★ `''` 不限；`__UNSET__` 只看没标注的（见 api/questionbank.ts） */
   cognitiveLevel: '',
   hasFigure: '' as '' | 'true' | 'false',
+  qualityIssue: '',
   /** ★ 只看「配图待确认」的题（首页待办卡带 `?figurePending=1` 跳进来） */
   figurePending: route.query.figurePending === '1',
   onlyUsable: true,
@@ -88,49 +108,123 @@ const filters = reactive({
 })
 
 /**
- * 按知识点筛选（来自 URL `?nodeId=`）。
+ * 课程筛选 + 「章 → 任务 → 知识点」级联筛选。
  *
- * ★ 知识体系页的「看该知识点的题」按钮会带这个参数跳过来。
- *   放在 URL 而不是组件状态：这样**刷新与分享都还筛着同一个知识点**，
- *   而老师从知识体系跳过来时最不想丢的就是「我在看哪个点」。
+ * 旧实现只取 `listCourses()` 第一门课的扁平知识点：多课程时零件测量的题
+ * 根本选不到。现在课程单独选，级联树来自该课程 `getCourseTree()`，
+ * 允许在任意层级停下（章=整章题，任务=整任务题，知识点=沿用 node_id）。
+ * 三个 ID 至多一个非空，由级联最后一项决定。
  */
-const nodeId = ref<number | undefined>(
-  Number(route.query.nodeId) > 0 ? Number(route.query.nodeId) : undefined,
-)
+type SelectedKnowledge = { level: 'chapter' | 'task' | 'node'; id: number }
 
-/**
- * 知识点下拉的选项（`P1-25b`）。
- *
- * ★★ 为什么要在这里加载：题库页的知识点筛选原来**只能靠从知识体系页
- *   带 `?nodeId=` 跳进来** —— 想换一个知识点就得回知识体系重新找。
- *   后端一直支持 `node_id`，缺的只是这个选择器。
- *
- * ★ 数据源是 `listCourseNodes(courseId)`（该接口按课程给知识点，
- *   带 `question_count` 等指标）。本页不关心指标，只取 `id/name/code`。
- *
- * ★ 取**列表里的第一门课**，而不是写死 `course=1`（V-173 的教训）：
- *   `listCourses()` 现在按归属收窄，教师拿到的第一门就是他自己的课。
- *   写死 id 时，课程 1 会变成平台账户的公共课程 —— 整页读别人的树，
- *   而且接口 200、页面完整，看不出错。
- *   多课程时应换成「先选课程、再选知识点」两级，而不是假装支持。
- */
-const nodeOptions = ref<Array<{ id: number; name: string; code: string }>>([])
+const numQuery = (key: string): number | undefined => {
+  const n = Number(route.query[key])
+  return Number.isFinite(n) && n > 0 ? n : undefined
+}
+const filterCourseId = ref<number | undefined>(numQuery('courseId'))
+const chapterId = ref<number | undefined>(numQuery('chapterId'))
+const taskId = ref<number | undefined>(numQuery('taskId'))
+const nodeId = ref<number | undefined>(numQuery('nodeId'))
+const knowledgePath = ref<string[]>([])
+const courseOptions = ref<Array<{ id: number; name: string; code: string }>>([])
+const courseTrees = ref<Record<number, CourseTree>>({})
+const knowledgeLoading = ref(false)
+const knowledgeError = ref('')
+let restoringKnowledge = false
 
-async function loadNodeOptions() {
+function findKnowledgePath(tree: CourseTree | undefined, target: SelectedKnowledge): string[] {
+  if (!tree) return []
+  for (const part of tree.parts) {
+    for (const ch of part.chapters) {
+      if (target.level === 'chapter' && ch.id === target.id) return [`chapter:${ch.id}`]
+      for (const t of ch.children ?? []) {
+        if (target.level === 'task' && t.id === target.id) return [`chapter:${ch.id}`, `task:${t.id}`]
+        for (const n of t.children ?? []) {
+          if (target.level === 'node' && n.id === target.id) return [`chapter:${ch.id}`, `task:${t.id}`, `node:${n.id}`]
+        }
+      }
+    }
+  }
+  return []
+}
+
+function querySelectedKnowledge(): SelectedKnowledge | null {
+  if (chapterId.value) return { level: 'chapter', id: chapterId.value }
+  if (taskId.value) return { level: 'task', id: taskId.value }
+  if (nodeId.value) return { level: 'node', id: nodeId.value }
+  return null
+}
+
+const knowledgeLabel = computed(() => {
+  const sel = querySelectedKnowledge()
+  if (!sel) return ''
+  const label = sel.level === 'chapter' ? '章节' : sel.level === 'task' ? '任务' : '知识点'
+  for (const tree of Object.values(courseTrees.value)) {
+    for (const part of tree.parts) for (const ch of part.chapters) {
+      if (sel.level === 'chapter' && ch.id === sel.id) return `${label}：${ch.name}`
+      for (const t of ch.children ?? []) {
+        if (sel.level === 'task' && t.id === sel.id) return `${label}：${t.name}`
+        for (const n of t.children ?? []) if (sel.level === 'node' && n.id === sel.id) return `${label}：${n.name}`
+      }
+    }
+  }
+  return `${label} #${sel.id}`
+})
+
+function restoreKnowledgePathFromQuery(): void {
+  if (knowledgePath.value.length) return
+  const sel = querySelectedKnowledge()
+  if (!sel) return
+  const candidates = filterCourseId.value
+    ? [filterCourseId.value]
+    : courseOptions.value.map((c) => c.id)
+  for (const cid of candidates) {
+    if (!filterCourseId.value) filterCourseId.value = cid
+    const path = findKnowledgePath(courseTrees.value[cid], sel)
+    if (path.length) { knowledgePath.value = path; return }
+  }
+}
+
+async function loadKnowledgeOptions() {
+  knowledgeLoading.value = true
+  knowledgeError.value = ''
   try {
     const courses = await K.listCourses()
-    const first = (courses.items ?? [])[0]
-    if (!first) return
-    // ★ `listCourseNodes` 返回**裸数组**（不是 `Paged`）—— 别写成 `.items`
-    const nodes = await K.listCourseNodes(first.id)
-    nodeOptions.value = (nodes ?? []).map((n) => ({
-      id: n.id, name: n.name, code: n.code,
+    courseOptions.value = (courses.items ?? []).map((c) => ({ id: c.id, name: c.name, code: c.code }))
+    const pairs = await Promise.all(courseOptions.value.map(async (c) => {
+      try {
+        const tree = await K.getCourseTree(c.id)
+        return [c.id, tree] as const
+      } catch { return null }
     }))
-  } catch {
-    // ★ 拉不到知识点不该让题库页整体报错 —— 下拉空着即可，
-    //   老师仍可用 URL 带 `?nodeId=` 进来（那条路不依赖这个请求）
-    nodeOptions.value = []
+    courseTrees.value = Object.fromEntries(pairs.filter((p): p is readonly [number, CourseTree] => p !== null))
+    restoringKnowledge = true
+    restoreKnowledgePathFromQuery()
+    await nextTick()
+    restoringKnowledge = false
+  } catch (e) {
+    courseOptions.value = []
+    knowledgeError.value = e instanceof Error ? e.message : '课程目录加载失败'
+  } finally {
+    knowledgeLoading.value = false
   }
+}
+
+function clearKnowledgeSelection(): void {
+  knowledgePath.value = []
+  chapterId.value = undefined
+  taskId.value = undefined
+  nodeId.value = undefined
+}
+
+function syncKnowledgeQuery(): void {
+  const q = { ...route.query }
+  for (const k of ['courseId', 'chapterId', 'taskId', 'nodeId']) delete q[k]
+  if (filterCourseId.value) q.courseId = String(filterCourseId.value)
+  if (chapterId.value) q.chapterId = String(chapterId.value)
+  if (taskId.value) q.taskId = String(taskId.value)
+  if (nodeId.value) q.nodeId = String(nodeId.value)
+  void router.replace({ query: q })
 }
 
 const rows = ref<QuestionBrief[]>([])
@@ -145,8 +239,44 @@ const selected = ref<QuestionBrief[]>([])
 /** 详情抽屉 */
 const detailOpen = ref(false)
 const detailId = ref<number | null>(null)
-/** 新建抽屉 */
-const createOpen = ref(false)
+/** 新建抽屉（保留备用）与全新建编工作台 */
+const QUALITY_ISSUE_OPTIONS = [
+  { value: 'composite_figure', label: '疑似合成配图（题干+选项混图）' },
+  { value: 'missing_fig_or_opt', label: '缺配图或空选项' },
+  { value: 'dirty_text_formula', label: '公式/排版异常' },
+  { value: 'template_explanation', label: '解析缺失或模板句' },
+  { value: 'missing_meta', label: '缺少知识点或认知层次' },
+]
+
+const studioOpen = ref(false)
+const studioQuestionId = ref<number | null>(null)
+const quickPasteOpen = ref(false)
+
+/** 题夹与标签状态 */
+const sidebarTab = ref<'collection' | 'knowledge'>('collection')
+const collections = ref<Q.QuestionCollection[]>([])
+const myTags = ref<Q.MyTagStat[]>([])
+const activeCollectionId = ref<number | null>(null)
+const activeStarred = ref(false)
+const activeTag = ref('')
+const ordering = ref('newest')
+
+/** 导出 Word 与灯箱 */
+const exportOpen = ref(false)
+const exportQuestionIds = ref<number[]>([])
+const exportCollectionId = ref<number | null>(null)
+const exportTitle = ref('知否精选习题')
+const lightboxOpen = ref(false)
+const lightboxSrc = ref('')
+const lightboxTitle = ref('')
+
+/** 批量加入题夹 & 批量改标签/难度弹窗 */
+const batchColOpen = ref(false)
+const batchTargetColId = ref<number | null>(null)
+const batchMetaOpen = ref(false)
+const batchAddTag = ref('')
+const batchDifficulty = ref<number>(0)
+const packsPanelRef = ref<InstanceType<typeof SharedPacksPanel> | null>(null)
 
 /**
  * AI 生题抽屉。
@@ -187,20 +317,28 @@ function queryOf(): Omit<Q.ListQuestionParams, 'page' | 'pageSize'> {
     difficultyBand: filters.difficultyBand || undefined,
     cognitiveLevel: filters.cognitiveLevel || undefined,
     hasFigure: filters.hasFigure === '' ? undefined : filters.hasFigure === 'true',
+    qualityIssue: filters.qualityIssue || undefined,
     // ★ 公共 Tab 下这两个筛选没有意义（公共题不看配图待确认、也不能组卷），
     //   一并置空，避免把私有 Tab 的状态带到公共查询里
     figurePending: isPublic.value ? undefined : filters.figurePending,
     unused: isPublic.value ? undefined : filters.unused,
     onlyUsable: isPublic.value ? undefined : filters.onlyUsable,
+    courseId: filterCourseId.value,
+    chapterId: chapterId.value,
+    taskId: taskId.value,
     nodeId: nodeId.value,
     // 「我的共享」不走这个接口（上面已 return），这里只可能是两种
     bank: isPublic.value ? 'public' : 'private',
+    collectionId: isPublic.value ? undefined : (activeCollectionId.value ?? undefined),
+    starred: isPublic.value ? undefined : (activeStarred.value || undefined),
+    tag: isPublic.value ? undefined : (activeTag.value || undefined),
+    ordering: ordering.value || undefined,
   }
 }
 
 async function load(): Promise<void> {
-  // 「我的共享」走自己的接口（见 MySharesPanel），不查私库也不查公共库
-  if (isShared.value) return
+  // 「我的共享」「专题题包」走自己的接口，不查私库也不查公共库
+  if (isShared.value || isPacks.value) return
   loading.value = true
   errorMsg.value = ''
   try {
@@ -274,16 +412,33 @@ watch(filters, () => {
   void load()
 })
 watch([page, pageSize], () => void load())
-// 知识点筛选变了也要回第 1 页并重新拉
-watch(nodeId, () => {
+// 课程或任一知识层级变了：回第 1 页、同步 URL 并重新拉。
+watch([filterCourseId, chapterId, taskId, nodeId], () => {
   page.value = 1
+  syncKnowledgeQuery()
   void load()
+})
+
+watch(filterCourseId, () => {
+  if (restoringKnowledge) return
+  clearKnowledgeSelection()
+})
+
+// 级联路径最后一个选中项就是筛选边界（允许只选章或只选任务）。
+watch(knowledgePath, (path) => {
+  const last = Array.isArray(path) ? String(path[path.length - 1] || '') : ''
+  const [level, rawId] = last.split(':')
+  const id = Number(rawId) > 0 ? Number(rawId) : undefined
+  chapterId.value = level === 'chapter' ? id : undefined
+  taskId.value = level === 'task' ? id : undefined
+  nodeId.value = level === 'node' ? id : undefined
 })
 
 onMounted(async () => {
   // ★ 知识点下拉与主列表**并行**加载 —— 它是独立请求，
   //   串行会让首屏白等一个不阻塞列表的往返
-  void loadNodeOptions()
+  void loadKnowledgeOptions()
+  void loadCollectionsAndTags()
   await Promise.all([load(), loadStats(), loadCounts()])
   // ★ 深链：`/questions?open=<id>` 直接打开某题的详情抽屉。
   //   好处有两个：① 从别处（学情、批改）可以链到具体题目；
@@ -296,12 +451,10 @@ onMounted(async () => {
   }
 })
 
-/** 清掉知识点筛选（并同步 URL） */
-function clearNodeFilter(): void {
-  nodeId.value = undefined
-  const q = { ...route.query }
-  delete q.nodeId
-  void router.replace({ query: q })
+/** 清掉章/任务/知识点选择，但保留已选课程。 */
+function clearKnowledgeFilter(): void {
+  clearKnowledgeSelection()
+  syncKnowledgeQuery()
 }
 
 /** 打开详情时把 id 写回 URL，刷新/分享都还能定位到同一题。 */
@@ -322,15 +475,6 @@ function onSaved(): void {
   void load()
   void loadStats()
   void loadCounts()
-}
-
-function onCreated(id: number): void {
-  void load()
-  void loadStats()
-  void loadCounts()
-  // ★ 建完直接打开看 —— 老师下一步通常是核对或补知识点
-  detailId.value = id
-  detailOpen.value = true
 }
 
 function onDeleted(): void {
@@ -391,6 +535,12 @@ const batchActions = computed<BatchAction[]>(() => {
   )
   const deletable = selected.value.filter((q) => q.status === 'DRAFT')
   const acts: BatchAction[] = []
+  if (selected.value.length) {
+    acts.push({ key: 'cart', label: `加入试题篮 (${selected.value.length})` })
+    acts.push({ key: 'collection', label: '加入题夹' })
+    acts.push({ key: 'meta', label: '批量标签/难度' })
+    acts.push({ key: 'export', label: '导出 Word' })
+  }
   if (approvable.length) {
     acts.push({ key: 'approve', label: `通过 ${approvable.length} 题` })
   }
@@ -403,6 +553,163 @@ const batchActions = computed<BatchAction[]>(() => {
 async function onBatch(key: string): Promise<void> {
   if (key === 'approve') await batchApprove()
   else if (key === 'delete') await batchDelete()
+  else if (key === 'cart') {
+    for (const q of selected.value) {
+      if (!cart.has(q.id)) {
+        cart.add({
+          id: q.id,
+          type: q.type,
+          typeLabel: typeLabel(q.type),
+          stemPreview: q.stem_preview || q.stem || '',
+          courseId: filterCourseId.value,
+        })
+      }
+    }
+    ElMessage.success(`已将 ${selected.value.length} 题加入试题篮`)
+  } else if (key === 'collection') {
+    batchTargetColId.value = collections.value[0]?.id ?? null
+    batchColOpen.value = true
+  } else if (key === 'meta') {
+    batchAddTag.value = ''
+    batchDifficulty.value = 0
+    batchMetaOpen.value = true
+  } else if (key === 'export') {
+    exportQuestionIds.value = selected.value.map((q) => q.id)
+    exportCollectionId.value = null
+    exportTitle.value = `精选习题（${selected.value.length} 题）`
+    exportOpen.value = true
+  }
+}
+
+async function loadCollectionsAndTags(): Promise<void> {
+  try {
+    const [cols, tags] = await Promise.all([
+      Q.listCollections(),
+      Q.listMyTags(),
+    ])
+    collections.value = cols
+    myTags.value = tags
+  } catch {
+    /* ignore */
+  }
+}
+
+async function toggleStar(q: QuestionBrief): Promise<void> {
+  const next = !q.is_starred
+  try {
+    await Q.updateQuestion(q.id, { is_starred: next, in_place: true })
+    q.is_starred = next
+    ElMessage.success(next ? '已加入星标收藏' : '已取消星标')
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '操作失败')
+  }
+}
+
+function openStudio(id: number | null = null): void {
+  studioQuestionId.value = id
+  studioOpen.value = true
+}
+
+function onDetailEdit(id: number): void {
+  detailOpen.value = false
+  openStudio(id)
+}
+
+async function openFigureLightbox(fig: Q.QuestionFigure): Promise<void> {
+  const url = fig.content_url || `/api/v1/media/assets/${fig.asset_id}/content/`
+  try {
+    lightboxSrc.value = await loadFigureImage(url)
+    lightboxTitle.value = fig.caption || `配图 #${fig.id}`
+    lightboxOpen.value = true
+  } catch {
+    ElMessage.error('图片加载失败')
+  }
+}
+
+function onSelectAllCollection(): void {
+  activeCollectionId.value = null
+  activeStarred.value = false
+  activeTag.value = ''
+  page.value = 1
+  void load()
+}
+
+function onSelectStarred(): void {
+  activeCollectionId.value = null
+  activeStarred.value = true
+  activeTag.value = ''
+  page.value = 1
+  void load()
+}
+
+function onSelectCollection(id: number): void {
+  activeCollectionId.value = id
+  activeStarred.value = false
+  activeTag.value = ''
+  filters.onlyUsable = false
+  page.value = 1
+  void load()
+}
+
+function onSelectTag(tag: string): void {
+  activeTag.value = tag
+  page.value = 1
+  void load()
+}
+
+function onExportCollection(col: Q.QuestionCollection): void {
+  exportQuestionIds.value = []
+  exportCollectionId.value = col.id
+  exportTitle.value = col.name
+  exportOpen.value = true
+}
+
+async function confirmBatchAddToCollection(): Promise<void> {
+  if (!batchTargetColId.value) {
+    ElMessage.warning('请选择目标题夹')
+    return
+  }
+  try {
+    await Q.mutateCollectionItems(
+      batchTargetColId.value,
+      'add',
+      selected.value.map((q) => q.id),
+    )
+    ElMessage.success('已加入题夹')
+    batchColOpen.value = false
+    void loadCollectionsAndTags()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '加入题夹失败')
+  }
+}
+
+async function confirmBatchMeta(): Promise<void> {
+  const tags = batchAddTag.value
+    .split(/[,，]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (!tags.length && batchDifficulty.value <= 0) {
+    ElMessage.warning('请填写标签或难度')
+    return
+  }
+  try {
+    await Q.batchUpdateQuestions({
+      question_ids: selected.value.map((q) => q.id),
+      add_tags: tags.length ? tags : undefined,
+      difficulty: batchDifficulty.value > 0 ? batchDifficulty.value : undefined,
+    })
+    ElMessage.success('批量更新成功')
+    batchMetaOpen.value = false
+    void Promise.all([load(), loadCollectionsAndTags()])
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '批量更新失败')
+  }
+}
+
+function onPackCloned(colId: number): void {
+  void loadCollectionsAndTags()
+  bank.value = 'private'
+  onSelectCollection(colId)
 }
 
 /** 批量审核通过 */
@@ -468,9 +775,45 @@ const studentStatus = (s: string): 'success' | 'info' | 'warning' | 'danger' =>
 //  视图形态 / 筛选收拢
 // ══════════════════════════════════════════════════
 
-const viewMode = ref<'list' | 'card'>('list')
-const moreOpen = ref(false)
+const viewMode = ref<'list' | 'card'>(
+  localStorage.getItem('zf.qb.viewMode') === 'list' ? 'list' : 'card',
+)
+const treeOpen = ref(localStorage.getItem('zf.qb.treeOpen') !== '0')
 const tableRef = ref<TableInstance>()
+const cart = usePaperCartStore()
+
+function toggleTree(): void {
+  treeOpen.value = !treeOpen.value
+  localStorage.setItem('zf.qb.treeOpen', treeOpen.value ? '1' : '0')
+}
+
+function onTreeSelect(payload: {
+  level: 'all' | 'chapter' | 'task' | 'node'
+  id?: number
+}): void {
+  if (payload.level === 'all') {
+    clearKnowledgeSelection()
+    return
+  }
+  const tree = filterCourseId.value ? courseTrees.value[filterCourseId.value] : undefined
+  if (payload.id) {
+    knowledgePath.value = findKnowledgePath(tree, {
+      level: payload.level,
+      id: payload.id,
+    })
+  }
+}
+
+function toggleCart(row: QuestionBrief): void {
+  const added = cart.toggle({
+    id: row.id,
+    type: row.type,
+    typeLabel: typeLabel(row.type),
+    stemPreview: row.stem_preview || row.stem || '',
+    courseId: filterCourseId.value,
+  })
+  ElMessage.success(added ? `已加入试题篮（共 ${cart.count} 题）` : '已从试题篮移除')
+}
 
 /** 题型中文名（列表与卡片共用一处，避免两处各写一份 find） */
 function typeLabel(v: string): string {
@@ -505,11 +848,47 @@ function diffSteps(row: QuestionBrief): number {
  *   按个数排会把 4 个短选项排成竖列（浪费半屏），
  *   把 4 个长选项挤成 4 列（每列 6 个字，读不成句）。
  */
-function optCols(options: { content_text: string }[]): 1 | 2 | 4 {
-  const mx = Math.max(...options.map((o) => (o.content_text || '').trim().length))
-  if (mx <= 9) return 4
-  if (mx <= 20) return 2
-  return 1
+function cardOptionCols(row: QuestionBrief): 1 | 2 | 4 {
+  const layout = resolveOptionLayout(row.option_layout, row.options ?? [], {
+    hasOptionFigures: cardHasOptionFigures(row),
+  })
+  return layoutToCols(layout)
+}
+
+function cardStemFigures(row: QuestionBrief): Q.QuestionFigure[] {
+  return (row.figures ?? []).filter(
+    (f) => !String(f.attach_point || '').toUpperCase().startsWith('OPTION_'),
+  )
+}
+
+function cardOptionFigure(row: QuestionBrief, opt: Q.QuestionOption): Q.QuestionFigure | null {
+  const target = `OPTION_${String(opt.label || '').trim().toUpperCase()}`
+  const found = (row.figures ?? []).find(
+    (f) => String(f.attach_point || '').toUpperCase() === target,
+  )
+  if (found) return found
+  if (opt.image_asset_id) {
+    return {
+      id: 0,
+      asset_id: opt.image_asset_id,
+      content_url: `/api/v1/media/assets/${opt.image_asset_id}/content/`,
+      attach_point: target,
+      seq_in_question: 0,
+      caption: '',
+      figure_category: '',
+      description: '',
+      review_status: 'CONFIRMED',
+      binding_confidence: null,
+      binding_method: 'MANUAL',
+      quality_score: null,
+      quality_flags: [],
+    }
+  }
+  return null
+}
+
+function cardHasOptionFigures(row: QuestionBrief): boolean {
+  return (row.options ?? []).some((o) => Boolean(cardOptionFigure(row, o)))
 }
 
 /** 失分率的颜色：≥60% 红、≥30% 橙、其余灰。只看数字，整串不染色 */
@@ -567,7 +946,10 @@ const QB_WAYS = [
 function runWay(key: string): void {
   if (key === 'import') void router.push({ name: 'ImportPaper' })
   else if (key === 'ai') aiOpen.value = true
-  else createOpen.value = true
+  else {
+    studioQuestionId.value = null
+    studioOpen.value = true
+  }
 }
 
 /**
@@ -615,8 +997,16 @@ const hasManualFilter = computed(
       filters.difficultyBand ||
       filters.cognitiveLevel ||
       filters.hasFigure ||
+      filters.qualityIssue ||
       filters.figurePending ||
-      filters.unused
+      filters.unused ||
+      filterCourseId.value ||
+      chapterId.value ||
+      taskId.value ||
+      nodeId.value ||
+      activeCollectionId.value !== null ||
+      activeStarred.value ||
+      activeTag.value
     ),
 )
 
@@ -669,12 +1059,26 @@ const activeChips = computed<FilterChip[]>(() => {
       clear: () => (filters.hasFigure = ''),
     })
   }
-  if (nodeId.value) {
-    const n = nodeOptions.value.find((x) => x.id === nodeId.value)
+  if (filters.qualityIssue) {
     out.push({
-      key: 'node',
-      label: n ? `${n.code} ${n.name}` : `知识点 #${nodeId.value}`,
-      clear: clearNodeFilter,
+      key: 'qualityIssue',
+      label: QUALITY_ISSUE_OPTIONS.find((x) => x.value === filters.qualityIssue)?.label ?? filters.qualityIssue,
+      clear: () => (filters.qualityIssue = ''),
+    })
+  }
+  if (filterCourseId.value) {
+    const c = courseOptions.value.find((x) => x.id === filterCourseId.value)
+    out.push({
+      key: 'course',
+      label: `课程：${c?.name ?? `#${filterCourseId.value}`}`,
+      clear: () => { filterCourseId.value = undefined },
+    })
+  }
+  if (querySelectedKnowledge()) {
+    out.push({
+      key: 'knowledge',
+      label: knowledgeLabel.value,
+      clear: clearKnowledgeFilter,
     })
   }
   if (filters.figurePending && !isPublic.value) {
@@ -691,6 +1095,28 @@ const activeChips = computed<FilterChip[]>(() => {
       clear: () => (filters.unused = false),
     })
   }
+  if (activeCollectionId.value !== null && !isPublic.value) {
+    const col = collections.value.find((c) => c.id === activeCollectionId.value)
+    out.push({
+      key: 'collection',
+      label: `题夹：${col?.name ?? `#${activeCollectionId.value}`}`,
+      clear: () => { activeCollectionId.value = null },
+    })
+  }
+  if (activeStarred.value && !isPublic.value) {
+    out.push({
+      key: 'starred',
+      label: '★ 星标收藏',
+      clear: () => { activeStarred.value = false },
+    })
+  }
+  if (activeTag.value && !isPublic.value) {
+    out.push({
+      key: 'tag',
+      label: `标签：#${activeTag.value}`,
+      clear: () => { activeTag.value = '' },
+    })
+  }
   // ★ `onlyUsable` 不再出 chip：它已经变成筛选条里的 checkbox，
   //   状态一眼可见。再给一个 chip 只会让默认状态也占掉整行。
   return out
@@ -700,7 +1126,7 @@ const activeChips = computed<FilterChip[]>(() => {
 const moreActiveCount = computed(
   () =>
     (filters.status ? 1 : 0) +
-    (nodeId.value ? 1 : 0) +
+    (querySelectedKnowledge() ? 1 : 0) +
     // ★ 公共库不应用这两个筛选，别把它们算进徽标
     (isPublic.value
       ? 0
@@ -714,9 +1140,15 @@ function clearAllFilters(): void {
   filters.difficultyBand = ''
   filters.cognitiveLevel = ''
   filters.hasFigure = ''
+  filters.qualityIssue = ''
   filters.figurePending = false
   filters.onlyUsable = true
-  if (nodeId.value) clearNodeFilter()
+  filterCourseId.value = undefined
+  activeCollectionId.value = null
+  activeStarred.value = false
+  activeTag.value = ''
+  clearKnowledgeSelection()
+  syncKnowledgeQuery()
 }
 
 /** 概览卡直达：可组卷（回到默认口径） */
@@ -746,6 +1178,7 @@ function goMarkDifficulty(): void {
 function setView(v: 'list' | 'card'): void {
   if (viewMode.value === v) return
   viewMode.value = v
+  localStorage.setItem('zf.qb.viewMode', v)
   clearSelection()
 }
 
@@ -842,6 +1275,11 @@ function clearSelection(): void {
 //  双轨：Tab 切换 / 提交公共库 / 下载到本校
 // ══════════════════════════════════════════════════
 
+watch(ordering, () => {
+  page.value = 1
+  void load()
+})
+
 /** 切换 Tab：写回 URL 并回到第 1 页（不清空的话会停在不存在的页码上）。 */
 watch(bank, (v) => {
   page.value = 1
@@ -907,7 +1345,6 @@ async function submitRow(row: QuestionBrief): Promise<void> {
 const downloadOpen = ref(false)
 const downloadRow = ref<QuestionBrief | null>(null)
 const downloadCourseId = ref<number | undefined>(undefined)
-const courseOptions = ref<Array<{ id: number; name: string; code: string }>>([])
 const downloading = ref(false)
 
 /**
@@ -1071,222 +1508,286 @@ function onHeaderCommand(command: string): void {
             </el-dropdown-menu>
           </template>
         </el-dropdown>
-        <el-button type="primary" @click="createOpen = true">
+        <el-button @click="quickPasteOpen = true">
+          极速快贴
+        </el-button>
+        <el-button type="primary" @click="openStudio(null)">
           新建题目
         </el-button>
       </template>
     </PageHeader>
 
-    <!-- ★★ 题库双轨（v2.0）。两个 Tab 的**权限与动作完全不同**：
-         「我的题库」可增删改审；「公共题库」只读，唯一动作是下载。
-         所以不是把两批数据混在一张表里加个来源列 ——
-         那样「全选 → 批量通过」会误操作到别的机构提交的题。 -->
     <el-tabs v-model="bank" class="bank-tabs">
       <el-tab-pane label="我的题库" name="private" />
+      <el-tab-pane label="专题题包" name="packs" />
       <el-tab-pane label="公共题库" name="public" />
       <el-tab-pane label="我的共享" name="shared" />
     </el-tabs>
 
-    <!-- ★ 「我的共享」整块独立：它没有概览卡、没有批量操作、
-         也不共用那张表的列（那三样都是「改自己的题」用的）。 -->
+    <!-- ★ 「我的共享」与「专题题包」整块独立 -->
     <MySharesPanel v-if="isShared" />
+    <SharedPacksPanel
+      v-else-if="isPacks"
+      ref="packsPanelRef"
+      :course-id="filterCourseId"
+      @cloned="onPackCloned"
+    />
 
     <template v-else>
 
     <!-- ★ 概览卡：页头下原来那两条大段告警（难度分层 / 公共库说明）
          收敛成四个数字，每张卡自带一个直达入口 ——
          看到问题的地方，下一步就在这里。 -->
-    <div v-if="!isPublic" class="metric-grid">
-      <button type="button" class="metric" @click="quickUsable">
-        <span class="metric__n">{{ fmtCount(stats?.usable_total ?? -1) }}</span>
-        <span class="metric__l">可组卷</span>
-        <span class="metric__go">查看 →</span>
-      </button>
-      <button
-        type="button"
-        class="metric"
-        :class="{ 'is-alert': draftTotal > 0 }"
+    <div v-if="!isPublic" class="qb-kpis">
+      <StatTile
+        density="sm"
+        inline
+        interactive
+        label="可组卷"
+        :value="fmtCount(stats?.usable_total ?? -1)"
+        action-text="查看 →"
+        @click="quickUsable"
+      />
+      <StatTile
+        density="sm"
+        inline
+        interactive
+        label="待审核"
+        :value="fmtCount(draftTotal)"
+        :alert="draftTotal > 0"
+        :action-text="draftTotal > 0 ? '去审核 →' : ''"
         @click="quickDraft"
-      >
-        <span class="metric__n">{{ fmtCount(draftTotal) }}</span>
-        <span class="metric__l">待审核</span>
-        <!-- ★ 0 时不渲染入口（2026-12-03）：写「去审核 →」而一条都没有，
-             点进去是空列表 —— 这是在指一条死路 -->
-        <span v-if="draftTotal > 0" class="metric__go">去审核 →</span>
-      </button>
-      <button
-        type="button"
-        class="metric"
-        :class="{ 'is-alert': figurePendingTotal > 0 }"
+      />
+      <StatTile
+        density="sm"
+        inline
+        interactive
+        label="配图待确认"
+        :value="fmtCount(figurePendingTotal)"
+        :alert="figurePendingTotal > 0"
+        :action-text="figurePendingTotal > 0 ? '去确认 →' : ''"
         @click="quickFigurePending"
-      >
-        <span class="metric__n">{{ fmtCount(figurePendingTotal) }}</span>
-        <span class="metric__l">配图待确认</span>
-        <span v-if="figurePendingTotal > 0" class="metric__go">去确认 →</span>
-      </button>
-      <button
-        type="button"
-        class="metric"
-        :class="{ 'is-alert': (stats?.difficulty?.unrated ?? 0) > 0 }"
+      />
+      <StatTile
+        density="sm"
+        inline
+        interactive
+        label="难度未标注"
+        :value="fmtCount(stats?.difficulty?.unrated ?? -1)"
+        :alert="(stats?.difficulty?.unrated ?? 0) > 0"
+        :action-text="(stats?.difficulty?.unrated ?? 0) > 0 ? '去打标 →' : ''"
         @click="goMarkDifficulty"
-      >
-        <span class="metric__n">
-          {{ fmtCount(stats?.difficulty?.unrated ?? -1) }}
-        </span>
-        <span class="metric__l">难度未标注</span>
-        <span
-          v-if="(stats?.difficulty?.unrated ?? 0) > 0"
-          class="metric__go"
-        >
-          去打标 →
-        </span>
-      </button>
+      />
     </div>
 
-    <section class="zf-card filter-card">
-      <div class="zf-card__body filter-bar">
-        <el-input
-          v-model="filters.search"
-          placeholder="搜索题干"
-          clearable
-          class="filter-search"
-        />
-        <el-select v-model="filters.type" placeholder="全部题型" style="width: 132px">
-          <el-option label="全部题型" value="" />
-          <el-option
-            v-for="t in Q.QUESTION_TYPE_OPTIONS"
-            :key="t.value"
-            :label="t.label"
-            :value="t.value"
-          />
-        </el-select>
-        <el-select
-          v-model="filters.difficultyBand"
-          placeholder="全部难度"
-          style="width: 116px"
-        >
-          <el-option
-            v-for="b in DIFFICULTY_BANDS"
-            :key="b.value"
-            :label="b.label"
-            :value="b.value"
-          />
-        </el-select>
-        <el-select
-          v-model="filters.cognitiveLevel"
-          placeholder="不限认知"
-          style="width: 124px"
-        >
-          <el-option
-            v-for="c in Q.COGNITIVE_LEVEL_FILTER_OPTIONS"
-            :key="c.value"
-            :label="c.label"
-            :value="c.value"
-          />
-        </el-select>
-        <el-select v-model="filters.hasFigure" placeholder="不限配图" style="width: 118px">
-          <el-option label="不限配图" value="" />
-          <el-option label="含配图" value="true" />
-          <el-option label="不含配图" value="false" />
-        </el-select>
-        <!-- ★★ 主筛选条放「只看可组卷」而不是「没组过卷」（2026-12-03）：
-             前者**默认就开着、影响全部结果**，是高频开关，状态必须一眼可见；
-             后者是选题时偶尔用的低频筛选，移到「更多」。
-             这样默认状态不再额外占一行 chip（46px ≈ 半道题）。 -->
-        <el-checkbox
-          v-if="!isPublic"
-          v-model="filters.onlyUsable"
-          label="只看可组卷"
-        />
-        <!-- ★ 知识点筛选（`P1-25b`）：原来只能靠知识体系页带 `?nodeId=` 进来 -->
-        <el-select
-          v-model="nodeId"
-          filterable
-          clearable
-          placeholder="全部知识点"
-          style="width: 200px"
-        >
-          <el-option label="全部知识点" :value="undefined" />
-          <el-option
-            v-for="n in nodeOptions"
-            :key="n.id"
-            :label="`${n.code} ${n.name}`"
-            :value="n.id"
-          />
-        </el-select>
-        <el-button
-          :type="moreOpen ? 'primary' : ''"
-          :plain="!moreOpen"
-          @click="moreOpen = !moreOpen"
-        >
-          更多筛选
-          <span v-if="moreActiveCount" class="more-badge">{{ moreActiveCount }}</span>
-        </el-button>
-      </div>
-      <div v-if="moreOpen" class="zf-card__body more-bar">
-        <el-select v-model="filters.status" placeholder="全部状态" style="width: 124px">
-          <el-option label="全部状态" value="" />
-          <el-option
-            v-for="(l, v) in Q.QUESTION_STATUS_LABEL"
-            :key="v"
-            :label="l"
-            :value="v"
-          />
-        </el-select>
-        <el-checkbox v-if="!isPublic" v-model="filters.figurePending">
-          只看配图待确认
-        </el-checkbox>
-        <el-checkbox v-if="!isPublic" v-model="filters.unused">
-          只看没组过卷的题
-        </el-checkbox>
-      </div>
-      <!-- ★ 只在**主动筛选**时出现：默认状态（只看可组卷）不占这一行 -->
-      <div v-if="hasManualFilter" class="zf-card__body chips-bar">
-        <span class="chips-label">已选</span>
-        <el-tag
-          v-for="c in activeChips"
-          :key="c.key"
-          size="small"
-          closable
-          @close="c.clear()"
-        >
-          {{ c.label }}
-        </el-tag>
-        <el-button text size="small" @click="clearAllFilters">清空</el-button>
-      </div>
-    </section>
-
-    <el-alert
-      v-if="errorMsg"
-      type="error"
-      :closable="false"
-      show-icon
-      title="加载失败"
-      :description="errorMsg"
-    />
-
-    <section class="zf-card">
-      <div class="list-head">
-        <span class="list-head__t">{{ isPublic ? '公共题库' : '题目列表' }}</span>
-        <span class="zf-dim">共 {{ total }} 题</span>
-        <div class="sp"></div>
-        <div class="viewseg">
+    <div class="qb-layout" :class="{ 'qb-layout--notree': !treeOpen || isPublic }">
+      <div v-if="treeOpen && !isPublic" class="qb-tree qb-sidebar-shell">
+        <div class="qb-sidebar-tabs">
           <button
             type="button"
-            :class="{ on: viewMode === 'list' }"
-            @click="setView('list')"
+            class="qb-stab"
+            :class="{ 'is-active': sidebarTab === 'collection' }"
+            @click="sidebarTab = 'collection'"
           >
-            列表
+            题夹
           </button>
           <button
             type="button"
-            :class="{ on: viewMode === 'card' }"
-            @click="setView('card')"
+            class="qb-stab"
+            :class="{ 'is-active': sidebarTab === 'knowledge' }"
+            @click="sidebarTab = 'knowledge'"
           >
-            卡片
+            知识树
           </button>
         </div>
+
+        <CollectionSidebar
+          v-if="sidebarTab === 'collection'"
+          :collections="collections"
+          :my-tags="myTags"
+          :active-collection-id="activeCollectionId"
+          :active-starred="activeStarred"
+          :active-tag="activeTag"
+          @select-all="onSelectAllCollection"
+          @select-starred="onSelectStarred"
+          @select-collection="onSelectCollection"
+          @select-tag="onSelectTag"
+          @export-collection="onExportCollection"
+          @refresh="loadCollectionsAndTags"
+        />
+
+        <KnowledgeSidebarTree
+          v-else
+          :courses="courseOptions"
+          :course-id="filterCourseId"
+          :tree="filterCourseId ? courseTrees[filterCourseId] : undefined"
+          :chapter-id="chapterId"
+          :task-id="taskId"
+          :node-id="nodeId"
+          :loading="knowledgeLoading"
+          @update:course-id="filterCourseId = $event"
+          @select="onTreeSelect"
+          @collapse="toggleTree"
+        />
       </div>
+
+      <div class="qb-main">
+        <FilterBar
+          :more-count="moreActiveCount"
+          :has-active="hasManualFilter"
+          @reset="clearAllFilters"
+        >
+          <el-button
+            v-if="!treeOpen && !isPublic"
+            size="small"
+            @click="toggleTree"
+          >
+            知识树 »
+          </el-button>
+          <el-input
+            v-model="filters.search"
+            placeholder="搜索题干、选项或 #题号"
+            clearable
+            class="filter-search"
+          />
+          <el-select v-model="filters.type" placeholder="全部题型" style="width: 120px">
+            <el-option label="全部题型" value="" />
+            <el-option
+              v-for="t in Q.QUESTION_TYPE_OPTIONS"
+              :key="t.value"
+              :label="t.label"
+              :value="t.value"
+            />
+          </el-select>
+          <el-select v-model="ordering" style="width: 112px">
+            <el-option label="最新创建" value="newest" />
+            <el-option label="最早创建" value="oldest" />
+            <el-option label="难度从高到低" value="hardest" />
+            <el-option label="难度从低到高" value="easiest" />
+            <el-option label="组卷最多" value="most_used" />
+            <el-option label="失分最高" value="most_lost" />
+          </el-select>
+          <el-checkbox
+            v-if="!isPublic"
+            v-model="filters.onlyUsable"
+            label="只看可组卷"
+          />
+          <span v-if="knowledgeError" class="zf-dim">
+            知识树加载失败
+            <el-button link size="small" @click="loadKnowledgeOptions">重试</el-button>
+          </span>
+
+          <template #more>
+            <el-select
+              v-model="filters.difficultyBand"
+              placeholder="全部难度"
+              size="small"
+              style="width: 112px"
+            >
+              <el-option
+                v-for="b in DIFFICULTY_BANDS"
+                :key="b.value"
+                :label="b.label"
+                :value="b.value"
+              />
+            </el-select>
+            <el-select
+              v-model="filters.cognitiveLevel"
+              placeholder="不限认知"
+              size="small"
+              style="width: 116px"
+            >
+              <el-option
+                v-for="c in Q.COGNITIVE_LEVEL_FILTER_OPTIONS"
+                :key="c.value"
+                :label="c.label"
+                :value="c.value"
+              />
+            </el-select>
+            <el-select v-model="filters.hasFigure" placeholder="不限配图" size="small" style="width: 112px">
+              <el-option label="不限配图" value="" />
+              <el-option label="含配图" value="true" />
+              <el-option label="不含配图" value="false" />
+            </el-select>
+            <el-select
+              v-if="!isPublic"
+              v-model="filters.qualityIssue"
+              clearable
+              placeholder="质检筛查"
+              size="small"
+              style="width: 148px"
+            >
+              <el-option
+                v-for="qi in QUALITY_ISSUE_OPTIONS"
+                :key="qi.value"
+                :label="qi.label"
+                :value="qi.value"
+              />
+            </el-select>
+            <el-select v-model="filters.status" placeholder="全部状态" size="small" style="width: 116px">
+              <el-option label="全部状态" value="" />
+              <el-option
+                v-for="(l, v) in Q.QUESTION_STATUS_LABEL"
+                :key="v"
+                :label="l"
+                :value="v"
+              />
+            </el-select>
+            <el-checkbox v-if="!isPublic" v-model="filters.figurePending">
+              配图待确认
+            </el-checkbox>
+            <el-checkbox v-if="!isPublic" v-model="filters.unused">
+              没组过卷
+            </el-checkbox>
+          </template>
+
+          <template v-if="hasManualFilter" #chips>
+            <span class="chips-label">已选</span>
+            <el-tag
+              v-for="c in activeChips"
+              :key="c.key"
+              size="small"
+              closable
+              @close="c.clear()"
+            >
+              {{ c.label }}
+            </el-tag>
+          </template>
+        </FilterBar>
+
+        <el-alert
+          v-if="errorMsg"
+          type="error"
+          :closable="false"
+          show-icon
+          title="加载失败"
+          :description="errorMsg"
+        />
+
+        <section class="zf-card">
+          <div class="list-head">
+            <span class="list-head__t">{{ isPublic ? '公共题库' : '题目' }}</span>
+            <span class="zf-dim zf-num">共 {{ total }} 题</span>
+            <div class="sp"></div>
+            <div class="zf-segmented">
+              <button
+                type="button"
+                class="zf-segmented__btn"
+                :class="{ 'is-active': viewMode === 'card' }"
+                @click="setView('card')"
+              >
+                卡片
+              </button>
+              <button
+                type="button"
+                class="zf-segmented__btn"
+                :class="{ 'is-active': viewMode === 'list' }"
+                @click="setView('list')"
+              >
+                列表
+              </button>
+            </div>
+          </div>
 
       <SelectionBar
         v-if="!isPublic"
@@ -1437,8 +1938,26 @@ function onHeaderCommand(command: string): void {
             <span v-else class="zf-dim">—</span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" :width="isPublic ? 128 : 168" fixed="right">
+        <el-table-column label="操作" :width="isPublic ? 128 : 230" fixed="right">
           <template #default="{ row }">
+            <el-button
+              v-if="!isPublic"
+              size="small"
+              :type="cart.has(row.id) ? 'primary' : 'default'"
+              plain
+              @click.stop="toggleCart(row)"
+            >
+              {{ cart.has(row.id) ? '已在篮中' : '+ 进卷' }}
+            </el-button>
+            <el-button
+              v-if="!isPublic"
+              size="small"
+              text
+              type="primary"
+              @click.stop="openStudio(row.id)"
+            >
+              编辑
+            </el-button>
             <el-button size="small" text type="primary" @click.stop="openDetail(row)">
               详情
             </el-button>
@@ -1489,15 +2008,13 @@ function onHeaderCommand(command: string): void {
         </template>
       </el-table>
 
-      <!-- ★★ 卡片视图 = 题卡（A5）。
-           一道题在列表里就是它**考试时的样子**，只是答案折起来。
-           改之前这里只有字段（题型/状态/难度/认知），题干还两行截断 ——
-           看完只知道「有这么一道题」，要判断能不能用必须点进详情。 -->
-      <div v-else v-loading="loading" class="qcards">
+      <div v-else class="qcards-wrap">
+        <SkeletonBlock v-if="loading && !rows.length" variant="cards" :rows="4" class="qcards-sk" />
+        <div v-else v-loading="loading" class="qcards">
         <article
           v-for="row in rows"
           :key="row.id"
-          class="qcard"
+          class="qcard zf-card--selectable"
           :class="{ 'is-selected': isSelected(row) }"
           @click="openDetail(row)"
         >
@@ -1508,7 +2025,7 @@ function onHeaderCommand(command: string): void {
               @click.stop
               @change="toggleCard(row)"
             />
-            <el-tag size="small" effect="plain">{{ typeLabel(row.type) }}</el-tag>
+            <StatusTag tone="neutral" variant="outline">{{ typeLabel(row.type) }}</StatusTag>
             <!-- ★ 难度柱：5 根，比「3.00 中」快得多。
                  参考项目是 3 根（易/中/难），我们的 1–5 连续值需要更细的刻度 -->
             <span
@@ -1518,36 +2035,106 @@ function onHeaderCommand(command: string): void {
             >
               <i v-for="n in 5" :key="n" />
             </span>
-            <span
+            <StatusTag
               v-for="k in (row.knowledge || []).slice(0, 2)"
               :key="k.name"
-              class="qkp"
+              tone="neutral"
+              variant="soft"
+              class="qkp-tag"
               :title="k.name"
             >
               {{ k.name }}
-            </span>
-            <span v-if="row.sub_count > 0" class="qsub">
+            </StatusTag>
+            <StatusTag v-if="row.sub_count > 0" tone="neutral" variant="soft">
               整题 · {{ row.sub_count }} 问
-            </span>
+            </StatusTag>
             <div class="sp"></div>
-            <span v-if="row.source_drift" class="drift">来源已更新</span>
-            <span v-if="row.missing_figure" class="figmiss">缺图</span>
-            <span v-else-if="row.has_figure" class="figchip">图 {{ row.figure_count }}</span>
+            <StatusTag v-if="row.source_drift" tone="warning" variant="soft">来源已更新</StatusTag>
+            <StatusTag v-if="row.missing_figure" tone="danger" variant="soft">缺图</StatusTag>
+            <StatusTag v-else-if="row.has_figure" tone="neutral" variant="soft">图 {{ row.figure_count }}</StatusTag>
+            <button
+              v-if="!isPublic"
+              type="button"
+              class="qcard__star"
+              :class="{ 'is-starred': row.is_starred }"
+              @click.stop="toggleStar(row)"
+            >
+              {{ row.is_starred ? '★' : '☆' }}
+            </button>
           </div>
 
           <!-- ★ 完整题干，不截断。填空位由 `utils/math.ts` 渲染成横线 -->
-          <div class="qcard__stem">
-            <MathText mode="text" :source="row.stem || row.stem_preview" />
+          <div
+            class="qcard__stem-wrap"
+            :class="{
+              'is-fig-right': resolveFigureLayout(row.figure_layout) === 'right' && cardStemFigures(row).length > 0,
+            }"
+          >
+            <div class="qcard__stem">
+              <MathText mode="text" :source="row.stem || row.stem_preview" />
+            </div>
+
+            <!-- ★ 卡片内题干配图：只展示题干/小问图（选项图归位到下方选项网格） -->
+            <div
+              v-if="cardStemFigures(row).length"
+              class="qcard__figs"
+              :class="{
+                'is-right': resolveFigureLayout(row.figure_layout) === 'right',
+                'is-grid2': resolveFigureLayout(row.figure_layout) === 'grid2',
+              }"
+              @click.stop
+            >
+              <button
+                v-for="fig in cardStemFigures(row)"
+                :key="fig.id || fig.asset_id"
+                type="button"
+                class="qcard__figbtn"
+                @click="openFigureLightbox(fig)"
+              >
+                <FigureImage
+                  :content-url="fig.content_url"
+                  :asset-id="fig.asset_id"
+                  natural
+                  class="qcard__figimg"
+                />
+              </button>
+            </div>
           </div>
 
-          <!-- ★ 选项：按**最长选项字数**排 4/2/1 列（不是按选项个数） -->
+          <div v-if="row.tags && row.tags.length" class="qcard__tags" @click.stop>
+            <button
+              v-for="t in row.tags.slice(0, 4)"
+              :key="t"
+              type="button"
+              class="qcard__tag"
+              @click="onSelectTag(t)"
+            >
+              #{{ t }}
+            </button>
+          </div>
+
+          <!-- ★ 选项：统一走 resolveOptionLayout（支持人工锁定与自动公式/图文推断） -->
           <div
             v-if="row.options && row.options.length"
             class="qopts"
-            :class="`c${optCols(row.options)}`"
+            :class="`c${cardOptionCols(row)}${cardHasOptionFigures(row) ? ' is-fig-opts' : ''}`"
           >
-            <div v-for="o in row.options" :key="o.id">
-              <b>{{ o.label }}.</b><MathText mode="text" :source="o.content_text" />
+            <div v-for="o in row.options" :key="o.id" class="qopt-item">
+              <b>{{ o.label }}.</b>
+              <button
+                v-if="cardOptionFigure(row, o)"
+                type="button"
+                class="qopt-figbtn"
+                @click.stop="openFigureLightbox(cardOptionFigure(row, o)!)"
+              >
+                <FigureImage
+                  :content-url="cardOptionFigure(row, o)!.content_url"
+                  :asset-id="cardOptionFigure(row, o)!.asset_id"
+                  natural
+                  class="qopt-figimg"
+                />
+              </button>
+              <MathText v-if="o.content_text" mode="text" :source="o.content_text" />
             </div>
           </div>
 
@@ -1576,6 +2163,24 @@ function onHeaderCommand(command: string): void {
               </template>
             </span>
             <div class="sp"></div>
+            <el-button
+              v-if="!isPublic"
+              size="small"
+              :type="cart.has(row.id) ? 'primary' : 'default'"
+              plain
+              @click.stop="toggleCart(row)"
+            >
+              {{ cart.has(row.id) ? '已在篮中' : '+ 进卷' }}
+            </el-button>
+            <el-button
+              v-if="!isPublic"
+              size="small"
+              text
+              type="primary"
+              @click.stop="openStudio(row.id)"
+            >
+              编辑
+            </el-button>
             <el-button size="small" text type="primary" @click.stop="openDetail(row)">
               详情
             </el-button>
@@ -1622,6 +2227,7 @@ function onHeaderCommand(command: string): void {
             </button>
           </template>
         </EmptyState>
+        </div>
       </div>
 
       <div class="pager">
@@ -1635,6 +2241,14 @@ function onHeaderCommand(command: string): void {
         />
       </div>
     </section>
+      </div>
+    </div>
+
+    <PaperCartDock
+      v-if="!isPublic"
+      :courses="courseOptions"
+      :default-course-id="filterCourseId"
+    />
 
     </template>
 
@@ -1642,10 +2256,73 @@ function onHeaderCommand(command: string): void {
       v-model="detailOpen"
       :question-id="detailId"
       :readonly="isPublic"
+      delegate-edit
       @saved="onSaved"
       @deleted="onDeleted"
+      @edit="onDetailEdit"
     />
-    <QuestionCreateDrawer v-model="createOpen" @created="onCreated" />
+    <QuestionStudioDrawer
+      v-model="studioOpen"
+      :question-id="studioQuestionId"
+      :queue-ids="rows.map((r) => r.id)"
+      :collections="collections"
+      :default-course-id="filterCourseId"
+      :default-collection-id="activeCollectionId"
+      @navigate="studioQuestionId = $event"
+      @saved="() => { load(); loadStats(); loadCounts(); loadCollectionsAndTags(); }"
+    />
+    <QuickPasteDrawer
+      v-model="quickPasteOpen"
+      :collections="collections"
+      :default-course-id="filterCourseId"
+      :default-collection-id="activeCollectionId"
+      @committed="() => { load(); loadStats(); loadCounts(); loadCollectionsAndTags(); }"
+    />
+    <QuestionExportDialog
+      v-model="exportOpen"
+      :question-ids="exportQuestionIds"
+      :collection-id="exportCollectionId"
+      :default-title="exportTitle"
+    />
+    <MediaLightbox
+      v-model="lightboxOpen"
+      :src="lightboxSrc"
+      :title="lightboxTitle"
+    />
+
+    <!-- 批量加入题夹 -->
+    <el-dialog v-model="batchColOpen" title="加入题夹" width="400px">
+      <el-select v-model="batchTargetColId" placeholder="选择目标题夹" style="width: 100%">
+        <el-option
+          v-for="col in collections"
+          :key="col.id"
+          :label="col.name"
+          :value="col.id"
+        />
+      </el-select>
+      <template #footer>
+        <el-button @click="batchColOpen = false">取消</el-button>
+        <el-button type="primary" @click="confirmBatchAddToCollection">确定</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 批量标签与难度 -->
+    <el-dialog v-model="batchMetaOpen" title="批量添加标签 / 设难度" width="420px">
+      <div style="display: flex; flex-direction: column; gap: 12px">
+        <el-input
+          v-model="batchAddTag"
+          placeholder="追加标签（逗号分隔，例如：期末, 易错）"
+        />
+        <div style="display: flex; align-items: center; gap: 10px">
+          <span>统一难度：</span>
+          <el-rate v-model="batchDifficulty" allow-half clearable />
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="batchMetaOpen = false">取消</el-button>
+        <el-button type="primary" @click="confirmBatchMeta">应用</el-button>
+      </template>
+    </el-dialog>
     <!-- ★ AI 生题：生成完的题可以在抽屉里直接点开审阅（复用本页的详情抽屉），
          避免老师「生成 → 关抽屉 → 自己在题库里翻」来回找。 -->
     <AiGenerateDrawer
@@ -1794,94 +2471,55 @@ function onHeaderCommand(command: string): void {
   color: var(--zf-text-tertiary);
 }
 
-/* ════ 概览卡 ════ */
-.metric-grid {
+/* ════ 紧凑概览条（单行低高度，把首屏空间还给试题） ════ */
+.qb-kpis {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--zf-space-3);
+  gap: var(--zf-space-2);
 }
-.metric {
+
+/* ════ 左树 + 右试题流 ════ */
+.qb-layout {
+  display: grid;
+  grid-template-columns: 256px minmax(0, 1fr);
+  gap: var(--zf-space-4);
+  align-items: start;
+}
+.qb-layout--notree {
+  grid-template-columns: minmax(0, 1fr);
+}
+.qb-tree {
+  position: sticky;
+  top: calc(var(--zf-layout-ctxbar) + var(--zf-space-4));
+  max-height: calc(100vh - 120px);
+}
+.qb-main {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  text-align: left;
-  padding: 14px 16px;
-  background: var(--zf-bg-surface, #fff);
-  border: 1px solid var(--zf-border-subtle);
-  border-radius: var(--zf-radius-lg, 12px);
-  cursor: pointer;
-  font: inherit;
-  transition: border-color 120ms, box-shadow 120ms;
+  gap: var(--zf-space-3);
+  min-width: 0;
 }
-.metric:hover {
-  border-color: var(--zf-brand-border, #b5d4f4);
-  box-shadow: 0 1px 6px rgba(24, 95, 165, 0.08);
+.qcards-sk {
+  padding: var(--zf-space-4) var(--zf-space-5);
 }
-.metric__n {
-  font-size: 26px;
-  font-weight: var(--zf-weight-semibold);
-  line-height: 1.2;
-  color: var(--zf-text-primary);
-  font-variant-numeric: tabular-nums;
-}
-.metric.is-alert .metric__n {
-  color: var(--zf-danger, #e5484d);
-}
-.metric__l {
-  font-size: var(--zf-text-xs);
-  color: var(--zf-text-secondary);
-}
-.metric__go {
-  margin-top: 6px;
-  font-size: var(--zf-text-xs);
-  color: var(--zf-brand);
-}
-.metric:hover .metric__go {
-  text-decoration: underline;
+@media (max-width: 1020px) {
+  .qb-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .qb-tree {
+    position: static;
+    max-height: 320px;
+  }
 }
 @media (max-width: 900px) {
-  .metric-grid {
+  .qb-kpis {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
 /* ════ 筛选 ════ */
-.filter-bar {
-  display: flex;
-  align-items: center;
-  gap: var(--zf-space-3);
-  flex-wrap: wrap;
-}
 .filter-search {
   width: 240px;
-}
-.more-bar {
-  display: flex;
-  align-items: center;
-  gap: var(--zf-space-3);
-  flex-wrap: wrap;
-  border-top: 1px dashed var(--zf-border-subtle);
-}
-.more-badge {
-  display: inline-block;
-  margin-left: 4px;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: var(--zf-brand);
-  color: #fff;
-  font-size: 11px;
-  line-height: 15px;
-}
-.el-button--primary .more-badge {
-  background: #fff;
-  color: var(--zf-brand);
-}
-.chips-bar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  border-top: 1px solid var(--zf-border-subtle);
 }
 .chips-label {
   font-size: var(--zf-text-xs);
@@ -1962,7 +2600,7 @@ function onHeaderCommand(command: string): void {
   line-height: 18px;
   padding: 0 7px;
   border-radius: 4px;
-  background: var(--zf-danger-subtle, #fdecec);
+  background: var(--zf-danger-bg, #fdecec);
   color: var(--zf-danger, #d9453d);
 }
 /* ★ 使用记录：12px 灰字，只有数字带色。整串染色会让一列看起来全是红的 */
@@ -2008,25 +2646,10 @@ function onHeaderCommand(command: string): void {
 }
 /* 知识点标签：★ 必须限宽 —— 我们的知识点名是「常用有弹性元件挠性联轴器」
    这种 12 字长名，不限宽会把整个标签行撑成两行 */
-.qkp {
-  font-size: 11.5px;
-  line-height: 18px;
-  padding: 0 7px;
-  border-radius: 4px;
+.qkp-tag {
   max-width: 150px;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
-  background: var(--zf-brand-subtle, #eef4fe);
-  color: var(--zf-brand, #2a5fae);
-}
-.qsub {
-  font-size: 11.5px;
-  line-height: 18px;
-  padding: 0 7px;
-  border-radius: 4px;
-  background: var(--zf-fill, #f2f4f7);
-  color: var(--zf-text-secondary);
 }
 .qb-table :deep(.el-table__row) {
   cursor: pointer;
@@ -2049,6 +2672,7 @@ function onHeaderCommand(command: string): void {
 .qcards {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
   gap: var(--zf-space-3);
   padding: var(--zf-space-4) var(--zf-space-5);
 }
@@ -2102,6 +2726,40 @@ function onHeaderCommand(command: string): void {
 .qopts.c4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .qopts.c2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .qopts.c1 { grid-template-columns: minmax(0, 1fr); }
+.qopts.is-fig-opts {
+  gap: 10px 18px;
+  margin-top: 6px;
+}
+.qopts.c4.is-fig-opts {
+  gap: 8px 10px;
+}
+.qopts.c4.is-fig-opts .qopt-figimg {
+  max-width: 100%;
+  max-height: 64px;
+}
+.qopt-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+.qopt-figbtn {
+  padding: 2px;
+  border: 1px solid transparent;
+  border-radius: var(--zf-radius-md);
+  background: transparent;
+  cursor: zoom-in;
+  display: inline-flex;
+  align-items: center;
+}
+.qopt-figbtn:hover {
+  border-color: var(--zf-brand);
+}
+.qopt-figimg {
+  max-width: 100%;
+  max-height: 80px;
+  display: block;
+}
 .qopts b {
   font-weight: 600;
   /* ★ 4px 不是 2px：2px 时「A.0.45%」会贴在一起，
@@ -2122,23 +2780,23 @@ function onHeaderCommand(command: string): void {
 .qans summary::-webkit-details-marker { display: none; }
 .qans summary::before {
   content: '▸ ';
-  font-size: 10px;
+  font-size: var(--zf-text-xs);
 }
 .qans[open] summary::before { content: '▾ '; }
 .qans summary:hover { color: var(--zf-text-primary); }
 .qans__body {
   display: flex;
-  gap: 8px;
+  gap: var(--zf-space-2);
   margin-top: 6px;
   padding: 7px 10px;
   border-radius: var(--zf-radius-sm);
-  background: var(--zf-success-subtle, #f7faf7);
+  background: var(--zf-success-bg);
   font-size: var(--zf-text-sm);
   line-height: 1.7;
 }
 .qans__body b {
   flex: none;
-  color: var(--zf-success, #167a45);
+  color: var(--zf-success-text);
 }
 /* 卡片里的使用记录单独一行（顶部标签行已经够挤，挤在一起会换行错位） */
 .qcard__use {
@@ -2146,15 +2804,15 @@ function onHeaderCommand(command: string): void {
   color: var(--zf-text-tertiary);
 }
 .qcard__use b {
-  font-weight: var(--zf-weight-medium, 500);
+  font-weight: var(--zf-weight-medium);
   font-variant-numeric: tabular-nums;
 }
-.qcard__use b.is-hot { color: var(--zf-danger, #d9453d); }
-.qcard__use b.is-warm { color: var(--zf-warning, #e08700); }
+.qcard__use b.is-hot { color: var(--zf-danger-text); }
+.qcard__use b.is-warm { color: var(--zf-warning-text); }
 .qcard__meta {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: var(--zf-space-3);
   flex-wrap: wrap;
   font-size: var(--zf-text-xs);
   color: var(--zf-text-secondary);
@@ -2162,12 +2820,12 @@ function onHeaderCommand(command: string): void {
 .qcard__acts {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--zf-space-1);
   padding-top: 6px;
   border-top: 1px dashed var(--zf-border-subtle);
 }
 .drift {
-  color: var(--zf-warning, #b8860b);
+  color: var(--zf-warning-text);
 }
 
 /* ════ 空态三入口（A2）════
@@ -2244,5 +2902,107 @@ function onHeaderCommand(command: string): void {
 .qz-subtag {
   margin-top: 2px;
   display: inline-block;
+}
+
+/* ════ 个人题夹侧栏与卡片增强 ════ */
+.qb-sidebar-shell {
+  background: var(--zf-bg-surface);
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-lg);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-self: start;
+}
+.qb-sidebar-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--zf-space-1);
+  padding: 3px;
+  border-radius: var(--zf-radius-lg);
+  background: var(--zf-bg-subtle);
+}
+.qb-stab {
+  border: none;
+  background: transparent;
+  border-radius: var(--zf-radius-md);
+  padding: 5px var(--zf-space-2);
+  font-size: var(--zf-text-xs);
+  font-weight: var(--zf-weight-medium);
+  color: var(--zf-text-secondary);
+  cursor: pointer;
+}
+.qb-stab.is-active {
+  background: var(--zf-bg-surface);
+  color: var(--zf-brand);
+  font-weight: var(--zf-weight-semibold);
+  box-shadow: var(--zf-shadow-xs);
+}
+.qcard__star {
+  border: none;
+  background: transparent;
+  font-size: var(--zf-text-lg);
+  line-height: 1;
+  color: var(--zf-text-disabled);
+  cursor: pointer;
+  padding: 0 2px;
+}
+.qcard__star.is-starred {
+  color: var(--zf-warning);
+}
+.qcard__stem-wrap.is-fig-right {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(110px, 34%);
+  column-gap: var(--zf-space-3);
+  align-items: start;
+}
+.qcard__figs {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--zf-space-2);
+  margin-top: var(--zf-space-1);
+}
+.qcard__figs.is-right {
+  margin-top: 0;
+  flex-direction: column;
+  align-items: center;
+}
+.qcard__figs.is-grid2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  justify-items: center;
+  gap: var(--zf-space-2) var(--zf-space-3);
+}
+.qcard__figbtn {
+  padding: 2px;
+  border: 1px solid transparent;
+  border-radius: var(--zf-radius-md);
+  background: transparent;
+  cursor: zoom-in;
+}
+.qcard__figbtn:hover {
+  border-color: var(--zf-brand);
+}
+.qcard__figimg {
+  max-width: 100%;
+  max-height: 200px;
+  display: block;
+}
+.qcard__tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+.qcard__tag {
+  border: none;
+  background: var(--zf-brand-subtle);
+  color: var(--zf-brand-deep);
+  font-size: var(--zf-text-xs);
+  padding: 2px 7px;
+  border-radius: var(--zf-radius-pill);
+  cursor: pointer;
 }
 </style>

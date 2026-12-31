@@ -39,13 +39,14 @@ class FigureAssetSerializer(ContentPermissionMixin, serializers.ModelSerializer)
     figure_type_display = serializers.CharField(
         source="get_figure_type_display", read_only=True
     )
-    view_kind_display = serializers.CharField(source="get_view_kind_display", read_only=True)
+    view_kind_display = serializers.SerializerMethodField()
     asset_id = serializers.IntegerField(source="file_id", read_only=True)
     created_by_id = serializers.IntegerField(read_only=True, allow_null=True)
     #: 上传人显示名。★ 用 SerializerMethodField 而不是
     #: `source="created_by.name"`：迁移前的图 `created_by` 为 NULL，
     #: 点号取值会在 None 上中断（老数据的名字得先判定再取）。
     created_by_name = serializers.SerializerMethodField()
+    question_count = serializers.SerializerMethodField()
 
     # ★★ 尺寸与字节数必须跟着返回，否则前端只能等图片下载完才知道比例，
     #   一屏 30 张图会先跳一下再归位。`media.Asset` 上传时已解析宽高
@@ -54,6 +55,24 @@ class FigureAssetSerializer(ContentPermissionMixin, serializers.ModelSerializer)
     width = serializers.IntegerField(source="file.width", read_only=True, default=None)
     height = serializers.IntegerField(source="file.height", read_only=True, default=None)
     byte_size = serializers.IntegerField(source="file.byte_size", read_only=True, default=None)
+
+    def get_view_kind_display(self, obj: FigureAsset) -> str:
+        return obj.get_view_kind_display() if obj.view_kind else ""
+
+    def get_question_count(self, obj: FigureAsset) -> int:
+        counts = self.context.get("question_counts")
+        if isinstance(counts, dict):
+            return int(counts.get(obj.file_id, 0))
+        from apps.questionbank.models import QuestionImage
+
+        return (
+            QuestionImage.objects.filter(
+                deleted_at__isnull=True, asset_id=obj.file_id
+            )
+            .values("question_id")
+            .distinct()
+            .count()
+        )
 
     def get_created_by_name(self, obj: FigureAsset) -> str:
         """上传人显示名。空串表示「未标注归属」，由前端决定怎么称呼。
@@ -70,7 +89,7 @@ class FigureAssetSerializer(ContentPermissionMixin, serializers.ModelSerializer)
         fields = [
             "id", "asset_id", "title", "figure_type", "figure_type_display",
             "view_kind", "view_kind_display", "subject_shape", "complexity",
-            "width", "height", "byte_size",
+            "width", "height", "byte_size", "question_count",
             "tags", "question_types",
             "family", "family_name", "family_role", "defect_kind",
             "source_type", "copyright_note", "usable_publicly", "status",
@@ -86,8 +105,12 @@ class FigureAssetCreateSerializer(serializers.Serializer):
     asset_id = serializers.IntegerField(min_value=1)
     course_id = serializers.IntegerField(min_value=1)
     title = serializers.CharField(max_length=200)
-    figure_type = serializers.ChoiceField(choices=FigureType.choices)
-    view_kind = serializers.ChoiceField(choices=ViewKind.choices)
+    figure_type = serializers.ChoiceField(
+        choices=FigureType.choices, default=FigureType.OTHER
+    )
+    view_kind = serializers.ChoiceField(
+        choices=ViewKind.choices, required=False, allow_blank=True, default=""
+    )
     subject_shape = serializers.CharField(max_length=100, required=False, allow_blank=True)
     complexity = serializers.IntegerField(min_value=1, max_value=3, default=1)
     tags = serializers.ListField(child=serializers.CharField(max_length=30), required=False)
@@ -103,10 +126,13 @@ class FigureAssetCreateSerializer(serializers.Serializer):
 
 
 class FigureAssetUpdateSerializer(serializers.Serializer):
-    """改底图。★ 不允许改 `view_kind`：它参与族一致性，改了等于偷偷让族失配。"""
+    """改底图。★ 已入族的图不允许改 `view_kind`（视图校验在视图层拦截）。"""
 
     title = serializers.CharField(max_length=200, required=False)
     figure_type = serializers.ChoiceField(choices=FigureType.choices, required=False)
+    view_kind = serializers.ChoiceField(
+        choices=ViewKind.choices, required=False, allow_blank=True
+    )
     complexity = serializers.IntegerField(min_value=1, max_value=3, required=False)
     tags = serializers.ListField(child=serializers.CharField(max_length=30), required=False)
     question_types = serializers.ListField(
@@ -120,17 +146,24 @@ class FigureAssetUpdateSerializer(serializers.Serializer):
     status = serializers.ChoiceField(choices=LifecycleStatus.choices, required=False)
 
 
-class FigureFamilySerializer(serializers.ModelSerializer):
-    """图族输出（含完整性）。`completeness` 由视图注入，不在这里查库。"""
+class FigureFamilySerializer(ContentPermissionMixin, serializers.ModelSerializer):
+    """图族输出（含完整性与写权限）。`completeness` 由视图注入，不在这里查库。"""
 
     view_kind_display = serializers.CharField(source="get_view_kind_display", read_only=True)
     completeness = serializers.DictField(read_only=True, default=dict)
+    created_by_id = serializers.IntegerField(read_only=True, allow_null=True)
+    created_by_name = serializers.SerializerMethodField()
+
+    def get_created_by_name(self, obj: FigureFamily) -> str:
+        user = obj.created_by
+        return user.real_name if user is not None else ""
 
     class Meta:
         model = FigureFamily
         fields = [
             "id", "name", "view_kind", "view_kind_display", "subject_shape",
             "knowledge_node_id", "status", "note", "course_id",
+            "created_by_id", "created_by_name", "can_edit",
             "completeness", "created_at", "updated_at",
         ]
         read_only_fields = ["created_at", "updated_at"]
@@ -204,4 +237,26 @@ class FigureOptionSetCreateSerializer(serializers.Serializer):
     )
     distractor_kinds = serializers.ListField(
         child=serializers.ChoiceField(choices=DefectKind.choices), required=False
+    )
+    slots = serializers.ListField(
+        child=serializers.DictField(), required=False, allow_empty=False
+    )
+
+
+class FigureAssetCollectSerializer(serializers.Serializer):
+    asset_id = serializers.IntegerField(min_value=1)
+    course_id = serializers.IntegerField(min_value=1)
+    title = serializers.CharField(max_length=200)
+    figure_type = serializers.ChoiceField(
+        choices=FigureType.choices, required=False, default=FigureType.OTHER
+    )
+    view_kind = serializers.ChoiceField(
+        choices=ViewKind.choices, required=False, allow_blank=True, default=""
+    )
+    subject_shape = serializers.CharField(max_length=100, required=False, allow_blank=True, default="")
+    node_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1), required=False, default=list
+    )
+    source_type = serializers.ChoiceField(
+        choices=FigureSourceType.choices, required=False, default=FigureSourceType.SELF_DRAWN
     )

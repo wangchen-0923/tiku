@@ -40,7 +40,7 @@ import { computed, shallowRef, type ComputedRef } from 'vue'
 
 export interface MathTarget {
   /** 插入片段；`§` 表示「选中内容 / 光标位置」 */
-  insert(snippet: string, wrap?: 'inline' | 'block'): void
+  insert(snippet: string, wrap?: 'inline' | 'block' | 'dot' | 'code'): void
   /** 去掉选中范围内的 `$` 定界符 */
   strip(): void
   /** 调试/提示用：这是哪个字段 */
@@ -71,7 +71,7 @@ export function useHasMathTarget(): ComputedRef<boolean> {
 /** 往活动目标插公式；返回 `false` 表示当前没有聚焦的公式输入框 */
 export function insertMath(
   snippet: string,
-  wrap?: 'inline' | 'block',
+  wrap?: 'inline' | 'block' | 'dot' | 'code',
 ): boolean {
   if (!active.value) return false
   active.value.insert(snippet, wrap)

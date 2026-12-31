@@ -31,6 +31,8 @@ const props = withDefaults(
     alt?: string
     /** `contain` 保证图不被裁（技术图裁掉一条线就画错了） */
     fit?: 'contain' | 'cover'
+    /** 卷面自然尺寸模式：按原图比例渲染（不强行撑满框），配合正片叠底融入纸面 */
+    natural?: boolean
   }>(),
   {
     assetId: null,
@@ -39,6 +41,7 @@ const props = withDefaults(
     height: null,
     alt: '',
     fit: 'contain',
+    natural: false,
   },
 )
 
@@ -97,7 +100,11 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="fig" :style="{ aspectRatio: String(ratio) }">
+  <div
+    class="fig"
+    :class="{ 'is-natural': natural }"
+    :style="natural ? undefined : { aspectRatio: String(ratio) }"
+  >
     <img
       v-if="src"
       class="fig__img"
@@ -127,6 +134,30 @@ onUnmounted(() => {
   display: block;
   width: 100%;
   height: 100%;
+}
+
+.fig.is-natural {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: auto;
+  max-width: 100%;
+  background: transparent;
+  border-radius: 0;
+  overflow: visible;
+}
+.fig.is-natural .fig__img {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: inherit;
+  mix-blend-mode: multiply;
+}
+.fig.is-natural .fig__skeleton,
+.fig.is-natural .fig__fail {
+  position: relative;
+  min-width: 120px;
+  min-height: 72px;
 }
 
 .fig__skeleton {

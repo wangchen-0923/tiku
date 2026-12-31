@@ -863,3 +863,45 @@ export function scoreText(row: ScoreRow): string {
 export function reasonText(r: { detail?: string; reason?: string }): string {
   return r.detail || r.reason || ''
 }
+
+export interface GradingBoardTotals {
+  assignments_todo: number
+  needs_review: number
+  pending_manual: number
+  pending_ai_tags: number
+  unassigned_scans: number
+}
+
+export interface GradingBoardItem {
+  assignment_id: number
+  title: string
+  status: string
+  classroom_id: number
+  classroom_name: string
+  paper_id: number
+  paper_title: string
+  published_at: string | null
+  total_students: number
+  submitted_count: number
+  item_count: number
+  pending_manual_count: number
+  needs_review_count: number
+  pending_ai_tags_count: number
+  unassigned_scan_count: number
+  pending_total: number
+}
+
+export interface GradingBoard {
+  totals: GradingBoardTotals
+  items: GradingBoardItem[]
+}
+
+export async function getGradingBoard(
+  params: { scope?: 'todo' | 'all'; classroomId?: number; limit?: number } = {},
+): Promise<GradingBoard> {
+  return http.get<GradingBoard>('/api/v1/grading/board/', {
+    scope: params.scope ?? 'todo',
+    classroom_id: params.classroomId,
+    limit: params.limit ?? 30,
+  })
+}

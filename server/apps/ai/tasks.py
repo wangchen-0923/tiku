@@ -107,6 +107,8 @@ def generate_questions_task(
     stem_hint: str = "",
     chapter_id: int | None = None,
     max_cost_yuan: float | None = None,
+    use_exam_learning: bool = True,
+    exam_exemplar_ids: list[int] | None = None,
 ) -> dict[str, Any] | None:
     """异步生题。
 
@@ -138,6 +140,8 @@ def generate_questions_task(
             stem_hint=stem_hint,
             chapter_id=chapter_id,
             max_cost_yuan=max_cost_yuan,
+            use_exam_learning=use_exam_learning,
+            exam_exemplar_ids=exam_exemplar_ids,
             run_id=run_id,
         )
         status = summarize_status(summary)
@@ -183,6 +187,8 @@ def dispatch_generate_questions(
     stem_hint: str = "",
     chapter_id: int | None = None,
     max_cost_yuan: float | None = None,
+    use_exam_learning: bool = True,
+    exam_exemplar_ids: list[int] | None = None,
 ) -> dict[str, Any]:
     """按 `ZF_TASK_MODE` 决定**同步生成**还是**投递**。
 
@@ -233,6 +239,8 @@ def dispatch_generate_questions(
                 node_ids=nids, question_type=question_type, count=count,
                 difficulty=difficulty, stem_hint=stem_hint,
                 chapter_id=chapter_id, max_cost_yuan=max_cost_yuan,
+                use_exam_learning=use_exam_learning,
+                exam_exemplar_ids=exam_exemplar_ids,
             )
         except Exception as exc:
             task_runs.fail(
@@ -251,6 +259,8 @@ def dispatch_generate_questions(
                 "question_type": question_type, "count": int(count),
                 "difficulty": difficulty, "stem_hint": stem_hint,
                 "chapter_id": chapter_id, "max_cost_yuan": max_cost_yuan,
+                "use_exam_learning": use_exam_learning,
+                "exam_exemplar_ids": list(exam_exemplar_ids or []),
             },
             retry=False,
         )
@@ -292,6 +302,8 @@ def _run_inline(
     stem_hint: str,
     chapter_id: int | None,
     max_cost_yuan: float | None,
+    use_exam_learning: bool = True,
+    exam_exemplar_ids: list[int] | None = None,
 ) -> dict[str, Any]:
     """同步执行的共用段（正常路径与投递失败回退各调一次）。"""
     from apps.ai.generation import generate_questions, summarize_status
@@ -301,7 +313,10 @@ def _run_inline(
         org_id=org_id, operator_id=operator_id, node_ids=node_ids,
         question_type=question_type, count=count, difficulty=difficulty,
         stem_hint=stem_hint, chapter_id=chapter_id,
-        max_cost_yuan=max_cost_yuan, run_id=run_id,
+        max_cost_yuan=max_cost_yuan,
+        use_exam_learning=use_exam_learning,
+        exam_exemplar_ids=exam_exemplar_ids,
+        run_id=run_id,
     )
     status = summarize_status(summary)
     first = (summary.get("failed") or [{}])[0]

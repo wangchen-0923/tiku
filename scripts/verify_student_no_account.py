@@ -214,7 +214,7 @@ def _run(org_id: int) -> int:
 
     paper = PaperService.create_paper(
         org_id=org_id, course_id=course.id, title=f"{TAG} 未绑账号卷",
-        purpose="EXAM")
+        purpose="EXAM", created_by_id=teacher.id)
     PaperService.add_questions(
         org_id=org_id, paper_id=paper.id,
         items=[{"question_id": q.id, "score": 5} for q in qs]
@@ -244,7 +244,8 @@ def _run(org_id: int) -> int:
         #   闸门、发布后归一为原序（`flatten_to_paper_order`）。
         shuffle_questions=True,
         # ★ 交卷自动批改（2026-10-17 新增）：本脚本顺带验它
-        auto_grade_on_submit=True)
+        auto_grade_on_submit=True,
+        created_by_id=teacher.id)
 
     # ══════════════ R1 发布：给每个学号建身份行 ══════════════
     print("\n【R1】★ 发布 → 每个学号一个「学生身份行」（不要求绑账号）")
@@ -592,7 +593,8 @@ def _run(org_id: int) -> int:
         start_at=now - timedelta(hours=1), end_at=now + timedelta(hours=2),
         # ★ 只开选项乱序：题目顺序不变，`sheet_seq` 仍等于卷面题序，
         #   这样判断题的判分期望是确定的。
-        shuffle_options=True)
+        shuffle_options=True,
+        created_by_id=teacher.id)
     AssignmentService.publish(org_id=org_id, assignment_id=a2.id)
     row2 = AssignmentStudent.objects.for_org(org_id).filter(
         assignment_id=a2.id, student_no=ROSTER[0]["student_no"]).first()

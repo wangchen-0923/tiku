@@ -328,6 +328,10 @@ def strip_math_in_text(s: str | None) -> str:
     if not s:
         return ""
     src = str(s)
+    # 剥离着重号标记 `[.词.]` 与 Markdown 代码围栏标记行，供纯文本/Word 降级导出使用
+    src = re.sub(r"\[\.([^\[\]\n]{1,20})\.\]", r"\1", src)
+    src = re.sub(r"(?m)^```[a-zA-Z0-9_+-]*\s*\r?\n", "", src)
+    src = re.sub(r"(?m)^```\s*$", "", src)
     spans = find_math_spans(src)
     if not spans:
         return src

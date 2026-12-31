@@ -182,6 +182,10 @@ _FIGURE_TYPE_ALIASES = {
     "公差标注": "TOLERANCE", "公差": "TOLERANCE",
     "工艺流程图": "PROCESS", "工艺图": "PROCESS", "工序图": "PROCESS",
     "三视图": "THREE_VIEW", "投影图": "THREE_VIEW",
+    "仪器读数": "INSTRUMENT", "量具读数": "INSTRUMENT", "仪器": "INSTRUMENT",
+    "原理/电路图": "SCHEMATIC", "原理图": "SCHEMATIC", "电路图": "SCHEMATIC",
+    "图表曲线": "CHART", "图表": "CHART", "曲线图": "CHART",
+    "通用配图": "OTHER", "其他": "OTHER", "配图": "OTHER",
 }
 
 #: `view_kind` 的中文说法 → 枚举值。★ 「轴测」常被写成「立体图」。
@@ -623,6 +627,58 @@ def _kb_payload(org_id: int, entry_ids: list[int]) -> list[dict[str, Any]]:
             ],
         })
     return out
+
+
+def _load_related_graph_entries(
+    org_id: int,
+    node_ids: list[int],
+    exclude_entry_ids: list[int],
+    limit: int = 2,
+) -> list[dict[str, Any]]:
+    """轻量 GraphRAG：取目标知识点 1 跳 RELATED 图谱关联点下的最多 limit 条 ACTIVE 卡。
+
+    ★ 仅作拓展对比参考（不进 citation 必引池），没有关联边时返回空列表。
+    """
+    from django.db.models import Q
+    from apps.knowledge.models import KnowledgeEdge, KnowledgeEntry, KnowledgeEntryNode
+
+    if not node_ids:
+        return []
+    edges = (
+        KnowledgeEdge.objects.for_org(org_id)
+        .filter(relation="RELATED")
+        .filter(Q(from_node_id__in=node_ids) | Q(to_node_id__in=node_ids))
+        .values_list("from_node_id", "to_node_id")
+    )
+    target_set = set(int(x) for x in node_ids)
+    rel_node_ids: set[int] = set()
+    for fn, tn in edges:
+        if fn not in target_set:
+            rel_node_ids.add(int(fn))
+        if tn not in target_set:
+            rel_node_ids.add(int(tn))
+    if not rel_node_ids:
+        return []
+
+    links = (
+        KnowledgeEntryNode.objects.filter(
+            org_id=org_id,
+            node_id__in=rel_node_ids,
+            entry__status="ACTIVE",
+            entry__deleted_at__isnull=True,
+        )
+        .exclude(entry_id__in=exclude_entry_ids)
+        .select_related("entry", "node")
+        .order_by("-weight", "id")[:limit]
+    )
+    return [
+        {
+            "node_name": lk.node.name,
+            "title": (lk.entry.title or "")[:200],
+            "content_text": (lk.entry.content or "")[:600],
+        }
+        for lk in links
+    ]
 
 
 def _existing_questions(org_id: int, node_ids: list[int]) -> list[dict[str, Any]]:
@@ -1635,8 +1691,19 @@ def _empty_answer_stats() -> dict[str, int]:
     }
 
 
-def empty_receipts() -> dict[str, dict[str, int]]:
-    """生题的三组回执空壳：`citation` / `answer_verify` / `figure_needed`。
+def _empty_exam_learning() -> dict[str, Any]:
+    return {
+        "used": False,
+        "exemplar_ids": [],
+        "exemplar_count": 0,
+        "spec_used": False,
+        "tier_hits": [],
+        "anti_copy_rejected": 0,
+    }
+
+
+def empty_receipts() -> dict[str, Any]:
+    """生题的四组回执空壳：`citation` / `answer_verify` / `figure_needed` / `exam_learning`。
 
     ★★ 公开给 `views.py`（同步路径）与 `tasks.py`（异步路径）共用。
     在这之前，异步路径透传了 `citation` / `answer_verify`，同步路径**漏了** ——
@@ -1650,6 +1717,7 @@ def empty_receipts() -> dict[str, dict[str, int]]:
         "citation": _empty_citation_stats(),
         "answer_verify": _empty_answer_stats(),
         "figure_needed": _empty_figure_stats(),
+        "exam_learning": _empty_exam_learning(),
     }
 
 
@@ -1847,6 +1915,8 @@ def generate_questions(
     stem_hint: str = "",
     chapter_id: int | None = None,
     max_cost_yuan: float | None = None,
+    use_exam_learning: bool = True,
+    exam_exemplar_ids: list[int] | None = None,
     run_id: int | None = None,
 ) -> dict[str, Any]:
     """生成 `count` 道题并落库为 DRAFT。
@@ -1881,6 +1951,7 @@ def generate_questions(
     hit = KnowledgeGateService.retrieve(org_id=org_id, node_ids=list(node_ids))
     entry_ids = list(hit["entry_ids"])
     kb = _kb_payload(org_id, entry_ids)
+    related_kb = _load_related_graph_entries(org_id, list(node_ids), entry_ids)
     # ★ D7：0 条不再拒绝，只留软提示。老师看到黄条后可自行判断要不要继续。
     kb_warning = AIOrchestrator.kb_gate_warning(
         task=TASK, kb_hit_count=len(entry_ids),
@@ -1898,20 +1969,71 @@ def generate_questions(
     verify_answers = _ai_flag(org_id, "ai.answer_verify", default=True)
 
     # ── 脱敏（第一重强制）：出站前把正文里的姓名/校名/电话换 token ──
+    raw_payload: dict[str, Any] = {
+        "question_type": question_type,
+        "count": want,
+        "difficulty": difficulty,
+        "stem_hint": (stem_hint or "")[:500],
+        "knowledge_points": [{"node_name": n.name} for n in nodes],
+        "course_code": getattr(nodes[0], "subject", "") or "",
+        "kb_entries": kb,
+        # ★ 键名就是提示词里的 `{{existing_questions}}`：
+        #   模型实际收到的是「输入：<payload JSON>」，不是一个渲染好的
+        #   模板正文。名字对不上，模型就看不到这批既有题。
+        "existing_questions": existing,
+    }
+    if related_kb:
+        raw_payload["related_knowledge"] = related_kb
+
+    exam_learning_summary = _empty_exam_learning()
+    picked_exemplars: list[dict[str, Any]] = []
+    if use_exam_learning and course_id:
+        from apps.exam.selectors import ExamLearningSelector
+
+        lctx = ExamLearningSelector.learning_context(
+            org_id=org_id,
+            course_id=course_id,
+            node_ids=list(node_ids),
+            question_type=question_type,
+            limit=3,
+            pinned_ids=exam_exemplar_ids,
+        )
+        picked_exemplars = list(lctx.get("exemplars") or [])
+        spec_obj = lctx.get("spec") or {}
+        spec_rules = spec_obj.get("rules") or {}
+        if picked_exemplars:
+            raw_payload["exam_exemplars"] = [
+                {
+                    "id": ex["id"],
+                    "year": ex.get("year"),
+                    "question_type": ex.get("question_type"),
+                    "stem_text": str(ex.get("stem_text") or "")[:400],
+                    "options": (ex.get("options") or [])[:6],
+                    "answer_text": str(ex.get("answer_text") or "")[:120],
+                    "exemplar_note": str(ex.get("exemplar_note") or "")[:200],
+                }
+                for ex in picked_exemplars
+            ]
+        if spec_rules:
+            raw_payload["exam_spec"] = spec_rules
+
+        if picked_exemplars or spec_rules:
+            exam_learning_summary = {
+                "used": True,
+                "exemplar_ids": [ex["id"] for ex in picked_exemplars],
+                "exemplar_count": len(picked_exemplars),
+                "spec_used": bool(spec_rules),
+                "tier_hits": [ex.get("tier") for ex in picked_exemplars],
+                "anti_copy_rejected": 0,
+            }
+            raw_payload["exam_learning_rule"] = (
+                "你已收到同课程/同考点的真题范例（exam_exemplars）与命题规范（exam_spec）。"
+                "请学习真题的设问视角、工程/生活情境贴合度与干扰项设计规律，结合知识库依据出原创题；"
+                "严禁照抄真题题干或仅替换人名/数字，知识要点与数值依据仍以 kb_entries 为准。"
+            )
+
     payload, mapping, field_names = sanitize(
-        {
-            "question_type": question_type,
-            "count": want,
-            "difficulty": difficulty,
-            "stem_hint": (stem_hint or "")[:500],
-            "knowledge_points": [{"node_name": n.name} for n in nodes],
-            "course_code": getattr(nodes[0], "subject", "") or "",
-            "kb_entries": kb,
-            # ★ 键名就是提示词里的 `{{existing_questions}}`：
-            #   模型实际收到的是「输入：<payload JSON>」，不是一个渲染好的
-            #   模板正文。名字对不上，模型就看不到这批既有题。
-            "existing_questions": existing,
-        },
+        raw_payload,
         org_id=org_id,
         grade_band=grade_band,
         persist_mapping=False,
@@ -1982,6 +2104,7 @@ def generate_questions(
             "citation": _empty_citation_stats(),
             "answer_verify": _empty_answer_stats(),
             "figure_needed": _empty_figure_stats(),
+            "exam_learning": exam_learning_summary,
         }
 
     base: dict[str, Any] = {
@@ -2017,6 +2140,7 @@ def generate_questions(
             "citation": _empty_citation_stats(),
             "answer_verify": _empty_answer_stats(),
             "figure_needed": _empty_figure_stats(),
+            "exam_learning": exam_learning_summary,
         }
 
     data = result.restored_data(mapping) or {}
@@ -2180,7 +2304,28 @@ def generate_questions(
 
     answer_stats = _empty_answer_stats()
     figure_stats = _empty_figure_stats()
+    from difflib import SequenceMatcher
     for idx, norm in prepared:
+        if picked_exemplars:
+            cand_stem = "".join(str(norm.get("stem_text") or "").split())
+            copied_ex = None
+            max_sim = 0.0
+            for ex in picked_exemplars:
+                ex_stem = "".join(str(ex.get("stem_text") or "").split())
+                if not cand_stem or not ex_stem:
+                    continue
+                sim = SequenceMatcher(None, cand_stem, ex_stem).ratio()
+                if sim >= 0.82 and sim > max_sim:
+                    max_sim = sim
+                    copied_ex = ex
+            if copied_ex is not None:
+                exam_learning_summary["anti_copy_rejected"] += 1
+                failed.append({
+                    "index": idx,
+                    "error": f"生成题干与真题范例 #{copied_ex['id']} 相似度过高（{max_sim:.2f}），已拦截",
+                })
+                _bump_many(run_id, ok=0, bad=1)
+                continue
         citation = norm["citation"]
         state, hit_id, hit_block_id, verify_method = cite_states[idx]
         check = checks.get(idx) or {}
@@ -2228,6 +2373,7 @@ def generate_questions(
                     "cited_entry_ids": citation["entry_ids"],
                     "evidence_quote": citation["quote"],
                     "citation_state": state,
+                    **({"exam_learning": exam_learning_summary} if exam_learning_summary["used"] else {}),
                     **({"citation_hit_entry_id": hit_id} if hit_id else {}),
                     # ★ P2：引文校验的真实来源（原文块 / 条目正文回退 / 无出处）。
                     #   有命中块才写 id，没命中不写键——避免「有 key 但空值」被
@@ -2439,6 +2585,7 @@ def generate_questions(
         #   已自动记 flag 并推入修订队列。0 表示所有引文都能在干净区间里解释。
         "block_suspects": quality_flags[:50],
         "block_suspect_count": len(quality_flags),
+        "exam_learning": exam_learning_summary,
     }
 
 

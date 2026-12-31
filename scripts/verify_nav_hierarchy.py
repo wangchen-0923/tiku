@@ -75,7 +75,7 @@ APP = strip_comments(read("App.vue"))
 SHELL = strip_comments(read("components/ui/AppShell.vue"))
 ROUTER = strip_comments(read("router/index.ts"))
 QLIST = strip_comments(read("views/QuestionListView.vue"))
-KB = strip_comments(read("views/KnowledgeView.vue"))
+KB = strip_comments(read("views/KnowledgeHubView.vue"))
 SETTINGS = strip_comments(read("views/SettingsView.vue"))
 IMPORT = strip_comments(read("views/ImportView.vue"))
 TRAINING = strip_comments(read("views/IngestTrainingView.vue"))
@@ -124,20 +124,21 @@ def check_nav_shape() -> None:
 
     expected = [
         ("概览", "Home"),
-        ("任务", "TaskCenter"),
         ("题库", "QuestionList"),
+        ("配图库", "FigureLibrary"),
         # 2026-12-06：知识体系与知识库合并为单入口「知识库」。
         ("知识库", "Knowledge"),
-        ("真题", "ExamProfile"),
+        ("真题库", "ExamLibrary"),
         ("班级", "Classroom"),
         ("试卷", "PaperList"),
         ("作业", "AssignmentList"),
-        ("答题卡", "SheetList"),
+        ("批改", "GradingCenter"),
+        ("学情", "AnalyticsCenter"),
         ("公共题审核", "PublicReview"),
         ("设置", "Settings"),
     ]
     check(
-        "一级入口固定 11 项（10 核心 + 公共题审核）且顺序正确",
+        "一级入口固定 12 项（11 核心 + 公共题审核）且顺序正确",
         pairs == expected,
         f"实际: {'|'.join(f'{label}:{name}' for label, name in pairs)}",
     )
@@ -153,12 +154,14 @@ def check_nav_shape() -> None:
 
     # ★★ 被收起的一律不许回一级导航。账号区允许有个人中心 / 积分，但不在 nav 里。
     hidden = {
+        "任务": "TaskCenter",
         "难度打标": "QuestionMarkDifficulty",
         "导入题目": "ImportPaper",
         "知识点补标": "QuestionMarkKnowledge",
         "知识管理": "KnowledgeManage",
         "教师账号": "TeacherAccounts",
         "积分与凭证": "Billing",
+        "答题卡": "SheetList",
     }
     for label, name in hidden.items():
         check(
@@ -188,20 +191,19 @@ def check_page_entries() -> None:
     #   问题」加着重色）。判据要跟着变——但**约束没变**：
     #   入口必须在卡片内部、必须指向真实路由、必须只在真有问题时着重。
     metric = re.search(
-        r'class="metric"(.*?)</button>', QLIST, flags=re.S)
+        r'<StatTile\b(?:(?!/>)[\s\S])*?label="可组卷"(?:(?!/>)[\s\S])*?/>', QLIST)
     diff_metric = re.search(
-        r"'is-alert': \(stats\?\.difficulty\?\.unrated \?\? 0\) > 0"
-        r"(.*?)</button>",
-        QLIST, flags=re.S)
+        r'<StatTile\b(?:(?!/>)[\s\S])*?label="难度未标注"(?:(?!/>)[\s\S])*?:alert="\(stats\?\.difficulty\?\.unrated \?\? 0\) > 0"(?:(?!/>)[\s\S])*?/>',
+        QLIST)
     check(
         "「难度未标注」指标卡内部带打标入口（不是卡片旁边挂个按钮）",
         bool(metric) and bool(diff_metric)
-        and "去打标" in diff_metric.group(1),
+        and "去打标" in diff_metric.group(0),
         "没找到统计条里的难度卡",
     )
     check(
-        "难度卡按「有没有未标难度题」着重（is-alert 用 unrated > 0 判）",
-        "unrated ?? 0) > 0" in QLIST and "is-alert" in QLIST,
+        "难度卡按「有没有未标难度题」着重（:alert 用 unrated > 0 判）",
+        "unrated ?? 0) > 0" in QLIST and ":alert=" in QLIST,
     )
     check(
         "难度卡的点击真的跳到打标页（goMarkDifficulty → QuestionMarkDifficulty）",
@@ -277,6 +279,18 @@ def check_page_entries() -> None:
         and "/api/v1/ai/templates/" not in TRAINING,
     )
 
+    # ── 试卷页：收起的「答题卡」必须在试卷页与二级 Tab 可达 ──
+    PLIST = strip_comments(read("views/PaperListView.vue"))
+    check("试卷页有「答题卡排版」入口", "name: 'SheetList'" in PLIST)
+    check("AppShell 二级导航有「答题卡排版」与「扫描导入」入口",
+          "name: 'SheetList'" in SHELL and "name: 'SheetScan'" in SHELL)
+
+    # ── 顶栏任务胶囊：收起的「任务」必须由 TaskTray 提供入口 ──
+    TASK_TRAY = strip_comments(read("components/ui/TaskTray.vue"))
+    check("AppShell 顶栏挂载了 TaskTray", "<TaskTray" in SHELL)
+    check("TaskTray 包含「全部任务」入口（name: 'TaskCenter'）",
+          "name: 'TaskCenter'" in TASK_TRAY)
+
 
 def check_routes() -> None:
     print("\n== C 入口指向真实路由 ==")
@@ -293,6 +307,11 @@ def check_routes() -> None:
         "Billing": "积分与凭证",
         "Profile": "个人中心",
         "IngestTraining": "切题训练",
+        "GradingCenter": "批改",
+        "GradingErrorTags": "错因核实",
+        "AnalyticsCenter": "学情",
+        "TaskCenter": "异步任务中心",
+        "SheetList": "答题卡排版",
     }
     for name, label in targets.items():
         check(f"路由 {name}（{label}）存在", f"name: '{name}'" in ROUTER)

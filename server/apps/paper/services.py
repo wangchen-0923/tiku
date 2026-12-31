@@ -22,7 +22,7 @@ from decimal import Decimal
 from typing import Any, Iterable
 
 from django.db import transaction
-from django.db.models import Max
+from django.db.models import F, Max, Q
 from django.utils import timezone
 
 from apps.audit.models import AuditAction
@@ -38,6 +38,7 @@ from apps.paper.selectors import (
 from apps.questionbank.models import Question, QuestionImage, QuestionOption
 
 #: 审计动作
+A_PAPER_CREATE = "paper.create"
 A_PAPER_FINALIZE = "paper.finalize"
 A_PAPER_UPDATE = "paper.update"
 A_PAPER_COMPOSE = "paper.compose"
@@ -248,8 +249,9 @@ class PaperService:
         # ★ 先校验配置，**失败即退出**（在查候选池之前）。
         #   否则「配置写错了」和「候选不够」会混在一起报，
         #   而这两种原因的处置完全不同：改配置 vs 补题。
-        C.parse_config(config)
+        parsed_sections = C.parse_config(config)
         required_nodes = C.parse_required_nodes(config)
+        needed_types = sorted({s["type"] for s in parsed_sections})
 
         # ── 1/2. 候选池 → 轻量投影 ──
         #
@@ -271,6 +273,7 @@ class PaperService:
             org_id=org_id,
             course_id=paper.course_id,
             required_nodes=required_nodes,
+            question_types=needed_types,
             limit=candidate_limit,
         )
 
@@ -288,6 +291,59 @@ class PaperService:
             explicit=paper.random_seed,
         )
         _spread_cfg = C.parse_kp_limit(config)
+        exclude_recent_days = C.parse_exclude_recent_days(config)
+        recent_ids: set[int] = set()
+        if exclude_recent_days > 0 and paper.course_id:
+            from datetime import timedelta
+
+            cutoff = timezone.now() - timedelta(days=exclude_recent_days)
+            recent_ids = set(
+                PaperItem.objects.for_org(org_id)
+                .filter(
+                    paper__course_id=paper.course_id,
+                    paper__deleted_at__isnull=True,
+                    paper__created_at__gte=cutoff,
+                )
+                .exclude(paper_id=paper_id)
+                .values_list("question_id", flat=True)
+            )
+
+        node_weights: dict[int, float] = {}
+        auto_target_nodes: list[dict[str, Any]] = []
+        classroom_id = config.get("classroom_id")
+        if is_diagnosis and classroom_id and paper.course_id:
+            from django.db.models import Avg
+            from apps.analytics.models import KnowledgeMastery
+            from apps.org.models import ClassroomStudent
+
+            stu_ids = list(
+                ClassroomStudent.objects.filter(classroom_id=int(classroom_id))
+                .values_list("student_id", flat=True)
+            )
+            if stu_ids:
+                km_rows = (
+                    KnowledgeMastery.objects.for_org(org_id)
+                    .reliable()
+                    .filter(
+                        student_id__in=stu_ids,
+                        knowledge_node__course_id=paper.course_id,
+                    )
+                    .values("knowledge_node_id", "knowledge_node__name")
+                    .annotate(avg_m=Avg("mastery"))
+                )
+                for r in km_rows:
+                    avg_m = float(r["avg_m"] or 0.5)
+                    weakness = max(0.0, 1.0 - avg_m)
+                    nid = int(r["knowledge_node_id"])
+                    node_weights[nid] = weakness
+                    auto_target_nodes.append({
+                        "node_id": nid,
+                        "node_name": r["knowledge_node__name"] or "",
+                        "avg_mastery": round(avg_m, 3),
+                    })
+                auto_target_nodes.sort(key=lambda x: x["avg_mastery"])
+                auto_target_nodes = auto_target_nodes[:5]
+
         plan = C.compose(
             config=config,
             candidates=candidates,
@@ -298,6 +354,8 @@ class PaperService:
             #   0 = 保持改之前的行为（见 `parse_kp_limit`）
             spread=_spread_cfg[0],
             max_per_node=_spread_cfg[1],
+            recent_ids=recent_ids,
+            node_weights=node_weights or None,
         )
 
         # ── 4. 落库 ──
@@ -309,7 +367,7 @@ class PaperService:
             for cand in sec.picked:
                 items.append({
                     "question_id": cand.id,
-                    "score": sec.score_each,
+                    "score": C.item_score_for(sec.type, sec.score_each, cand.blank_count),
                     "section_title": sec.title,
                 })
         if items:
@@ -334,7 +392,7 @@ class PaperService:
                     (Decimal(str(plan.total_score)) * Decimal(str(weak_quota)))
                     .quantize(Decimal("0.01"))),
                 "notes": str(rational.get("notes") or ""),
-                "target_nodes": list(rational.get("target_nodes") or []),
+                "target_nodes": list(rational.get("target_nodes") or auto_target_nodes),
             }
         if paper_update:
             paper_update["updated_at"] = timezone.now()
@@ -378,6 +436,9 @@ class PaperService:
                     "title": s.title,
                     "need": s.need,
                     "got": s.got,
+                    "total_blanks": s.total_blanks,
+                    "target_score": s.target_score,
+                    "target_blanks": s.target_blanks,
                     "score_each": s.score_each,
                     "degrade_level": s.degrade_level,
                     "effective_difficulty_range": list(s.effective_range),
@@ -400,6 +461,7 @@ class PaperService:
         course_id: int | None,
         required_nodes: tuple[int, ...],
         limit: int,
+        question_types: list[str] | None = None,
     ) -> tuple[list[Any], bool]:
         """查候选池并投影成 `composer.Candidate`。
 
@@ -419,10 +481,11 @@ class PaperService:
             org_id,
             course_id=course_id,
             node_ids=list(required_nodes) or None,
+            question_types=question_types,
         ).order_by("id")   # ★ 确定的顺序：截断才可复现
 
         rows = list(
-            qs.values_list("id", "type", "difficulty_effective")
+            qs.values_list("id", "type", "difficulty_effective", "answer", "stem_text")
             .order_by("id")[: limit + 1]
         )
         truncated = len(rows) > limit
@@ -431,22 +494,26 @@ class PaperService:
             return [], truncated
 
         ids = [r[0] for r in rows]
-        # 一次取全部题的知识点关联（避免 N+1）
+        # 分批取全部题的知识点关联（避免 N+1 且防止超长 IN 列表）
         links: dict[int, list[int]] = {}
-        for qid, node_id in (
-            QuestionKnowledge.objects.for_org(org_id)
-            .filter(question_id__in=ids, knowledge_node_id__isnull=False)
-            .values_list("question_id", "knowledge_node_id")
-        ):
-            links.setdefault(qid, []).append(node_id)
+        chunk_size = 2000
+        for start in range(0, len(ids), chunk_size):
+            chunk = ids[start: start + chunk_size]
+            for qid, node_id in (
+                QuestionKnowledge.objects.for_org(org_id)
+                .filter(question_id__in=chunk, knowledge_node_id__isnull=False)
+                .values_list("question_id", "knowledge_node_id")
+            ):
+                links.setdefault(qid, []).append(node_id)
 
         out = []
-        for qid, qtype, diff in rows:
+        for qid, qtype, diff, ans, stem in rows:
             out.append(C.Candidate(
                 id=qid,
                 type=qtype,
                 difficulty=float(diff if diff is not None else 3),
                 node_ids=tuple(links.get(qid, ())),
+                blank_count=C.blank_count_of(ans, stem, qtype),
             ))
         return out, truncated
 
@@ -523,19 +590,19 @@ class PaperService:
             .aggregate(m=Max("seq"))["m"] or 0
         )
 
-        created: list[PaperItem] = []
+        q_map = PaperService._build_snapshots_bulk(org_id, qids)
+        to_create: list[PaperItem] = []
         for it in items:
             qid = int(it["question_id"])
-            q = Question.objects.for_org(org_id).filter(pk=qid).first()
-            if q is None:
+            entry = q_map.get(qid)
+            if entry is None:
                 raise ZfError(ErrorCode.COMMON_NOT_FOUND,
                               detail=f"题目 {qid} 不存在")
-
+            q, snap, opt_order = entry
             next_seq += 1
             sec = (it.get("section_title") or section_title or "")
-            snap = PaperService._build_snapshot(q)
-            created.append(
-                PaperItem.objects.create(
+            to_create.append(
+                PaperItem(
                     org_id=org_id,
                     paper=paper,
                     question=q,
@@ -544,15 +611,12 @@ class PaperService:
                     score=Decimal(str(it.get("score", 0))),
                     snapshot_json=snap,
                     layout_flags=[],
-                    # ★ 需求 1：把老师在校对页调的配图大小带进卷面
-                    #   （空字典 = 全按原尺寸，与改造前一致）
                     figure_display_scale=_figure_scales(snap),
-                    option_order=[
-                        o.label for o in q.options.order_by("sort_order")
-                    ],
+                    option_order=opt_order,
                 )
             )
 
+        created = PaperItem.objects.bulk_create(to_create)
         paper.recalc_totals(save=True)
         return created
 
@@ -680,32 +744,242 @@ class PaperService:
 
         removed_seq = item.seq
         item.delete()
-        # 题号重排：删掉中间一题后不能留下空号
-        for later in (
-            PaperItem.objects.for_org(org_id)
-            .filter(paper_id=paper_id, seq__gt=removed_seq)
-            .order_by("seq")
-        ):
-            later.seq -= 1
-            later.save(update_fields=["seq", "updated_at"])
+        # 题号重排：两步偏移避免触碰 uq_paper_item_seq 唯一约束且恒满足 >=1 校验
+        later_qs = PaperItem.objects.for_org(org_id).filter(
+            paper_id=paper_id, seq__gt=removed_seq
+        )
+        if later_qs.exists():
+            offset = 100000
+            later_qs.update(seq=F("seq") + offset, updated_at=timezone.now())
+            PaperItem.objects.for_org(org_id).filter(
+                paper_id=paper_id, seq__gt=removed_seq + offset
+            ).update(seq=F("seq") - (offset + 1))
 
         paper.recalc_totals(save=True)
+
+    @staticmethod
+    @transaction.atomic
+    def reorder_items(
+        *,
+        org_id: int,
+        paper_id: int,
+        updates: list[dict[str, Any]],
+        operator_id: int | None = None,
+    ) -> Paper:
+        """批量重排卷面题号、分值与大题标题（仅 DRAFT）。"""
+        paper = PaperService._must_get(org_id, paper_id)
+        if paper.status != "DRAFT":
+            raise ValidationFailed(detail="已定稿的试卷不能调整顺序或分值")
+
+        existing = {
+            it.id: it
+            for it in PaperItem.objects.for_org(org_id)
+            .filter(paper_id=paper_id)
+            .order_by("seq")
+        }
+        if not existing:
+            return paper
+
+        if len(updates) != len(existing):
+            raise ValidationFailed(
+                detail=f"重排条目数（{len(updates)}）与当前卷面题数（{len(existing)}）不一致"
+            )
+
+        seen_ids: set[int] = set()
+        now = timezone.now()
+        offset = 100000
+        to_update: list[PaperItem] = []
+
+        # 先临时抬高 seq 避免唯一索引碰撞
+        PaperItem.objects.for_org(org_id).filter(paper_id=paper_id).update(
+            seq=F("seq") + offset
+        )
+
+        for new_seq, u in enumerate(updates, 1):
+            iid = int(u["item_id"])
+            if iid in seen_ids:
+                raise ValidationFailed(detail=f"重复的卷面题 id: {iid}")
+            it = existing.get(iid)
+            if it is None:
+                raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail=f"卷面题 {iid} 不存在")
+            seen_ids.add(iid)
+            it.seq = new_seq
+            if "score" in u and u["score"] is not None:
+                val = Decimal(str(u["score"])).quantize(Decimal("0.01"))
+                if val <= 0:
+                    raise ValidationFailed(detail=f"第 {new_seq} 题分值必须大于 0")
+                it.score = val
+            if "section_title" in u and u["section_title"] is not None:
+                it.section_title = str(u["section_title"])
+            it.updated_at = now
+            to_update.append(it)
+
+        PaperItem.objects.bulk_update(
+            to_update, ["seq", "score", "section_title", "updated_at"]
+        )
+        paper.recalc_totals(save=True)
+        audit_log.record(
+            A_PAPER_UPDATE, paper, operator_id, org_id=org_id,
+            before={"item_count": len(existing)},
+            after={"reordered": len(to_update), "total_score": str(paper.total_score)},
+            reason="调整卷面题目顺序与分值",
+        )
+        return paper
+
+    @staticmethod
+    @transaction.atomic
+    def replace_item(
+        *,
+        org_id: int,
+        paper_id: int,
+        item_id: int,
+        operator_id: int | None = None,
+        target_question_id: int | None = None,
+        match_reason_override: str = "",
+    ) -> dict[str, Any]:
+        """单题换题（支持指定目标题或纯算法匹配：变式 > 同知识点相近难度 > 同题型相近难度）。"""
+        from apps.paper import composer as C
+        from apps.questionbank.models import (
+            QuestionKnowledge,
+            QuestionRelation,
+            QuestionRelationType,
+        )
+
+        paper = PaperService._must_get(org_id, paper_id)
+        if paper.status != "DRAFT":
+            raise ValidationFailed(detail="已定稿的试卷不能换题")
+
+        item = (
+            PaperItem.objects.for_org(org_id)
+            .filter(pk=item_id, paper_id=paper_id)
+            .select_related("question")
+            .first()
+        )
+        if item is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="卷面题不存在")
+
+        old_q = item.question
+        qtype = (item.snapshot_json or {}).get("type") or old_q.type
+        orig_diff = float(old_q.difficulty_effective or 3.0)
+
+        pool_qs = PaperSelector.usable_questions(
+            org_id,
+            paper_id=paper_id,
+            course_id=paper.course_id,
+            question_types=[qtype],
+        )
+
+        # 1) 优先变式题
+        variant_ids = list(
+            QuestionRelation.objects.for_org(org_id)
+            .filter(
+                Q(from_question_id=old_q.id) | Q(to_question_id=old_q.id),
+                relation=QuestionRelationType.VARIANT,
+            )
+            .values_list("from_question_id", "to_question_id")
+        )
+        cand_variant_ids = {
+            qid
+            for pair in variant_ids
+            for qid in pair
+            if qid and qid != old_q.id
+        }
+
+        chosen_id: int | None = None
+        match_reason = ""
+
+        if target_question_id is not None:
+            if not pool_qs.filter(pk=target_question_id).exists():
+                raise ValidationFailed(detail=f"指定题目 {target_question_id} 不在可用候选池中或已在本卷")
+            chosen_id = int(target_question_id)
+            match_reason = match_reason_override or "指定换题"
+
+        if chosen_id is None and cand_variant_ids:
+            chosen_id = (
+                pool_qs.filter(id__in=cand_variant_ids)
+                .order_by("id")
+                .values_list("id", flat=True)
+                .first()
+            )
+            if chosen_id is not None:
+                match_reason = "同题变式"
+
+        # 2) 同知识点 + 同题型（按难度差升序）
+        node_ids = list(
+            QuestionKnowledge.objects.for_org(org_id)
+            .filter(question_id=old_q.id, knowledge_node_id__isnull=False)
+            .values_list("knowledge_node_id", flat=True)
+        )
+        if chosen_id is None and node_ids:
+            kp_rows = list(
+                pool_qs.filter(knowledge_links__knowledge_node_id__in=node_ids)
+                .distinct()
+                .values_list("id", "difficulty_effective")[:200]
+            )
+            if kp_rows:
+                kp_rows.sort(
+                    key=lambda r: (abs(float(r[1] or 3.0) - orig_diff), r[0])
+                )
+                chosen_id = kp_rows[0][0]
+                match_reason = "同知识点相近难度"
+
+        # 3) 同课程同题型（按难度差升序）
+        if chosen_id is None:
+            same_rows = list(
+                pool_qs.values_list("id", "difficulty_effective")[:200]
+            )
+            if same_rows:
+                same_rows.sort(
+                    key=lambda r: (abs(float(r[1] or 3.0) - orig_diff), r[0])
+                )
+                chosen_id = same_rows[0][0]
+                match_reason = "同题型相近难度"
+
+        if chosen_id is None:
+            raise C.CandidateInsufficientError([{
+                "type": qtype,
+                "section_title": item.section_title,
+                "need": 1,
+                "got": 0,
+                "short": 1,
+                "degrade_level": 0,
+                "question_id": old_q.id,
+                "node_ids": node_ids,
+            }])
+
+        q_map = PaperService._build_snapshots_bulk(org_id, [chosen_id])
+        new_q, snap, opt_order = q_map[chosen_id]
+        item.question = new_q
+        item.snapshot_json = snap
+        item.layout_flags = []
+        item.figure_display_scale = _figure_scales(snap)
+        item.option_order = opt_order
+        item.save(update_fields=[
+            "question", "snapshot_json", "layout_flags",
+            "figure_display_scale", "option_order", "updated_at",
+        ])
+
+        audit_log.record(
+            A_PAPER_UPDATE, paper, operator_id, org_id=org_id,
+            before={"seq": item.seq, "question_id": old_q.id},
+            after={"seq": item.seq, "question_id": new_q.id, "reason": match_reason},
+            reason=f"第 {item.seq} 题换题（{match_reason}）",
+        )
+        return {
+            "replaced_item_id": item.id,
+            "seq": item.seq,
+            "old_question_id": old_q.id,
+            "new_question_id": new_q.id,
+            "match_reason": match_reason,
+        }
 
     # ══════════════════════════════════════════════════════════
     #  ★ 快照
     # ══════════════════════════════════════════════════════════
     @staticmethod
     def _build_snapshot(q: Question) -> dict[str, Any]:
-        """构造题目快照。
-
-        **必须包含**（缺一项都会让历史试卷随题库变化）：
-          - 题干（text + html）
-          - 全部选项（含正确标记）
-          - 答案与答案解析
-          - 配图的 `asset_id` 列表
-          - 题型、难度、知识点编码
-          - 题目 `uuid` 与 `updated_at`（便于追溯快照取自哪一版）
-        """
+        """构造题目快照（内存排序/过滤以复用 prefetch_related 缓存）。"""
+        raw_opts = sorted(q.options.all(), key=lambda o: (o.sort_order, o.id))
         options = [
             {
                 "label": o.label,
@@ -714,7 +988,7 @@ class PaperService:
                 "is_correct": o.is_correct,
                 "sort_order": o.sort_order,
             }
-            for o in q.options.order_by("sort_order")
+            for o in raw_opts
         ]
         # ★★ 判断题的选项兜底（2026-10-17）：题库里有 618 道判断题
         #   **没有 `question_option` 行**（答案只存布尔值），
@@ -734,6 +1008,10 @@ class PaperService:
                 }
                 for i, (label, text) in enumerate(TRUE_FALSE_CONTENTS, 1)
             ]
+        raw_imgs = sorted(
+            (im for im in q.images.all() if im.deleted_at is None),
+            key=lambda im: (im.seq_in_question, im.id),
+        )
         images = [
             {
                 "image_id": im.id,
@@ -743,14 +1021,9 @@ class PaperService:
                 "caption": im.caption,
                 "review_status": im.review_status,
                 "figure_category": getattr(im, "figure_category", ""),
-                # ★★ 2026-11-10 需求 1：老师在校对页调的配图大小。
-                #   存在 `QuestionImage.source_ref` 里（入库时写进去的），
-                #   在这里抄进快照，再由 `_figure_scales()` 落到
-                #   `PaperItem.figure_display_scale` —— 导出只读后者的。
                 "display_scale": _figure_scale_of(im),
             }
-            for im in q.images.filter(deleted_at__isnull=True)
-            .order_by("seq_in_question")
+            for im in raw_imgs
         ]
         nodes = [
             {
@@ -759,7 +1032,7 @@ class PaperService:
                 "name": link.knowledge_node.name,
                 "is_primary": link.is_primary,
             }
-            for link in q.knowledge_links.select_related("knowledge_node")
+            for link in q.knowledge_links.all()
         ]
         subs = PaperService._snapshot_subs(q)
 
@@ -776,19 +1049,38 @@ class PaperService:
             "explanation_html": q.explanation_html,
             "images": images,
             "knowledge_nodes": nodes,
-            # ★★ 整题（2026-11-07）：快照必须带**每个小问的完整可判分数据**。
-            #   只带 `answer_text`（`(1)…(2)…` 那段文字）是不够的：
-            #   · 判分要按小问累加 → 需要每问的题型、选项、标准答案、分值；
-            #   · 历史卷子不能随题库变 → 小问必须在定稿时固化下来。
-            #   少一项的后果都不是报错，而是「判分时静默少算一问」。
             "sub_questions": subs,
             "sub_count": len(subs),
             "sub_scores": {str(r["no"]): r["score"] for r in subs},
             "difficulty_effective": str(q.difficulty_effective),
             "difficulty_band": q.difficulty_band,
             "source_type": q.source_type,
+            "option_layout": q.option_layout or "",
+            "figure_layout": q.figure_layout or "",
             "snapshot_at": timezone.now().isoformat(),
         }
+
+    @staticmethod
+    def _build_snapshots_bulk(
+        org_id: int, qids: Iterable[int],
+    ) -> dict[int, tuple[Question, dict[str, Any], list[str]]]:
+        """批量预取并构建快照，避免逐题 N+1。"""
+        unique_ids = list(dict.fromkeys(int(x) for x in qids))
+        if not unique_ids:
+            return {}
+        qs = (
+            Question.objects.for_org(org_id)
+            .filter(id__in=unique_ids)
+            .prefetch_related("options", "images", "knowledge_links__knowledge_node")
+        )
+        out: dict[int, tuple[Question, dict[str, Any], list[str]]] = {}
+        for q in qs:
+            snap = PaperService._build_snapshot(q)
+            opt_order = [
+                o.label for o in sorted(q.options.all(), key=lambda x: (x.sort_order, x.id))
+            ]
+            out[q.id] = (q, snap, opt_order)
+        return out
 
     @staticmethod
     def _snapshot_subs(q: Question) -> list[dict[str, Any]]:
@@ -825,32 +1117,25 @@ class PaperService:
     #  ★ 定稿门禁
     # ══════════════════════════════════════════════════════════
     @staticmethod
-    def check_finalize(org_id: int, paper_id: int) -> FinalizeCheck:
-        """定稿前检查（**只读**，不修改任何数据）。
+    def check_finalize(
+        org_id: int,
+        paper_id: int,
+        *,
+        paper: Paper | None = None,
+        items: list[PaperItem] | None = None,
+    ) -> FinalizeCheck:
+        """定稿前检查（**只读**，不修改任何数据）。"""
+        from apps.questionbank.models import mentions_figure
 
-        ★ 设计为独立方法的原因：前端需要在「点定稿」之前就能看到
-          问题清单（而不是点了才报错）。同时定稿流程复用同一份判据，
-          保证「前端看到的」与「后端拒绝的」完全一致。
-
-        检查项：
-          B-01 卷面无题目
-          B-02 题目状态不是 APPROVED
-          B-03 题目有未确认配图
-          B-04 题干提到图但无配图（`FIGURE.MISSING_REFERENCED`）
-          B-05 题目在题库里已被删除
-          B-06 同一题在卷内重复
-          W-01 总分与配分不符 / 配分为 0
-          W-02 有排版问题标记
-          W-03 知识点覆盖偏低
-          W-04 卷面实算总分 ≠ 期望总分（`P1-58b`）
-        """
-        paper = PaperService._must_get(org_id, paper_id)
-        items = list(
-            PaperItem.objects.for_org(org_id)
-            .filter(paper_id=paper_id)
-            .select_related("question")
-            .order_by("seq")
-        )
+        if paper is None:
+            paper = PaperService._must_get(org_id, paper_id)
+        if items is None:
+            items = list(
+                PaperItem.objects.for_org(org_id)
+                .filter(paper_id=paper_id)
+                .select_related("question")
+                .order_by("seq")
+            )
 
         total = sum(float(i.score) for i in items)
         chk = FinalizeCheck(
@@ -865,13 +1150,24 @@ class PaperService:
             ))
             return chk
 
+        qids = [it.question_id for it in items]
+        has_img_qids: set[int] = set()
+        pending_img_by_q: dict[int, list[int]] = {}
+        for qid, img_id, rstatus in (
+            QuestionImage.objects.for_org(org_id)
+            .filter(question_id__in=qids, deleted_at__isnull=True)
+            .values_list("question_id", "id", "review_status")
+        ):
+            has_img_qids.add(qid)
+            if rstatus == "PENDING":
+                pending_img_by_q.setdefault(qid, []).append(img_id)
+
         seen: dict[int, int] = {}
         for it in items:
             q = it.question
 
-            # B-05 题目已删（软删除后 `for_org` 查不到，但快照仍在）
-            live = Question.objects.for_org(org_id).filter(pk=q.id).exists()
-            if not live:
+            # B-05 题目已删（软删除后 deleted_at 非空，快照仍在）
+            if q.deleted_at is not None:
                 chk.issues.append(FinalizeIssue(
                     code="B-05", question_id=q.id,
                     detail=f"第 {it.seq} 题在题库中已被删除",
@@ -886,13 +1182,8 @@ class PaperService:
                 ))
 
             # B-03 配图未确认
-            if q.has_unconfirmed_figure:
-                pending = list(
-                    QuestionImage.objects.for_org(org_id)
-                    .filter(question=q, review_status="PENDING",
-                            deleted_at__isnull=True)
-                    .values_list("id", flat=True)
-                )
+            pending = pending_img_by_q.get(q.id)
+            if pending:
                 chk.issues.append(FinalizeIssue(
                     code="B-03", question_id=q.id,
                     detail=f"第 {it.seq} 题有 {len(pending)} 张配图未确认"
@@ -900,7 +1191,7 @@ class PaperService:
                 ))
 
             # B-04 提到图但无图
-            if q.referenced_figure_missing:
+            if q.id not in has_img_qids and mentions_figure(q.stem_text):
                 chk.issues.append(FinalizeIssue(
                     code="B-04", question_id=q.id,
                     detail=f"第 {it.seq} 题题干提到图但没有任何配图",
@@ -977,7 +1268,14 @@ class PaperService:
 
         ★ 这是第三条硬约束的落地入口。
         """
-        chk = PaperService.check_finalize(org_id, paper_id)
+        paper = PaperService._must_get(org_id, paper_id)
+        items = list(
+            PaperItem.objects.for_org(org_id)
+            .filter(paper_id=paper_id)
+            .select_related("question")
+            .order_by("seq")
+        )
+        chk = PaperService.check_finalize(org_id, paper_id, paper=paper, items=items)
         if not chk.can_finalize:
             if not force:
                 raise ZfError(
@@ -1000,14 +1298,9 @@ class PaperService:
                     detail="强制定稿必须填写理由（会记入审计）"
                 )
 
-        # ★ 21 文档任务六：发布前覆盖体检。
-        #   与 `check_finalize` 是**两套不同的门**：
-        #     check_finalize  判「这张卷本身完整吗」（配图、答案、配分）
-        #     coverage        判「这张卷的考点结构对不对」（覆盖、超纲、重复）
-        #   两者都必须过；`force` 一次跳过两套，理由一条审计覆盖。
         from apps.paper.coverage import check_paper_coverage
 
-        cov = check_paper_coverage(org_id, paper_id)
+        cov = check_paper_coverage(org_id, paper_id, paper=paper, items=items)
         if not cov["can_publish"]:
             if not force:
                 detail = "；".join(
@@ -1022,18 +1315,27 @@ class PaperService:
                     detail="体检有阻断项，强制发布必须填写理由（会记入审计）"
                 )
 
-        paper = PaperService._must_get(org_id, paper_id)
         before = {"status": paper.status}
 
-        # 定稿瞬间刷新快照：把教师审核后的最终版写进卷面，
-        # 此后题库再改也不会影响这份卷子
-        for it in PaperItem.objects.for_org(org_id).filter(paper_id=paper_id):
-            it.snapshot_json = PaperService._build_snapshot(it.question)
-            it.save(update_fields=["snapshot_json", "updated_at"])
+        # 定稿瞬间批量刷新快照：把教师审核后的最终版写进卷面
+        q_map = PaperService._build_snapshots_bulk(
+            org_id, [it.question_id for it in items]
+        )
+        now = timezone.now()
+        to_update: list[PaperItem] = []
+        for it in items:
+            entry = q_map.get(it.question_id)
+            if entry is not None:
+                it.snapshot_json = entry[1]
+                it.updated_at = now
+                to_update.append(it)
+        if to_update:
+            PaperItem.objects.bulk_update(to_update, ["snapshot_json", "updated_at"])
 
         paper.status = "FINALIZED"
-        paper.finalized_at = timezone.now()
-        paper.recalc_totals(save=False)
+        paper.finalized_at = now
+        paper.total_score = sum((i.score for i in items), Decimal("0")).quantize(Decimal("0.01"))
+        paper.item_count = len(items)
         paper.save(update_fields=["status", "finalized_at", "total_score",
                                   "item_count", "updated_at"])
 
@@ -1064,12 +1366,23 @@ class PaperService:
                 detail="已定稿的试卷不允许刷新快照。"
                        "如题目有更新请复制为新卷重新定稿"
             )
-        n = 0
-        for it in PaperItem.objects.for_org(org_id).filter(paper_id=paper_id):
-            it.snapshot_json = PaperService._build_snapshot(it.question)
-            it.save(update_fields=["snapshot_json", "updated_at"])
-            n += 1
-        return n
+        items = list(PaperItem.objects.for_org(org_id).filter(paper_id=paper_id))
+        if not items:
+            return 0
+        q_map = PaperService._build_snapshots_bulk(
+            org_id, [it.question_id for it in items]
+        )
+        now = timezone.now()
+        to_update: list[PaperItem] = []
+        for it in items:
+            entry = q_map.get(it.question_id)
+            if entry is not None:
+                it.snapshot_json = entry[1]
+                it.updated_at = now
+                to_update.append(it)
+        if to_update:
+            PaperItem.objects.bulk_update(to_update, ["snapshot_json", "updated_at"])
+        return len(to_update)
 
     # ══════════════════════════════════════════════════════════
     #  配分建议与总分校验（`P1-58b`）
@@ -1089,6 +1402,7 @@ class PaperService:
         `target_total` 不传时用 `paper.target_total_score`；
         两者都没有则返回 `needs_target=True`（前端提示先填目标分）。
         """
+        from apps.paper import composer as C
         from apps.paper.scoring import suggest_allocation
 
         paper = PaperService._must_get(org_id, paper_id)
@@ -1103,29 +1417,38 @@ class PaperService:
         )
         # 按 (大题标题, 题型) 聚合：同一大题内题型一致，用它分组最贴近老师的认知
         groups: dict[tuple[str, str], list[PaperItem]] = {}
+        seq_units: dict[int, int] = {}
         for it in items:
             q = it.question
-            qtype = (it.snapshot_json or {}).get("type") or q.type
+            snap = it.snapshot_json or {}
+            qtype = snap.get("type") or q.type
             key = (it.section_title or "未分节", qtype)
             groups.setdefault(key, []).append(it)
+            seq_units[it.seq] = C.blank_count_of(
+                snap.get("answer") if snap.get("answer") is not None else q.answer,
+                snap.get("stem_text") or q.stem_text,
+                qtype,
+            )
 
-        sections = [
-            {
+        sections = []
+        for k, v in groups.items():
+            qtype = k[1]
+            unit_total = sum(seq_units.get(x.seq, 1) for x in v)
+            cur_sub = float(sum(x.score for x in v))
+            sections.append({
                 "section_title": k[0],
-                "type": k[1],
+                "type": qtype,
                 "count": len(v),
-                # ★ 现有单位分值：取该组**首个**题的（同组通常同分）
-                "current_score": float(v[0].score) if v else None,
-                "current_subtotal": float(sum(x.score for x in v)),
-                # ★★ 该组的**卷面题号**列表 ——
-                #    前端要把它与控制建议对齐才能「一键写入配分」。
-                #    ★ 不给这个，前端只知道「20 道单选建议 2.5 分」，
-                #      不知道那 20 道是哪几个题号 → 无法构造
-                #      `{seq: score}` 去调 apply 端点。
+                "unit_count": unit_total,
+                # ★ 现有单位分值：填空题取每空均分，其余取首题分值
+                "current_score": (
+                    round(cur_sub / unit_total, 2)
+                    if qtype == "FILL_BLANK" and unit_total > 0
+                    else (float(v[0].score) if v else None)
+                ),
+                "current_subtotal": cur_sub,
                 "seqs": [x.seq for x in v],
-            }
-            for k, v in groups.items()
-        ]
+            })
 
         actual = Decimal(str(sum(float(i.score) for i in items))
                          ).quantize(Decimal("0.01"))
@@ -1140,28 +1463,24 @@ class PaperService:
             }
 
         plan = suggest_allocation(
-            sections=[{"type": s["type"], "count": s["count"],
-                       "current_score": s["current_score"]}
-                      for s in sections],
+            sections=[{
+                "type": s["type"],
+                "count": s["unit_count"] if s["type"] == "FILL_BLANK" else s["count"],
+                "current_score": s["current_score"],
+            } for s in sections],
             target_total=target,
         )
 
-        # ★★ 把「按题型的建议」**展开成逐题分值**（`{题号: 分值}`）。
-        #
-        #   前端「一键按建议写入」需要的就是这个 ——
-        #   否则它只知道「20 道单选建议 2.5 分」，
-        #   不知道那 20 道是哪几个题号，无法调 apply 端点。
-        #
-        #   ★ 展开在**后端**做，因为只有后端同时知道
-        #     「建议方案」与「每个题型包含哪些题号」。
-        #     让前端自己对齐等于把同一份映射算两遍（会不一致）。
+        # ★★ 把「按题型的建议」展开成逐题分值（`{题号: 分值}`）：
+        #    填空题每题分值 = 建议每空分值 × 该题空数。
         by_type: dict[str, list[int]] = {}
         for s in sections:
             by_type.setdefault(s["type"], []).extend(s["seqs"])
         expanded: dict[str, str] = {}
         for a in plan.allocations:
             for seq in by_type.get(a.type, []):
-                expanded[str(seq)] = str(a.suggested_score)
+                u = seq_units.get(seq, 1) if a.type == "FILL_BLANK" else 1
+                expanded[str(seq)] = str((a.suggested_score * u).quantize(Decimal("0.01")))
 
         return {
             "paper_id": paper_id,
@@ -1183,6 +1502,7 @@ class PaperService:
                 {
                     "type": a.type,
                     "count": a.count,
+                    "unit": "空" if a.type == "FILL_BLANK" else "题",
                     "weight": a.weight,
                     "suggested_score": str(a.suggested_score),
                     "subtotal": str(a.subtotal),
@@ -1250,7 +1570,8 @@ class PaperService:
         items = {it.seq: it
                  for it in PaperItem.objects.for_org(org_id)
                  .filter(paper_id=paper_id)}
-        changed = 0
+        dirty_items: list[PaperItem] = []
+        now = timezone.now()
         for seq, sc in scores.items():
             it = items.get(int(seq))
             if it is None:
@@ -1262,8 +1583,11 @@ class PaperService:
                 )
             if it.score != val:
                 it.score = val
-                it.save(update_fields=["score", "updated_at"])
-                changed += 1
+                it.updated_at = now
+                dirty_items.append(it)
+        if dirty_items:
+            PaperItem.objects.bulk_update(dirty_items, ["score", "updated_at"])
+        changed = len(dirty_items)
 
         paper.recalc_totals(save=True)
         audit_log.record(
@@ -1330,27 +1654,199 @@ class PaperService:
             created_by_id=created_by_id,
         )
 
-        for it in (
+        src_items = list(
             PaperItem.objects.for_org(org_id)
             .filter(paper_id=paper_id)
             .order_by("seq")
-        ):
-            PaperItem.objects.create(
-                org_id=org_id,
-                paper=dst,
-                question=it.question,
-                section_title=it.section_title,
-                seq=it.seq,
-                score=it.score,
-                snapshot_json=it.snapshot_json,
-                layout_flags=it.layout_flags,
-                figure_display_scale=it.figure_display_scale,
-                option_order=it.option_order,
-                group_key=it.group_key,
-            )
+        )
+        if src_items:
+            PaperItem.objects.bulk_create([
+                PaperItem(
+                    org_id=org_id,
+                    paper=dst,
+                    question_id=it.question_id,
+                    section_title=it.section_title,
+                    seq=it.seq,
+                    score=it.score,
+                    snapshot_json=it.snapshot_json,
+                    layout_flags=it.layout_flags,
+                    figure_display_scale=it.figure_display_scale,
+                    option_order=it.option_order,
+                    group_key=it.group_key,
+                )
+                for it in src_items
+            ])
 
         dst.recalc_totals(save=True)
         return dst
+
+    @staticmethod
+    @transaction.atomic
+    def generate_variant_paper(
+        *,
+        org_id: int,
+        paper_id: int,
+        variant_label: str = "B",
+        title: str = "",
+        created_by_id: int | None = None,
+    ) -> dict[str, Any]:
+        """基于既有试卷一键生成等值 B 卷（同题型、同知识点、相近难度，优先题库变式）。"""
+        from apps.questionbank.models import (
+            QuestionKnowledge,
+            QuestionRelation,
+            QuestionRelationType,
+        )
+
+        dst = PaperService.duplicate_paper(
+            org_id=org_id,
+            paper_id=paper_id,
+            variant_label=variant_label or "B",
+            title=title,
+            share_group=True,
+            created_by_id=created_by_id,
+        )
+        dst_items = list(
+            PaperItem.objects.for_org(org_id)
+            .filter(paper_id=dst.id)
+            .select_related("question")
+            .order_by("seq")
+        )
+        if not dst_items:
+            return {
+                "paper_id": dst.id,
+                "variant_label": dst.variant_label,
+                "total_items": 0,
+                "replaced_count": 0,
+                "variant_matched_count": 0,
+                "kp_matched_count": 0,
+                "kept_count": 0,
+            }
+
+        orig_qids = [it.question_id for it in dst_items if it.question_id]
+        used_ids: set[int] = set(orig_qids)
+        needed_types = sorted({
+            (it.snapshot_json or {}).get("type") or it.question.type
+            for it in dst_items
+        })
+
+        pool_rows = list(
+            PaperSelector.usable_questions(
+                org_id,
+                course_id=dst.course_id,
+                exclude_question_ids=used_ids,
+                question_types=needed_types,
+            )
+            .values_list("id", "type", "difficulty_effective")[:5000]
+        )
+        pool_ids = [r[0] for r in pool_rows]
+        pool_kp: dict[int, set[int]] = {}
+        if pool_ids:
+            for qid, nid in QuestionKnowledge.objects.for_org(org_id).filter(
+                question_id__in=pool_ids, knowledge_node_id__isnull=False
+            ).values_list("question_id", "knowledge_node_id"):
+                pool_kp.setdefault(qid, set()).add(nid)
+
+        orig_kp: dict[int, set[int]] = {}
+        for qid, nid in QuestionKnowledge.objects.for_org(org_id).filter(
+            question_id__in=orig_qids, knowledge_node_id__isnull=False
+        ).values_list("question_id", "knowledge_node_id"):
+            orig_kp.setdefault(qid, set()).add(nid)
+
+        variant_map: dict[int, list[int]] = {}
+        for fq, tq in QuestionRelation.objects.for_org(org_id).filter(
+            Q(from_question_id__in=orig_qids) | Q(to_question_id__in=orig_qids),
+            relation=QuestionRelationType.VARIANT,
+        ).values_list("from_question_id", "to_question_id"):
+            if fq in orig_qids and tq not in used_ids:
+                variant_map.setdefault(fq, []).append(tq)
+            if tq in orig_qids and fq not in used_ids:
+                variant_map.setdefault(tq, []).append(fq)
+
+        by_type_pool: dict[str, list[tuple[int, float]]] = {}
+        for qid, qt, diff in pool_rows:
+            by_type_pool.setdefault(qt, []).append((qid, float(diff or 3.0)))
+
+        replacements: dict[int, int] = {}
+        variant_cnt = 0
+        kp_cnt = 0
+        kept_cnt = 0
+
+        for it in dst_items:
+            old_qid = it.question_id
+            qtype = (it.snapshot_json or {}).get("type") or it.question.type
+            orig_diff = float(it.question.difficulty_effective or 3.0)
+            chosen: int | None = None
+
+            for vid in variant_map.get(old_qid, ()):
+                if vid not in used_ids and any(qid == vid for qid, _ in by_type_pool.get(qtype, ())):
+                    chosen = vid
+                    variant_cnt += 1
+                    break
+
+            if chosen is None:
+                okp = orig_kp.get(old_qid, set())
+                cands = [
+                    (abs(d - orig_diff), qid)
+                    for qid, d in by_type_pool.get(qtype, ())
+                    if qid not in used_ids and (not okp or (pool_kp.get(qid, set()) & okp))
+                ]
+                if cands:
+                    cands.sort()
+                    chosen = cands[0][1]
+                    kp_cnt += 1
+
+            if chosen is None:
+                cands = [
+                    (abs(d - orig_diff), qid)
+                    for qid, d in by_type_pool.get(qtype, ())
+                    if qid not in used_ids
+                ]
+                if cands:
+                    cands.sort()
+                    chosen = cands[0][1]
+
+            if chosen is not None:
+                used_ids.add(chosen)
+                replacements[it.id] = chosen
+            else:
+                kept_cnt += 1
+
+        if replacements:
+            q_map = PaperService._build_snapshots_bulk(org_id, list(replacements.values()))
+            for it in dst_items:
+                new_qid = replacements.get(it.id)
+                if new_qid is None:
+                    continue
+                new_q, snap, opt_order = q_map[new_qid]
+                it.question = new_q
+                it.snapshot_json = snap
+                it.layout_flags = []
+                it.figure_display_scale = _figure_scales(snap)
+                it.option_order = opt_order
+            PaperItem.objects.bulk_update(
+                [it for it in dst_items if it.id in replacements],
+                ["question", "snapshot_json", "layout_flags", "figure_display_scale", "option_order", "updated_at"],
+            )
+            dst.recalc_totals(save=True)
+
+        audit_log.record(
+            A_PAPER_CREATE, dst, created_by_id, org_id=org_id,
+            after={
+                "source_paper_id": paper_id,
+                "variant_label": dst.variant_label,
+                "replaced_count": len(replacements),
+            },
+            reason=f"基于试卷 #{paper_id} 生成等值 {dst.variant_label} 卷",
+        )
+        return {
+            "paper_id": dst.id,
+            "variant_label": dst.variant_label,
+            "total_items": len(dst_items),
+            "replaced_count": len(replacements),
+            "variant_matched_count": variant_cnt,
+            "kp_matched_count": kp_cnt,
+            "kept_count": kept_cnt,
+        }
 
     # ══════════════════════════════════════════════════════════
     #  内部

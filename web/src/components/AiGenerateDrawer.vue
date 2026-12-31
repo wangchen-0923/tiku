@@ -52,7 +52,15 @@ import * as Tasks from '@/api/tasks'
 import type { TaskRunDetail } from '@/api/tasks'
 import MathText from './MathText.vue'
 
-const props = defineProps<{ modelValue: boolean }>()
+const props = defineProps<{
+  modelValue: boolean
+  presetCourseId?: number
+  presetNodeIds?: number[]
+  presetQuestionType?: string
+  presetCount?: number
+  presetDifficulty?: number | null
+  targetPaperId?: number
+}>()
 const emit = defineEmits<{
   'update:modelValue': [v: boolean]
   /** 有新题落库（父组件据此刷新列表） */
@@ -61,6 +69,8 @@ const emit = defineEmits<{
   'open-question': [id: number]
   /** 请求父组件切到「草稿」视图（草稿不参与组卷，默认列表看不到） */
   'show-drafts': []
+  /** 审核通过并加入目标试卷 */
+  'adopt-to-paper': [payload: { questionId: number; questionType: string }]
 }>()
 
 const router = useRouter()
@@ -87,6 +97,35 @@ const form = reactive({
   difficulty: null as number | null,
   stemHint: '',
 })
+
+const useExamLearning = ref(true)
+const examLearningCtx = ref<import('@/api/exam').ExamLearningContext | null>(null)
+const examPreviewOpen = ref(false)
+
+async function refreshExamLearningContext(): Promise<void> {
+  if (!visible.value || !courseId.value) {
+    examLearningCtx.value = null
+    return
+  }
+  try {
+    const { getExamLearningContext } = await import('@/api/exam')
+    examLearningCtx.value = await getExamLearningContext({
+      course_id: courseId.value,
+      node_ids: nodeIds.value,
+      question_type: form.questionType,
+      limit: 3,
+    })
+  } catch {
+    examLearningCtx.value = null
+  }
+}
+
+watch(
+  [visible, courseId, () => nodeIds.value.slice(), () => form.questionType],
+  () => {
+    void refreshExamLearningContext()
+  },
+)
 
 const phase = ref<Phase>('form')
 const submitting = ref(false)
@@ -180,12 +219,24 @@ const disabledReason = computed(() => {
 
 // ★ 打开抽屉时初始化。**每次打开都重新查可用性** ——
 //   老师可能在两次打开之间刚补了几条知识库内容。
+let applyingPreset = false
+
 watch(visible, async (v) => {
   if (!v) return
   resetState()
+  if (props.presetCourseId) {
+    applyingPreset = true
+    courseId.value = props.presetCourseId
+  }
   await loadCourses()
   await loadNodes()
   await loadAvailability()
+  if (props.presetNodeIds?.length) {
+    const valid = new Set(nodes.value.map((n) => n.id))
+    const picked = props.presetNodeIds.filter((id) => valid.has(id)).slice(0, NODE_LIMIT_HINT)
+    if (picked.length) nodeIds.value = picked
+  }
+  applyingPreset = false
 })
 
 function resetState(): void {
@@ -196,14 +247,47 @@ function resetState(): void {
   gate.value = null
   errorMsg.value = ''
   timedOut.value = false
+  adoptedIds.value = new Set()
+  adoptingId.value = null
   nodeIds.value = []
-  form.questionType = 'SINGLE_CHOICE'
-  form.count = 3
-  form.difficulty = null
+  form.questionType = props.presetQuestionType || 'SINGLE_CHOICE'
+  form.count = Math.min(10, Math.max(1, Number(props.presetCount || 3)))
+  form.difficulty = props.presetDifficulty ?? null
   form.stemHint = ''
 }
 
+const adoptedIds = ref<Set<number>>(new Set())
+const adoptingId = ref<number | null>(null)
+
+async function adoptToPaper(c: GeneratedQuestion): Promise<void> {
+  if (!props.targetPaperId || adoptedIds.value.has(c.question_id)) return
+  if (c.figure) {
+    ElMessage.warning('该题需要配图，请先点击题目去详情页配图并确认后再入卷')
+    openQuestion(c.question_id)
+    return
+  }
+  adoptingId.value = c.question_id
+  try {
+    await Q.approveQuestion(c.question_id, {
+      action: 'APPROVE',
+      reason: '组卷缺口审核入卷',
+    })
+    const next = new Set(adoptedIds.value)
+    next.add(c.question_id)
+    adoptedIds.value = next
+    emit('adopt-to-paper', {
+      questionId: c.question_id,
+      questionType: form.questionType,
+    })
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '审核或入卷失败')
+  } finally {
+    adoptingId.value = null
+  }
+}
+
 watch(courseId, async () => {
+  if (applyingPreset) return
   nodeIds.value = []
   await loadNodes()
   await loadAvailability()
@@ -263,6 +347,7 @@ async function submit(): Promise<void> {
       count: form.count,
       difficulty: form.difficulty,
       stemHint: form.stemHint.trim(),
+      useExamLearning: useExamLearning.value,
     })
     inlineResult.value = r
 
@@ -390,6 +475,7 @@ interface Outcome {
   queued: boolean
   /** 需要额外说明的话（回退同步 / worker 丢失） */
   note: string
+  examLearning?: Ai.GenerateResult['exam_learning']
 }
 
 const NO_FIGURE = { stem: 0, option: 0, undeclared: 0, unknown: 0 }
@@ -428,6 +514,7 @@ function fromTask(t: TaskRunDetail | null): Outcome {
     error: String(t?.error ?? ''),
     queued: true,
     note: '',
+    examLearning: r.exam_learning as Ai.GenerateResult['exam_learning'] | undefined,
   }
 }
 
@@ -450,6 +537,7 @@ const outcome = computed<Outcome | null>(() => {
       note: r.dispatch_fallback
         ? `队列不可用，已改为同步生成：${r.dispatch_fallback}`
         : '',
+      examLearning: r.exam_learning,
     }
   }
   return fromTask(task.value)
@@ -788,6 +876,43 @@ function costText(cost: number): string {
         />
       </el-form-item>
 
+      <el-form-item label="真题学习">
+        <div style="display: flex; flex-direction: column; gap: 6px; width: 100%">
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+            <el-switch v-model="useExamLearning" />
+            <span v-if="examLearningCtx" style="font-size: 13px; color: var(--el-text-color-regular)">
+              <template v-if="examLearningCtx.exemplars.length">
+                命中 {{ examLearningCtx.exemplars.length }} 道真题范例 · 规范已启用
+              </template>
+              <template v-else>
+                暂无已校真题 · 按命题规范
+              </template>
+            </span>
+            <el-button
+              v-if="useExamLearning && examLearningCtx?.exemplars.length"
+              link
+              type="primary"
+              size="small"
+              @click="examPreviewOpen = !examPreviewOpen"
+            >
+              {{ examPreviewOpen ? '收起范例' : '查看范例' }}
+            </el-button>
+          </div>
+          <div
+            v-if="useExamLearning && examPreviewOpen && examLearningCtx?.exemplars.length"
+            style="border: 1px solid var(--el-border-color-lighter); border-radius: 8px; padding: 8px 10px; font-size: 12px; display: flex; flex-direction: column; gap: 6px; background: var(--el-fill-color-blank)"
+          >
+            <div v-for="ex in examLearningCtx.exemplars" :key="ex.id">
+              <b>{{ ex.year ? `${ex.year}年 ` : '' }}{{ ex.paper_title }} #{{ ex.seq }}</b>
+              <span v-if="ex.is_exemplar" style="color: #b45309; margin-left: 6px">★标杆</span>
+              <div style="color: var(--el-text-color-secondary); margin-top: 2px">
+                {{ ex.stem_text.slice(0, 90) }}{{ ex.stem_text.length > 90 ? '…' : '' }}
+              </div>
+            </div>
+          </div>
+        </div>
+      </el-form-item>
+
       <el-alert
         v-if="errorMsg"
         type="error"
@@ -819,6 +944,13 @@ function costText(cost: number): string {
         :title="verdict.title"
         :description="verdict.detail"
       />
+
+      <div v-if="outcome?.examLearning?.used" class="ai-hint ai-hint--note">
+        已参考 {{ outcome.examLearning.exemplar_count }} 道真题范例<template v-if="outcome.examLearning.spec_used">与命题规范</template>
+        <template v-if="outcome.examLearning.anti_copy_rejected > 0">
+          （拦截 {{ outcome.examLearning.anti_copy_rejected }} 道高相似度题目）
+        </template>
+      </div>
 
       <div v-if="figureHintText" class="ai-hint ai-hint--note">
         {{ figureHintText }}
@@ -872,6 +1004,21 @@ function costText(cost: number): string {
             {{ c.figure.text }}
           </el-tag>
           <span class="ai-item__conf zf-dim">置信 {{ confPct(c.confidence) }}</span>
+          <template v-if="targetPaperId">
+            <el-tag v-if="adoptedIds.has(c.question_id)" size="small" type="success">
+              已入卷
+            </el-tag>
+            <el-button
+              v-else
+              size="small"
+              type="primary"
+              link
+              :loading="adoptingId === c.question_id"
+              @click.stop="adoptToPaper(c)"
+            >
+              通过并入卷
+            </el-button>
+          </template>
         </div>
       </div>
 

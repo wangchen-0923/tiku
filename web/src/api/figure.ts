@@ -24,6 +24,7 @@ export interface Paged<T> {
 
 export type FigureRole = 'CORRECT' | 'DISTRACTOR' | 'NEUTRAL'
 export type ViewKind = 'FRONT' | 'TOP' | 'LEFT' | 'SECTION' | 'AXONO'
+export type OptionalViewKind = ViewKind | ''
 export type LifecycleStatus = 'DRAFT' | 'ACTIVE' | 'ARCHIVED'
 export type DefectKind =
   | 'MISSING_LINE'
@@ -49,7 +50,7 @@ export interface FigureAsset {
   title: string
   figure_type: string
   figure_type_display: string
-  view_kind: ViewKind
+  view_kind: OptionalViewKind
   view_kind_display: string
   /** 这张图画的是什么形体；为空表示未标注（不做族一致性校验） */
   subject_shape: string
@@ -65,6 +66,8 @@ export interface FigureAsset {
   height: number | null
   /** 原图字节数，用于提示「这张是原图，加载慢」 */
   byte_size: number | null
+  /** 已被多少道题目引用 */
+  question_count: number
   tags: string[]
   question_types: string[]
   family: number | null
@@ -103,6 +106,9 @@ export interface FigureFamily {
   status: LifecycleStatus
   note: string
   course_id: number
+  created_by_id: number | null
+  created_by_name: string
+  can_edit?: boolean
   completeness: Completeness
   created_at: string
   updated_at: string
@@ -210,8 +216,8 @@ export function createFigure(body: {
   asset_id: number
   course_id: number
   title: string
-  figure_type: string
-  view_kind: ViewKind
+  figure_type?: string
+  view_kind?: OptionalViewKind
   subject_shape?: string
   complexity?: number
   tags?: string[]
@@ -229,6 +235,7 @@ export function updateFigure(
   body: Partial<{
     title: string
     figure_type: string
+    view_kind: OptionalViewKind
     complexity: number
     tags: string[]
     question_types: string[]
@@ -306,15 +313,15 @@ export function deleteAnnotation(figureId: number, annotationId: number) {
 // ── 图族 ──────────────────────────────────────────────────────
 
 /** 管理用列表：**含半成品**，每条带 `completeness`。 */
-export function listFamilies(params: { status?: LifecycleStatus } = {}) {
+export function listFamilies(params: { course_id?: number; status?: LifecycleStatus } = {}) {
   return http.get<FigureFamily[]>('/api/v1/figures/families/', params)
 }
 
 /** 出 F3 题时的可选项：只含够 1 正 3 错的族。 */
-export function listFamilyCandidates(nodeId?: number) {
+export function listFamilyCandidates(params: { course_id?: number; node_id?: number } = {}) {
   return http.get<FamilyCandidate[]>('/api/v1/figures/families/', {
     usable: 1,
-    node_id: nodeId,
+    ...params,
   })
 }
 
@@ -339,6 +346,9 @@ export interface FamilyDetail {
   course_id: number
   note: string
   knowledge_node_id: number | null
+  created_by_id: number | null
+  created_by_name: string
+  can_edit?: boolean
   members: FamilyMember[]
   completeness: Completeness
 }
@@ -426,12 +436,37 @@ export function updateFamilyMember(
 
 // ── 选项组（F3）────────────────────────────────────────────────
 
+export interface PreviewSlot {
+  label: 'A' | 'B' | 'C' | 'D'
+  figure_id: number
+  asset_id: number
+  title: string
+  is_correct: boolean
+  width: number | null
+  height: number | null
+}
+
+/** 只读抽取 4 个选项槽位（不写库，避免取消建题留下孤儿行）。 */
+export function previewOptionSet(body: {
+  family_id: number
+  arrangement?: 'FIXED' | 'SHUFFLE'
+  distractor_kinds?: DefectKind[]
+}) {
+  return http.post<{
+    family_id: number
+    family_name: string
+    arrangement: 'FIXED' | 'SHUFFLE'
+    slots: PreviewSlot[]
+  }>('/api/v1/figures/option-sets/preview/', body)
+}
+
 /** 按族生成 A~D 四个槽位。★ 族不完整会返回 409，**不会**「有几张绑几张」。 */
 export function buildOptionSet(body: {
   family_id: number
   question_id?: number
   arrangement?: 'FIXED' | 'SHUFFLE'
   distractor_kinds?: DefectKind[]
+  slots?: OptionSlot[]
 }) {
   return http.post<FigureOptionSet>('/api/v1/figures/option-sets/', body)
 }
@@ -440,4 +475,80 @@ export function getOptionSetImages(optionSetId: number) {
   return http.get<{ option_set_id: number; rows: QuestionImageRow[] }>(
     `/api/v1/figures/option-sets/${optionSetId}/images/`,
   )
+}
+
+// ── 一键收录 & 智能推荐 ───────────────────────────────────────
+
+export function collectFigure(body: {
+  asset_id: number
+  course_id: number
+  title: string
+  figure_type?: string
+  view_kind?: OptionalViewKind
+  subject_shape?: string
+  node_ids?: number[]
+  source_type?: string
+}) {
+  return http.post<{ figure: FigureAsset; already_existed: boolean }>(
+    '/api/v1/figures/assets/collect/',
+    body,
+  )
+}
+
+export function getCollectedFigureMap(assetIds: number[]) {
+  if (!assetIds.length) return Promise.resolve({ collected: {} as Record<string, number> })
+  return http.get<{ collected: Record<string, number> }>(
+    '/api/v1/figures/assets/collected-map/',
+    { asset_ids: assetIds.join(',') },
+  )
+}
+
+export interface RecommendedAsset {
+  id: number
+  asset_id: number
+  title: string
+  figure_type: string
+  figure_type_display: string
+  view_kind: OptionalViewKind
+  view_kind_display: string
+  subject_shape: string
+  width: number | null
+  height: number | null
+  score: number
+  match_reasons: string[]
+}
+
+export interface RecommendedFamily {
+  id: number
+  name: string
+  view_kind: ViewKind
+  view_kind_display: string
+  subject_shape: string
+  score: number
+  match_reasons: string[]
+  members: Array<{
+    id: number
+    asset_id: number
+    title: string
+    family_role: FigureRole | ''
+    width: number | null
+    height: number | null
+  }>
+}
+
+export function recommendFigures(params: {
+  question_id?: number
+  course_id?: number
+  node_id?: number
+  kind?: string
+  figure_type?: string
+  view_kind?: string
+  subject_shape?: string
+  description?: string
+}) {
+  return http.get<{
+    spec: Record<string, unknown> | null
+    assets: RecommendedAsset[]
+    families: RecommendedFamily[]
+  }>('/api/v1/figures/recommend/', params)
 }

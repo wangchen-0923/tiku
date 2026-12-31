@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from django.db.models import Count
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -25,15 +26,16 @@ from apps.common.exceptions import ErrorCode, ZfError
 from apps.common.pagination import StandardPagination
 from apps.common.permissions import IsTeacherAccount
 from apps.common.responses import created, ok
-from apps.common.scoping import assert_content_writable
+from apps.common.scoping import assert_content_writable, can_write_content
 
-from .models import FigureAsset, FigureFamily, FigureOptionSet, LifecycleStatus
+from .models import FigureAsset, FigureFamily, FigureOptionSet, FigureType, LifecycleStatus
 from .selectors import FigureLibrary, FigureSearchInput
 from .serializers import (
     FamilyMemberAddSerializer,
     FamilyMemberPatchSerializer,
     FigureAnnotationSerializer,
     FigureAnnotationUpsertSerializer,
+    FigureAssetCollectSerializer,
     FigureAssetCreateSerializer,
     FigureAssetSerializer,
     FigureAssetUpdateSerializer,
@@ -117,9 +119,27 @@ class FigureAssetListCreateView(APIView):
         qs = FigureLibrary.search(org_id=org_id, cond=cond)
         paginator = StandardPagination()
         page = paginator.paginate_queryset(qs, request, view=self)
+        file_ids = [a.file_id for a in page]
+        question_counts: dict[int, int] = {}
+        if file_ids:
+            from apps.questionbank.models import QuestionImage
+
+            question_counts = {
+                row["asset_id"]: row["n"]
+                for row in (
+                    QuestionImage.objects.filter(
+                        deleted_at__isnull=True, asset_id__in=file_ids
+                    )
+                    .values("asset_id")
+                    .annotate(n=Count("question_id", distinct=True))
+                )
+            }
         return paginator.get_paginated_response(
             FigureAssetSerializer(
-                page, many=True, context={"request": request}).data
+                page,
+                many=True,
+                context={"request": request, "question_counts": question_counts},
+            ).data
         )
 
     def post(self, request: Request) -> Response:
@@ -132,8 +152,8 @@ class FigureAssetListCreateView(APIView):
             course_id=v["course_id"],
             asset_id=v["asset_id"],
             title=v["title"],
-            figure_type=v["figure_type"],
-            view_kind=v["view_kind"],
+            figure_type=v.get("figure_type") or FigureType.OTHER,
+            view_kind=v.get("view_kind") or "",
             subject_shape=v.get("subject_shape") or "",
             complexity=v.get("complexity", 1),
             tags=v.get("tags") or [],
@@ -210,8 +230,14 @@ class FigureAssetDetailView(APIView):
         _writable(request, obj, "图片")
         s = FigureAssetUpdateSerializer(data=request.data, partial=True)
         s.is_valid(raise_exception=True)
-        for k, v in dict(s.validated_data).items():
-            setattr(obj, k, v)
+        v = dict(s.validated_data)
+        if "view_kind" in v and v["view_kind"] != obj.view_kind and obj.family_id is not None:
+            raise ZfError(
+                ErrorCode.FIGURE_FAMILY_MISMATCH,
+                detail="该图已在图族中，不能修改视图种类 —— 请先从图族移除",
+            )
+        for k, val in v.items():
+            setattr(obj, k, val)
         obj.full_clean()
         obj.save()
         return ok(
@@ -333,6 +359,7 @@ class FigureAnnotationView(APIView):
         obj = FigureAsset.objects.for_org(_org_id(request)).filter(pk=pk).first()
         if obj is None:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="图片不存在")
+        _writable(request, obj, "图片")
         annotation_id = _int(request.query_params.dict(), "annotation_id")
         if not annotation_id:
             raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR, detail="缺少 annotation_id")
@@ -353,25 +380,35 @@ class FigureFamilyListCreateView(APIView):
     def get(self, request: Request) -> Response:
         org_id = _org_id(request)
         q = request.query_params
+        course_id = _int(q, "course_id")
         if q.get("usable") == "1":
             return ok(
                 FigureLibrary.family_candidates(
-                    org_id=org_id, node_id=_int(q, "node_id")
+                    org_id=org_id, node_id=_int(q, "node_id"), course_id=course_id
                 )
             )
         qs = (
             FigureFamily.objects.for_org(org_id)
             .filter(deleted_at__isnull=True)
+            .select_related("created_by")
+            .with_counts()
             .order_by("name")
         )
+        if course_id:
+            qs = qs.filter(course_id=course_id)
         if q.get("status"):
             qs = qs.filter(status=q["status"])
         rows = list(qs)
-        # ★ 一次算完整页，不 N+1
         payload = []
         for fam in rows:
-            data = FigureFamilySerializer(fam).data
-            data["completeness"] = FigureFamilyService.completeness(family=fam)
+            data = FigureFamilySerializer(fam, context={"request": request}).data
+            data["completeness"] = FigureFamilyService.format_completeness(
+                n_correct=fam.n_correct or 0,
+                n_distractor=fam.n_distractor or 0,
+                n_total=fam.n_total or 0,
+                min_correct=fam.min_correct,
+                min_distractor=fam.min_distractor,
+            )
             payload.append(data)
         return ok(payload)
 
@@ -397,7 +434,7 @@ class FigureFamilyListCreateView(APIView):
         )
         fam.full_clean()
         fam.save()
-        data = FigureFamilySerializer(fam).data
+        data = FigureFamilySerializer(fam, context={"request": request}).data
         data["completeness"] = FigureFamilyService.completeness(family=fam)
         return created(data, message="图族已创建")
 
@@ -408,7 +445,9 @@ class FigureFamilyDetailView(APIView):
     permission_classes = [IsAuthenticated, IsTeacherAccount]
 
     def get(self, request: Request, pk: int) -> Response:
-        data = FigureLibrary.family_detail(org_id=_org_id(request), family_id=pk)
+        data = FigureLibrary.family_detail(
+            org_id=_org_id(request), family_id=pk, user=request.user
+        )
         if data is None:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="图族不存在")
         return ok(data)
@@ -447,7 +486,7 @@ class FigureFamilyDetailView(APIView):
             setattr(fam, field, value)
         fam.full_clean()
         fam.save()
-        data = FigureFamilySerializer(fam).data
+        data = FigureFamilySerializer(fam, context={"request": request}).data
         data["completeness"] = FigureFamilyService.completeness(family=fam)
         return ok(data, message="已保存")
 
@@ -574,8 +613,19 @@ class FigureFamilyMemberView(APIView):
 # ══════════════════════════════════════════════════════════════
 
 
-class FigureOptionSetCreateView(APIView):
-    """`POST /api/v1/figures/option-sets/` 按族生成选项组。"""
+def _assert_family_usable_by(request: Request, fam: FigureFamily) -> None:
+    """图族出题校验：启用态（ACTIVE）对本机构全员共享借用；草稿/归档仅创建者可用。"""
+    if fam.status == LifecycleStatus.ACTIVE:
+        return
+    if not can_write_content(request.user, fam):
+        raise ZfError(
+            ErrorCode.AUTH_FORBIDDEN,
+            detail="草稿或已归档的图族不能直接借用出题",
+        )
+
+
+class FigureOptionSetPreviewView(APIView):
+    """`POST /api/v1/figures/option-sets/preview/` 只读抽取 4 个选项槽位（不写库）。"""
 
     permission_classes = [IsAuthenticated, IsTeacherAccount]
 
@@ -591,9 +641,40 @@ class FigureOptionSetCreateView(APIView):
         )
         if fam is None:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="图族不存在")
-        # 选项组只是从族里取 4 张图排出来，不改族本身；但它是「我的族」的
-        # 产物，别人的族不该被拿来出题（选项组会记 family_id，事后分不清谁的）。
-        _writable(request, fam, "图族")
+        _assert_family_usable_by(request, fam)
+        slots = FigureOptionSetService.pick_slots(
+            family=fam,
+            arrangement=v.get("arrangement") or "FIXED",
+            distractor_kinds=v.get("distractor_kinds") or None,
+        )
+        return ok(
+            {
+                "family_id": fam.pk,
+                "family_name": fam.name,
+                "arrangement": v.get("arrangement") or "FIXED",
+                "slots": slots,
+            }
+        )
+
+
+class FigureOptionSetCreateView(APIView):
+    """`POST /api/v1/figures/option-sets/` 按族生成选项组并落库。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request) -> Response:
+        org_id = _org_id(request)
+        s = FigureOptionSetCreateSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        v = dict(s.validated_data)
+        fam = (
+            FigureFamily.objects.for_org(org_id)
+            .filter(pk=v["family_id"], deleted_at__isnull=True)
+            .first()
+        )
+        if fam is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="图族不存在")
+        _assert_family_usable_by(request, fam)
         # ★ 绑定题目时先确认题目属于本机构：否则要么在 service 里抛成 500，
         #   要么更糟——把 A 校的题目 id 绑进 B 校的选项组。
         qid = v.get("question_id")
@@ -607,8 +688,108 @@ class FigureOptionSetCreateView(APIView):
             question_id=v.get("question_id"),
             arrangement=v.get("arrangement") or "FIXED",
             distractor_kinds=v.get("distractor_kinds") or None,
+            slots=v.get("slots"),
         )
         return created(FigureOptionSetSerializer(obj).data, message="选项组已生成")
+
+
+class FigureAssetCollectView(APIView):
+    """`POST /api/v1/figures/assets/collect/` 一键收录题目/导入配图到图库（幂等去重）。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request) -> Response:
+        org_id = _org_id(request)
+        s = FigureAssetCollectSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        v = dict(s.validated_data)
+        obj, existed = FigureAssetService.collect_from_asset(
+            org_id=org_id,
+            course_id=v["course_id"],
+            asset_id=v["asset_id"],
+            title=v["title"],
+            figure_type=v.get("figure_type") or FigureType.OTHER,
+            view_kind=v.get("view_kind") or "",
+            subject_shape=v.get("subject_shape") or "",
+            node_ids=v.get("node_ids") or [],
+            source_type=v.get("source_type") or "SELF_DRAWN",
+            created_by_id=request.user.pk,
+        )
+        payload = {
+            "figure": FigureAssetSerializer(obj, context={"request": request}).data,
+            "already_existed": existed,
+        }
+        if existed:
+            return ok(payload, message="该图片已在配图库中")
+        return created(payload, message="已收入配图库")
+
+
+class FigureAssetCollectedMapView(APIView):
+    """`GET /api/v1/figures/assets/collected-map/?asset_ids=1,2,3` 批量查是否已入库。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request) -> Response:
+        org_id = _org_id(request)
+        raw = (request.query_params.get("asset_ids") or "").strip()
+        ids: list[int] = []
+        for part in raw.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                ids.append(int(part))
+            except ValueError:
+                raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR, detail="asset_ids 必须是整数列表")
+        if not ids:
+            return ok({"collected": {}})
+        rows = (
+            FigureAsset.objects.for_org(org_id)
+            .filter(file_id__in=ids, deleted_at__isnull=True)
+            .values_list("file_id", "id")
+        )
+        collected = {str(fid): pk for fid, pk in rows}
+        return ok({"collected": collected})
+
+
+class FigureRecommendView(APIView):
+    """`GET /api/v1/figures/recommend/` 按题目或条件推荐候选底图与图族。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request) -> Response:
+        org_id = _org_id(request)
+        q = request.query_params
+        qid = _int(q, "question_id")
+        question = None
+        if qid:
+            from apps.questionbank.models import Question
+
+            question = (
+                Question.objects.for_org(org_id)
+                .filter(pk=qid, deleted_at__isnull=True)
+                .prefetch_related("knowledge_links", "images")
+                .first()
+            )
+            if question is None:
+                raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="题目不存在")
+
+        course_id = _int(q, "course_id")
+        node_id = _int(q, "node_id")
+        spec: dict[str, str] = {}
+        for k in ("kind", "figure_type", "view_kind", "subject_shape", "description"):
+            val = (q.get(k) or "").strip()
+            if val:
+                spec[k] = val
+
+        data = FigureLibrary.recommend(
+            org_id=org_id,
+            question=question,
+            course_id=course_id,
+            node_ids=[node_id] if node_id else None,
+            spec=spec or None,
+        )
+        return ok(data)
 
 
 class FigureOptionSetImagesView(APIView):

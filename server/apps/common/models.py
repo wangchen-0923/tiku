@@ -190,6 +190,15 @@ class TaskRun(BaseModel):
 
     started_at = models.DateTimeField(_("开始时间"), null=True, blank=True)
     finished_at = models.DateTimeField(_("结束时间"), null=True, blank=True)
+    acknowledged_at = models.DateTimeField(
+        _("已处理时间"),
+        null=True,
+        blank=True,
+        default=None,
+        db_default=None,
+        db_index=True,
+        help_text=_("用户确认/忽略该异常，或同对象后续成功自动消解时落值；退出「待处理」视图，保留在历史记录中"),
+    )
 
     class Meta:
         db_table = "task_run"

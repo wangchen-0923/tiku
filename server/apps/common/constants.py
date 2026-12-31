@@ -897,3 +897,16 @@ def printed_option_labels(
     if (question_type or "").upper() == "TRUE_FALSE" and n_options == 2:
         return list(TRUE_FALSE_LABELS)
     return [chr(ord("A") + i) if i < 26 else "?" for i in range(n_options)]
+
+
+class FigureLayout(models.TextChoices):
+    """全站共用的题干配图排列方式（导题 / 题库 / 真题库 / 组卷导出单一事实源）。"""
+
+    AUTO = "", "自动"
+    BELOW = "below", "下方居中"
+    RIGHT = "right", "题干右侧"
+    GRID2 = "grid2", "多图并排"
+
+
+FIGURE_LAYOUT_CHOICES: tuple[str, ...] = ("", "below", "right", "grid2")
+VALID_FIGURE_LAYOUTS: frozenset[str] = frozenset(FIGURE_LAYOUT_CHOICES)

@@ -9,9 +9,12 @@ from __future__ import annotations
 from django.urls import path
 
 from apps.practice.student_views import (
+    StudentCourseGraphView,
     StudentEnterView,
+    StudentGraphCoursesView,
     StudentLoginView,
     StudentMineView,
+    StudentNodeTraceWeakView,
     StudentPasswordView,
     StudentResultView,
     TeacherStudentPasswordResetView,
@@ -26,6 +29,10 @@ urlpatterns: list = [
     path("password/", StudentPasswordView.as_view(), name="password"),
     path("mine/", StudentMineView.as_view(), name="mine"),
     path("mine/<int:ps_id>/result/", StudentResultView.as_view(), name="result"),
+    # ── 学生个人知识图谱（只读 + X-Student-Token）──
+    path("graph/courses/", StudentGraphCoursesView.as_view(), name="graph-courses"),
+    path("graph/courses/<int:course_id>/", StudentCourseGraphView.as_view(), name="graph-course-detail"),
+    path("graph/nodes/<int:node_id>/trace-weak/", StudentNodeTraceWeakView.as_view(), name="graph-node-trace"),
     # ── 教师个案重置（JWT + 班级管理权）──
     path("classes/<int:classroom_id>/students/<int:student_id>/reset-password/",
          TeacherStudentPasswordResetView.as_view(), name="reset-password"),

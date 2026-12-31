@@ -74,6 +74,11 @@ export interface TaskRunBrief {
   status_label: string
   biz_type: string
   biz_id: number | null
+  biz_title: string
+  biz_exists: boolean
+  biz_meta: Record<string, unknown>
+  error_summary: string
+  created_by_name: string
   total: number
   done: number
   failed: number
@@ -85,7 +90,21 @@ export interface TaskRunBrief {
   created_at: string
   started_at: string | null
   finished_at: string | null
+  acknowledged_at: string | null
 }
+
+/** 与后端 TaskKind 同步的任务类型筛选选项。 */
+export const TASK_KIND_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: 'AUTO_GRADE', label: '整班自动批改' },
+  { value: 'AI_GENERATE', label: 'AI 生题' },
+  { value: 'JUDGE_ERROR_TAG', label: '错因判定' },
+  { value: 'EXAM_PROOFREAD', label: '真题整卷校对' },
+  { value: 'INGEST_AI', label: '导入 AI 增强' },
+  { value: 'INGEST_PARSE', label: '导入切题' },
+  { value: 'SCAN_FILL_BLANK', label: '扫描填空批改' },
+  { value: 'KNOWLEDGE_PARSE', label: '资料 AI 拆解' },
+  { value: 'KNOWLEDGE_NORMALIZE', label: '资料原文整理' },
+]
 
 /**
  * 明细（多出 `params` / `result` / `error`）。
@@ -106,12 +125,14 @@ export async function listTaskRuns(params: {
   /** 只返回未结束的（页面刷新后恢复轮询用） */
   active?: boolean
   /**
-   * 只返回**需要人处理**的（未结束 + 部分完成 + 失败）；传 `false` 取补集（已完成）。
+   * 只返回**需要人处理**的（未结束 + 未消解的部分完成 + 失败）；传 `false` 取补集（已处理）。
    *
    * ★ 判据在后端（`TaskRunListView`）：前端不自己拼状态集合 ——
    *   拼漏一类不会报错，只会安静地少显示几条。
    */
   attention?: boolean
+  /** 只看当前登录用户发起的任务 */
+  mine?: boolean
   page?: number
   pageSize?: number
 } = {}): Promise<Paged<TaskRunBrief>> {
@@ -120,6 +141,7 @@ export async function listTaskRuns(params: {
     status: params.status,
     active: params.active ? '1' : undefined,
     attention: params.attention === undefined ? undefined : (params.attention ? '1' : '0'),
+    mine: params.mine ? '1' : undefined,
     page: params.page,
     page_size: params.pageSize,
   })
@@ -128,4 +150,18 @@ export async function listTaskRuns(params: {
 /** 轮询用的单条查询。 */
 export async function getTaskRun(id: number): Promise<TaskRunDetail> {
   return http.get<TaskRunDetail>(`/api/v1/tasks/${id}/`)
+}
+
+/** 标记单条异常任务为已知悉，移出待处理。 */
+export async function acknowledgeTaskRun(id: number): Promise<TaskRunBrief> {
+  return http.post<TaskRunBrief>(`/api/v1/tasks/${id}/acknowledge/`, {})
+}
+
+/** 批量标记当前筛选范围的异常任务为已知悉。 */
+export async function acknowledgeAllTaskRuns(payload: {
+  kind?: string
+  mine?: boolean
+  only_missing_biz?: boolean
+} = {}): Promise<{ acknowledged: number }> {
+  return http.post<{ acknowledged: number }>('/api/v1/tasks/acknowledge-all/', payload)
 }

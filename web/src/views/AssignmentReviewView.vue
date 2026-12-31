@@ -43,7 +43,7 @@ import AiScanDock from '@/components/AiScanDock.vue'
 import ScanFillBlankJobBar from '@/components/ScanFillBlankJobBar.vue'
 import MathText from '@/components/MathText.vue'
 import ScanImageViewer from '@/components/ScanImageViewer.vue'
-import { joinAccepted, splitAccepted } from '@/utils/fillBlank'
+import ReviewAnswerCorrectDialog from '@/components/grading/ReviewAnswerCorrectDialog.vue'
 import { useAssignmentStore } from '@/stores/assignment'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
@@ -65,6 +65,7 @@ const overall = ref<{
 }>({ graded: 0, needs_review: 0, total: 0 })
 const activeItemId = ref<number | null>(null)
 const itemsLoading = ref(false)
+const leftCollapsed = ref(false)
 
 const activeItem = computed(
   () => items.value.find((i) => i.paper_item_id === activeItemId.value) ?? null,
@@ -136,25 +137,7 @@ const error = ref('')
 
 // ── 更正标准答案（阅卷现场） ────────────────────────────────
 const answerOpen = ref(false)
-const answerSaving = ref(false)
-const answerSync = ref(false)
-const answerReason = ref('')
-/** 填空：一行 = 一个空，行内 `/` 分同义答案 */
-const ansBlanks = ref<string[]>([''])
-/** 选择：正确项字母串（`A` / `AC` / `A,C` 都认） */
-const ansChoiceText = ref('')
-/** 判断题：`''` 未选 / `'true'` 正确 / `'false'` 错误（字符串避免 v-model 联合类型打架） */
-const ansBoolText = ref<'' | 'true' | 'false'>('')
-/** 主观题：参考答案文本 */
-const ansText = ref('')
-
 const itemType = computed(() => String(activeItem.value?.type || ''))
-const isFillItem = computed(() => itemType.value === 'FILL_BLANK')
-const isMultiItem = computed(() => itemType.value === 'MULTIPLE_CHOICE')
-const isChoiceItem = computed(
-  () => itemType.value === 'SINGLE_CHOICE' || itemType.value === 'MULTIPLE_CHOICE',
-)
-const isBoolItem = computed(() => itemType.value === 'TRUE_FALSE')
 
 const row = computed<G.ReviewStudentRow | null>(
   () => rows.value[index.value] ?? null,
@@ -682,7 +665,6 @@ function bumpItemProgress(
 // ★ 这里改的是**卷面快照**，只影响这份卷；要不要顺带改题库由勾选框决定。
 // ★ 不改任何已落库的分数：历史分要变必须老师自己改分或重批。
 
-/** 打开弹窗：把当前结构化答案摊进编辑态，按题型各给一套控件。 */
 function openAnswerEdit(): void {
   if (hasSubs.value) {
     ElMessage.warning(
@@ -691,103 +673,15 @@ function openAnswerEdit(): void {
     )
     return
   }
-  const a = refAnswer.value || {}
-  if (isFillItem.value) {
-    const bs = (a.blanks as Array<{ accepted?: string[] }> | undefined) ?? []
-    ansBlanks.value = bs.length ? bs.map((b) => joinAccepted(b?.accepted)) : ['']
-  } else if (isChoiceItem.value) {
-    const v = a.value
-    ansChoiceText.value = Array.isArray(v) ? v.map(String).join('') : String(v ?? '')
-  } else if (isBoolItem.value) {
-    ansBoolText.value = a.value === true ? 'true' : a.value === false ? 'false' : ''
-  } else {
-    ansText.value = String(a.text ?? '')
-  }
-  answerReason.value = ''
-  answerSync.value = false
   answerOpen.value = true
 }
 
-function addBlankRow(): void {
-  ansBlanks.value = [...ansBlanks.value, '']
-}
-
-function removeBlankRow(i: number): void {
-  if (ansBlanks.value.length <= 1) return
-  ansBlanks.value = ansBlanks.value.filter((_, k) => k !== i)
-}
-
-/** 编辑态 → 后端 `answer`。返回 null = 校验没过（已经提示过）。 */
-function buildAnswer(): Record<string, unknown> | null {
-  if (isFillItem.value) {
-    const blanks = ansBlanks.value.map((t, i) => ({
-      index: i + 1,
-      accepted: splitAccepted(t),
-    }))
-    const empty = blanks.findIndex((b) => !b.accepted.length)
-    if (empty >= 0) {
-      ElMessage.warning(`第 ${empty + 1} 空至少填一个答案`)
-      return null
-    }
-    return { blanks }
-  }
-  if (isBoolItem.value) {
-    if (!ansBoolText.value) {
-      ElMessage.warning('请选择「正确」或「错误」')
-      return null
-    }
-    return { value: ansBoolText.value === 'true' }
-  }
-  if (isChoiceItem.value) {
-    // ★ 老师手打时 `AC` / `A,C` / `A、C` 都可能出现，统一归一成大写字母：
-    //   要求固定格式只会让人重填，而值本身没有歧义。
-    const letters = [
-      ...new Set(ansChoiceText.value.toUpperCase().replace(/[^A-Z]/g, '').split('')),
-    ]
-    if (!letters.length) {
-      ElMessage.warning('请填正确选项的字母，如 A 或 AC')
-      return null
-    }
-    if (!isMultiItem.value && letters.length > 1) {
-      ElMessage.warning('单选题只能有一个正确项')
-      return null
-    }
-    return { value: isMultiItem.value ? letters : letters[0] }
-  }
-  const text = ansText.value.trim()
-  if (!text) {
-    ElMessage.warning('参考答案不能为空')
-    return null
-  }
-  return { text }
-}
-
-async function submitAnswer(): Promise<void> {
-  const itemId = activeItemId.value
-  if (!itemId) return
-  const body = buildAnswer()
-  if (!body) return
-  answerSaving.value = true
-  try {
-    const res = await G.correctAnswer(id.value, itemId, {
-      answer: body,
-      sync_to_question: answerSync.value,
-      reason: answerReason.value.trim(),
-    })
-    // ★ 直接用后端派生的文本覆盖右栏：前端再拼一遍必然与
-    //   `answer_text_of()` 分叉（多空 `；` / 同义 `/` 就是两套写法）。
-    answerText.value = res.answer_text
-    refAnswer.value = res.answer
-    answerOpen.value = false
-    const tail = res.affected_scores
-      ? `；已有 ${res.affected_scores} 份按旧答案判过，要改这些分请逐份改或重批`
-      : ''
-    ElMessage.success(`标准答案已更正${tail}`)
-  } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '更正失败，请重试')
-  } finally {
-    answerSaving.value = false
-  }
+function onAnswerCorrected(res: {
+  answer_text: string
+  answer: Record<string, unknown>
+}): void {
+  answerText.value = res.answer_text
+  refAnswer.value = res.answer
 }
 
 async function save(goNext = true): Promise<void> {
@@ -1184,11 +1078,18 @@ function alignRunWithRows(): void {
   aiRun.done = aiRun.graded + aiRun.review + aiRun.skipped + aiRun.failed
 }
 
+const quickScores = computed(() => {
+  const m = maxScore.value
+  if (!m || m <= 0) return []
+  const raw = [0, m * 0.25, m * 0.5, m * 0.75, m].map((v) => Math.round(v * 2) / 2)
+  return Array.from(new Set(raw.filter((v) => v >= 0 && v <= m)))
+})
+
 // ── 停靠 AI 区的界面状态 ──
 //   ★ 高度记 localStorage：老师把 AI 区拖高一次，下次进来还是这个高度。
 //     不记的话每次都要重拖，而「拖高」恰恰是这个布局最常做的动作。
 const AI_H_KEY = 'zf.review.aiDock.height'
-const aiCollapsed = ref(false)
+const aiCollapsed = ref(true)
 const aiHeight = ref(Number(localStorage.getItem(AI_H_KEY) || 300) || 300)
 const aiTab = ref<'queue' | 'suggest' | 'records'>('queue')
 /**
@@ -2247,9 +2148,10 @@ function onKeydown(e: KeyboardEvent): void {
         .from(document.querySelectorAll('.el-popper'))
         .some((el) => (el as HTMLElement).offsetParent !== null)
       if (popperOpen) return
-      e.preventDefault()
-      if (pageMode.value) void togglePage()
-      else router.back()
+      if (pageMode.value) {
+        e.preventDefault()
+        void togglePage()
+      }
       break
     }
     default:
@@ -2263,6 +2165,8 @@ function onKeydown(e: KeyboardEvent): void {
 
 onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
+  if (route.query.filter === 'review') rowFilter.value = 'review'
+  else if (route.query.filter === 'pending') rowFilter.value = 'pending'
   if (!store.detail || store.detail.id !== id.value) {
     void store.load(id.value).catch(() => undefined)
   }
@@ -2291,7 +2195,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="review">
     <!-- ═════════ 顶栏 ═════════ -->
-    <PageHeader title="主观题阅卷">
+    <PageHeader title="按题阅卷">
       <template #desc>
         {{ store.detail?.title ?? '' }}
         <span v-if="store.detail?.classroom_name">
@@ -2304,14 +2208,10 @@ onBeforeUnmount(() => {
           （{{ overallPct }}%）
         </span>
         <el-button
-          @click="router.push({ name: 'GradingWorkbench', params: { id } })"
+          size="small"
+          @click="leftCollapsed = !leftCollapsed"
         >
-          按学生批
-        </el-button>
-        <el-button
-          @click="router.push({ name: 'AssignmentDetail', params: { id } })"
-        >
-          返回详情
+          {{ leftCollapsed ? '展开题单' : '专注看图' }}
         </el-button>
       </template>
     </PageHeader>
@@ -2325,9 +2225,9 @@ onBeforeUnmount(() => {
       class="review__alert"
     />
 
-    <div class="review__body">
+    <div class="review__body" :class="{ 'review__body--focus': leftCollapsed }">
       <!-- ═════════ 左栏：题目清单 ═════════ -->
-      <aside v-loading="itemsLoading" class="panel panel--left">
+      <aside v-if="!leftCollapsed" v-loading="itemsLoading" class="panel panel--left">
         <div class="panel__head">
           <span>主观题（{{ items.length }}）</span>
           <span class="zf-dim">已批 / 应批 · 待复核单列</span>
@@ -2451,7 +2351,11 @@ onBeforeUnmount(() => {
             >
               下一份
             </el-button>
-            <el-button size="small" @click="togglePage">
+            <el-button
+              v-if="!imageMissing"
+              size="small"
+              @click="togglePage"
+            >
               {{ pageMode ? '看切图' : '看整体' }}
             </el-button>
             <!-- ★ 聚类是「这道题一共有多少种写法」，**只读**：
@@ -2510,10 +2414,8 @@ onBeforeUnmount(() => {
                 :style="currentInSectionStyle"
               />
             </div>
-            <p class="zf-dim page-view__hint">
-              当前显示整道大题的答题范围<span v-if="row?.section_title">（{{ row.section_title }}）</span>，
-              已自动放大到全题。<template v-if="currentInSectionStyle">红框 = 正在批的这道小题。</template>
-              按 A 切回单题切图。
+            <p v-if="currentInSectionStyle" class="zf-dim page-view__hint">
+              红框 = 当前小题 · 按 A 切回单题
             </p>
           </div>
 
@@ -2737,16 +2639,15 @@ onBeforeUnmount(() => {
               <span class="zf-muted">/ {{ maxScore }} 分</span>
             </div>
 
-            <div class="score__quick">
+            <div v-if="quickScores.length" class="score__quick">
               <el-button
-                v-for="v in [0, maxScore * 0.25, maxScore * 0.5,
-                            maxScore * 0.75, maxScore]"
+                v-for="v in quickScores"
                 :key="v"
                 size="small"
                 text
-                @click="scoreInput = Math.round(v * 10) / 10"
+                @click="scoreInput = v"
               >
-                {{ Math.round(v * 10) / 10 }}
+                {{ v }}
               </el-button>
             </div>
 
@@ -2924,23 +2825,9 @@ onBeforeUnmount(() => {
             />
           </div>
 
-          <div class="score__actions">
-            <el-button
-              type="primary"
-              :loading="saving"
-              @click="save(true)"
-            >
-              保存并下一位
-              <span class="kbd-inline">Enter</span>
-            </el-button>
-            <el-button :disabled="saving" @click="save(false)">
-              仅保存
-            </el-button>
-          </div>
-
           <div v-if="stemText" class="score__stem">
             <div class="score__stem-title">题干预览</div>
-            <div class="score__stem-body">{{ stemText }}</div>
+            <MathText tag="div" class="score__stem-body" :source="stemText" />
           </div>
 
           <!-- ═════════ 答案与解析（阅卷对照用）═════════
@@ -3008,6 +2895,20 @@ onBeforeUnmount(() => {
 
         </div>
 
+        <div class="score__actions score__actions--sticky">
+          <el-button
+            type="primary"
+            :loading="saving"
+            @click="save(true)"
+          >
+            保存并下一位
+            <span class="kbd-inline">Enter</span>
+          </el-button>
+          <el-button :disabled="saving" @click="save(false)">
+            仅保存
+          </el-button>
+        </div>
+
         <!-- 快捷键提示做面板 footer（不参与 .score 滚动）：
              旧版它在滚动区里用 margin-top:auto 吸底，展开答案时会压住解析。
              压成紧凑单行，省下约 5 行高度给答案与解析。 -->
@@ -3022,86 +2923,16 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- ═════════ 更正标准答案（阅卷现场） ═════════ -->
-    <!-- ★ 改的是这份卷的快照答案，判分立刻按新答案；已出的分不动。 -->
-    <el-dialog
+    <ReviewAnswerCorrectDialog
       v-model="answerOpen"
-      title="更正标准答案"
-      width="560px"
-      :close-on-click-modal="false"
-    >
-      <div class="ansfix">
-        <div class="ansfix__meta">
-          第 {{ activeItem?.seq ?? '' }} 题 · {{ activeItem?.type_label || itemType }}
-          <span class="zf-dim">（只改这份卷，已出的分不变）</span>
-        </div>
-
-        <template v-if="isFillItem">
-          <div v-for="(_, i) in ansBlanks" :key="i" class="ansfix__row">
-            <span class="ansfix__no">第 {{ i + 1 }} 空</span>
-            <el-input
-              v-model="ansBlanks[i]"
-              size="small"
-              placeholder="多个可接受写法用 / 分隔（如 定位/定位基准）"
-            />
-            <el-button
-              size="small"
-              text
-              type="danger"
-              :disabled="ansBlanks.length <= 1"
-              @click="removeBlankRow(i)"
-            >
-              删
-            </el-button>
-          </div>
-          <el-button size="small" @click="addBlankRow">加一个空</el-button>
-          <div class="ansfix__hint">
-            学生写其中任一个都算对；多空按空均分。
-          </div>
-        </template>
-
-        <template v-else-if="isBoolItem">
-          <el-select v-model="ansBoolText" size="small" placeholder="选择正确答案">
-            <el-option label="正确" value="true" />
-            <el-option label="错误" value="false" />
-          </el-select>
-        </template>
-
-        <template v-else-if="isChoiceItem">
-          <el-input
-            v-model="ansChoiceText"
-            size="small"
-            :placeholder="isMultiItem ? '正确选项字母，如 AC' : '正确选项字母，如 A'"
-          />
-          <div class="ansfix__hint">
-            {{ isMultiItem ? '多选：填全部正确项' : '单选：只填一个字母' }}
-          </div>
-        </template>
-
-        <template v-else>
-          <el-input
-            v-model="ansText"
-            type="textarea"
-            :rows="4"
-            placeholder="参考答案（纯文本；带公式的请写进解析）"
-          />
-        </template>
-
-        <el-checkbox v-model="answerSync" class="ansfix__sync">
-          同时写回题库（下届组卷复用）
-        </el-checkbox>
-        <el-input
-          v-model="answerReason"
-          size="small"
-          placeholder="更正理由（记入审计，可留空）"
-        />
-      </div>
-      <template #footer>
-        <el-button @click="answerOpen = false">取消</el-button>
-        <el-button type="primary" :loading="answerSaving" @click="submitAnswer">
-          保存
-        </el-button>
-      </template>
-    </el-dialog>
+      :assignment-id="id"
+      :paper-item-id="activeItemId"
+      :seq="activeItem?.seq"
+      :type-label="activeItem?.type_label"
+      :item-type="itemType"
+      :ref-answer="refAnswer"
+      @corrected="onAnswerCorrected"
+    />
 
     <!-- ═════════ 全部批完 ═════════ -->
     <el-dialog
@@ -3112,7 +2943,6 @@ onBeforeUnmount(() => {
     >
       <p class="zf-muted">
         整卷 {{ overall.graded }} / {{ overall.total }} 份已完成。
-        接下来可以去看学情与题目分析。
       </p>
       <template #footer>
         <el-button @click="router.push({ name: 'GradingWorkbench', params: { id } })">
@@ -3227,8 +3057,8 @@ onBeforeUnmount(() => {
        从 636 变成 1210，整页可滚 507px，比原来糟得多）。
      ★ 令牌与 `.zf-topbar` / `.zf-main` 共用同一来源，以后改顶栏或内边距
        不会再次失配。 */
-  height: calc(100vh - var(--zf-layout-topbar) - var(--zf-layout-page-padding) * 2);
-  max-height: calc(100vh - var(--zf-layout-topbar) - var(--zf-layout-page-padding) * 2);
+  height: calc(100vh - var(--zf-layout-ctxbar) - var(--zf-layout-page-padding) * 2);
+  max-height: calc(100vh - var(--zf-layout-ctxbar) - var(--zf-layout-page-padding) * 2);
   overflow: hidden;
   /* ★ 小屏（笔记本 1366×768）下 520 会超过可用高度，用 min() 让位 */
   min-height: min(520px, calc(100vh - 120px));
@@ -3245,12 +3075,15 @@ onBeforeUnmount(() => {
   display: grid;
   /* ★ 宽屏给右栏更多：逐问给分 + AI 理由 + 错因都在这一栏，
      窄了会一层层互相挤（P1 截图验收时从 340 调到 360）。 */
-  grid-template-columns: 264px minmax(0, 1fr) 360px;
+  grid-template-columns: 248px minmax(0, 1fr) 360px;
   /* ★ 行高必须显式 minmax(0, 1fr)（2026-11-21）：
      grid 子项默认 `min-height:auto`，会被内容撑开 —— 三栏都变高之后
      `.score` 的 `overflow-y:auto` 就永远触发不了，只能滚整页。 */
   grid-template-rows: minmax(0, 1fr);
   gap: var(--zf-space-3);
+}
+.review__body--focus {
+  grid-template-columns: minmax(0, 1fr) 380px;
 }
 .panel {
   display: flex;
@@ -3292,7 +3125,7 @@ onBeforeUnmount(() => {
 }
 .item:hover { background: var(--zf-bg-hover); }
 .item--active {
-  background: var(--zf-brand-soft, var(--zf-bg-hover));
+  background: var(--zf-brand-subtle, var(--zf-bg-hover));
   border-color: var(--zf-brand);
 }
 .item--done .item__seq { color: var(--zf-text-tertiary); }
@@ -3528,13 +3361,13 @@ onBeforeUnmount(() => {
   gap: var(--zf-space-2);
   margin-top: var(--zf-space-2);
   flex-wrap: wrap;
-  font-size: var(--zf-font-sm);
+  font-size: var(--zf-text-sm);
 }
 .transcribe__meta {
   display: flex;
   gap: var(--zf-space-4);
-  font-size: var(--zf-font-sm);
-  color: var(--zf-text-muted);
+  font-size: var(--zf-text-sm);
+  color: var(--zf-text-tertiary);
   margin-bottom: var(--zf-space-3);
 }
 .transcribe__label {
@@ -3544,7 +3377,7 @@ onBeforeUnmount(() => {
 .transcribe__text {
   padding: var(--zf-space-3);
   border: 1px solid var(--zf-border);
-  border-radius: var(--zf-radius, 6px);
+  border-radius: var(--zf-radius-md, 6px);
   background: var(--zf-bg-subtle);
   font-size: 18px;
   min-height: 48px;
@@ -3627,7 +3460,7 @@ onBeforeUnmount(() => {
   flex: none;
   padding: 0 4px;
   border-radius: var(--zf-radius-sm);
-  background: var(--zf-fill-2, rgba(0, 0, 0, 0.04));
+  background: var(--zf-bg-subtle, rgba(0, 0, 0, 0.04));
 }
 .subs__ans {
   min-width: 0;
@@ -3643,6 +3476,12 @@ onBeforeUnmount(() => {
   display: flex;
   gap: var(--zf-space-2);
   flex-wrap: wrap;
+}
+.score__actions--sticky {
+  flex: none;
+  padding: var(--zf-space-2) var(--zf-space-4);
+  border-top: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-surface);
 }
 .kbd-inline {
   margin-left: 6px;
@@ -3663,8 +3502,6 @@ onBeforeUnmount(() => {
 .score__stem-body {
   font-size: var(--zf-text-xs);
   white-space: pre-wrap;
-  max-height: 160px;
-  overflow-y: auto;
   color: var(--zf-text-primary);
 }
 
@@ -3719,14 +3556,11 @@ onBeforeUnmount(() => {
   font-size: var(--zf-text-xs);
   line-height: 1.7;
   white-space: pre-wrap;
-  max-height: 180px;
-  overflow-y: auto;
   color: var(--zf-text-primary);
 }
 .refbox__text--answer {
   font-size: var(--zf-text-sm);
   font-weight: 500;
-  max-height: 140px;
 }
 /* 更正答案入口：贴着「解析」下方，一行按钮 + 一句口径提示 */
 .refbox__actions {

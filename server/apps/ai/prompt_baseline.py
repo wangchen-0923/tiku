@@ -722,6 +722,84 @@ RESEGMENT_QUESTION = _scene(
 #  5b. 单题增强识别（视觉 · 2026-11-10 需求 4）
 # ══════════════════════════════════════════════════════════════
 
+INGEST_PAGE_VISION = _scene(
+    task="ingest_page_vision",
+    title="整页试卷视觉识别（页图 → 结构化题目与归一化坐标框）",
+    system_prompt="""
+你是一位精确的中国职教全学科试卷数字化解析专家（涵盖机械、财会、电子电工、计算机等专业）。
+请严格对照图片（若附带 PDF 文本层，请以其字面字符为准，仅用图像纠正断行/符号/上下标/缺失字），提取本页中全部正式试题与大题标题（跳过卷头考生注意、答题说明、密封线）。
+输出必须是合法 JSON：
+{
+  "questions": [
+    {
+      "seq": 1,
+      "group_title": "一、单项选择题（本大题共15小题...）",
+      "shared_material_text": "",
+      "qtype": "SINGLE_CHOICE",
+      "stem_text": "题干正文（不带题号前缀，保留标点与公式 $...$）",
+      "options": [{"label": "A", "content_text": "选项文字（纯图选项填\"\"）"}],
+      "has_stem_figure": false,
+      "has_option_figures": false,
+      "has_table": false,
+      "shared_figure_from_seq": null,
+      "continues_prev": false,
+      "y_range": [290, 440]
+    }
+  ]
+}
+关键规则：
+1. 必须忽略「考生注意：1. 答题前... 2. 答题时...」「本次测试采用电子阅卷...」等作答须知，只提取正式大题标题下的试题！
+2. `qtype` 仅取：`SINGLE_CHOICE` / `MULTIPLE_CHOICE` / `TRUE_FALSE` / `FILL_BLANK` / `SHORT_ANSWER` / `CALCULATION` / `DRAWING` / `ANALYSIS`。
+3. `seq` 为卷面真实题号整数；若本页顶部是上一页某题的延续（无新题号开头，包括仅剩 `C.`、`D.` 选项或续接小问），设 `continues_prev=true`、`seq` 填上一题题号，把本页属于该题的小问或剩余选项放进该对象里；若顶部只有剩余选项而无题干文字，`stem_text` 必须填 `""`，严禁自行编造「(题干延续上一页)」「(注：本页仅显示...)」等说明！
+4. 若题干下面或右侧有独立图形（含跨页图注指明的如「第19题图」），`has_stem_figure=true`；若某题只有文字没有图，`has_stem_figure` 必须为 `false`。
+5. 若选项是图形（如 A/B/C/D 为四个视图或符号），`has_option_figures=true`，`options` 中 `content_text` 填 `""`。
+6. 若题干引用了「表 1」「附表 1」「如下表所示」「下表」「以下表格」或题中包含独立数据表格，必须设 `has_table=true`，严禁把表格转录成 Markdown 表格（|---|），表格将由原图裁切保留。
+7. 公式规范（严格执行）：JSON 中所有 LaTeX 反斜杠必须双写（如 `\\phi`, `\\times`, `\\circ`, `\\overline{X}`）；普通纯数字、纯单位和普通字母代号（如 `80 mm`, `0.15 mm`, `35`, `M14×1.5-6H`）不要套 `$...$`；只对带上下标公差、分数、希腊字母、角度、上划线使用标准 KaTeX（如 `$\\phi 80^{+0.06}_{\\phantom{+}0}$ mm`），禁止使用 `\\raisebox` 等非标准命令。
+8. `y_range` 为该题在本页图像中的归一化纵向区间 `[y0, y1]`（0~1000）。只输出 JSON，不要输出 Markdown 围栏或额外解释。
+9. 填空下划线占位符（必须保留）：凡题干中出现填空横线、带黑三角标记的 ____▲____、或引号内待填空白（如“____”处），一律在原位置输出 4 个英文下划线 ____（例如："该零件比例为____，属于____比例。"、"将序号填写在“____”处"），严禁省略为空格！选择题/判断题括号占位保留（ ）或 ____。
+10. 财务会计分录排版（必须保留）：选项或题干中包含「借：…… / 贷：……」会计分录时，每笔科目独占一行（用 `\\n` 分行），保留「借：」「贷：」前缀与科目金额（如 `"借：应收账款 56 500\\n贷：主营业务收入 50 000\\n应交税费——应交增值税(销项税额) 6 500"`），严禁把多笔科目压成一行！
+11. 共用业务资料/案例背景（必须拆清）：`group_title` 只填纯大题标题与答题说明（如 `"四、业务分析题（本大题共6小题，每小题2分，共12分）..."`、`五、综合运用题（本大题共2小题，每小题10分，共20分）`），严禁将 `（一）某企业……(1)…(2)…要求：……` 或 `案例背景：……` 等案例文字塞入 `group_title`！凡供多道小题共用的案例文字背景（包括「案例背景：…」「背景材料：…」「阅读下列材料：…」「（一）…」），必须完整原文放入对应每道小题（或至少首道小题）的 `shared_material_text` 字段（不得截断、不得遗漏 `(1)(2)` 条目），且不要把整段资料混进首题的 `stem_text`。
+12. 配对题/连线题（必须保留左栏/右栏完整纯文本）：遇到左栏 `①②③…` 配对右栏 `A. B. C. …` 的配对题，`qtype` 填 `FILL_BLANK`，`stem_text` 按「引言 + 左栏标题 + ①…②… + 右栏标题 + A.…B.… + 尾部作答空 ①____ ②____ …」标准纯文本输出，严禁把右栏 `A.…E.` 拆成选择题 `options`。
+13. 程序代码排版（计算机等学科）：题干、选项或案例材料中出现多行程序代码（Python / HTML / CSS / SQL / C 等）时，必须用标准 Markdown 代码围栏包裹（如 ```python\\n...\\n```）并**严格保留每一行的缩进空格（每级 4 空格）**；句中穿插的短代码标签或语句（如 `<div id="dm"></div>`、`background: url(...)`）用反引号包裹。但若原卷该代码区域下方有明确图注（如「第30题图」），则按配图保留（`has_stem_figure=true`），不要在 `stem_text` 中重复抄录图内代码。
+14. 重点词着重号：若原卷题干重点词下方印有着重号（小圆点，如「不属于」「不正确」「最合理」），必须用 `[.词.]` 标注（例如 `"下列操作[.不属于.]网站技术解决方案的是"`）。
+15. 纯表名不成题：页面中的独立表名（如「buildings数据表结构」「buildings数据表」）和跨页案例引导段不是独立试题，禁止切分成无选项的假题。
+""".strip(),
+    user_prompt="{{prompt_text}}",
+    output_schema={
+        "type": "object",
+        "required": ["questions"],
+        "properties": {
+            "questions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "seq": {"type": "integer"},
+                        "group_title": {"type": "string"},
+                        "shared_material_text": {"type": "string"},
+                        "shared_material_range": {"type": "array"},
+                        "qtype": {"type": "string"},
+                        "stem_text": {"type": "string"},
+                        "stem": {"type": "string"},
+                        "options": {"type": "array"},
+                        "answer": {"type": "string"},
+                        "explanation": {"type": "string"},
+                        "has_stem_figure": {"type": "boolean"},
+                        "has_option_figures": {"type": "boolean"},
+                        "has_table": {"type": "boolean"},
+                        "shared_figure_from_seq": {"type": ["integer", "null"]},
+                        "continues_prev": {"type": "boolean"},
+                        "y_range": {"type": "array"},
+                        "stem_bbox": {"type": "array"},
+                        "figure_boxes": {"type": "array"},
+                    },
+                },
+            }
+        },
+    },
+)
+
+
 RESEGMENT_VISION = _scene(
     task="resegment_vision",
     title="单题增强识别（框选图像 + 行表 → 带 TeX 的结构化字段）",
@@ -2324,6 +2402,180 @@ MATCH_KB_ENTRY = _scene(
 )
 
 
+PLAN_PAPER_BLUEPRINT = _scene(
+    task="plan_paper_blueprint",
+    title="组卷蓝图规划",
+    system_prompt="""
+你是职业教育考试命题规划助手。根据教师的教学意图、课程考纲热度及（可选的）班级薄弱点、现有题库供给概况，输出一份可被规则引擎直接执行的组卷蓝图。
+
+【硬性约束】
+- 只规划题型配额、难度分布与重点知识点列表，不编造具体试题。
+- `type_counts` 键仅允许：`SINGLE_CHOICE` / `MULTIPLE_CHOICE` / `TRUE_FALSE` / `FILL_BLANK` / `SHORT_ANSWER` / `CALCULATION` / `ANALYSIS` / `DRAWING` / `ESSAY`。
+- `difficulty_mix` 三档之和必须等于 1.0（允许 `easy` / `medium` / `hard`）。
+- 优先覆盖考纲高频与班级薄弱知识点，且总数控制在现有题库可用余量内。
+- 若教师意图指定了具体的项目/章节、任务或知识点范围（如“对项目一进行测试”“考查齿轮传动”），必须从【课程章节与任务目录】中精确匹配并填写 `focus_chapter_ids`（章/项目 ID）、`focus_task_ids`（任务 ID）或 `focus_node_ids`（知识点 ID）；不限范围时全部输出空数组 `[]`。
+""",
+    user_prompt="""
+课程：{{subject}}
+试卷用途：{{purpose}}
+教师意图：{{intent}}
+总题数参考：{{total_count}}
+总分参考：{{total_score}}
+
+【题库供给与考纲热度】
+{{supply_context}}
+
+【班级学情（如有）】
+{{mastery_context}}
+
+按以下结构输出：
+{{schema}}
+""",
+    output_schema={
+        "type": "object",
+        "required": ["type_counts", "difficulty_mix", "focus_node_ids", "rationale"],
+        "properties": {
+            "type_counts": {"type": "object"},
+            "difficulty_mix": {"type": "object"},
+            "focus_chapter_ids": {"type": "array", "items": {"type": "integer"}},
+            "focus_task_ids": {"type": "array", "items": {"type": "integer"}},
+            "focus_node_ids": {"type": "array", "items": {"type": "integer"}},
+            "total_score": {"type": "number"},
+            "exclude_recent_days": {"type": "integer"},
+            "rationale": {"type": "string"},
+        },
+    },
+    glossary=_GLOSSARY_MECH,
+)
+
+
+AUDIT_PAPER_SEMANTICS = _scene(
+    task="audit_paper_semantics",
+    title="试卷语义审校",
+    system_prompt="""
+你是职业教育试卷质量审校专家。请对整份试卷（按序号排列的题干、选项与参考答案）进行语义级审校。
+
+【重点检查】
+1. 语义重复/近义撞题：两道题虽然题干字面不同，但考察完全相同的单一事实或计算套路。
+2. 题干泄密/互解：第 A 题的题干或选项直接暴露了第 B 题的答案（前后泄密）。
+3. 设问清晰度与严谨性：是否存在歧义、缺条件、单位缺失、选项数量异常。
+4. 难度递进与结构平衡：同题型内是否前难后易倒挂，或整卷覆盖明显失衡。
+
+【要求】
+- 每条问题必须明确给出涉及的 `item_orders`（序号列表）、`severity`（`HIGH` / `MEDIUM` / `LOW`）、`issue_type`、`message` 与 `suggestion`。
+- 审校结果仅供教师参考，不阻断定稿。
+""",
+    user_prompt="""
+试卷标题：{{title}}
+课程：{{subject}}
+试卷用途：{{purpose}}
+
+【题目清单】
+{{items_text}}
+
+按以下结构输出：
+{{schema}}
+""",
+    output_schema={
+        "type": "object",
+        "required": ["overall_score", "summary", "findings"],
+        "properties": {
+            "overall_score": {"type": "number"},
+            "summary": {"type": "string"},
+            "findings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["severity", "issue_type", "item_orders", "message", "suggestion"],
+                    "properties": {
+                        "severity": {"type": "string"},
+                        "issue_type": {"type": "string"},
+                        "item_orders": {"type": "array", "items": {"type": "integer"}},
+                        "message": {"type": "string"},
+                        "suggestion": {"type": "string"},
+                    },
+                },
+            },
+        },
+    },
+    glossary=_GLOSSARY_MECH,
+)
+
+
+GENERATE_VARIANT_QUESTION = _scene(
+    task="generate_variant_question",
+    title="组卷变式题生成",
+    system_prompt="""
+你是职业教育命题专家。请基于给定的母题，命制一道考查同一知识点、同题型、相近难度，但情境、参数或设问角度不同的变式题。
+
+【要求】
+1. 必须保持 `question_type` 与母题一致，难度保持在同一档位。
+2. 不得直接照抄母题题干，必须改变数字、条件或应用场景；数值计算题必须给出自洽的新答案与解析。
+3. 严禁生成工程位图；若母题含图且新题需要配图描述，可在 `figure_spec` 中给出简短文字规范，否则留空。
+""",
+    user_prompt="""
+课程：{{subject}}
+母题题型：{{question_type}}
+母题难度：{{difficulty}}
+知识点：{{knowledge_nodes}}
+
+【母题内容】
+题干：{{stem}}
+选项：{{options}}
+标准答案：{{answer}}
+解析：{{analysis}}
+
+按以下结构输出：
+{{schema}}
+""",
+    output_schema={
+        "type": "object",
+        "required": ["stem", "answer", "analysis"],
+        "properties": {
+            "stem": {"type": "string"},
+            "options": {"type": "object"},
+            "answer": {},
+            "analysis": {"type": "string"},
+            "figure_spec": {"type": "string"},
+        },
+    },
+    glossary=_GLOSSARY_MECH,
+)
+
+
+EXPLAIN_PAPER_DESIGN = _scene(
+    task="explain_paper_design",
+    title="试卷命题说明",
+    system_prompt="""
+你是教学评估与命题文档助手。请根据给定的试卷双向细目表统计数据、题型/难度分布与组卷依据，生成一份精炼、客观的《试卷命题说明与预期评价》。
+
+【要求】
+- 必须严格引用输入的真实数字与知识点名称，不得编造未出现的统计数据。
+- 包含：1) 命题定位与覆盖概况；2) 难度与题型结构分析；3) 教学诊断与讲评建议。
+""",
+    user_prompt="""
+试卷标题：{{title}}
+课程：{{subject}}
+试卷用途：{{purpose}}
+
+【双向细目表与结构统计】
+{{blueprint_summary}}
+
+按以下结构输出：
+{{schema}}
+""",
+    output_schema={
+        "type": "object",
+        "required": ["design_summary", "teaching_suggestions"],
+        "properties": {
+            "design_summary": {"type": "string"},
+            "teaching_suggestions": {"type": "array", "items": {"type": "string"}},
+        },
+    },
+    glossary=_GLOSSARY_MECH,
+)
+
+
 BASELINES: tuple[dict[str, Any], ...] = (
     OCR_QUESTION,
     EXTRACT_FIGURES,
@@ -2334,6 +2586,7 @@ BASELINES: tuple[dict[str, Any], ...] = (
     PROOFREAD_OCR,
     RESEGMENT_QUESTION,
     RESEGMENT_VISION,
+    INGEST_PAGE_VISION,
     FORMAT_FIELDS,
     CALIBRATE_DIFFICULTY,
     DESIGN_DISTRACTORS,
@@ -2357,4 +2610,8 @@ BASELINES: tuple[dict[str, Any], ...] = (
     #   谁都没报错，只有 R02c 这条「顺序守卫」红。
     SUBJECTIVE_SCORE_SUGGEST,
     GRADING_CROP_TRANSCRIBE,
+    PLAN_PAPER_BLUEPRINT,
+    AUDIT_PAPER_SEMANTICS,
+    GENERATE_VARIANT_QUESTION,
+    EXPLAIN_PAPER_DESIGN,
 )

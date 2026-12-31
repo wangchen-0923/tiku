@@ -25,6 +25,7 @@ import { BusinessBranch } from '@/api/http'
 import { uploadFigure } from '@/api/media'
 import * as F from '@/api/figure'
 import FigureFamilyPicker from '@/components/figure/FigureFamilyPicker.vue'
+import FigurePickerDialog from '@/components/figure/FigurePickerDialog.vue'
 import FigureImage from '@/components/FigureImage.vue'
 import * as Q from '@/api/questionbank'
 import type { OptionInput } from '@/api/questionbank'
@@ -239,6 +240,7 @@ function clearOptionImage(uid: number): void {
   const opt = form.options.find((o) => o.uid === uid)
   if (opt) opt.image_asset_id = null
   revokeThumb(uid)
+  pendingOptionSet.value = null
 }
 
 // ── 题干配图（挂在题干下方，与选项图共用同一套「一位一图」口径） ──
@@ -294,6 +296,7 @@ function reset(): void {
   form.check_duplicate = true
   error.value = ''
   clearStemImage()
+  pendingOptionSet.value = null
   resetAnswerArea()
 }
 
@@ -364,27 +367,61 @@ function addOption(): void {
    ══════════════════════════════════════════════════════════════ */
 
 const familyPickOpen = ref(false)
+const pendingOptionSet = ref<{
+  familyId: number
+  arrangement: 'FIXED' | 'SHUFFLE'
+  slots: F.OptionSlot[]
+} | null>(null)
 
-async function useFamily(familyId: number): Promise<void> {
+const figPickOpen = ref(false)
+const figPickTarget = ref<'STEM' | number>('STEM')
+
+function openFigurePicker(target: 'STEM' | number): void {
+  figPickTarget.value = target
+  figPickOpen.value = true
+}
+
+function onFigurePicked(assets: F.FigureAsset[]): void {
+  const picked = assets[0]
+  if (!picked) return
+  if (figPickTarget.value === 'STEM') {
+    clearStemImage()
+    stemAssetId.value = picked.asset_id
+    return
+  }
+  const opt = form.options.find((o) => o.uid === figPickTarget.value)
+  if (opt) {
+    revokeThumb(opt.uid)
+    opt.image_asset_id = picked.asset_id
+    pendingOptionSet.value = null
+  }
+}
+
+async function useFamily(payload: {
+  familyId: number
+  arrangement: 'FIXED' | 'SHUFFLE'
+}): Promise<void> {
   try {
-    const [detail, set] = await Promise.all([
-      F.getFamily(familyId),
-      F.buildOptionSet({ family_id: familyId, arrangement: 'FIXED' }),
-    ])
-    const byId = new Map(detail.members.map((m) => [m.id, m]))
-    const correctId = detail.members.find((m) => m.family_role === 'CORRECT')?.id ?? null
+    const preview = await F.previewOptionSet({
+      family_id: payload.familyId,
+      arrangement: payload.arrangement,
+    })
 
     // ★ 先把旧缩略图全部回收：旧图是本地 File 的 blob，留着就泄漏
     Object.keys(thumbs).forEach((k) => revokeThumb(Number(k)))
 
-    form.options = set.slots.map((s) => {
-      const m = byId.get(s.figure_id)
+    form.options = preview.slots.map((s) => {
       const opt = newOption(s.label)
-      opt.image_asset_id = m?.asset_id ?? null
-      opt.is_correct = s.figure_id === correctId
+      opt.image_asset_id = s.asset_id
+      opt.is_correct = s.is_correct
       return opt
     })
-    ElMessage.success(`已按「${detail.name}」生成 4 个图片选项`)
+    pendingOptionSet.value = {
+      familyId: preview.family_id,
+      arrangement: preview.arrangement,
+      slots: preview.slots.map((s) => ({ label: s.label, figure_id: s.figure_id })),
+    }
+    ElMessage.success(`已按「${preview.family_name}」生成 4 个图片选项`)
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '生成失败')
   }
@@ -513,6 +550,18 @@ async function submit(forceNoDupCheck = false): Promise<void> {
   error.value = ''
   try {
     const d = await Q.createQuestion(body)
+    if (pendingOptionSet.value) {
+      try {
+        await F.buildOptionSet({
+          family_id: pendingOptionSet.value.familyId,
+          question_id: d.id,
+          arrangement: pendingOptionSet.value.arrangement,
+          slots: pendingOptionSet.value.slots,
+        })
+      } catch {
+        /* 选项图已随 QuestionOption.image_asset_id 落为 QuestionImage，绑定记录失败不阻断建题 */
+      }
+    }
     // ★ 题干图在创建后补挂：失败必须**单独说出来**，
     //   不能让它混进「已创建」的成功提示里（老师会以为图也进去了）。
     if (stemAssetId.value) {
@@ -667,21 +716,35 @@ async function submit(forceNoDupCheck = false): Promise<void> {
                 alt="题干配图"
                 class="qc__stemimg"
               />
+              <div v-else-if="stemAssetId" class="qc__stemfigbox">
+                <FigureImage
+                  :asset-id="stemAssetId"
+                  alt="题干配图"
+                  fit="contain"
+                />
+              </div>
               <div class="qc__stemfigacts">
                 <el-button size="small" :loading="stemUploading" @click="stemInput?.click()">
                   换图
                 </el-button>
+                <el-button size="small" @click="openFigurePicker('STEM')">
+                  从图库选
+                </el-button>
                 <el-button size="small" text @click="clearStemImage">移除</el-button>
               </div>
             </template>
-            <el-button
-              v-else
-              size="small"
-              :loading="stemUploading"
-              @click="stemInput?.click()"
-            >
-              ＋ 选图
-            </el-button>
+            <div v-else class="qc__stemfigacts">
+              <el-button
+                size="small"
+                :loading="stemUploading"
+                @click="stemInput?.click()"
+              >
+                ＋ 上传图片
+              </el-button>
+              <el-button size="small" @click="openFigurePicker('STEM')">
+                从图库选
+              </el-button>
+            </div>
           </div>
           <input
             ref="stemInput"
@@ -711,9 +774,6 @@ async function submit(forceNoDupCheck = false): Promise<void> {
               <el-button size="small" @click="familyPickOpen = true">
                 从图族生成
               </el-button>
-              <span class="zf-dim qc__opthint">
-                四个选项都是图时用这个：直接取「1 正 3 错」的整族
-              </span>
             </div>
             <div class="qc__optgrid">
               <div
@@ -771,20 +831,27 @@ async function submit(forceNoDupCheck = false): Promise<void> {
                       >
                         换图
                       </el-button>
+                      <el-button text size="small" @click="openFigurePicker(o.uid)">
+                        图库
+                      </el-button>
                       <el-button text size="small" @click="clearOptionImage(o.uid)">
                         移除
                       </el-button>
                     </div>
                   </template>
-                  <button
-                    v-else
-                    type="button"
-                    class="optcard__slot"
-                    :disabled="uploadingImage[o.uid]"
-                    @click="beginPick(o.uid)"
-                  >
-                    {{ uploadingImage[o.uid] ? '上传中…' : '＋ 配图' }}
-                  </button>
+                  <div v-else class="optcard__slotwrap">
+                    <button
+                      type="button"
+                      class="optcard__slot"
+                      :disabled="uploadingImage[o.uid]"
+                      @click="beginPick(o.uid)"
+                    >
+                      {{ uploadingImage[o.uid] ? '上传中…' : '＋ 配图' }}
+                    </button>
+                    <el-button text size="small" @click="openFigurePicker(o.uid)">
+                      从图库选
+                    </el-button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -946,6 +1013,13 @@ async function submit(forceNoDupCheck = false): Promise<void> {
       :course-id="form.course_id"
       @picked="useFamily"
     />
+
+    <FigurePickerDialog
+      v-model="figPickOpen"
+      :course-id="form.course_id"
+      mode="single"
+      @picked="onFigurePicked"
+    />
   </el-drawer>
 </template>
 
@@ -1034,6 +1108,12 @@ async function submit(forceNoDupCheck = false): Promise<void> {
   font-size: 11px;
   color: var(--zf-brand);
 }
+.optcard__slotwrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: stretch;
+}
 .optcard__slot {
   width: 100%;
   height: 96px;
@@ -1082,6 +1162,17 @@ async function submit(forceNoDupCheck = false): Promise<void> {
   max-height: 140px;
   border: 1px solid var(--zf-border-subtle);
   border-radius: var(--zf-radius-sm);
+}
+.qc__stemfigbox {
+  width: 180px;
+  height: 120px;
+  overflow: hidden;
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-sm);
+}
+.qc__stemfigbox :deep(.fig) {
+  height: 100%;
+  aspect-ratio: auto;
 }
 .qc__stemfigacts {
   display: flex;

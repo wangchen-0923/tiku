@@ -212,12 +212,10 @@ class QuestionQuerySet(models.QuerySet):
           永不为 NULL，不会踩上面那个三值逻辑的坑；也不会把整表读进内存。
         """
         passed = {s.value for s in FIGURE_GATE_PASSED_STATUSES}
-        bad_question_ids = set(
-            QuestionImage.objects.filter(deleted_at__isnull=True)
-            .exclude(review_status__in=passed)
-            .values_list("question_id", flat=True)
-        )
-        bad_question_ids.discard(None)
+        blocked_img = QuestionImage.objects.filter(
+            question_id=OuterRef("pk"),
+            deleted_at__isnull=True,
+        ).exclude(review_status__in=passed)
         # ★★ 条件 0（2026-10-21 双轨）：**只从本机构私有库取题**。
         #
         #   决策 3 定的是「引用公共题 = 先下载到私有库」，所以组卷池
@@ -231,7 +229,8 @@ class QuestionQuerySet(models.QuerySet):
         qs = (
             self.private_only()
             .filter(status=QuestionStatus.APPROVED, group__isnull=True)
-            .exclude(id__in=bad_question_ids)
+            .annotate(_has_blocked_img=Exists(blocked_img))
+            .filter(_has_blocked_img=False)
         )
 
         # ★★ 题组的小题**不单独进组卷池**：材料/分析题必须整组抽，
@@ -239,15 +238,14 @@ class QuestionQuerySet(models.QuerySet):
         #   （PaperItem 引题组、渲染成一道大题 + 若干小问）。
 
         # 条件 3：题干提到图但无任何配图 → 不可组卷（否则定稿必挂）
+        # ★ `mentions_figure` 在保存时由 `mentions_figure(stem_text)` 同步，
+        #   避免 6 路 `stem_text__contains` 全表扫描。
         has_image = QuestionImage.objects.filter(
             question_id=OuterRef("pk"), deleted_at__isnull=True
         )
-        mention = Q()
-        for kw in FIGURE_MENTION_KEYWORDS:
-            mention |= Q(stem_text__contains=kw)
-        qs = qs.annotate(
-            _has_any_image=Exists(has_image)
-        ).exclude(mention & Q(_has_any_image=False))
+        qs = qs.annotate(_has_any_image=Exists(has_image)).exclude(
+            Q(mentions_figure=True) & Q(_has_any_image=False)
+        )
 
         # ★★ 条件 4（2026-11-22 批次 B · D6）：**从公共库下载来的题
         #    必须已绑定知识点**，没绑的不进组卷池。
@@ -644,6 +642,10 @@ class Question(SoftDeleteModel):
     # ── 配图 ──
     has_figure = models.BooleanField(_("有配图"), default=False)
     figure_count = models.SmallIntegerField(_("配图数量"), default=0)
+    mentions_figure = models.BooleanField(
+        _("题干提图"), default=False, db_default=False, db_index=True,
+        help_text=_("由 mentions_figure(stem_text) 自动同步，供 usable_for_paper() 走索引"),
+    )
 
     # ── 答案与解析 ──
     answer = models.JSONField(
@@ -733,6 +735,36 @@ class Question(SoftDeleteModel):
     #
     #   ★ 数据库侧另有 `questionbank/0015` 的 NOT NULL 约束兜底：
     #     声明与约束两处都在，才不会「模型说非空、库里能写 NULL」。
+    tags = StrictJSONListField(
+        _("自由标签"), default=list, blank=True,
+        db_default=models.Value([], output_field=models.JSONField()),
+        help_text=_("教师自由教学标签，如 ['期中高频', '公差易错']"),
+    )
+    is_starred = models.BooleanField(
+        _("星标收藏"), default=False, db_default=False, db_index=True,
+    )
+    option_layout = models.CharField(
+        _("选项排版"),
+        max_length=10,
+        blank=True,
+        default="",
+        db_default="",
+        choices=[
+            ("", "自动"),
+            ("1x4", "1×4 横排"),
+            ("2x2", "2×2 网格"),
+            ("1x1", "单列"),
+        ],
+        help_text=_("空=自动按内容与配图推算；非空则锁定题库卡片/编辑页/组卷默认列数"),
+    )
+    figure_layout = models.CharField(
+        _("题干配图排列"),
+        max_length=16,
+        blank=True,
+        default="",
+        db_default="",
+        help_text=_("空串=自动（下方居中）；below=下方居中；right=题干右侧；grid2=多图并排"),
+    )
     created_by = models.ForeignKey(
         "accounts.User", on_delete=models.PROTECT,
         related_name="created_questions", verbose_name=_("创建人"),
@@ -769,6 +801,16 @@ class Question(SoftDeleteModel):
 
     def __str__(self) -> str:
         return self.stem_text[:40] if self.stem_text else f"Question#{self.pk}"
+
+    def save(self, *args, **kwargs):
+        self.mentions_figure = mentions_figure(self.stem_text)
+        update_fields = kwargs.get("update_fields")
+        if update_fields is not None:
+            uf = list(update_fields)
+            if "stem_text" in uf and "mentions_figure" not in uf:
+                uf.append("mentions_figure")
+                kwargs["update_fields"] = uf
+        super().save(*args, **kwargs)
 
     # ── 组卷可用性 ──
     @property
@@ -1162,6 +1204,11 @@ class QuestionImage(SoftDeleteModel):
                 condition=models.Q(deleted_at__isnull=True),
             ),
             models.Index(
+                fields=["question", "review_status"],
+                name="idx_qimg_q_status_live",
+                condition=models.Q(deleted_at__isnull=True),
+            ),
+            models.Index(
                 fields=["asset"], name="idx_qimage_asset",
             ),
         ]
@@ -1361,3 +1408,101 @@ class QuestionRelation(models.Model):
 
     def __str__(self) -> str:
         return f"{self.from_question_id}-{self.relation}->{self.to_question_id}"
+
+
+# ══════════════════════════════════════════════════════════════
+#  5.6 question_collection — 个人题夹 & 教研专题题包
+# ══════════════════════════════════════════════════════════════
+
+
+class CollectionVisibility(models.TextChoices):
+    """题夹可见范围：个人私有 / 本校教研共享（即时生效）/ 平台公共题包。"""
+
+    PRIVATE = "PRIVATE", "个人题夹"
+    SCHOOL = "SCHOOL", "本校共享"
+    PUBLIC = "PUBLIC", "平台公共"
+
+
+class QuestionCollection(SoftDeleteModel):
+    """个人题夹与教研专题题包（同一模型，按 visibility 区分私有与共享）。"""
+
+    org = models.ForeignKey(
+        "org.Org", on_delete=models.PROTECT, related_name="question_collections",
+        verbose_name=_("机构"),
+    )
+    owner = models.ForeignKey(
+        "accounts.User", on_delete=models.PROTECT, related_name="question_collections",
+        verbose_name=_("创建教师"),
+    )
+    name = models.CharField(_("题夹名称"), max_length=120)
+    description = models.TextField(_("说明"), blank=True, default="", db_default="")
+    course = models.ForeignKey(
+        "knowledge.Course", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+", verbose_name=_("关联课程"),
+    )
+    tags = StrictJSONListField(
+        _("题包标签"), default=list, blank=True,
+        db_default=models.Value([], output_field=models.JSONField()),
+    )
+    visibility = models.CharField(
+        _("可见范围"), max_length=20,
+        choices=CollectionVisibility.choices,
+        default=CollectionVisibility.PRIVATE,
+        db_default=CollectionVisibility.PRIVATE,
+        db_index=True,
+    )
+    source_collection = models.ForeignKey(
+        "self", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="cloned_collections", verbose_name=_("克隆来源题包"),
+    )
+    clone_count = models.PositiveIntegerField(_("克隆次数"), default=0, db_default=0)
+    sort_order = models.IntegerField(_("排序"), default=0, db_default=0)
+
+    objects = OrgScopedManager()
+
+    class Meta:
+        db_table = "question_collection"
+        verbose_name = _("题夹 / 专题题包")
+        verbose_name_plural = _("题夹 / 专题题包")
+        indexes = [
+            models.Index(fields=["org", "owner", "sort_order"], name="idx_qcol_org_owner"),
+            models.Index(fields=["org", "visibility"], name="idx_qcol_org_vis"),
+        ]
+        ordering = ["sort_order", "-updated_at"]
+
+    def __str__(self) -> str:
+        return f"{self.name}({self.visibility})"
+
+
+class QuestionCollectionItem(models.Model):
+    """题夹内题目与顺序。"""
+
+    collection = models.ForeignKey(
+        QuestionCollection, on_delete=models.CASCADE, related_name="items",
+        verbose_name=_("所属题夹"),
+    )
+    question = models.ForeignKey(
+        Question, on_delete=models.CASCADE, related_name="collection_items",
+        verbose_name=_("题目"),
+    )
+    seq = models.PositiveIntegerField(_("排序序号"), default=0, db_default=0)
+    added_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "question_collection_item"
+        verbose_name = _("题夹条目")
+        verbose_name_plural = _("题夹条目")
+        constraints = [
+            models.UniqueConstraint(
+                "collection", "question",
+                name="uq_qcol_collection_question",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["collection", "seq"], name="idx_qcol_item_seq"),
+        ]
+        ordering = ["seq", "id"]
+
+    def __str__(self) -> str:
+        return f"C{self.collection_id}#Q{self.question_id}"
+

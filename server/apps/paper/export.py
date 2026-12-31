@@ -168,6 +168,14 @@ def build_render_data(
             or (q.answer_text if q else "")
         if not answer_text:
             answer_text = answer_text_of(qtype, answer)
+        explanation_text = prefer_text(
+            snap.get("explanation_text"), snap.get("explanation_html")
+        ) or (prefer_text(q.explanation_text, q.explanation_html) if q else "")
+        knowledge_nodes = [
+            str(n.get("name") or "").strip()
+            for n in (snap.get("knowledge_nodes") or [])
+            if isinstance(n, dict) and str(n.get("name") or "").strip()
+        ]
 
         items[it.seq] = {
             "seq": it.seq,
@@ -177,6 +185,8 @@ def build_render_data(
             "options": opts,
             "answer": answer,
             "answer_text": answer_text,
+            "explanation_text": explanation_text,
+            "knowledge_nodes": knowledge_nodes,
             # ★★ 整题的小问（2026-11-07）：卷面必须把它们**连排**在材料题干
             #   下面。不进这里的话，整题在卷面上只剩一段材料 —— 小问一道都
             #   不印，而排版层不会有任何异常（学生拿到一张没有问题的「大题」）。
@@ -274,6 +284,14 @@ def build_render_data(
             },
             "opt_texts_by_seq": opt_texts_by_seq,
             "force_letter_by_seq": force_letter_by_seq,
+            "option_layouts_by_seq": {
+                sq: str(items[sq].get("option_layout") or "")
+                for sq in seqs if items[sq].get("option_layout")
+            },
+            "figure_layouts_by_seq": {
+                sq: str(items[sq].get("figure_layout") or "")
+                for sq in seqs if items[sq].get("figure_layout")
+            },
             "figures_by_seq": {
                 sq: figures_by_seq.get(sq) or []
                 for sq in seqs if figures_by_seq.get(sq)
@@ -375,7 +393,7 @@ def export_pdf(
         usable_width_mm=lay.usable_width_mm,
         header_height_mm=lay.header_height_mm,
         header=lay.header, assets=data.assets,
-        subtitle=data.subtitle,
+        subtitle=data.subtitle, col_layout=lay.col_layout,
     ).render()
     issues = list(lay.issues) + list(r.issues)
     if render_node.layout_has_math(layout_json):
@@ -406,7 +424,7 @@ def export_docx(
         page_height_mm=lay.page_height_mm, margin_mm=lay.margin_mm,
         usable_width_mm=lay.usable_width_mm,
         header=lay.header, assets=data.assets,
-        subtitle=data.subtitle,
+        subtitle=data.subtitle, col_layout=lay.col_layout,
     )
     issues = list(lay.issues) + list(r.issues)
     if not data.sections:
@@ -422,8 +440,10 @@ def export_answer_pdf(
     paper: Paper,
     *,
     layout_config: dict[str, Any] | None = None,
+    mode: str = "answer",
+    include_stem: bool = True,
 ) -> tuple[bytes, list[dict[str, Any]]]:
-    """导出**独立答案 PDF**（只印答案，不含题干/解析）。"""
+    """导出**独立答案 / 答案与解析 PDF**。"""
     from apps.paper.render_answer import render_answer_pdf
 
     data = build_render_data(paper, layout_config=layout_config)
@@ -433,12 +453,41 @@ def export_answer_pdf(
             "message": "这份试卷还没有题，无法导出答案。",
             "blocking": True,
         }]
-    # ★ 答案里的公式降级成近似纯文本：reportlab 没有 KaTeX，
-    #   不降级会把 `$\frac{1}{2}$` 原样印到答案页上。
     for it in data.items.values():
         if it.get("answer_text"):
             it["answer_text"] = strip_math_in_text(str(it["answer_text"]))
-    r = render_answer_pdf(data)
+    r = render_answer_pdf(data, mode=mode, include_stem=include_stem)
+    issues = list(r.issues)
+    if not r.data:
+        issues.insert(0, {
+            "code": "PAPER.NO_ANSWERS",
+            "message": "试卷里没有可导出的答案。",
+            "blocking": True,
+        })
+    return r.data, issues
+
+
+def export_answer_docx(
+    paper: Paper,
+    *,
+    layout_config: dict[str, Any] | None = None,
+    mode: str = "answer",
+    include_stem: bool = True,
+) -> tuple[bytes, list[dict[str, Any]]]:
+    """导出**独立答案 / 答案与解析 Word**（可编辑 `.docx`）。"""
+    from apps.paper.render_answer import render_answer_docx
+
+    data = build_render_data(paper, layout_config=layout_config)
+    if not data.sections:
+        return b"", [{
+            "code": "PAPER.NO_QUESTIONS",
+            "message": "这份试卷还没有题，无法导出答案。",
+            "blocking": True,
+        }]
+    for it in data.items.values():
+        if it.get("answer_text"):
+            it["answer_text"] = strip_math_in_text(str(it["answer_text"]))
+    r = render_answer_docx(data, mode=mode, include_stem=include_stem)
     issues = list(r.issues)
     if not r.data:
         issues.insert(0, {

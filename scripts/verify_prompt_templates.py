@@ -372,6 +372,37 @@ SAMPLE_PAYLOAD: dict[str, dict] = {
         "heading_path": "项目三 / 任务三 / 知识链接",
         "block_text": "安装时将内圈压人轴颈，切勿敲击外圈。009任务一分析二级齿轮减速器中轴的力学性能——金属材料的性能",
     },
+    "plan_paper_blueprint": {
+        "subject": "机械基础",
+        "purpose": "DIAGNOSIS",
+        "intent": "期中摸底测验，重点考查齿轮传动与金属材料强度",
+        "total_count": 20,
+        "total_score": 100,
+        "supply_context": "单选 40 题，判断 25 题，填空 15 题",
+        "mastery_context": "薄弱节点：渐开线齿轮啮合条件(0.42)",
+    },
+    "audit_paper_semantics": {
+        "title": "机械基础期中诊断卷",
+        "subject": "机械基础",
+        "purpose": "DIAGNOSIS",
+        "items_text": "1. [SINGLE_CHOICE] 标准直齿圆柱齿轮正确啮合的条件是（ ）\n2. [TRUE_FALSE] 模数越大，齿轮承载能力越强。",
+    },
+    "generate_variant_question": {
+        "subject": "机械基础",
+        "question_type": "SINGLE_CHOICE",
+        "difficulty": "MEDIUM",
+        "knowledge_nodes": "渐开线齿轮啮合条件",
+        "stem": "一对标准直齿圆柱齿轮正确啮合的条件是（ ）",
+        "options": "A. 模数相等且压力角相等 B. 齿数相等 C. 中心距相等 D. 分度圆相等",
+        "answer": "A",
+        "analysis": "标准直齿圆柱齿轮正确啮合条件为两轮模数相等、分度圆压力角相等。",
+    },
+    "explain_paper_design": {
+        "title": "机械基础期中诊断卷",
+        "subject": "机械基础",
+        "purpose": "DIAGNOSIS",
+        "blueprint_summary": "总题数 10 题，总分 100 分；覆盖 4 个知识点，中等难度占 60%。",
+    },
 }
 
 

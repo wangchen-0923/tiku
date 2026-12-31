@@ -42,9 +42,11 @@ from apps.common.permissions import IsTeacherAccount
 from apps.common.responses import created, ok
 
 from .models import ExamItem, ExamPaper
-from .selectors import ExamProfile
+from .selectors import ExamLearningSelector, ExamProfile
 from .serializers import (
     ExamAiApplySerializer,
+    ExamFolderUpdateSerializer,
+    ExamFolderWriteSerializer,
     ExamItemSerializer,
     ExamItemUpdateSerializer,
     ExamItemWriteSerializer,
@@ -56,6 +58,7 @@ from .serializers import (
     ExamSuggestionQuerySerializer,
 )
 from .services import (
+    ExamFolderService,
     ExamItemService,
     ExamPaperService,
     ExamProofreadService,
@@ -123,11 +126,16 @@ def _paper_qs(org_id: int):
     """列表用查询集：把「已录题数」一次算出来，避免每行一次 count。"""
     return (
         ExamPaper.objects.for_org(org_id)
-        .select_related("course")
+        .select_related("course", "folder")
         .annotate(
             recorded_count=Count(
                 "items", filter=Q(items__deleted_at__isnull=True), distinct=True
-            )
+            ),
+            exemplar_count=Count(
+                "items",
+                filter=Q(items__deleted_at__isnull=True, items__is_exemplar=True),
+                distinct=True,
+            ),
         )
         # ★ `annotate` 会让 Django 丢掉 `Meta.ordering`，不显式排回来
         #   分页会给出「每次顺序不同」的结果（同一个老师刷新两次看到两种排法）。
@@ -138,6 +146,61 @@ def _paper_qs(org_id: int):
 # ══════════════════════════════════════════════════════════════
 #  试卷
 # ══════════════════════════════════════════════════════════════
+
+
+class ExamFolderListCreateView(APIView):
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request) -> Response:
+        org_id = _org_id(request)
+        course_id = _int(request.query_params, "course_id")
+        exam_type = request.query_params.get("exam_type") or None
+        return ok(
+            ExamFolderService.tree(
+                org_id=org_id, course_id=course_id, exam_type=exam_type,
+            )
+        )
+
+    def post(self, request: Request) -> Response:
+        org_id = _org_id(request)
+        s = ExamFolderWriteSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        folder = ExamFolderService.create(org_id=org_id, **s.validated_data)
+        return created(
+            {
+                "id": folder.id,
+                "name": folder.name,
+                "parent_id": folder.parent_id,
+                "sort_order": folder.sort_order,
+            },
+            message="文件夹已创建",
+        )
+
+
+class ExamFolderDetailView(APIView):
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def patch(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        _reject_unknown(request.data, ExamFolderUpdateSerializer().fields, where="文件夹")
+        s = ExamFolderUpdateSerializer(data=request.data, partial=True)
+        s.is_valid(raise_exception=True)
+        fields = {k: v for k, v in s.validated_data.items() if k in request.data}
+        folder = ExamFolderService.update(org_id=org_id, folder_id=pk, **fields)
+        return ok(
+            {
+                "id": folder.id,
+                "name": folder.name,
+                "parent_id": folder.parent_id,
+                "sort_order": folder.sort_order,
+            },
+            message="文件夹已更新",
+        )
+
+    def delete(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        res = ExamFolderService.remove(org_id=org_id, folder_id=pk)
+        return ok(res, message="文件夹已删除，真题卷已自动移出")
 
 
 class ExamPaperListCreateView(APIView):
@@ -156,6 +219,18 @@ class ExamPaperListCreateView(APIView):
         verified = _bool(request.query_params, "verified", default=False)
         if verified:
             qs = qs.filter(verified=True)
+        folder_raw = request.query_params.get("folder_id")
+        if folder_raw is not None and folder_raw != "":
+            if folder_raw in ("0", "unfiled", "null"):
+                qs = qs.filter(folder__isnull=True)
+            else:
+                fid = _int(request.query_params, "folder_id")
+                if fid:
+                    ids = ExamFolderService.descendant_ids(org_id, fid)
+                    qs = qs.filter(folder_id__in=ids)
+        q_kw = (request.query_params.get("q") or "").strip()
+        if q_kw:
+            qs = qs.filter(Q(title__icontains=q_kw) | Q(region__icontains=q_kw))
 
         paginator = StandardPagination()
         page = paginator.paginate_queryset(qs, request, view=self)
@@ -232,6 +307,14 @@ class ExamPaperItemListCreateView(APIView):
         #   看起来像「这套卷还没录题」，实际是卷子根本不存在。
         ExamPaperService.must_get(org_id, pk)
         qs = _item_qs(org_id).filter(paper_id=pk)
+        if request.query_params.get("is_exemplar") not in (None, ""):
+            only_ex = _bool(request.query_params, "is_exemplar", default=True)
+            qs = qs.filter(is_exemplar=only_ex)
+        q_kw = (request.query_params.get("q") or "").strip()
+        if q_kw:
+            qs = qs.filter(
+                Q(stem_text__icontains=q_kw) | Q(exemplar_note__icontains=q_kw)
+            )
         paginator = StandardPagination()
         page = paginator.paginate_queryset(qs, request, view=self)
         return paginator.get_paginated_response(
@@ -516,3 +599,97 @@ class ExamSpecResetView(APIView):
             org_id=_org_id(request), course_id=course_id, user=request.user
         )
         return ok(data, message="已恢复默认 6 条规则")
+
+
+class ExamSpecDeriveView(APIView):
+    """`POST /api/v1/exams/specs/{course_id}/derive/` 从已校真题反推命题规范。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, course_id: int) -> Response:
+        apply_flag = bool((request.data or {}).get("apply", False))
+        data = ExamSpecService.derive_from_papers(
+            org_id=_org_id(request),
+            course_id=course_id,
+            apply=apply_flag,
+            user=request.user,
+        )
+        msg = "已从真题反推并保存规范" if data.get("applied") else "已从真题统计出建议规范"
+        return ok(data, message=msg)
+
+
+class ExamExemplarListView(APIView):
+    """`GET /api/v1/exams/exemplars/` 标杆真题列表（AI 学习池）。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request) -> Response:
+        org_id = _org_id(request)
+        qs = _item_qs(org_id).filter(paper__verified=True)
+        if not _bool(request.query_params, "all", default=False):
+            qs = qs.filter(is_exemplar=True)
+        if (course_id := _int(request.query_params, "course_id")):
+            qs = qs.filter(paper__course_id=course_id)
+        if (node_id := _int(request.query_params, "node_id")):
+            qs = qs.filter(node_links__knowledge_node_id=node_id).distinct()
+        qtype = (request.query_params.get("question_type") or "").strip()
+        if qtype:
+            qs = qs.filter(question_type=qtype)
+        q_kw = (request.query_params.get("q") or "").strip()
+        if q_kw:
+            qs = qs.filter(
+                Q(stem_text__icontains=q_kw) | Q(exemplar_note__icontains=q_kw)
+            )
+        qs = qs.order_by("-is_exemplar", "-paper__year", "-id")
+        paginator = StandardPagination()
+        page = paginator.paginate_queryset(qs, request, view=self)
+        return paginator.get_paginated_response(
+            ExamItemSerializer(page, many=True).data
+        )
+
+
+class ExamLearningContextView(APIView):
+    """`GET /api/v1/exams/learning-context/` AI 生题真题学习上下文预览。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request) -> Response:
+        org_id = _org_id(request)
+        raw_nids = (request.query_params.get("node_ids") or "").strip()
+        node_ids: list[int] = []
+        if raw_nids:
+            for part in raw_nids.split(","):
+                p = part.strip()
+                if not p:
+                    continue
+                try:
+                    node_ids.append(int(p))
+                except ValueError as exc:
+                    raise ZfError(
+                        ErrorCode.COMMON_VALIDATION_ERROR,
+                        detail="node_ids 必须是逗号分隔的整数",
+                    ) from exc
+
+        course_id = _int(request.query_params, "course_id")
+        if not course_id and node_ids:
+            from apps.knowledge.models import KnowledgeNode
+
+            first_node = KnowledgeNode.objects.filter(pk=node_ids[0]).first()
+            if first_node and first_node.course_id:
+                course_id = first_node.course_id
+        if not course_id:
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail="请提供 course_id 或有效的 node_ids",
+            )
+
+        qtype = (request.query_params.get("question_type") or "").strip()
+        limit = _int(request.query_params, "limit") or 3
+        data = ExamLearningSelector.learning_context(
+            org_id=org_id,
+            course_id=course_id,
+            node_ids=node_ids,
+            question_type=qtype,
+            limit=limit,
+        )
+        return ok(data)

@@ -193,6 +193,7 @@ class AITask(models.TextChoices):
     # ★ 归 `VISION_TASKS`（队列 p0_critical、限流 vision）：
     #   它确实读图，与 `ocr_question` 同类。
     RESEGMENT_VISION = "resegment_vision", "单题增强识别（视觉）"
+    INGEST_PAGE_VISION = "ingest_page_vision", "整页试卷视觉识别"
     # ── 字段格式规范（2026-11-10 需求 2）──
     #
     # ★★ **不复用 `proofread_ocr`**：那个的边界是「只改不是原意的字」，
@@ -203,6 +204,11 @@ class AITask(models.TextChoices):
     # ★ 也**不复用 `polish_stem_style`**：那个改写**题干句式**，本场景
     #   一个字都不许改写内容，只许统一写法。
     FORMAT_FIELDS = "format_fields", "选项/答案格式规范"
+    # ── 智能组卷辅助（方案 64）──
+    PLAN_PAPER_BLUEPRINT = "plan_paper_blueprint", "组卷蓝图规划"
+    AUDIT_PAPER_SEMANTICS = "audit_paper_semantics", "试卷语义审校"
+    GENERATE_VARIANT_QUESTION = "generate_variant_question", "组卷变式题生成"
+    EXPLAIN_PAPER_DESIGN = "explain_paper_design", "试卷命题说明"
 
     # ── 旧名别名（**只读**，新数据不许再写）──
     #

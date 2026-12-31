@@ -184,6 +184,30 @@ class IngestBatch(models.Model):
         help_text=_("答案文件匹配报告；null = 这个批次没有答案文件"),
     )
 
+    auto_approve = models.BooleanField(
+        _("直接可用"), default=True, db_default=True,
+        help_text=_("入库后是否直接设为 APPROVED（教师私有题立即可用）"),
+    )
+    engine = models.CharField(
+        _("识别引擎"), max_length=16, default="LOCAL", db_default="LOCAL",
+        help_text=_("LOCAL=本地/规则免费引擎；VISION=AI 视觉大模型整页识别"),
+    )
+    target_collection = models.ForeignKey(
+        "questionbank.QuestionCollection", on_delete=models.SET_NULL,
+        null=True, blank=True, related_name="+", verbose_name=_("目标题夹"),
+    )
+    default_tags = models.JSONField(
+        _("统一标签"), default=list, blank=True,
+        db_default=Value([], output_field=models.JSONField()),
+    )
+    exam_meta = models.JSONField(
+        _("真题备份标记"), default=dict, blank=True,
+        db_default=Value({}, output_field=models.JSONField()),
+        help_text=_(
+            "导题校对勾选真题标记时写入：{enabled, year, exam_type, region, title, mode(BOTH|EXAM_ONLY), backed_up_paper_id}"
+        ),
+    )
+
     created_at = models.DateTimeField(auto_now_add=True)
     completed_at = models.DateTimeField(_("完成时间"), null=True, blank=True)
 
@@ -301,6 +325,23 @@ class IngestPage(models.Model):
         help_text=_("[{key, bbox:[x0,y0,x1,y1], w, h, text}]，bbox 为图 px"),
     )
 
+    auto_approve = models.BooleanField(
+        _("直接可用"), default=True, db_default=True,
+        help_text=_("入库后是否直接设为 APPROVED（教师私有题立即可用）"),
+    )
+    engine = models.CharField(
+        _("识别引擎"), max_length=16, default="LOCAL", db_default="LOCAL",
+        help_text=_("LOCAL=本地/规则免费引擎；VISION=AI 视觉大模型整页识别"),
+    )
+    target_collection = models.ForeignKey(
+        "questionbank.QuestionCollection", on_delete=models.SET_NULL,
+        null=True, blank=True, related_name="+", verbose_name=_("目标题夹"),
+    )
+    default_tags = models.JSONField(
+        _("统一标签"), default=list, blank=True,
+        db_default=Value([], output_field=models.JSONField()),
+    )
+
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -364,6 +405,23 @@ class IngestItem(models.Model):
         related_name="+", verbose_name=_("校对员"),
     )
     reviewed_at = models.DateTimeField(_("校对时间"), null=True, blank=True)
+
+    auto_approve = models.BooleanField(
+        _("直接可用"), default=True, db_default=True,
+        help_text=_("入库后是否直接设为 APPROVED（教师私有题立即可用）"),
+    )
+    engine = models.CharField(
+        _("识别引擎"), max_length=16, default="LOCAL", db_default="LOCAL",
+        help_text=_("LOCAL=本地/规则免费引擎；VISION=AI 视觉大模型整页识别"),
+    )
+    target_collection = models.ForeignKey(
+        "questionbank.QuestionCollection", on_delete=models.SET_NULL,
+        null=True, blank=True, related_name="+", verbose_name=_("目标题夹"),
+    )
+    default_tags = models.JSONField(
+        _("统一标签"), default=list, blank=True,
+        db_default=Value([], output_field=models.JSONField()),
+    )
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -434,6 +492,23 @@ class IngestSymbol(models.Model):
         "accounts.User", on_delete=models.SET_NULL, null=True, blank=True,
         related_name="+", verbose_name=_("标注人"),
     )
+    auto_approve = models.BooleanField(
+        _("直接可用"), default=True, db_default=True,
+        help_text=_("入库后是否直接设为 APPROVED（教师私有题立即可用）"),
+    )
+    engine = models.CharField(
+        _("识别引擎"), max_length=16, default="LOCAL", db_default="LOCAL",
+        help_text=_("LOCAL=本地/规则免费引擎；VISION=AI 视觉大模型整页识别"),
+    )
+    target_collection = models.ForeignKey(
+        "questionbank.QuestionCollection", on_delete=models.SET_NULL,
+        null=True, blank=True, related_name="+", verbose_name=_("目标题夹"),
+    )
+    default_tags = models.JSONField(
+        _("统一标签"), default=list, blank=True,
+        db_default=Value([], output_field=models.JSONField()),
+    )
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

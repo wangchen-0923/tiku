@@ -661,7 +661,7 @@ onMounted(load)
 }
 
 .ta__hint {
-  color: var(--zf-text-dim);
+  color: var(--zf-text-tertiary);
   font-size: var(--zf-text-sm);
   line-height: 1.5;
 }
@@ -685,14 +685,14 @@ onMounted(load)
 }
 
 .ta__credit-sub {
-  color: var(--zf-text-dim);
+  color: var(--zf-text-tertiary);
   font-size: var(--zf-text-sm);
   font-variant-numeric: tabular-nums;
 }
 
 /* 手动设过配额才着色：默认值不加装饰，一眼能看出「这个人是特例」 */
 .ta__quota--custom {
-  color: var(--zf-color-primary, #409eff);
+  color: var(--zf-brand, #409eff);
   font-weight: 600;
 }
 
@@ -711,13 +711,13 @@ onMounted(load)
 
 .qa__hint {
   margin: 0;
-  color: var(--zf-text-dim);
+  color: var(--zf-text-tertiary);
   font-size: var(--zf-text-sm);
   line-height: 1.6;
 }
 
 .qa__hint--warn {
-  border-left: 3px solid var(--zf-color-warning, #e6a23c);
+  border-left: 3px solid var(--zf-warning, #e6a23c);
   padding-left: 8px;
 }
 

@@ -112,6 +112,8 @@ const distractorSlots = computed(() => {
 
 /** 锁定的判据：族内已有图 */
 const locked = computed(() => members.value.length > 0)
+/** 只读态：非创建者不能改别人建的族 */
+const readonly = computed(() => fam.value?.can_edit === false)
 
 const excludeIds = computed(() => members.value.map((m) => m.id))
 
@@ -232,6 +234,13 @@ const gap = computed(() => fam.value?.completeness.missing ?? [])
       />
 
       <template v-if="fam">
+        <el-alert
+          v-if="readonly"
+          type="info"
+          :closable="false"
+          show-icon
+          title="该图族由其他老师创建，当前为只读模式"
+        />
         <!-- ══════════ 完整性 ══════════ -->
         <div class="fe__state" :class="{ 'is-ok': fam.completeness.is_complete }">
           <template v-if="fam.completeness.is_complete">
@@ -255,16 +264,19 @@ const gap = computed(() => fam.value?.completeness.missing ?? [])
                   :alt="corrects[i].title"
                 />
                 <div class="slot__t">{{ corrects[i].title }}</div>
-                <div class="slot__ops">
+                <div v-if="!readonly" class="slot__ops">
                   <el-button text size="small" type="danger" @click="removeMember(corrects[i])">
                     移出
                   </el-button>
                 </div>
               </template>
-              <button v-else type="button" class="slot slot--empty" @click="openPicker('CORRECT')">
+              <button v-else-if="!readonly" type="button" class="slot slot--empty" @click="openPicker('CORRECT')">
                 <span class="slot__plus">+</span>
                 <span class="slot__hint">添加正确画法</span>
               </button>
+              <div v-else class="slot slot--empty">
+                <span class="slot__hint">暂无正确画法</span>
+              </div>
             </div>
           </div>
         </div>
@@ -288,6 +300,7 @@ const gap = computed(() => fam.value?.completeness.missing ?? [])
                   :model-value="distractors[i].defect_kind"
                   size="small"
                   placeholder="错误类型"
+                  :disabled="readonly"
                   class="slot__sel"
                   @change="(v: string) => setDefect(distractors[i], v)"
                 >
@@ -298,16 +311,19 @@ const gap = computed(() => fam.value?.completeness.missing ?? [])
                     :value="o.value"
                   />
                 </el-select>
-                <div class="slot__ops">
+                <div v-if="!readonly" class="slot__ops">
                   <el-button text size="small" type="danger" @click="removeMember(distractors[i])">
                     移出
                   </el-button>
                 </div>
               </template>
-              <button v-else type="button" class="slot slot--empty" @click="openPicker('DISTRACTOR')">
+              <button v-else-if="!readonly" type="button" class="slot slot--empty" @click="openPicker('DISTRACTOR')">
                 <span class="slot__plus">+</span>
                 <span class="slot__hint">添加干扰画法</span>
               </button>
+              <div v-else class="slot slot--empty">
+                <span class="slot__hint">暂无干扰画法</span>
+              </div>
             </div>
           </div>
         </div>
@@ -324,15 +340,17 @@ const gap = computed(() => fam.value?.completeness.missing ?? [])
           <div class="fe__others">
             <div v-for="m in others" :key="m.id" class="fe__other">
               <span class="fe__other-t">{{ m.title }}</span>
-              <el-button text size="small" @click="setRole(m, 'CORRECT')">
-                设为正确
-              </el-button>
-              <el-button text size="small" @click="setRole(m, 'DISTRACTOR')">
-                设为干扰
-              </el-button>
-              <el-button text size="small" type="danger" @click="removeMember(m)">
-                移出
-              </el-button>
+              <template v-if="!readonly">
+                <el-button text size="small" @click="setRole(m, 'CORRECT')">
+                  设为正确
+                </el-button>
+                <el-button text size="small" @click="setRole(m, 'DISTRACTOR')">
+                  设为干扰
+                </el-button>
+                <el-button text size="small" type="danger" @click="removeMember(m)">
+                  移出
+                </el-button>
+              </template>
             </div>
           </div>
         </div>
@@ -340,7 +358,7 @@ const gap = computed(() => fam.value?.completeness.missing ?? [])
         <!-- ══════════ 族信息 ══════════ -->
         <div class="fe__sect">
           <div class="fe__sect-head">族信息</div>
-          <el-form label-width="72px" label-position="left">
+          <el-form label-width="72px" label-position="left" :disabled="readonly">
             <el-form-item label="名称">
               <el-input v-model="form.name" maxlength="200" />
             </el-form-item>
@@ -368,7 +386,7 @@ const gap = computed(() => fam.value?.completeness.missing ?? [])
               <el-input v-model="form.note" maxlength="200" placeholder="选填" />
             </el-form-item>
           </el-form>
-          <div class="fe__row">
+          <div v-if="!readonly" class="fe__row">
             <el-button @click="removeFamily">删除图族</el-button>
             <div class="fe__spacer" />
             <el-button type="primary" :loading="saving" @click="saveInfo">保存</el-button>

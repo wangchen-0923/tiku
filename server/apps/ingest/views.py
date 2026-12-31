@@ -28,6 +28,7 @@ from apps.ingest.models import (
 from apps.ingest.serializers import (
     IngestApplySerializer,
     IngestBatchScopeSerializer,
+    IngestExamMetaSerializer,
     IngestFigureMoveSerializer,
     IngestItemPatchSerializer,
     IngestUploadSerializer,
@@ -150,6 +151,11 @@ class IngestBatchListCreateView(APIView):
             course_ids=list(s.validated_data.get("course_ids") or []),
             answer_filename=(answer_f.name or "answer.docx") if answer_f else "",
             answer_data=answer_data,
+            engine=s.validated_data.get("engine") or "LOCAL",
+            target_collection_id=s.validated_data.get("target_collection_id"),
+            default_tags=list(s.validated_data.get("default_tags") or []),
+            auto_approve=bool(s.validated_data.get("auto_approve", True)),
+            page_roles=dict(s.validated_data.get("page_roles") or {}),
         )
         return ok(res, message="已上传，正在切题")
 
@@ -168,38 +174,32 @@ class IngestBatchDetailView(APIView):
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="批次不存在")
         items = [pipeline.serialize_item(it)
                  for it in batch.items.order_by("seq")]
+        pipeline.attach_reading_group_shared_figures(items)
         counts: dict[str, int] = {}
         for it in items:
             counts[it["status"]] = counts.get(it["status"], 0) + 1
+        from apps.ingest.clean_gate import summarize_batch_health
+
         return ok({
             "id": batch.id,
             "source_type": batch.source_type,
-            # ★ 中文标签由枚举给（`IngestSourceType` 里已经写着「扫描版 PDF」），
-            #   前端再写一张 map 就是**第二份事实源** —— 加一种来源时只改一边，
-            #   另一边继续显示裸枚举，而且不报错。
             "source_type_label": batch.get_source_type_display(),
-            # ★ 用途要返回：前端据此决定「手动切题」入口开不开。
-            #   真题录入批次（MANUAL）的题要落 `exam_item`，走另一个入口；
-            #   让老师在这里点一下再收到 400，等于先给希望再打回。
             "purpose": batch.purpose,
             "status": batch.status,
-            # ★ 同上：`SEGMENTED` / `REVIEWING` 是内部状态码，页头原来直接把
-            #   码印在 tag 里（截图实证「批次 #1779 [SEGMENTED]」）。
-            #   标签同样由枚举给，前端不再维护第二张表。
             "status_label": batch.get_status_display(),
+            "engine": batch.engine,
+            "auto_approve": batch.auto_approve,
+            "default_tags": batch.default_tags or [],
+            "target_collection_id": batch.target_collection_id,
             "detected_count": batch.detected_count,
             "confirmed_count": batch.confirmed_count,
-            # ★★ 科目范围（2026-11-15）。前端靠它决定知识点下拉拉哪几门课。
-            #   `[]` = 全部科目 —— 与「没传这个字段」不是一回事，
-            #   所以必须显式返回，前端不能用 `?? []` 掩盖「后端没给」。
             "course_ids": batch.scope_course_ids,
             "warnings": batch.warnings or [],
             "parse_log": batch.parse_log or {},
-            # ★ 答案文件匹配报告（口径⑤）。`None` = 这个批次没有答案文件 ——
-            #   前端据它决定**整行不渲染**。渲染成 0/0 会让老师以为
-            #   「答案一条都没配上」，从而去查一份根本不存在的答案册。
             "answer_match": batch.answer_match,
+            "exam_meta": batch.exam_meta or {},
             "counts": counts,
+            "health": summarize_batch_health(org_id=org_id, batch_id=batch.id),
             "items": items,
         })
 
@@ -215,8 +215,25 @@ class IngestBatchDetailView(APIView):
           要清空必须显式传 `clear_out_of_scope=true`（见
           `pipeline.set_batch_scope` 的 docstring）。
         """
+        data = request.data or {}
+        if "exam_meta" in data and "course_ids" not in data:
+            org_id = _org_id(request)
+            batch = IngestBatch.objects.for_org(org_id).filter(pk=pk).first()
+            if batch is None or not can_read_content(request.user, batch):
+                raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="批次不存在")
+            es = IngestExamMetaSerializer(data=data.get("exam_meta") or {})
+            es.is_valid(raise_exception=True)
+            merged = dict(batch.exam_meta or {})
+            merged.update(es.validated_data)
+            batch.exam_meta = merged
+            batch.save(update_fields=["exam_meta"])
+            return ok(
+                {"id": batch.id, "exam_meta": batch.exam_meta},
+                message="真题标记已更新",
+            )
+
         s = IngestBatchScopeSerializer(
-            data=request.data, context={"org_id": _org_id(request)})
+            data=data, context={"org_id": _org_id(request)})
         s.is_valid(raise_exception=True)
         res = pipeline.set_batch_scope(
             org_id=_org_id(request), user=request.user, batch_id=pk,
@@ -224,6 +241,16 @@ class IngestBatchDetailView(APIView):
             clear_out_of_scope=bool(
                 s.validated_data.get("clear_out_of_scope") or False),
         )
+        if "exam_meta" in data:
+            batch = IngestBatch.objects.for_org(_org_id(request)).filter(pk=pk).first()
+            if batch is not None:
+                es = IngestExamMetaSerializer(data=data.get("exam_meta") or {})
+                es.is_valid(raise_exception=True)
+                merged = dict(batch.exam_meta or {})
+                merged.update(es.validated_data)
+                batch.exam_meta = merged
+                batch.save(update_fields=["exam_meta"])
+                res["exam_meta"] = batch.exam_meta
         scope = res.get("course_ids") or []
         # ★ 数字与量词之间留一个空格：「已改为1 门课」是能读，但一眼看着像笔误。
         msg = "科目范围已改为" + ("全部科目" if not scope else f" {len(scope)} 门课")
@@ -810,9 +837,55 @@ class IngestBatchApplyView(APIView):
         res = pipeline.apply_batch(
             org_id=org_id, user=request.user, batch_id=pk,
             explain_missing=bool(v.get("explain_missing", True)),
+            target_collection_id=v.get("target_collection_id"),
+            auto_create_collection_name=str(v.get("auto_create_collection_name") or ""),
+            default_tags=v.get("default_tags"),
+            auto_approve=v.get("auto_approve"),
+            partial=bool(v.get("partial", False)),
+            exam_meta=v.get("exam_meta"),
         )
-        msg = (f"入库 {res['created']} 道"
-               f"（跳过 {res['skipped']} 道，失败 {res['failed']} 道）")
+        if res.get("mode") == "EXAM_ONLY":
+            eb = res.get("exam_backup") or {}
+            msg = f"已仅备份到真题库（{eb.get('item_count', 0)} 题）"
+        else:
+            msg = (f"入库 {res['created']} 道"
+                   f"（跳过 {res['skipped']} 道，失败 {res['failed']} 道）")
+            if res.get("exam_backup"):
+                msg += f"，已同步备份真题库（{res['exam_backup'].get('item_count', 0)} 题）"
+            elif res.get("exam_backup_error"):
+                msg += f"；真题同步失败：{res['exam_backup_error']}"
+        return ok(res, message=msg)
+
+
+class IngestBatchBackupExamView(APIView):
+    """`POST /api/v1/ingest/batches/{id}/backup-exam/` 独立/补录备份真题到真题库。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        batch = IngestBatch.objects.for_org(org_id).filter(pk=pk).first()
+        if batch is None or not can_read_content(request.user, batch):
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="批次不存在")
+        meta_input = None
+        if request.data:
+            s = IngestExamMetaSerializer(data=request.data)
+            s.is_valid(raise_exception=True)
+            meta_input = dict(s.validated_data)
+        from apps.exam.services import ExamPaperService
+
+        res = ExamPaperService.backup_from_ingest_batch(
+            org_id=org_id,
+            batch_id=pk,
+            user=request.user,
+            exam_meta=meta_input,
+            only_confirmed=True,
+        )
+        msg = (
+            "该批次已备份过真题库"
+            if res.get("already_backed_up")
+            else f"已备份到真题库《{res['title']}》（{res['item_count']} 题）"
+        )
         return ok(res, message=msg)
 
 
@@ -1214,6 +1287,7 @@ class IngestItemFigureAttachView(APIView):
             figures=list(v["figures"]),
             family=v.get("family") or None,
             replace_index=v.get("replace_index"),
+            replace_by_attach_point=bool(v.get("replace_by_attach_point", False)),
         )
         return ok(res, message=(
             "素材已替换" if res.get("replaced") else "配图已挂上"))

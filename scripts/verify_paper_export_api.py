@@ -223,6 +223,41 @@ except Exception as e:  # noqa: BLE001
 st, j, _ = call(f"{B}/papers/{PID}/export/answer/", token=tok)
 check("★ 答案端点只接受 POST（GET 被拒）", st in (404, 405), f"HTTP {st}")
 
+st, data, hdr = call(
+    f"{B}/papers/{PID}/export/answer/", method="POST",
+    token=tok,
+    body={"format": "docx", "mode": "answer", "layout_config": V3},
+    raw=True,
+)
+check("★★ POST /export/answer/ docx → PK",
+      st == 200 and data[:2] == b"PK", f"HTTP {st} / {len(data)} 字节")
+
+st, data, hdr = call(
+    f"{B}/papers/{PID}/export/answer/", method="POST",
+    token=tok,
+    body={"format": "pdf", "mode": "analysis", "include_stem": True,
+          "layout_config": V3},
+    raw=True,
+)
+check("★★ POST /export/answer/ analysis pdf → %PDF-",
+      st == 200 and data[:5] == b"%PDF-", f"HTTP {st} / {len(data)} 字节")
+
+st, data, hdr = call(
+    f"{B}/papers/{PID}/export/answer/", method="POST",
+    token=tok,
+    body={"format": "docx", "mode": "analysis", "include_stem": False,
+          "layout_config": V3},
+    raw=True,
+)
+check("★★ POST /export/answer/ analysis docx → PK",
+      st == 200 and data[:2] == b"PK", f"HTTP {st} / {len(data)} 字节")
+
+st, j, _ = call(
+    f"{B}/papers/{PID}/export/answer/", method="POST",
+    token=tok, body={"format": "pdf", "mode": "bad_mode"},
+)
+check("★ 非法 mode → 400", st == 400, f"HTTP {st}")
+
 # ══════════════════════════════════════════════════════════════
 section("E5 · 参数校验")
 # ══════════════════════════════════════════════════════════════

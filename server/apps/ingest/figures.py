@@ -252,6 +252,41 @@ def _options_have_text(item: dict[str, Any]) -> bool:
     return False
 
 
+def _is_wide_montage(fig: dict[str, Any]) -> bool:
+    """单张超宽拼图（如 4 个选项图横向拼成一条）：宽高比 >= 2.5 且宽度足够宽。"""
+    r = _rect(fig)
+    w = max(1.0, r[2] - r[0])
+    h = max(1.0, r[3] - r[1])
+    return w >= 200.0 and (w / h) >= 2.5
+
+
+def _find_horizontal_option_row(
+    idxs: list[int], rects: dict[int, tuple[float, float, float, float]]
+) -> tuple[list[int], list[int]] | None:
+    """在一道题的多张图中，找出位于下方的 2..4 张横向对齐选项图，其余上方图归题干。"""
+    if len(idxs) < 3:
+        return None
+    # 按 y 中心聚成行（y 重叠 >= Y_OVERLAP_MIN）
+    rows: list[list[int]] = []
+    for i in sorted(idxs, key=lambda k: (rects[k][1], rects[k][0])):
+        placed = False
+        for row in rows:
+            if _y_overlap_ratio(rects[row[0]], rects[i]) >= Y_OVERLAP_MIN:
+                row.append(i)
+                placed = True
+                break
+        if not placed:
+            rows.append([i])
+    # 找最下方的一行，若该行有 2..4 张横向图，且上面还有其它图，则判为「上方题干图 + 下方选项图」
+    rows.sort(key=lambda row: min(rects[k][1] for k in row))
+    bottom_row = rows[-1]
+    if 2 <= len(bottom_row) <= 4 and len(rows) >= 2:
+        bottom_sorted = sorted(bottom_row, key=lambda k: (rects[k][0], rects[k][1]))
+        top_figs = [k for row in rows[:-1] for k in row]
+        return bottom_sorted, top_figs
+    return None
+
+
 def _plan_blank_option_figures(
     figures: list[dict[str, Any]],
     items: list[dict[str, Any]],
@@ -341,7 +376,8 @@ def _plan_blank_option_figures(
     if owned:
         per_item = {
             idx: idxs for idx, idxs in per_item.items()
-            if idx not in owned or any(_blk(i) >= 2 for i in idxs)
+            if idx not in owned
+            or any(_blk(i) >= 2 or _is_wide_montage(figures[i]) for i in idxs)
         }
     if not per_item:
         return {}
@@ -425,6 +461,33 @@ def _plan_blank_option_figures(
                         "选项图（无字母证据，请核对）" % len(by_x)),
                     "montage": False,
                     "confidence": 0.90,
+                    "needs_review": True,
+                }
+            continue
+
+        # 题干图在上方 + 下方 2..4 张横向排列选项图（如机械制图识图选择题）
+        row_split = _find_horizontal_option_row(by_x, rects)
+        if row_split is not None:
+            opt_row, stem_figs = row_split
+            for k, i in enumerate(opt_row):
+                letter = "ABCDEFGH"[k] if k < 8 else "A"
+                plan[i] = {
+                    "item": it,
+                    "attach": option_attach_point(letter),
+                    "reason": (
+                        "选择题且选项全无文字，下方 %d 张图横向排列 → 按顺序判为选项图"
+                        % len(opt_row)),
+                    "montage": False,
+                    "confidence": 0.88,
+                    "needs_review": True,
+                }
+            for j in stem_figs:
+                plan[j] = {
+                    "item": it,
+                    "attach": "STEM",
+                    "reason": "位于横向选项图组上方，判为题干图",
+                    "montage": False,
+                    "confidence": 0.85,
                     "needs_review": True,
                 }
             continue
@@ -1081,7 +1144,7 @@ def bind_figures(
         #   末尾那条「图数 == 选项数 → 按阅读顺序配字母」于是把它们配成
         #   `OPTION_A` / `OPTION_B`。判据本身没错，错在**对象**：
         #   表格不是选项图。见 `M_TABLE` 的注释。
-        if str(fig.get("kind") or "").upper() == "TABLE":
+        if str(fig.get("kind") or "").upper() == "TABLE" and i not in blank_plan:
             host, how = _material_host(fig_rect, page, items, page_cuts)
             cross = how in ("CROSS_COLUMN", "CROSS_PAGE")
             if host is not None:
@@ -1342,6 +1405,24 @@ def bind_figures(
             )
             chosen_label = None
 
+        montage_override = False
+        if (
+            attach.startswith("OPTION_")
+            and _options_blank_choice(host)
+            and _is_wide_montage(fig)
+        ):
+            previous = attach
+            attach = "OPTIONS"
+            method = M_OPTION_EMPTY
+            confidence = 0.88
+            needs_review = True
+            montage_override = True
+            reason = (
+                "%s；但该图宽高比超宽且选项无文字，不能只挂单个 %s → 改判为多选项拼图"
+                % (reason or "按选项位置匹配", previous)
+            )
+            chosen_label = None
+
         if chosen_label is not None:
             claimed.setdefault(id(chosen_label), []).append(i)
 
@@ -1358,6 +1439,7 @@ def bind_figures(
                     "method": method,
                     "attach_point": attach,
                 },
+                **({"montage_candidate": True, "montage_blocks": _blk(i)} if montage_override else {}),
                 "reason": reason,
             },
         })

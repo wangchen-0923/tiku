@@ -997,12 +997,12 @@ watch(() => props.modelValue, (open) => {
 .fcd__empty {
   padding: 48px 0;
   text-align: center;
-  color: var(--zf-text-muted);
+  color: var(--zf-text-tertiary);
   border: 1px dashed var(--zf-border-subtle);
   border-radius: var(--zf-radius-md);
 }
 .fcd__hint {
-  color: var(--zf-text-muted);
+  color: var(--zf-text-tertiary);
   font-size: 12px;
   margin: var(--zf-space-1) 0 0;
 }
@@ -1017,7 +1017,7 @@ watch(() => props.modelValue, (open) => {
   border-left: 3px solid var(--zf-warning, #e6a23c);
   background: var(--zf-warning-bg, #fdf6ec);
   border-radius: 4px;
-  color: var(--zf-text-regular, #303133);
+  color: var(--zf-text-primary, #303133);
   line-height: 1.6;
 }
 .fcd__block {

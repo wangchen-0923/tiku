@@ -174,9 +174,9 @@ watch(open, (v) => { if (!v) void load() })
 .sym__entry { display: inline-flex; }
 .sym {
   padding: 8px 10px;
-  border: 1px solid var(--zf-line, #e4e7ed);
+  border: 1px solid var(--zf-border, #e4e7ed);
   border-radius: 6px;
-  background: var(--zf-bg-soft, #fafbfc);
+  background: var(--zf-bg-subtle, #fafbfc);
 }
 .sym__head {
   display: flex;
@@ -190,7 +190,7 @@ watch(open, (v) => { if (!v) void load() })
 }
 .sym__hint {
   font-size: 12px;
-  color: var(--zf-text-weak, #909399);
+  color: var(--zf-text-tertiary, #909399);
 }
 .sym__list {
   margin: 0;
@@ -207,12 +207,12 @@ watch(open, (v) => { if (!v) void load() })
   min-width: 52px;
   font-variant-numeric: tabular-nums;
   font-size: 12px;
-  color: var(--zf-text, #303133);
+  color: var(--zf-text-primary, #303133);
 }
 .sym__pages {
   min-width: 96px;
   font-size: 12px;
-  color: var(--zf-text-weak, #909399);
+  color: var(--zf-text-tertiary, #909399);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

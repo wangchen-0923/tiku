@@ -29,7 +29,6 @@ import type { TreeNode } from '@/api/knowledge'
 import { ApiError } from '@/api/http'
 import type { UploadedAsset } from '@/api/media'
 import FigureImage from '@/components/FigureImage.vue'
-import FigureAnnotationSection from './FigureAnnotationSection.vue'
 import {
   COMPLEXITY_LABEL,
   FIGURE_STATUS_LABEL,
@@ -87,8 +86,8 @@ interface Form {
 
 const form = reactive<Form>({
   title: '',
-  figure_type: 'THREE_VIEW',
-  view_kind: 'FRONT',
+  figure_type: 'OTHER',
+  view_kind: '',
   subject_shape: '',
   complexity: 1,
   tags: [],
@@ -133,8 +132,8 @@ function fillFrom(a: FigureAsset): void {
 
 function reset(): void {
   form.title = ''
-  form.figure_type = 'THREE_VIEW'
-  form.view_kind = 'FRONT'
+  form.figure_type = 'OTHER'
+  form.view_kind = ''
   form.subject_shape = ''
   form.complexity = 1
   form.tags = []
@@ -229,7 +228,7 @@ async function save(): Promise<void> {
         course_id: props.courseId,
         title: form.title.trim(),
         figure_type: form.figure_type,
-        view_kind: form.view_kind as F.ViewKind,
+        view_kind: (form.view_kind || '') as F.OptionalViewKind,
         subject_shape: form.subject_shape.trim(),
         complexity: form.complexity,
         tags: form.tags,
@@ -251,6 +250,7 @@ async function save(): Promise<void> {
       await F.updateFigure(props.assetId, {
         title: form.title.trim(),
         figure_type: form.figure_type,
+        ...(asset.value?.family ? {} : { view_kind: (form.view_kind || '') as F.OptionalViewKind }),
         complexity: form.complexity,
         tags: form.tags,
         source_type: form.source_type,
@@ -379,7 +379,9 @@ const title = computed(() => {
         <el-form-item label="视图">
           <el-select
             v-model="form.view_kind"
-            :disabled="!isCreate"
+            clearable
+            :disabled="!isCreate && Boolean(asset?.family)"
+            placeholder="可选（入图族时必填）"
             style="width: 100%"
           >
             <el-option
@@ -389,8 +391,8 @@ const title = computed(() => {
               :value="o.value"
             />
           </el-select>
-          <div v-if="!isCreate" class="fd__hint">
-            视图参与图族一致性（同族必须同一种视图），入库后不可修改。
+          <div v-if="!isCreate && asset?.family" class="fd__hint">
+            已在图族中，视图不可修改。
           </div>
         </el-form-item>
 
@@ -399,11 +401,8 @@ const title = computed(() => {
             v-model="form.subject_shape"
             maxlength="100"
             :disabled="!isCreate"
-            placeholder="如：简单支架（成组出题时才需要）"
+            placeholder="如：简单支架（成组出题时用）"
           />
-          <div v-if="!isCreate" class="fd__hint">
-            形体也参与族一致性。要改成组用的图，请重新入库。
-          </div>
         </el-form-item>
 
         <el-form-item label="复杂度">
@@ -478,6 +477,9 @@ const title = computed(() => {
 
       <!-- ══════════ 知识点（仅编辑态） ══════════ -->
       <template v-if="!isCreate && asset">
+        <div v-if="asset.question_count > 0" class="fd__hint">
+          已用于 {{ asset.question_count }} 道题
+        </div>
         <div class="fd__sect">
           <div class="fd__sect-head">
             <span>挂载的知识点</span>
@@ -495,9 +497,6 @@ const title = computed(() => {
               {{ n.name }}
             </el-tag>
           </div>
-          <p v-else class="fd__hint">
-            还没有挂知识点。挂上之后，才能在组卷时按知识点找到这张图。
-          </p>
 
           <div class="fd__row">
             <el-select
@@ -517,15 +516,6 @@ const title = computed(() => {
             <el-button :disabled="!nodePick" @click="attachNode">挂载</el-button>
           </div>
         </div>
-
-        <!-- ══════════ 标注（只读态整块不出现：标注也是写操作） ══════════ -->
-        <FigureAnnotationSection
-          v-if="!readonly"
-          :figure-id="asset.id"
-          :asset-id="asset.asset_id"
-          :width="asset.width"
-          :height="asset.height"
-        />
       </template>
 
       <div class="fd__foot">

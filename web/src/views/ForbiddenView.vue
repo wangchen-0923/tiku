@@ -62,7 +62,7 @@ const who = computed(() => auth.roleLabel || '当前账户')
 
 .fb__hint {
   max-width: 460px;
-  font-size: var(--zf-font-sm);
+  font-size: var(--zf-text-sm);
   color: var(--zf-text-tertiary);
   line-height: 1.7;
 }

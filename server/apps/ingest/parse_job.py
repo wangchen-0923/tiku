@@ -69,6 +69,7 @@ def submit(
     answer_filename: str = "",
     answer_data: bytes | None = None,
     answer_asset_id: int | None = None,
+    page_roles: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     """建凭据 + 投递线程。返回 `{run_id, submitted, error}`。
 
@@ -86,7 +87,8 @@ def submit(
         fut = _EXECUTOR.submit(
             _run, run.id, org_id, teacher_id, batch_id, filename, data,
             ai_scope, purpose, source_asset_id,
-            answer_filename, answer_data, answer_asset_id)
+            answer_filename, answer_data, answer_asset_id,
+            dict(page_roles or {}))
     except Exception as exc:  # noqa: BLE001
         logger.exception("投递切题任务失败 batch=%s", batch_id)
         task_runs.fail(run.id, error=f"投递失败：{exc}"[:400])
@@ -159,6 +161,7 @@ def _run(
     source_asset_id: int | None,
     answer_filename: str = "", answer_data: bytes | None = None,
     answer_asset_id: int | None = None,
+    page_roles: dict[int, str] | None = None,
 ) -> None:
     from django.db import close_old_connections
 
@@ -172,7 +175,8 @@ def _run(
             source_asset_id=source_asset_id,
             answer_filename=answer_filename,
             answer_data=answer_data,
-            answer_asset_id=answer_asset_id)
+            answer_asset_id=answer_asset_id,
+            page_roles=page_roles)
         task_runs.finish(run_id, status=TaskRunStatus.SUCCESS, result=result)
     except Exception as exc:  # noqa: BLE001
         logger.exception("切题任务失败 batch=%s", batch_id)
@@ -204,6 +208,7 @@ def run_parse(
     answer_filename: str = "",
     answer_data: bytes | None = None,
     answer_asset_id: int | None = None,
+    page_roles: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     """线程体里的业务部分：**纯函数体**，管理命令可直接调。
 
@@ -239,6 +244,7 @@ def run_parse(
         batch=batch, source_asset_id=source_asset_id, progress_cb=_cb,
         answer_filename=answer_filename, answer_data=answer_data,
         answer_asset_id=answer_asset_id,
+        page_roles=page_roles,
     )
     _cb(pipeline.STAGE_DONE, int(res.get("detected") or 0),
         int(res.get("detected") or 0))

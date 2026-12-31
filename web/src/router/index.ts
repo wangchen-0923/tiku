@@ -113,13 +113,22 @@ const router = createRouter({
       meta: { title: '切题训练', minLevel: LEVEL.TEACHER },
     },
     {
-      // ★ 真题 / 考点画像（P3）。一级导航，因为它是**独立模块**：
-      //   问的是「这个考点往年怎么考」，答案不挂在题库、也不挂在知识体系里——
-      //   知识体系讲「教什么」，真题讲「考多深」，两者不能互相替代。
       path: '/exams',
+      name: 'ExamLibrary',
+      component: () => import('@/views/ExamLibraryView.vue'),
+      meta: { title: '真题库' },
+    },
+    {
+      path: '/exams/spec',
+      name: 'ExamSpec',
+      component: () => import('@/views/ExamSpecView.vue'),
+      meta: { title: '命题规范' },
+    },
+    {
+      path: '/exams/profile',
       name: 'ExamProfile',
       component: () => import('@/views/ExamProfileView.vue'),
-      meta: { title: '真题' },
+      meta: { title: '考点画像' },
     },
     {
       // ★★ 真题录入是**二级页**，不占一级导航（P0-5，2026-10-28）。
@@ -259,6 +268,12 @@ const router = createRouter({
       meta: { title: '班级管理' },
     },
     {
+      path: '/analytics',
+      name: 'AnalyticsCenter',
+      component: () => import('@/views/AnalyticsCenterView.vue'),
+      meta: { title: '学情' },
+    },
+    {
       path: '/sheets',
       name: 'SheetList',
       component: () => import('@/views/SheetListView.vue'),
@@ -321,10 +336,22 @@ const router = createRouter({
       path: '/assignments/:id/grading',
       name: 'GradingWorkbench',
       component: () => import('@/views/GradingWorkbenchView.vue'),
+      meta: { title: '按人批改' },
+    },
+    {
+      path: '/grading',
+      name: 'GradingCenter',
+      component: () => import('@/views/GradingCenterView.vue'),
       meta: { title: '批改' },
     },
     {
-      // ★★ 主观题阅卷（21 文档任务一）。入口只在「批改工作台」顶部。
+      path: '/grading/:id/error-tags',
+      name: 'GradingErrorTags',
+      component: () => import('@/views/GradingErrorTagsView.vue'),
+      meta: { title: '错因核实' },
+    },
+    {
+      // ★★ 主观题阅卷（21 文档任务一）。
       //
       //   与「批改工作台」并列而不是替代：
       //     工作台  按**学生**看（谁交了、谁批完）—— 班主任视角
@@ -333,13 +360,13 @@ const router = createRouter({
       path: '/assignments/:id/review',
       name: 'AssignmentReview',
       component: () => import('@/views/AssignmentReviewView.vue'),
-      meta: { title: '主观题阅卷' },
+      meta: { title: '按题阅卷', compactSidebar: true },
     },
     {
       path: '/assignments/:id/analytics',
       name: 'AssignmentAnalytics',
       component: () => import('@/views/AssignmentAnalyticsView.vue'),
-      meta: { title: '学情' },
+      meta: { title: '学情分析' },
     },
     {
       // ★ 精准练习工作台（一生一卷）：教师的生成/审核/下发/班级码入口。
@@ -347,7 +374,7 @@ const router = createRouter({
       path: '/assignments/:id/practice',
       name: 'AssignmentPractice',
       component: () => import('@/views/AssignmentPracticeView.vue'),
-      meta: { title: '精准练习' },
+      meta: { title: '巩固练习' },
     },
     // ★★ 学生空间「我的练习」：班级码认人 + 签名令牌，跨任务发现与回看。
     //   bare + public：不用教师端外壳、不走登录守卫（学生无账号）。

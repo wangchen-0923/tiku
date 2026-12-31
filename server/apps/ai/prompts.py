@@ -69,6 +69,7 @@ PROMPT_SCENES: tuple[str, ...] = (
     #   一起发过去，目标是把公式/上下偏差写成 TeX。两条并存而不是合并，
     #   因为「没配视觉模型」时应明确失败，不许悄悄退回文本口径。
     "resegment_vision",       # 单题增强识别（图像 + 行表 → 带 TeX 的字段）
+    "ingest_page_vision",     # 整页试卷视觉识别（页图 → 题目 + 坐标框）
     # ★ 紧随其后：同样「把录入的东西弄干净」，但只碰**写法**不碰内容
     #   （2026-11-10 需求 2）。
     "format_fields",          # 选项/答案格式规范
@@ -108,6 +109,11 @@ PROMPT_SCENES: tuple[str, ...] = (
     # ★ P0.5：同样在批改之后，但输入是**精确裁切的学生卷面图**。
     #   它只做转录线索，不判分、不改状态。
     "grading_crop_transcribe",  # 卷面题块转录（视觉）
+    # ★ 方案 64：智能组卷辅助
+    "plan_paper_blueprint",     # 组卷蓝图规划
+    "audit_paper_semantics",    # 试卷语义审校
+    "generate_variant_question",  # 组卷变式题生成
+    "explain_paper_design",     # 试卷命题说明
 )
 
 #: 缓存 TTL（秒）。★ 模板改动最迟这么久生效；

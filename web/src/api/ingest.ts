@@ -6,7 +6,7 @@
  *   否则「上传失败」会变成一句 `Unexpected token`。
  */
 
-import { ApiError, BusinessBranch, http, tokenStore } from './http'
+import { ApiError, BusinessBranch, fetchBlob, http, tokenStore } from './http'
 
 /**
  * 整题里的一个小问（对应 `Question.sub_questions[i]`）。
@@ -51,6 +51,18 @@ export interface IngestItem {
   options: Array<{ label: string; content_text: string }>
   answer_raw: string
   answer: Record<string, unknown> | null
+  stem_bbox?: number[] | null
+  node_confidence?: number | null
+  option_layout?: '' | '1x4' | '2x2' | '1x1'
+  figure_layout?: '' | 'below' | 'right' | 'grid2'
+  ai_review?: IngestAIReview | null
+  health?: {
+    is_clean: boolean
+    severity?: 'broken' | 'incomplete' | 'clean'
+    reasons: Array<{ code: string; label: string }>
+    broken_reasons?: Array<{ code: string; label: string }>
+    incomplete_reasons?: Array<{ code: string; label: string }>
+  }
   /**
    * 答案来源（2026-11-09）：
    * `PAPER` 卷面自带 / `ANSWER_FILE` 答案册 / `AI` AI 建议 /
@@ -76,6 +88,21 @@ export interface IngestItem {
   } | null
   explanation: string
   group_title: string
+  group_shared_figure?: {
+    asset_id: number
+    url: string
+    source_seq: number | null
+    group_title: string
+  } | null
+  shared_material?: {
+    text?: string
+    prompt?: string
+    asset_id: number | null
+    asset_ids?: number[]
+    start: number
+    end: number
+    source_seq?: number
+  } | null
   node_id: number | null
   /** 难度 1–5（★ 审核时逐题确认，2026-10-17 口径） */
   difficulty: number | null
@@ -107,6 +134,8 @@ export interface IngestItem {
     bbox_px?: number[]
     width?: number
     height?: number
+    montage_candidate?: boolean
+    is_ai_sketch?: boolean
     /**
      * 在卷面上的显示比例（2026-11-10 需求 1）。
      * ★ 语义是**相对原尺寸**：1.0 / 缺省 = 按自身 dpi 的物理尺寸。
@@ -155,6 +184,7 @@ export interface IngestItem {
       } | null
       /** 单张宽幅图 = 几个选项图拼在一起，可以一键拆分 */
       montage_candidate?: boolean
+    is_ai_sketch?: boolean
       /**
        * 自动拆分的字母依据（第八轮）：
        * `LETTER` 卷面字母 / `LETTER_POSITION` 认出部分按位置补齐 /
@@ -187,6 +217,8 @@ export interface IngestItem {
     shared_item_ids?: number[]
     /** 图注（如「第 6 题图」）；后端没有时页面按题目补默认文案 */
     caption?: string
+    prev_asset_id?: number
+    edited?: boolean
   }>
   /** AI 建议（答案解析/知识点/难度），必须人工确认 */
   ai_suggestions: Record<string, {
@@ -230,7 +262,73 @@ export interface IngestItem {
       attach_point?: string
       rect?: number[]
     }>
+    /** true = 人工上传/贴图或 AI 参考草图 */
+    is_ai_sketch?: boolean
   }>
+}
+
+export interface IngestAIReviewModel {
+  slot: string
+  model: string
+  ok: boolean
+  error: string
+  answer: string
+  explanation: string
+  claimed_answer?: string
+  self_inconsistent?: boolean
+  confidence: number
+}
+
+export interface IngestAIReview {
+  status: 'SINGLE' | 'AGREED' | 'CONFLICT' | 'VERIFIED' | 'EXISTING_CONFLICT' | 'RESOLVED'
+  multi_ai: boolean
+  failed_count?: number
+  resolved_by?: string
+  existing_answer: string
+  models: IngestAIReviewModel[]
+}
+
+export interface AISolverSlotConfig {
+  credential_id: number | null
+  model: string
+}
+
+export interface AISolverConfig {
+  multi_ai_enabled: boolean
+  drawing_svg_enabled: boolean
+  primary: AISolverSlotConfig
+  reviewers: AISolverSlotConfig[]
+}
+
+export interface UsableAICredential {
+  id: number
+  scope: 'ORG' | 'PERSONAL'
+  vendor: string
+  provider: string
+  model: string
+  label: string
+}
+
+export interface IngestExamMeta {
+  enabled?: boolean
+  year?: number | null
+  exam_type?: 'GAOKAO' | 'PROVINCE' | 'CITY' | 'SCHOOL' | 'OTHER' | string
+  region?: string
+  title?: string
+  course_id?: number | null
+  mode?: 'BOTH' | 'EXAM_ONLY' | string
+  backed_up_paper_id?: number | null
+}
+
+export interface IngestExamBackupResult {
+  paper_id: number
+  title: string
+  year: number | null
+  exam_type: string
+  region: string
+  item_count: number
+  created: boolean
+  already_backed_up: boolean
 }
 
 export interface IngestBatch {
@@ -244,6 +342,10 @@ export interface IngestBatch {
   status: string
   /** 批次状态的中文标签（后端 `get_status_display()` 给） */
   status_label?: string
+  engine?: 'LOCAL' | 'VISION' | string
+  auto_approve?: boolean
+  default_tags?: string[]
+  target_collection_id?: number | null
   detected_count: number
   confirmed_count: number
   /**
@@ -255,6 +357,7 @@ export interface IngestBatch {
    *   于是知识点下拉拉全校节点，而老师以为自己选过范围。
    */
   course_ids?: number[]
+  exam_meta?: IngestExamMeta
   warnings: string[]
   counts: Record<string, number>
   items: IngestItem[]
@@ -293,9 +396,41 @@ export interface IngestBatch {
   answer_match?: AnswerMatch | null
 }
 
+export type PageRole = 'PAPER' | 'ANSWER_SHEET' | 'ANSWER_KEY'
+
+export interface InspectedPage {
+  page_no: number
+  pdf_page: number
+  side: string
+  role: PageRole
+  reason: string
+  preview_head: string
+  thumb_data_url: string
+  pending?: boolean
+}
+
+export interface PageInspectResult {
+  supported: boolean
+  reason?: string
+  status?: 'SCANNING' | 'DONE' | 'FAILED'
+  inspect_id?: string | null
+  done?: number
+  total?: number
+  total_pages: number
+  did_split_landscape: boolean
+  summary: { paper: number; answer_sheet: number; answer_key: number }
+  pages: InspectedPage[]
+}
+
 /** 答案文件匹配报告（`IngestBatch.answer_match`）。 */
 export interface AnswerMatch {
-  file?: { asset_id?: number | null; filename?: string; source_type?: string }
+  file?: {
+    asset_id?: number | null
+    filename?: string
+    source_type?: string
+    embedded?: boolean
+    source_pages?: number[]
+  }
   /** 整份不可用（扫描版 / 一条都解析不出）。与「部分对不上」不同 */
   error?: { code: string; detail: string }
   items_total?: number
@@ -395,6 +530,9 @@ export interface IngestApplyResult {
   created_items: Array<{ seq: number; question_id: number }>
   skipped_items: Array<{ seq: number; reason: string; detail?: string }>
   failed_items: Array<{ seq: number; reason: string }>
+  mode?: string
+  exam_backup?: IngestExamBackupResult | null
+  exam_backup_error?: string
 }
 
 async function envelope<T>(res: Response): Promise<T> {
@@ -457,6 +595,13 @@ export async function uploadPaper(
    *   按空文件则直接 400（那是「传错了」，不是「没传」）。
    */
   answerFile?: File | null,
+  opts?: {
+    engine?: 'LOCAL' | 'VISION'
+    targetCollectionId?: number | null
+    defaultTags?: string[]
+    autoApprove?: boolean
+    pageRoles?: Array<{ page_no: number; role: PageRole }>
+  },
 ): Promise<IngestUploadResult> {
   const fd = new FormData()
   fd.append('file', file)
@@ -465,6 +610,17 @@ export async function uploadPaper(
   fd.append('purpose', purpose)
   for (const cid of courseIds ?? []) fd.append('course_ids', String(cid))
   if (answerFile) fd.append('answer_file', answerFile)
+  if (opts?.engine) fd.append('engine', opts.engine)
+  if (opts?.targetCollectionId) {
+    fd.append('target_collection_id', String(opts.targetCollectionId))
+  }
+  for (const t of opts?.defaultTags ?? []) fd.append('default_tags', t)
+  if (opts?.autoApprove !== undefined) {
+    fd.append('auto_approve', opts.autoApprove ? 'true' : 'false')
+  }
+  if (opts?.pageRoles && opts.pageRoles.length) {
+    fd.append('page_roles', JSON.stringify(opts.pageRoles))
+  }
   const headers: Record<string, string> = { Accept: 'application/json' }
   const t = tokenStore.access
   if (t) headers.Authorization = `Bearer ${t}`
@@ -478,6 +634,28 @@ export async function uploadPaper(
       `连接不上后端（${String(e)}）。请确认后端已在 127.0.0.1:8001 运行。`)
   }
   return envelope<IngestUploadResult>(res)
+}
+
+export async function inspectPages(file: File): Promise<PageInspectResult> {
+  const fd = new FormData()
+  fd.append('file', file)
+  const headers: Record<string, string> = { Accept: 'application/json' }
+  const t = tokenStore.access
+  if (t) headers.Authorization = `Bearer ${t}`
+  let res: Response
+  try {
+    res = await fetch('/api/v1/ingest/inspect-pages/', {
+      method: 'POST', headers, body: fd,
+    })
+  } catch (e) {
+    throw new ApiError(0, 'NETWORK.UNREACHABLE',
+      `连接不上后端（${String(e)}）。请确认后端已在 127.0.0.1:8001 运行。`)
+  }
+  return envelope<PageInspectResult>(res)
+}
+
+export async function getInspectPagesStatus(inspectId: string): Promise<PageInspectResult> {
+  return http.get<PageInspectResult>(`/api/v1/ingest/inspect-pages/${inspectId}/`)
 }
 
 export async function getBatch(id: number): Promise<IngestBatch> {
@@ -519,6 +697,9 @@ export interface ItemPatch {
   explanation?: string
   node_id?: number | null
   difficulty?: number | null
+  option_layout?: '' | '1x4' | '2x2' | '1x1'
+  figure_layout?: '' | 'below' | 'right' | 'grid2'
+  shared_material_text?: string
   status?: 'CONFIRMED' | 'DISCARDED'
   discard_reason?: string
   /**
@@ -551,8 +732,16 @@ export async function patchItem(
  */
 export async function applyBatch(
   batchId: number,
-  body: { explain_missing?: boolean } = {},
-): Promise<IngestApplyResult> {
+  body: {
+    explain_missing?: boolean
+    target_collection_id?: number | null
+    auto_create_collection_name?: string
+    default_tags?: string[]
+    auto_approve?: boolean
+    partial?: boolean
+    exam_meta?: IngestExamMeta
+  } = {},
+): Promise<IngestApplyResult & { collection?: { id: number; name: string } | null }> {
   const headers: Record<string, string> = {
     Accept: 'application/json', 'Content-Type': 'application/json',
   }
@@ -561,6 +750,38 @@ export async function applyBatch(
     method: 'POST', headers, body: JSON.stringify(body),
   })
   return envelope<IngestApplyResult>(r)
+}
+
+export async function updateBatchExamMeta(
+  batchId: number,
+  examMeta: IngestExamMeta,
+): Promise<{ id: number; exam_meta: IngestExamMeta }> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json', 'Content-Type': 'application/json',
+  }
+  if (tokenStore.access) headers.Authorization = `Bearer ${tokenStore.access}`
+  const r = await fetch(`/api/v1/ingest/batches/${batchId}/`, {
+    method: 'PATCH',
+    headers,
+    body: JSON.stringify({ exam_meta: examMeta }),
+  })
+  return envelope<{ id: number; exam_meta: IngestExamMeta }>(r)
+}
+
+export async function backupBatchToExam(
+  batchId: number,
+  examMeta?: IngestExamMeta,
+): Promise<IngestExamBackupResult> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json', 'Content-Type': 'application/json',
+  }
+  if (tokenStore.access) headers.Authorization = `Bearer ${tokenStore.access}`
+  const r = await fetch(`/api/v1/ingest/batches/${batchId}/backup-exam/`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(examMeta || {}),
+  })
+  return envelope<IngestExamBackupResult>(r)
 }
 
 /** 题型标签 */
@@ -783,7 +1004,51 @@ export interface PageDetail {
     status: string
     bbox: number[] | null
     stem_preview: string
+    /** true = 人工上传/贴图或 AI 参考草图 */
+    is_ai_sketch?: boolean
   }>
+}
+
+export interface IngestAIReviewModel {
+  slot: string
+  model: string
+  ok: boolean
+  error: string
+  answer: string
+  explanation: string
+  claimed_answer?: string
+  self_inconsistent?: boolean
+  confidence: number
+}
+
+export interface IngestAIReview {
+  status: 'SINGLE' | 'AGREED' | 'CONFLICT' | 'VERIFIED' | 'EXISTING_CONFLICT' | 'RESOLVED'
+  multi_ai: boolean
+  failed_count?: number
+  resolved_by?: string
+  existing_answer: string
+  models: IngestAIReviewModel[]
+}
+
+export interface AISolverSlotConfig {
+  credential_id: number | null
+  model: string
+}
+
+export interface AISolverConfig {
+  multi_ai_enabled: boolean
+  drawing_svg_enabled: boolean
+  primary: AISolverSlotConfig
+  reviewers: AISolverSlotConfig[]
+}
+
+export interface UsableAICredential {
+  id: number
+  scope: 'ORG' | 'PERSONAL'
+  vendor: string
+  provider: string
+  model: string
+  label: string
 }
 
 /** 框选识别的结果。`field=ITEM` 时带全所有字段 */
@@ -948,6 +1213,7 @@ export async function attachItemFigures(
       page?: number; rect?: number[] }>
     family?: FigureFamilyPayload | null
     replace_index?: number | null
+    replace_by_attach_point?: boolean
   },
 ): Promise<{
   item: IngestItem
@@ -1710,6 +1976,21 @@ export interface TrainItem {
   kind: string
   qtype: string
   group_title: string
+  group_shared_figure?: {
+    asset_id: number
+    url: string
+    source_seq: number | null
+    group_title: string
+  } | null
+  shared_material?: {
+    text?: string
+    prompt?: string
+    asset_id: number | null
+    asset_ids?: number[]
+    start: number
+    end: number
+    source_seq?: number
+  } | null
   stem: string
   option_count: number
   /** 整题的小问数（`kind === 'multi'` 时 > 0，其他题为 0） */
@@ -1882,4 +2163,364 @@ export async function trainingPublish(draftId: number): Promise<{
 }> {
   return http.post(
     `/api/v1/ingest/training/drafts/${draftId}/publish/`, {})
+}
+
+// ══════════════════════════════════════════════════
+//  导入升级：健康预检 · 一键收尾 · 高频纠偏 · 模板与报告
+// ══════════════════════════════════════════════════
+
+export interface BatchHealth {
+  batch_id: number
+  total: number
+  clean_pending_count: number
+  issue_count: number
+  broken_count?: number
+  incomplete_count?: number
+  confirmed_count: number
+  discarded_count: number
+  issue_groups: Array<{
+    code: string
+    label: string
+    count: number
+    seqs: number[]
+    /** true = 人工上传/贴图或 AI 参考草图 */
+    is_ai_sketch?: boolean
+  }>
+}
+
+export interface IngestAIReviewModel {
+  slot: string
+  model: string
+  ok: boolean
+  error: string
+  answer: string
+  explanation: string
+  claimed_answer?: string
+  self_inconsistent?: boolean
+  confidence: number
+}
+
+export interface IngestAIReview {
+  status: 'SINGLE' | 'AGREED' | 'CONFLICT' | 'VERIFIED' | 'EXISTING_CONFLICT' | 'RESOLVED'
+  multi_ai: boolean
+  failed_count?: number
+  resolved_by?: string
+  existing_answer: string
+  models: IngestAIReviewModel[]
+}
+
+export interface AISolverSlotConfig {
+  credential_id: number | null
+  model: string
+}
+
+export interface AISolverConfig {
+  multi_ai_enabled: boolean
+  drawing_svg_enabled: boolean
+  primary: AISolverSlotConfig
+  reviewers: AISolverSlotConfig[]
+}
+
+export interface UsableAICredential {
+  id: number
+  scope: 'ORG' | 'PERSONAL'
+  vendor: string
+  provider: string
+  model: string
+  label: string
+}
+
+export interface BatchReport {
+  batch_id: number
+  status: string
+  target_collection_id: number | null
+  summary: {
+    total: number
+    imported: number
+    discarded: number
+    pending: number
+  }
+  items: Array<{
+    seq: number
+    item_id: number
+    outcome: 'IMPORTED' | 'DISCARDED' | 'PENDING'
+    question_id: number | null
+    discard_reason: string
+    stem_preview: string
+    is_clean: boolean
+    reasons: Array<{ code: string; label: string }>
+    /** true = 人工上传/贴图或 AI 参考草图 */
+    is_ai_sketch?: boolean
+  }>
+}
+
+export interface IngestAIReviewModel {
+  slot: string
+  model: string
+  ok: boolean
+  error: string
+  answer: string
+  explanation: string
+  claimed_answer?: string
+  self_inconsistent?: boolean
+  confidence: number
+}
+
+export interface IngestAIReview {
+  status: 'SINGLE' | 'AGREED' | 'CONFLICT' | 'VERIFIED' | 'EXISTING_CONFLICT' | 'RESOLVED'
+  multi_ai: boolean
+  failed_count?: number
+  resolved_by?: string
+  existing_answer: string
+  models: IngestAIReviewModel[]
+}
+
+export interface AISolverSlotConfig {
+  credential_id: number | null
+  model: string
+}
+
+export interface AISolverConfig {
+  multi_ai_enabled: boolean
+  drawing_svg_enabled: boolean
+  primary: AISolverSlotConfig
+  reviewers: AISolverSlotConfig[]
+}
+
+export interface UsableAICredential {
+  id: number
+  scope: 'ORG' | 'PERSONAL'
+  vendor: string
+  provider: string
+  model: string
+  label: string
+}
+
+export async function downloadExcelTemplate(): Promise<void> {
+  const blob = await fetchBlob('/api/v1/ingest/template/')
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = 'zhifou_question_template.xlsx'
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+export async function inspectXlsx(file: File): Promise<{
+  headers: string[]
+  sample_rows: string[][]
+  guessed_map: Record<string, number>
+}> {
+  const fd = new FormData()
+  fd.append('file', file)
+  return http.upload('/api/v1/ingest/xlsx-inspect/', fd)
+}
+
+export async function getBatchHealth(batchId: number): Promise<BatchHealth> {
+  return http.get<BatchHealth>(`/api/v1/ingest/batches/${batchId}/health/`)
+}
+
+export async function aiAutofillBatch(
+  batchId: number,
+  force = false,
+): Promise<{
+  batch_id: number
+  filled_nodes: number
+  filled_difficulty: number
+  low_confidence_seqs: number[]
+}> {
+  return http.post(`/api/v1/ingest/batches/${batchId}/ai-autofill/`, { force })
+}
+
+export async function confirmCleanItems(batchId: number): Promise<{
+  confirmed_count: number
+  confirmed_ids: number[]
+  blocked_count: number
+  blocked: Array<{ seq: number; id: number; reasons: Array<{ code: string; label: string }> }>
+}> {
+  return http.post(`/api/v1/ingest/batches/${batchId}/items/confirm-clean/`, {})
+}
+
+export async function batchPatchItems(
+  batchId: number,
+  body: {
+    item_ids: number[]
+    qtype?: string
+    node_id?: number
+    difficulty?: number
+    status?: string
+  },
+): Promise<{ updated: number }> {
+  return http.post(`/api/v1/ingest/batches/${batchId}/items/batch-patch/`, body)
+}
+
+export async function pasteAnswersBatch(
+  batchId: number,
+  rawText: string,
+  apply = true,
+): Promise<{
+  parsed_count: number
+  matched_count: number
+  updated: number
+  conflicts: Array<{ seq: number; old: string; new: string }>
+  unmatched: number[]
+  matched: Array<{ seq: number; answer_raw: string; valid: boolean }>
+}> {
+  return http.post(`/api/v1/ingest/batches/${batchId}/paste-answers/`, {
+    raw_text: rawText,
+    apply,
+  })
+}
+
+export async function getBatchReport(batchId: number): Promise<BatchReport> {
+  return http.get<BatchReport>(`/api/v1/ingest/batches/${batchId}/report/`)
+}
+
+export async function downloadIssuesCsv(batchId: number): Promise<void> {
+  const blob = await fetchBlob(`/api/v1/ingest/batches/${batchId}/issues.csv`)
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `ingest_batch_${batchId}_issues.csv`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+export async function mergeItemWithPrev(itemId: number): Promise<{
+  merged_into_id: number
+  batch_id: number
+  detected_count: number
+}> {
+  return http.post(`/api/v1/ingest/items/${itemId}/merge-prev/`, {})
+}
+
+export async function splitItem(
+  itemId: number,
+  body: { split_at?: number; second_stem?: string } = {},
+): Promise<{
+  first_id: number
+  second_id: number
+  detected_count: number
+}> {
+  return http.post(`/api/v1/ingest/items/${itemId}/split/`, body)
+}
+
+export async function splitFigureByDividers(
+  itemId: number,
+  body: {
+    source_index?: number | null
+    source_asset_id?: number | null
+    page?: number | null
+    rect?: number[] | null
+    layout: '1x4' | '2x2'
+    x_splits: number[]
+    y_split?: number | null
+    strip_labels?: boolean
+    attach?: boolean
+  },
+): Promise<{
+  item?: IngestItem
+  figures: Array<{ label: string; attach_point: string; asset_id: number; width: number; height: number }>
+  attached: boolean
+}> {
+  return http.post(`/api/v1/ingest/items/${itemId}/figures/split-dividers/`, body)
+}
+
+export async function eraseFigureRegions(
+  itemId: number,
+  index: number,
+  body: {
+    strokes?: Array<{ points: Array<[number, number]>; radius: number }>
+    rects?: Array<[number, number, number, number]>
+    auto_trim?: boolean
+    revert?: boolean
+  },
+): Promise<{
+  item: IngestItem
+  figure: IngestItem['figures'][number]
+  asset_id: number
+  prev_asset_id: number
+}> {
+  return http.post(`/api/v1/ingest/items/${itemId}/figures/${index}/erase/`, body)
+}
+
+export async function uploadItemFigure(
+  itemId: number,
+  payload: {
+    attach_point: string
+    file?: File
+    data_url?: string
+    replace_by_attach_point?: boolean
+  },
+): Promise<{
+  item: IngestItem
+  asset_id: number
+  attach_point: string
+}> {
+  if (payload.file) {
+    const fd = new FormData()
+    fd.append('file', payload.file)
+    fd.append('attach_point', payload.attach_point)
+    fd.append('replace_by_attach_point', String(payload.replace_by_attach_point ?? true))
+    const token = tokenStore.access
+    const res = await fetch(`/api/v1/ingest/items/${itemId}/figures/upload/`, {
+      method: 'POST',
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      body: fd,
+    })
+    const json = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      throw new ApiError(res.status, json.code || 'UPLOAD_ERROR', json.message || '上传失败', json)
+    }
+    return json.data ?? json
+  }
+  return http.post(`/api/v1/ingest/items/${itemId}/figures/upload/`, {
+    attach_point: payload.attach_point,
+    data_url: payload.data_url || '',
+    replace_by_attach_point: payload.replace_by_attach_point ?? true,
+  })
+}
+
+export async function getAISolverConfig(): Promise<{
+  config: AISolverConfig
+  credentials: UsableAICredential[]
+}> {
+  return http.get('/api/v1/ingest/ai-solver-config/')
+}
+
+export async function saveAISolverConfig(config: AISolverConfig): Promise<{
+  config: AISolverConfig
+  credentials: UsableAICredential[]
+}> {
+  return http.put('/api/v1/ingest/ai-solver-config/', config)
+}
+
+export async function solveItem(
+  itemId: number,
+  opts: { mode?: 'all' | 'fill_missing' | 'review_existing'; multi_ai?: boolean } = {},
+): Promise<{ item: IngestItem; review: IngestAIReview | null; skipped: boolean }> {
+  return http.post(`/api/v1/ingest/items/${itemId}/ai-solve/`, opts)
+}
+
+export async function adoptSolveChoice(
+  itemId: number,
+  body: {
+    action: 'use_model' | 'keep_existing' | 'manual'
+    model_index?: number
+    answer_raw?: string
+    explanation?: string
+  },
+): Promise<{ item: IngestItem; review: IngestAIReview | null }> {
+  return http.post(`/api/v1/ingest/items/${itemId}/ai-solve/adopt/`, body)
+}
+
+export async function startBatchSolve(
+  batchId: number,
+  mode: 'fill_missing' | 'review_existing' | 'all' = 'fill_missing',
+): Promise<{ run_id: number | null; submitted: boolean; error: string }> {
+  return http.post(`/api/v1/ingest/batches/${batchId}/ai-solve-batch/`, { mode })
 }

@@ -17,6 +17,7 @@
  */
 import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
+import QRCode from 'qrcode.vue'
 import { useRouter } from 'vue-router'
 
 import * as A from '@/api/assignment'
@@ -24,7 +25,6 @@ import { getPaper, PAPER_STATUS_LABEL } from '@/api/paper'
 import type { PaperDetail } from '@/api/paper'
 import * as S from '@/api/sheet'
 import { getClassroom } from '@/api/org'
-import type { SheetTemplateBrief } from '@/api/sheet'
 import { useAssignmentStore } from '@/stores/assignment'
 
 const props = defineProps<{
@@ -47,7 +47,7 @@ const open = computed({
 const step = ref(0)
 const paper = ref<PaperDetail | null>(null)
 const paperLoading = ref(false)
-const templates = ref<SheetTemplateBrief[]>([])
+const templates = ref<S.BindingReport['candidates']>([])
 /** 班级人数：草稿阶段作业还没有名单行，用班级本身的人数判断 */
 const rosterTotal = ref<number | null>(null)
 const templatesLoading = ref(false)
@@ -83,14 +83,27 @@ watch(
   async (on) => {
     if (!on) return
     step.value = 0
+    result.value = 'idle'
     syncDraft()
-    if (detail.value && !paper.value) void loadPaper()
+    if (detail.value) void loadPaper()
     if (!templates.value.length) void loadTemplates()
     void loadRoster()
   },
+  { immediate: true },
 )
 
-watch(detail, syncDraft)
+watch(
+  () => props.assignmentId,
+  () => {
+    paper.value = null
+    rosterTotal.value = null
+    result.value = 'idle'
+  },
+)
+
+watch(detail, () => {
+  if (!open.value || step.value === 0) syncDraft()
+})
 
 async function loadPaper(): Promise<void> {
   const id = detail.value?.paper_id
@@ -119,10 +132,12 @@ async function loadRoster(): Promise<void> {
 }
 
 async function loadTemplates(): Promise<void> {
+  const pid = detail.value?.paper_id
+  if (!pid) return
   templatesLoading.value = true
   try {
-    // 只有「已发布」的卡能用来发布作业；草稿卡绑上去发布时会被拒
-    templates.value = await S.listTemplates({ status: 'ACTIVE', pageSize: 200 })
+    const rep = await S.getBindingReport(pid)
+    templates.value = rep.candidates ?? []
   } catch {
     templates.value = []
   } finally {
@@ -185,17 +200,21 @@ const checks = computed<Check[]>(() => {
         },
   })
 
-  const sheetOk = !!d.sheet_template_id && !blockingNow.value
+  const isOnlineShuffle =
+    !d.sheet_template_id && (d.shuffle_questions || d.shuffle_options)
+  const sheetOk = isOnlineShuffle || (!!d.sheet_template_id && !blockingNow.value)
   out.push({
     key: 'sheet',
-    label: '答题卡已绑定且与试卷一致',
+    label: isOnlineShuffle ? '作答模式（纯线上逐生乱序）' : '答题卡已绑定且与试卷一致',
     state: sheetOk ? 'ok' : 'todo',
-    detail: !d.sheet_template_id
-      ? '还没绑定答题卡。线下扫描必须有卡；纯线上作业也需要卡来生成卷面。'
-      : blockingNow.value
-        ? `卡与卷对不上：${d.sheet_validation?.blocking?.[0]?.message ?? '存在阻断项'}`
-        : `${d.sheet_template_name} v${d.sheet_template_version}`,
-    action: sheetOk ? undefined : { text: '去绑定', run: jumpToSettings },
+    detail: isOnlineShuffle
+      ? '已开启逐生乱序（纯线上作答，无需绑定答题卡；如需线下扫描请先关闭乱序并绑卡）。'
+      : !d.sheet_template_id
+        ? '还没绑定答题卡；线下扫描必须绑卡，纯线上可开启逐生乱序后发布。'
+        : blockingNow.value
+          ? `卡与卷对不上：${d.sheet_validation?.blocking?.[0]?.message ?? '存在阻断项'}`
+          : `${d.sheet_template_name} v${d.sheet_template_version}`,
+    action: sheetOk ? undefined : { text: '去绑定或设乱序', run: jumpToSettings },
   })
 
   out.push({
@@ -234,6 +253,12 @@ const todoCount = computed(() => checks.value.filter((c) => c.state === 'todo').
 
 /* ── 第二步：保存设置 ─────────────────────────────────── */
 
+const sheetLocked = computed(
+  () =>
+    !!detail.value?.sheet_template_id &&
+    detail.value?.sheet_validation?.ok === true,
+)
+
 async function saveSettings(): Promise<boolean> {
   const d = detail.value
   if (!d) return false
@@ -247,23 +272,28 @@ async function saveSettings(): Promise<boolean> {
   }
   savingSettings.value = true
   try {
+    const switchingSheet =
+      !!draft.value.sheetId && draft.value.sheetId !== d.sheet_template_id
+    // ★ 选了答题卡且当前开着乱序时，自动同步关闭乱序，避免先存乱序再绑卡被后端 400 拦住
+    const shufflePatch = d.sheet_template_id
+      ? {}
+      : switchingSheet
+        ? { shuffle_questions: false, shuffle_options: false }
+        : {
+            shuffle_questions: draft.value.shuffleQuestions,
+            shuffle_options: draft.value.shuffleOptions,
+          }
     const ok = await store.save({
       start_at: draft.value.startAt.toISOString(),
       end_at: draft.value.endAt.toISOString(),
       auto_grade_on_submit: draft.value.autoGrade,
-      // ★ 乱序只在「未绑卡」时可改（后端白名单），绑了卡还传会被拒
-      ...(d.sheet_template_id
-        ? {}
-        : {
-            shuffle_questions: draft.value.shuffleQuestions,
-            shuffle_options: draft.value.shuffleOptions,
-          }),
+      ...shufflePatch,
     })
     if (!ok) {
       ElMessage.error(store.error || '保存失败')
       return false
     }
-    if (draft.value.sheetId && draft.value.sheetId !== d.sheet_template_id) {
+    if (switchingSheet && draft.value.sheetId) {
       await A.bindAssignmentSheet(d.id, draft.value.sheetId)
       await store.load(d.id)
       // 绑定后后端会重算一致性，重新拉一次详情才有 sheet_validation
@@ -315,6 +345,7 @@ async function doPublish(): Promise<void> {
 }
 
 const entryUrl = computed(() => store.entryUrl)
+const loopback = computed(() => A.isLoopbackOrigin())
 
 /**
  * 阻断文案。
@@ -365,7 +396,10 @@ function preset(kind: 'tonight' | 'tomorrow' | 'week'): void {
   }
   if (kind === 'tonight') {
     draft.value.startAt = now
-    draft.value.endAt = at(now, 22)
+    const target = at(now, 22)
+    draft.value.endAt = target.getTime() <= now.getTime()
+      ? at(new Date(now.getTime() + 86400000), 22)
+      : target
   } else if (kind === 'tomorrow') {
     const t = new Date(now.getTime() + 86400000)
     draft.value.startAt = at(t, 8)
@@ -417,13 +451,8 @@ function preset(kind: 'tonight' | 'tomorrow' | 'week'): void {
           </el-button>
         </li>
       </ul>
-      <p class="pw__note">
-        <template v-if="!todoCount">
-          前置条件都满足，下一步可以绑定答题卡并确认时间窗。
-        </template>
-        <template v-else>
-          还有 {{ todoCount }} 项要补。点右侧动作直接去补，补完回到这里会重新检查。
-        </template>
+      <p v-if="todoCount" class="pw__note">
+        还有 {{ todoCount }} 项要补。点右侧动作直接去补，补完回到这里会重新检查。
       </p>
     </div>
 
@@ -433,18 +462,16 @@ function preset(kind: 'tonight' | 'tomorrow' | 'week'): void {
         <el-form-item label="答题卡">
           <el-select
             v-model="draft.sheetId" clearable filterable
+            :disabled="sheetLocked"
             :loading="templatesLoading" placeholder="选择一张已发布的答题卡"
             style="width: 100%"
           >
             <el-option
-              v-for="t in templates" :key="t.id"
-              :label="`${t.name} v${t.version}（${t.question_count} 题 / ${t.total_score} 分）`"
-              :value="t.id"
+              v-for="t in templates" :key="t.template_id"
+              :label="`${t.name} v${t.version}（${t.bindable ? '可绑定' : '不匹配'}）`"
+              :value="t.template_id"
             />
           </el-select>
-          <p class="pw__hint">
-            只有已发布的卡可选。换卡会重算「卡与卷是否一致」。
-          </p>
         </el-form-item>
 
         <el-form-item label="时间窗">
@@ -466,10 +493,9 @@ function preset(kind: 'tonight' | 'tomorrow' | 'week'): void {
           </div>
         </el-form-item>
 
-        <template v-if="!detail?.sheet_template_id">
+        <template v-if="!detail?.sheet_template_id && !draft.sheetId">
           <el-form-item label="题目乱序">
             <el-switch v-model="draft.shuffleQuestions" />
-            <span class="pw__hint pw__hint--inline">纯线上作业可开；绑卡后不可再改</span>
           </el-form-item>
           <el-form-item label="选项乱序">
             <el-switch v-model="draft.shuffleOptions" />
@@ -478,7 +504,6 @@ function preset(kind: 'tonight' | 'tomorrow' | 'week'): void {
 
         <el-form-item label="交卷自动批改">
           <el-switch v-model="draft.autoGrade" />
-          <span class="pw__hint pw__hint--inline">学生一交卷就批改他这一份（客观题与填空）</span>
         </el-form-item>
       </el-form>
     </div>
@@ -491,8 +516,15 @@ function preset(kind: 'tonight' | 'tomorrow' | 'week'): void {
           <div><dt>试卷</dt><dd>{{ detail?.paper_title }}</dd></div>
           <div>
             <dt>答题卡</dt>
-            <dd>{{ detail?.sheet_template_name || '未绑定' }}
+            <dd>{{ detail?.sheet_template_name || '未绑定（纯线上）' }}
               <span v-if="detail?.sheet_template_version">v{{ detail.sheet_template_version }}</span>
+            </dd>
+          </div>
+          <div>
+            <dt>作答模式</dt>
+            <dd>
+              {{ detail?.sheet_template_id ? '线下扫描 / 线上' : (draft.shuffleQuestions || draft.shuffleOptions ? '纯线上（逐生乱序）' : '纯线上') }}
+              · {{ draft.autoGrade ? '交卷自动批改' : '人工/手动批改' }}
             </dd>
           </div>
           <div>
@@ -531,22 +563,30 @@ function preset(kind: 'tonight' | 'tomorrow' | 'week'): void {
             去班级名册处理
           </el-button>
         </el-alert>
-        <p v-else class="pw__note">
-          发布后学生会立刻看到入口；之后仍可关闭作答或调整截止时间。
-        </p>
       </template>
 
       <div v-else class="pw__done">
         <b>已发布</b>
-        <p>学生入口（扫码或打开链接）：</p>
-        <div class="pw__entry">
-          <code>{{ entryUrl }}</code>
-          <el-button size="small" @click="copyEntry">复制</el-button>
-          <el-button size="small" tag="a" :href="entryUrl" target="_blank">打开</el-button>
+        <div class="pw__done-row">
+          <div class="pw__qr">
+            <QRCode :value="entryUrl" :size="140" level="M" />
+          </div>
+          <div class="pw__done-info">
+            <div class="pw__entry">
+              <code>{{ entryUrl }}</code>
+              <el-button size="small" @click="copyEntry">复制</el-button>
+              <el-button size="small" tag="a" :href="entryUrl" target="_blank">打开</el-button>
+            </div>
+            <el-alert
+              v-if="loopback"
+              type="warning"
+              :closable="false"
+              show-icon
+              title="当前为本机地址，学生手机无法扫码访问，请改用局域网 IP 打开页面"
+              style="margin-top: 8px"
+            />
+          </div>
         </div>
-        <p class="pw__hint">
-          链接里的口令是任务级凭证，转发给本班学生即可，不要公开张贴。
-        </p>
       </div>
     </div>
 
@@ -564,7 +604,7 @@ function preset(kind: 'tonight' | 'tomorrow' | 'week'): void {
         </el-button>
         <el-button
           v-else-if="step < 2"
-          type="primary" @click="goNext"
+          type="primary" :loading="savingSettings" @click="goNext"
         >
           {{ step === 0 ? '下一步：绑定与设置' : '保存并继续' }}
         </el-button>
@@ -637,9 +677,18 @@ function preset(kind: 'tonight' | 'tomorrow' | 'week'): void {
 .pw__items { margin: 6px 0 8px; padding-left: 18px; font-size: var(--zf-text-xs); }
 .pw__fix { margin-top: 4px; }
 
-.pw__done { display: grid; gap: 6px; }
+.pw__done { display: grid; gap: 8px; }
 .pw__done b { font-size: var(--zf-text-lg); color: var(--zf-success, #15805f); }
 .pw__done p { margin: 0; font-size: var(--zf-text-sm); color: var(--zf-text-secondary); }
+.pw__done-row { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+.pw__qr {
+  flex: none;
+  padding: 8px;
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-surface);
+}
+.pw__done-info { flex: 1; min-width: 240px; display: grid; gap: 8px; }
 .pw__entry {
   display: flex; align-items: center; gap: 8px;
   padding: 8px 10px;

@@ -319,6 +319,8 @@ class OpenAICompatProvider(AIProvider):
             "messages": messages,
             "temperature": self._temperature(temperature),
         }
+        if str(model or "").lower().startswith("qwen3") and "dashscope" in (self.base_url or "").lower():
+            payload["enable_thinking"] = False
         if output_schema:
             payload["response_format"] = {"type": "json_object"}
 

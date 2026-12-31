@@ -560,6 +560,163 @@ class GradingSelector:
             "items": out,
         }
 
+    @staticmethod
+    def grading_board(
+        org_id: int,
+        visible_qs,
+        *,
+        scope: str = "todo",
+        classroom_id: int | None = None,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        """跨班待批总控台聚合：汇总每份作业的待人工、机器存疑、AI 错因待核实、未归属扫描页。"""
+        from django.db.models import Count
+        from apps.assignment.models import AssignmentStudent
+        from apps.common.constants import AssignmentStudentStatus
+        from apps.grading import error_tags
+        from apps.grading.models import ScoreResult
+        from apps.omr.models import ScanCard, ScanCardStatus
+        from apps.paper.models import PaperItem
+
+        qs = visible_qs.filter(status__in=["PUBLISHED", "CLOSED"]).select_related(
+            "classroom", "paper"
+        ).order_by("-published_at", "-id")
+        if classroom_id is not None:
+            qs = qs.filter(classroom_id=int(classroom_id))
+
+        candidates = list(qs[: max(limit * 2, 60)])
+        if not candidates:
+            return {
+                "totals": {
+                    "assignments_todo": 0,
+                    "needs_review": 0,
+                    "pending_manual": 0,
+                    "pending_ai_tags": 0,
+                    "unassigned_scans": 0,
+                },
+                "items": [],
+            }
+
+        aids = [a.id for a in candidates]
+        pids = list({a.paper_id for a in candidates})
+
+        # 1. 名单与已交人数
+        stu_counts: dict[int, list[int]] = {aid: [0, 0] for aid in aids}
+        for r in (
+            AssignmentStudent.objects.for_org(org_id)
+            .filter(assignment_id__in=aids)
+            .values("assignment_id", "status")
+            .annotate(n=Count("id"))
+        ):
+            pair = stu_counts[r["assignment_id"]]
+            n = int(r["n"])
+            pair[0] += n
+            if r["status"] in (
+                AssignmentStudentStatus.SUBMITTED,
+                AssignmentStudentStatus.SCANNED,
+                "GRADED",
+            ):
+                pair[1] += n
+
+        # 2. 试卷题数
+        paper_item_counts: dict[int, int] = {
+            r["paper_id"]: int(r["n"])
+            for r in PaperItem.objects.for_org(org_id)
+            .filter(paper_id__in=pids)
+            .values("paper_id")
+            .annotate(n=Count("id"))
+        }
+
+        # 3. 评分态统计（存疑 / 已定稿）
+        score_stats: dict[int, list[int]] = {aid: [0, 0] for aid in aids}
+        for r in (
+            ScoreResult.objects.for_org(org_id)
+            .filter(assignment_id__in=aids)
+            .values("assignment_id", "state")
+            .annotate(n=Count("id"))
+        ):
+            pair = score_stats[r["assignment_id"]]
+            n = int(r["n"])
+            st = str(r["state"])
+            if st == ScoreState.NEEDS_REVIEW:
+                pair[0] += n
+            elif st in SCORE_FINAL_STATES:
+                pair[1] += n
+
+        # 4. 待核实 AI 错因线索
+        ai_tag_counts: dict[int, int] = {aid: 0 for aid in aids}
+        for aid, reasons in (
+            ScoreResult.objects.for_org(org_id)
+            .filter(assignment_id__in=aids)
+            .exclude(deduction_reasons=[])
+            .values_list("assignment_id", "deduction_reasons")
+        ):
+            if error_tags.pending_ai_tags(reasons) and not error_tags.has_teacher_tag(reasons):
+                ai_tag_counts[aid] += 1
+
+        # 5. 未归属扫描页
+        unassigned_counts: dict[int, int] = {
+            r["assignment_id"]: int(r["n"])
+            for r in ScanCard.objects.for_org(org_id)
+            .filter(assignment_id__in=aids, student_id__isnull=True)
+            .exclude(status=ScanCardStatus.VOID)
+            .values("assignment_id")
+            .annotate(n=Count("id"))
+        }
+
+        rows: list[dict[str, Any]] = []
+        totals = {
+            "assignments_todo": 0,
+            "needs_review": 0,
+            "pending_manual": 0,
+            "pending_ai_tags": 0,
+            "unassigned_scans": 0,
+        }
+
+        for a in candidates:
+            total_stu, submitted = stu_counts.get(a.id, [0, 0])
+            item_cnt = paper_item_counts.get(a.paper_id, 0)
+            needs_rev, final_cnt = score_stats.get(a.id, [0, 0])
+            pending_manual = max(0, submitted * item_cnt - final_cnt - needs_rev)
+            ai_cnt = ai_tag_counts.get(a.id, 0)
+            unassigned = unassigned_counts.get(a.id, 0)
+            pending_total = needs_rev + pending_manual + ai_cnt + unassigned
+
+            if pending_total > 0:
+                totals["assignments_todo"] += 1
+                totals["needs_review"] += needs_rev
+                totals["pending_manual"] += pending_manual
+                totals["pending_ai_tags"] += ai_cnt
+                totals["unassigned_scans"] += unassigned
+
+            if scope == "todo" and pending_total <= 0:
+                continue
+
+            rows.append({
+                "assignment_id": a.id,
+                "title": a.title,
+                "status": a.status,
+                "classroom_id": a.classroom_id,
+                "classroom_name": a.classroom.name if a.classroom else "",
+                "paper_id": a.paper_id,
+                "paper_title": a.paper.title if a.paper else "",
+                "published_at": a.published_at.isoformat() if a.published_at else None,
+                "total_students": total_stu,
+                "submitted_count": submitted,
+                "item_count": item_cnt,
+                "pending_manual_count": pending_manual,
+                "needs_review_count": needs_rev,
+                "pending_ai_tags_count": ai_cnt,
+                "unassigned_scan_count": unassigned,
+                "pending_total": pending_total,
+            })
+
+        rows.sort(key=lambda r: (-int(r["pending_total"]), -(r["assignment_id"])))
+        return {
+            "totals": totals,
+            "items": rows[:limit],
+        }
+
 
 def _scan_status_label(code: str | None) -> str:
     from apps.common.labels import scan_card_status_label

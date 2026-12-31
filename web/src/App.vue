@@ -72,7 +72,7 @@ function handleLogout(): void {
           <el-button size="small" @click="handleLogout">退出</el-button>
         </template>
         <RouterLink
-          v-else-if="!bare"
+          v-else-if="!bare && route.name !== 'Login'"
           class="zf-navlink"
           :to="{ name: 'Login' }"
         >

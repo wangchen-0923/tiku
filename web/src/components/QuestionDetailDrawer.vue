@@ -25,6 +25,7 @@ import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 
 import * as Q from '@/api/questionbank'
 import type { OptionInput, QuestionDetail } from '@/api/questionbank'
+import * as F from '@/api/figure'
 import * as K from '@/api/knowledge'
 import {
   listQuestionEvidences,
@@ -33,10 +34,15 @@ import {
 import { uploadFigure } from '@/api/media'
 import { figureAttachLabel } from '@/utils/figureLabel'
 import { loadFigureImage } from '@/utils/figureImage'
+import { layoutToCols, resolveOptionLayout } from '@/utils/optionLayout'
+import { resolveFigureLayout } from '@/utils/figureLayout'
 import { joinAccepted, splitAccepted } from '@/utils/fillBlank'
 import FigureImage from './FigureImage.vue'
+import FigureCollectDialog from './figure/FigureCollectDialog.vue'
+import FigurePickerDialog from './figure/FigurePickerDialog.vue'
 import ImpactPreview from './ui/ImpactPreview.vue'
 import MathText from './MathText.vue'
+import QuestionStudioDrawer from './question/QuestionStudioDrawer.vue'
 
 const props = withDefaults(defineProps<{
   modelValue: boolean
@@ -56,13 +62,16 @@ const props = withDefaults(defineProps<{
    *   是把「谁决定的」留在决定的地方。
    */
   readonly?: boolean
-}>(), { courseId: undefined, readonly: false })
+  /** 由父级托管新编辑工作台（例如 QuestionListView 复用外层抽屉） */
+  delegateEdit?: boolean
+}>(), { courseId: undefined, readonly: false, delegateEdit: false })
 
 const emit = defineEmits<{
   'update:modelValue': [v: boolean]
   /** 保存/新建成功后通知父组件刷新列表 */
   saved: [id: number]
   deleted: [id: number]
+  edit: [id: number]
 }>()
 
 const visible = computed({
@@ -164,6 +173,128 @@ watch(cardPickQ, (raw) => {
 onBeforeUnmount(() => {
   if (cardSearchTimer) clearTimeout(cardSearchTimer)
 })
+
+// ── 配图库联动（收录状态 / 选图弹窗 / AI figure_spec 推荐）──
+const collectedMap = ref<Record<string, number>>({})
+const collectOpen = ref(false)
+const collectTarget = ref<{ assetId: number; contentUrl: string } | null>(null)
+const figPickOpen = ref(false)
+const figAttachPoint = ref('STEM')
+const recommendData = ref<{
+  spec: Record<string, unknown> | null
+  assets: F.RecommendedAsset[]
+  families: F.RecommendedFamily[]
+} | null>(null)
+const recommendBusy = ref(false)
+
+async function refreshCollectedAndRecommend(d: Q.QuestionDetail): Promise<void> {
+  const assetIds = d.figures.map((f) => f.asset_id).filter(Boolean)
+  if (assetIds.length) {
+    try {
+      const res = await F.getCollectedFigureMap(assetIds)
+      collectedMap.value = res.collected
+    } catch {
+      collectedMap.value = {}
+    }
+  } else {
+    collectedMap.value = {}
+  }
+
+  const mentions = /如图|下图|图中|如图所示|见图|图所示/.test(d.stem_text || '')
+  if (!props.readonly && (d.figure_spec || (mentions && d.figures.length === 0))) {
+    try {
+      recommendData.value = await F.recommendFigures({ question_id: d.id })
+    } catch {
+      recommendData.value = null
+    }
+  } else {
+    recommendData.value = null
+  }
+}
+
+function openCollectFigure(f: Q.QuestionFigure): void {
+  collectTarget.value = { assetId: f.asset_id, contentUrl: f.content_url }
+  collectOpen.value = true
+}
+
+function onFigureCollected(fig: F.FigureAsset): void {
+  collectedMap.value = {
+    ...collectedMap.value,
+    [String(fig.asset_id)]: fig.id,
+  }
+}
+
+function openFigurePicker(): void {
+  figAttachPoint.value = 'STEM'
+  figPickOpen.value = true
+}
+
+async function onFigurePicked(assets: F.FigureAsset[]): Promise<void> {
+  const picked = assets[0]
+  if (!picked || !detail.value) return
+  figureBusy.value = -1
+  try {
+    await Q.attachFigure(detail.value.id, {
+      assetId: picked.asset_id,
+      attachPoint: figAttachPoint.value || 'STEM',
+    })
+    await reloadDetail()
+    emit('saved', detail.value.id)
+    ElMessage.success('已从图库挂图，请点「确认」')
+  } catch (e) {
+    ElMessage.error(msgOf(e, '挂图失败'))
+  } finally {
+    figureBusy.value = 0
+  }
+}
+
+async function adoptRecommendedAsset(a: F.RecommendedAsset): Promise<void> {
+  if (!detail.value) return
+  recommendBusy.value = true
+  try {
+    await Q.attachFigure(detail.value.id, {
+      assetId: a.asset_id,
+      attachPoint: 'STEM',
+    })
+    await reloadDetail()
+    emit('saved', detail.value.id)
+    ElMessage.success(`已采用「${a.title}」`)
+  } catch (e) {
+    ElMessage.error(msgOf(e, '采用失败'))
+  } finally {
+    recommendBusy.value = false
+  }
+}
+
+async function adoptRecommendedFamily(fam: F.RecommendedFamily): Promise<void> {
+  if (!detail.value) return
+  recommendBusy.value = true
+  try {
+    const preview = await F.previewOptionSet({
+      family_id: fam.id,
+      arrangement: 'SHUFFLE',
+    })
+    for (const s of preview.slots) {
+      await Q.attachFigure(detail.value.id, {
+        assetId: s.asset_id,
+        attachPoint: `OPTION_${s.label}`,
+      })
+    }
+    await F.buildOptionSet({
+      family_id: fam.id,
+      question_id: detail.value.id,
+      arrangement: preview.arrangement,
+      slots: preview.slots.map((s) => ({ label: s.label, figure_id: s.figure_id })),
+    })
+    await reloadDetail()
+    emit('saved', detail.value.id)
+    ElMessage.success(`已整族采用「${fam.name}」`)
+  } catch (e) {
+    ElMessage.error(msgOf(e, '整族采用失败'))
+  } finally {
+    recommendBusy.value = false
+  }
+}
 
 async function loadCardScope(id: number): Promise<void> {
   const seq = ++cardSeq
@@ -561,6 +692,28 @@ const typeLabel = computed(() =>
   '',
 )
 
+function detailOptionCols(d: QuestionDetail): 1 | 2 | 4 {
+  const optFigs = (d.figures ?? []).filter((f) =>
+    String(f.attach_point || '').toUpperCase().startsWith('OPTION_'),
+  )
+  const hasFigs = optFigs.length > 0 || (d.options ?? []).some((o) => Boolean(o.image_asset_id))
+  return layoutToCols(
+    resolveOptionLayout(d.option_layout, d.options ?? [], { hasOptionFigures: hasFigs }),
+  )
+}
+
+function detailOptionFigure(d: QuestionDetail, label: string, fallbackAssetId?: number | null) {
+  const target = `OPTION_${String(label || '').trim().toUpperCase()}`
+  const found = (d.figures ?? []).find(
+    (f) => String(f.attach_point || '').toUpperCase() === target,
+  )
+  if (found) return found
+  if (fallbackAssetId) {
+    return { asset_id: fallbackAssetId, content_url: `/api/v1/media/assets/${fallbackAssetId}/content/` }
+  }
+  return null
+}
+
 /**
  * 需要老师看一眼的地方：干扰项规则（D5）+ 引证（P1-A）+ 答案反查（P1-B）。
  *
@@ -704,6 +857,7 @@ async function load(id: number): Promise<void> {
     // ★ 依据区按需加载，与题目主体并行；失败只在区内说明，不影响题干/选项。
     void loadEvidences(id)
     void loadCardScope(id)
+    void refreshCollectedAndRecommend(d)
     // ★ 从这里开始算「老师盯着配图看了多久」：批量确认要用它算
     //   `per_figure_seconds`。放在加载完成之后、渲染之前，
     //   比「抽屉打开」更准一点（打开时还在转圈）。
@@ -727,29 +881,25 @@ watch(
       evidences.value = []
       evidencesDoc.value = []
       evidencesLoaded.value = false
+      collectedMap.value = {}
+      recommendData.value = null
     }
   },
   { immediate: true },
 )
 
-async function startEdit(): Promise<void> {
-  if (detail.value) loadIntoForm(detail.value)
-  mode.value = 'edit'
-  await loadNodeOptions()
-}
+const studioOpen = ref(false)
+const studioId = ref<number | null>(null)
 
-async function loadNodeOptions(): Promise<void> {
+function startEdit(): void {
   if (!detail.value) return
-  nodeOptionsLoading.value = true
-  try {
-    nodeOptions.value = await Q.getQuestionNodeOptions(detail.value.id)
-  } catch {
-    // ★ 拿不到候选时**不静默**：让老师知道「加不了新点」，
-    //   而不是对着只有已有点的下拉反复找。
-    nodeOptions.value = null
-    ElMessage.warning('知识点候选加载失败：只能增删已有关联，刷新页面再试')
-  } finally {
-    nodeOptionsLoading.value = false
+  const id = detail.value.id
+  visible.value = false
+  if (props.delegateEdit) {
+    emit('edit', id)
+  } else {
+    studioId.value = id
+    studioOpen.value = true
   }
 }
 
@@ -1058,6 +1208,17 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
                 : '未标注' }}
             </b>
           </span>
+          <el-tag v-if="detail.is_starred" size="small" type="warning" effect="plain">
+            ★ 已收藏
+          </el-tag>
+          <el-tag
+            v-for="t in (detail.tags || []).slice(0, 4)"
+            :key="t"
+            size="small"
+            effect="plain"
+          >
+            #{{ t }}
+          </el-tag>
         </div>
 
         <!-- ★★ 提醒只在**真的没人工标注**时出现。
@@ -1106,21 +1267,51 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
         <!-- ── 题干 ── -->
         <section class="qd__sec">
           <h4 class="qd__h">题干</h4>
-          <MathText tag="div" class="qd__stem" :source="detail.stem_html || detail.stem_text" />
+          <div
+            class="qd__stem-wrap"
+            :class="{
+              'is-fig-right': resolveFigureLayout(detail.figure_layout) === 'right' && detail.figures.some((f) => !String(f.attach_point || '').toUpperCase().startsWith('OPTION_')),
+            }"
+          >
+            <MathText tag="div" class="qd__stem" :source="detail.stem_html || detail.stem_text" />
+            <div
+              v-if="resolveFigureLayout(detail.figure_layout) === 'right' && detail.figures.some((f) => !String(f.attach_point || '').toUpperCase().startsWith('OPTION_'))"
+              class="qd__stem-right-figs"
+            >
+              <FigureImage
+                v-for="f in detail.figures.filter((x) => !String(x.attach_point || '').toUpperCase().startsWith('OPTION_'))"
+                :key="f.id"
+                :asset-id="f.asset_id"
+                :content-url="f.content_url"
+                natural
+                class="qd__stem-right-img"
+              />
+            </div>
+          </div>
         </section>
 
         <!-- ── 选项 ── -->
         <section v-if="detail.options.length" class="qd__sec">
           <h4 class="qd__h">选项</h4>
-          <div
-            v-for="o in detail.options"
-            :key="o.id"
-            class="qd__opt"
-            :class="{ 'qd__opt--ok': o.is_correct }"
-          >
-            <span class="qd__label">{{ o.label }}</span>
-            <MathText :source="o.content_html || o.content_text" />
-            <el-tag v-if="o.is_correct" size="small" type="success">正确</el-tag>
+          <div class="qd__opts" :class="`c${detailOptionCols(detail)}`">
+            <div
+              v-for="o in detail.options"
+              :key="o.id"
+              class="qd__opt"
+              :class="{ 'qd__opt--ok': o.is_correct }"
+            >
+              <span class="qd__label">{{ o.label }}</span>
+              <div class="qd__optbody">
+                <FigureImage
+                  v-if="detailOptionFigure(detail, o.label, o.image_asset_id)"
+                  :content-url="detailOptionFigure(detail, o.label, o.image_asset_id)!.content_url"
+                  :asset-id="detailOptionFigure(detail, o.label, o.image_asset_id)!.asset_id"
+                  class="qd__optimg"
+                />
+                <MathText v-if="o.content_html || o.content_text" :source="o.content_html || o.content_text" />
+              </div>
+              <el-tag v-if="o.is_correct" size="small" type="success">正确</el-tag>
+            </div>
           </div>
         </section>
 
@@ -1444,6 +1635,15 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
                   :disabled="figureBusy !== 0"
                   @click="detachOne(f)"
                 >解挂</button>
+                <button
+                  v-if="detail.course_id"
+                  type="button"
+                  class="qd__figact"
+                  :disabled="Boolean(collectedMap[String(f.asset_id)])"
+                  @click="openCollectFigure(f)"
+                >
+                  {{ collectedMap[String(f.asset_id)] ? '已在图库' : '收入图库' }}
+                </button>
               </div>
             </div>
           </div>
@@ -1467,7 +1667,7 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
             不能组卷（组卷池会排除它）。
           </p>
 
-          <div v-if="!readonly" class="qd__figbatch">
+          <div v-if="!readonly" class="qd__figbatch qd__figadd">
             <label class="qd__figact" :class="{ 'is-disabled': figureBusy !== 0 }">
               补挂一张图
               <input
@@ -1478,6 +1678,95 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
                 @change="onAttachFile"
               />
             </label>
+            <el-button
+              size="small"
+              :disabled="figureBusy !== 0"
+              @click="openFigurePicker"
+            >
+              从图库选图
+            </el-button>
+            <el-select
+              v-if="detail.type === 'SINGLE_CHOICE' || detail.type === 'MULTIPLE_CHOICE'"
+              v-model="figAttachPoint"
+              size="small"
+              style="width: 110px"
+            >
+              <el-option label="题干图" value="STEM" />
+              <el-option label="选项 A" value="OPTION_A" />
+              <el-option label="选项 B" value="OPTION_B" />
+              <el-option label="选项 C" value="OPTION_C" />
+              <el-option label="选项 D" value="OPTION_D" />
+            </el-select>
+          </div>
+
+          <div
+            v-if="!readonly && recommendData && (recommendData.assets.length || recommendData.families.length)"
+            class="qd__rec"
+          >
+            <div class="qd__rec-head">图库推荐</div>
+            <div v-if="recommendData.assets.length" class="qd__rec-list">
+              <div
+                v-for="ra in recommendData.assets"
+                :key="`ra-${ra.id}`"
+                class="qd__rec-item"
+              >
+                <div class="qd__rec-thumb">
+                  <FigureImage :asset-id="ra.asset_id" :width="ra.width" :height="ra.height" fit="contain" />
+                </div>
+                <div class="qd__rec-info">
+                  <div class="qd__rec-title" :title="ra.title">{{ ra.title }}</div>
+                  <div class="qd__rec-tags">
+                    <el-tag
+                      v-for="r in ra.match_reasons.slice(0, 2)"
+                      :key="r"
+                      size="small"
+                      type="info"
+                    >
+                      {{ r }}
+                    </el-tag>
+                  </div>
+                </div>
+                <el-button
+                  size="small"
+                  type="primary"
+                  plain
+                  :loading="recommendBusy"
+                  @click="adoptRecommendedAsset(ra)"
+                >
+                  采用
+                </el-button>
+              </div>
+            </div>
+            <div v-if="recommendData.families.length" class="qd__rec-list">
+              <div
+                v-for="rf in recommendData.families"
+                :key="`rf-${rf.id}`"
+                class="qd__rec-item"
+              >
+                <div class="qd__rec-info">
+                  <div class="qd__rec-title">{{ rf.name }}（{{ rf.view_kind_display }}）</div>
+                  <div class="qd__rec-tags">
+                    <el-tag
+                      v-for="r in rf.match_reasons.slice(0, 2)"
+                      :key="r"
+                      size="small"
+                      type="info"
+                    >
+                      {{ r }}
+                    </el-tag>
+                  </div>
+                </div>
+                <el-button
+                  size="small"
+                  type="primary"
+                  plain
+                  :loading="recommendBusy"
+                  @click="adoptRecommendedFamily(rf)"
+                >
+                  整族采用
+                </el-button>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -1743,6 +2032,27 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
     teleported
     @close="previewOpen = false"
   />
+  <QuestionStudioDrawer
+    v-if="!delegateEdit"
+    v-model="studioOpen"
+    :question-id="studioId"
+    @saved="(id) => emit('saved', id)"
+  />
+  <FigurePickerDialog
+    v-model="figPickOpen"
+    :course-id="detail?.course_id ?? courseId"
+    mode="single"
+    @picked="onFigurePicked"
+  />
+  <FigureCollectDialog
+    v-model="collectOpen"
+    :asset-id="collectTarget?.assetId ?? null"
+    :content-url="collectTarget?.contentUrl"
+    :course-id="detail?.course_id ?? courseId"
+    :node-ids="(detail?.knowledge_links ?? []).map((k) => k.knowledge_node_id)"
+    :default-title="detail?.stem_text?.slice(0, 24)"
+    @collected="onFigureCollected"
+  />
 </template>
 
 <style scoped>
@@ -1780,7 +2090,7 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
   margin-bottom: 12px;
   padding: 8px 10px;
   border-radius: 4px;
-  background: var(--zf-warning-light, #fdf6ec);
+  background: var(--zf-warning-bg, #fdf6ec);
   font-size: var(--zf-text-xs);
   line-height: 1.6;
 }
@@ -1808,7 +2118,7 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
 .qd__cardpick { display: flex; align-items: center; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
 .qd__cardlist { display: flex; flex-wrap: wrap; gap: 6px; max-height: 140px; overflow: auto; }
 .qd__cardopt { font-size: 11.5px; padding: 3px 8px; border: 1px solid var(--zf-border-strong); border-radius: 999px; background: #fff; cursor: pointer; }
-.qd__cardopt:hover { border-color: var(--zf-accent); color: var(--zf-accent); }
+.qd__cardopt:hover { border-color: var(--zf-brand); color: var(--zf-brand); }
 .qd__evidence {
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 6px;
@@ -1859,19 +2169,59 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
   font-weight: var(--zf-weight-semibold);
   color: var(--zf-text-secondary);
 }
+.qd__stem-wrap.is-fig-right {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(110px, 34%);
+  column-gap: 12px;
+  align-items: start;
+}
+.qd__stem-right-figs {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+.qd__stem-right-img {
+  max-width: 100%;
+  max-height: 180px;
+}
 .qd__stem {
   font-size: var(--zf-text-base);
   line-height: var(--zf-leading-loose);
   word-break: break-word;
+}
+.qd__opts {
+  display: grid;
+  gap: 8px;
+}
+.qd__opts.c4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.qd__opts.c2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.qd__opts.c1 {
+  grid-template-columns: minmax(0, 1fr);
 }
 .qd__opt {
   display: flex;
   align-items: flex-start;
   gap: 8px;
   padding: 8px 10px;
-  margin-bottom: 6px;
   border: 1px solid var(--zf-border-subtle);
   border-radius: var(--zf-radius-sm);
+}
+.qd__optbody {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.qd__optimg {
+  max-width: 140px;
+  max-height: 84px;
+  object-fit: contain;
 }
 .qd__opt--ok {
   border-color: var(--zf-success);
@@ -1954,14 +2304,17 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
    也可能有 6 张（材料题 + 四选项图），固定列数会让 1 张图时格子
    空出三个灰框，看着像「还有三张没加载出来」。 */
 .qd__figs {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
-  gap: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
 }
 /* ── 配图动作（A33 / A34）──
    ★ 动作按钮必须**独立于** `.qd__fig` 那个 button：
      HTML 不允许 button 套 button，嵌进去点「确认」会同时触发「看大图」。 */
 .qd__figwrap {
+  width: 148px;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -2004,6 +2357,59 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
 }
 .qd__figbatch {
   margin-top: var(--zf-space-2);
+}
+.qd__figadd {
+  display: flex;
+  gap: var(--zf-space-2);
+  align-items: center;
+  flex-wrap: wrap;
+}
+.qd__rec {
+  margin-top: var(--zf-space-3);
+  padding: var(--zf-space-2) var(--zf-space-3);
+  background: var(--zf-bg-subtle);
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-md);
+}
+.qd__rec-head {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--zf-text-secondary);
+  margin-bottom: var(--zf-space-2);
+}
+.qd__rec-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--zf-space-2);
+}
+.qd__rec-item {
+  display: flex;
+  align-items: center;
+  gap: var(--zf-space-2);
+  padding: 6px 8px;
+  background: var(--zf-bg-surface);
+  border: 1px solid var(--zf-border);
+  border-radius: var(--zf-radius-sm);
+}
+.qd__rec-thumb {
+  width: 56px;
+  flex: none;
+}
+.qd__rec-info {
+  flex: 1;
+  min-width: 0;
+}
+.qd__rec-title {
+  font-size: 12px;
+  color: var(--zf-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qd__rec-tags {
+  display: flex;
+  gap: 4px;
+  margin-top: 2px;
 }
 .qd__fig {
   display: flex;
@@ -2054,7 +2460,7 @@ const stemBlanks = computed(() => Q.countBlanks(form.stem_text))
   flex: none;
   padding: 0 5px;
   font-size: 11px;
-  color: var(--zf-warning-text, #8a5a00);
+  color: var(--zf-warning, #8a5a00);
   background: var(--zf-warning-bg, #fff4e0);
   border-radius: var(--zf-radius-xs);
 }

@@ -22,20 +22,21 @@
  */
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
 
 import * as G from '@/api/grading'
 import * as O from '@/api/omr'
 import { getAssetBlob } from '@/api/paper'
 import ScanImageViewer from '@/components/ScanImageViewer.vue'
+import SubScoreDialog from '@/components/grading/SubScoreDialog.vue'
 import { useAssignmentStore } from '@/stores/assignment'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
+import StatTile from '@/components/ui/StatTile.vue'
 import RowActions from '@/components/ui/RowActions.vue'
 import type { RowAction } from '@/components/ui/RowActions.vue'
 
 const route = useRoute()
-const router = useRouter()
 const store = useAssignmentStore()
 
 const id = computed(() => Number(route.params.id))
@@ -73,77 +74,22 @@ const scanMode = ref<'annotated' | 'display' | 'raw'>('annotated')
 const subDialogVisible = ref(false)
 const subDialogItem = ref<G.GradingStudentItem | null>(null)
 const subDialogSaving = ref(false)
-const subInputs = ref<Record<number, number | undefined>>({})
-
-/** 当前对话框里的小问（空数组 = 独立题，不该走这个对话框）。 */
-const subList = computed(() => subDialogItem.value?.sub_questions ?? [])
-
-const subSum = computed(() =>
-  subList.value.reduce(
-    (s, q) => s + (Number(subInputs.value[q.no]) || 0), 0),
-)
-
-/**
- * 还没给分的小问序号。
- *
- * ★ 必须拦：后端对「没提交的小问」按 0 分计并记 `subs_missing`。
- *   老师漏填第 (3) 问 = 学生静默丢分，而界面总分一算就对
- *   （0 也是加数）。要逼老师显式填 0，那才表示「这问确实零分」。
- */
-const subMissing = computed(() =>
-  subList.value
-    .filter((q) => {
-      const v = subInputs.value[q.no]
-      return v === undefined || v === null || !Number.isFinite(Number(v))
-    })
-    .map((q) => q.no),
-)
-
-/** 保留 1 位小数（0.5 分制；避免 2+3.5 显示成 5.5000001）。 */
-function round1(v: number): number {
-  return Math.round((v + Number.EPSILON) * 10) / 10
-}
-
-/** 各问批量填分：`full` 按配分填满，`zero` 全填 0。 */
-function fillSubs(mode: 'full' | 'zero'): void {
-  const next: Record<number, number | undefined> = {}
-  for (const q of subList.value) {
-    next[q.no] = mode === 'full' ? Number(q.score) : 0
-  }
-  subInputs.value = next
-}
 
 function openSubDialog(item: G.GradingStudentItem): void {
   subDialogItem.value = item
-  // ★ 只回填**已录的小问分**。只给过总分的整题 `sub_scores` 是空对象，
-  //   把那个总分拆到各问上就是凭空编明细，学情会当真。
-  const next: Record<number, number | undefined> = {}
-  for (const q of item.sub_questions || []) {
-    const v = item.sub_scores?.[String(q.no)]
-    next[q.no] = v != null && v !== '' ? Number(v) : undefined
-  }
-  subInputs.value = next
   subDialogVisible.value = true
 }
 
-async function saveSubScores(): Promise<void> {
+async function saveSubScores(subScores: Record<string, number>): Promise<void> {
   const item = subDialogItem.value
   const row = detailRow.value
   if (!item || !row?.student_id || subDialogSaving.value) return
-  if (subMissing.value.length) {
-    ElMessage.warning(
-      `第 ${subMissing.value.join('、')} 问还没给分`
-      + '（确实 0 分请填 0 —— 漏填会被当成 0 分，学生就白丢了）')
-    return
-  }
   subDialogSaving.value = true
   try {
     await G.manualScore(id.value, {
       student_id: row.student_id,
       paper_item_id: item.paper_item_id,
-      sub_scores: Object.fromEntries(
-        subList.value.map((q) => [String(q.no), Number(subInputs.value[q.no])]),
-      ),
+      sub_scores: subScores,
       reason: '主观题逐问给分',
     })
     subDialogVisible.value = false
@@ -161,6 +107,8 @@ async function saveSubScores(): Promise<void> {
 const rosterPage = ref(1)
 const rosterPageSize = ref(20)
 const rosterStateFilter = ref('')
+const rosterKeyword = ref('')
+const detailItemFilter = ref<'all' | 'manual' | 'review' | 'wrong'>('all')
 
 // 筛选
 const filterState = ref('')
@@ -219,11 +167,44 @@ async function refresh(): Promise<void> {
 
 const rosterRows = computed(() => roster.value?.items ?? [])
 const filteredRosterRows = computed(() => {
-  if (!rosterStateFilter.value) return rosterRows.value
-  return rosterRows.value.filter(
-    (r) => r.grading_state === rosterStateFilter.value,
-  )
+  const kw = rosterKeyword.value.trim().toLowerCase()
+  return rosterRows.value.filter((r) => {
+    if (rosterStateFilter.value && r.grading_state !== rosterStateFilter.value) {
+      return false
+    }
+    if (kw) {
+      const no = String(r.student_no || '').toLowerCase()
+      const name = String(r.student_name || '').toLowerCase()
+      if (!no.includes(kw) && !name.includes(kw)) return false
+    }
+    return true
+  })
 })
+
+const filteredDetailItems = computed(() => {
+  const f = detailItemFilter.value
+  if (f === 'all') return detailItems.value
+  if (f === 'manual') {
+    return detailItems.value.filter((it) => it.needs_manual || it.score === null)
+  }
+  if (f === 'review') {
+    return detailItems.value.filter((it) => it.state === 'NEEDS_REVIEW')
+  }
+  return detailItems.value.filter((it) => it.is_correct === false)
+})
+
+const detailRosterIndex = computed(() =>
+  detailRow.value
+    ? filteredRosterRows.value.findIndex((r) => r.row_id === detailRow.value?.row_id)
+    : -1,
+)
+
+function stepDetailStudent(delta: number): void {
+  const idx = detailRosterIndex.value
+  if (idx < 0) return
+  const next = filteredRosterRows.value[idx + delta]
+  if (next) void openDetail(next)
+}
 const pagedRosterRows = computed(() => {
   const start = (rosterPage.value - 1) * rosterPageSize.value
   return filteredRosterRows.value.slice(start, start + rosterPageSize.value)
@@ -266,6 +247,12 @@ const needsReviewStudents = computed(
 
 function clearRosterFilter(): void {
   rosterStateFilter.value = ''
+  rosterKeyword.value = ''
+  rosterPage.value = 1
+}
+
+function toggleRosterState(state: string): void {
+  rosterStateFilter.value = rosterStateFilter.value === state ? '' : state
   rosterPage.value = 1
 }
 
@@ -408,20 +395,6 @@ const scanPreviewList = computed(() =>
 onBeforeUnmount(() => {
   for (const u of Object.values(detailImages.value)) URL.revokeObjectURL(u)
 })
-
-const STATUS_LABEL: Record<string, string> = {
-  NOT_STARTED: '未开始',
-  IN_PROGRESS: '作答中',
-  SUBMITTED: '已交卷',
-  SCANNED: '已扫描',
-  ABSENT: '缺考',
-  PARTIAL: '部分完成',
-  GRADED: '已批改',
-}
-function statusLabel(row: G.GradingRosterRow): string {
-  return row.status_label ?? STATUS_LABEL[row.status]
-    ?? `未知状态（${row.status}）`
-}
 
 /** 来源小字：扫描 / 线上（空则 —）。 */
 function sourceText(row: G.GradingRosterRow): string {
@@ -726,37 +699,24 @@ function onScoreAction(key: string, row: G.ScoreRow): void {
   if (key === 'void') void handleVoid(row)
 }
 
-function onHeaderCommand(command: string): void {
-  if (command === 'detail') {
-    void router.push({ name: 'AssignmentDetail', params: { id: id.value } })
-  } else if (command === 'review') {
-    void router.push({ name: 'AssignmentReview', params: { id: id.value } })
-  }
+async function refreshAll(): Promise<void> {
+  await Promise.all([loadRoster(), refresh()])
 }
 </script>
 
 <template>
   <div v-loading="loading" class="zf-stack gw-grid">
     <PageHeader>
-      <template #title>批改 · {{ store.detail?.title ?? '' }}</template>
+      <template #title>
+        按人批改<template v-if="store.detail"> · {{ store.detail.title }}</template>
+      </template>
       <template #desc>
-        {{ store.detail?.classroom_name }} · {{ store.detail?.paper_title }}
+        <template v-if="store.detail">
+          {{ store.detail.classroom_name }} · {{ store.detail.paper_title }}
+        </template>
       </template>
       <template #actions>
-        <el-button @click="refresh">刷新</el-button>
-        <el-dropdown trigger="click" @command="onHeaderCommand">
-          <el-button>更多</el-button>
-          <template #dropdown>
-            <el-dropdown-menu>
-              <el-dropdown-item command="detail">
-                返回作业详情
-              </el-dropdown-item>
-              <el-dropdown-item command="review">
-                主观题阅卷
-              </el-dropdown-item>
-            </el-dropdown-menu>
-          </template>
-        </el-dropdown>
+        <el-button @click="refreshAll">刷新</el-button>
         <el-button
           v-if="pendingAuto > 0"
           type="primary"
@@ -796,20 +756,27 @@ function onHeaderCommand(command: string): void {
         <div class="gw-bar">
           <span class="gw-chip is-ok">已交卷 {{ submittedCount }}</span>
           <span v-if="notSubmittedCount" class="gw-chip">未交 {{ notSubmittedCount }}</span>
-          <!-- ★★ 「机器已判完 N 人」是这一行里最容易被漏掉的事实：
-               扫描卷的填空/主观题必须人工录分，`DONE` 永远到不了，
-               只有一个「已批改 0」可看 —— 老师会以为机器没干活。 -->
           <span v-if="autoDoneCount" class="gw-chip is-ok">
             机器已判完 {{ autoDoneCount }} 人
           </span>
-          <span v-if="gradedCount" class="gw-chip is-ok">已批改 {{ gradedCount }} 人</span>
-          <!-- ★★ 「待批改」是**学生维度**（整份卷），后面跟「人」；
-               「待录分 / 待复核」是**题目维度**，后面跟「题」。
-               单位写错等于把两个维度的数字混成一个 —— 老师第一次看到
-               「待录分 4 人」会去找「哪 4 道题」，而它其实是 4 个人。 -->
-          <span v-if="pendingGradeCount" class="gw-chip is-warn">
+          <button
+            v-if="gradedCount"
+            type="button"
+            class="gw-chip gw-chip--btn is-ok"
+            :class="{ 'is-active': rosterStateFilter === 'DONE' }"
+            @click="toggleRosterState('DONE')"
+          >
+            已批改 {{ gradedCount }} 人
+          </button>
+          <button
+            v-if="pendingGradeCount"
+            type="button"
+            class="gw-chip gw-chip--btn is-warn"
+            :class="{ 'is-active': rosterStateFilter === 'PENDING_MANUAL' }"
+            @click="toggleRosterState('PENDING_MANUAL')"
+          >
             待批改 {{ pendingGradeCount }} 人
-          </span>
+          </button>
           <span v-if="rosterNeedsReview" class="gw-chip is-bad">
             待复核 {{ rosterNeedsReview }} 题
             <template v-if="needsReviewStudents">
@@ -817,12 +784,20 @@ function onHeaderCommand(command: string): void {
             </template>
           </span>
           <div class="sp"></div>
+          <el-input
+            v-model="rosterKeyword"
+            clearable
+            size="small"
+            placeholder="搜姓名 / 学号"
+            style="width: 150px"
+            @input="onRosterFilter"
+          />
           <el-select
             v-model="rosterStateFilter"
             clearable
             size="small"
             placeholder="按批改状态筛选"
-            style="width: 168px"
+            style="width: 156px"
             @change="onRosterFilter"
           >
             <el-option
@@ -834,7 +809,7 @@ function onHeaderCommand(command: string): void {
           </el-select>
           <span class="zf-dim gw-count">共 {{ filteredRosterRows.length }} 人</span>
           <el-button
-            v-if="rosterFilterText"
+            v-if="rosterFilterText || rosterKeyword"
             size="small"
             text
             @click="clearRosterFilter"
@@ -907,9 +882,9 @@ function onHeaderCommand(command: string): void {
           class="gw-table"
           :row-class-name="rosterRowClass"
         >
-          <el-table-column prop="student_no" label="学号" width="110" />
+          <el-table-column prop="student_no" label="学号" min-width="116" />
           <!-- ★ 姓名副行只留来源：交卷时间单独成列（让表格铺满卡片宽度） -->
-          <el-table-column label="姓名" width="140">
+          <el-table-column label="姓名" min-width="180">
             <template #default="{ row }">
               <div class="gw-name">{{ row.student_name }}</div>
               <div class="gw-sub">{{ sourceText(row) }}</div>
@@ -920,7 +895,7 @@ function onHeaderCommand(command: string): void {
                ★★ 四态模型保持不变（用户 2026-11-22 明确要求）：
                   「客观题批完了、等录分」不做成第五态，而是靠右侧
                   「机器判 x/y」+「待复核 n」两列把事实摆出来。 -->
-          <el-table-column label="状态" width="110">
+          <el-table-column label="状态" min-width="120">
             <template #default="{ row }">
               <el-tag size="small" :type="rowStateTone(row)" effect="light">
                 {{ rowStateLabel(row) }}
@@ -933,7 +908,7 @@ function onHeaderCommand(command: string): void {
                其实是两件事：机器判完 29 道客观题，另有 27 道要人录。
                ★ 分子是**机器落分**的题数，`needs_review` 的题也算判过
                  （机器给了 0 分但标了「不确定」），它单独在下一列显示。 -->
-          <el-table-column label="机器判" width="96">
+          <el-table-column label="机器判" min-width="96">
             <template #default="{ row }">
               <span
                 v-if="row.submitted"
@@ -948,7 +923,7 @@ function onHeaderCommand(command: string): void {
           <!-- ★★ 新增（2026-11-22）：该生有多少条「机器判不准」。
                没有这一列，「待录分」和「待复核」在名单上长得一样，
                而前者要老师逐题录分、后者只要核一眼 AI 认的字。 -->
-          <el-table-column label="待复核" width="88">
+          <el-table-column label="待复核" min-width="88">
             <template #default="{ row }">
               <span
                 v-if="row.submitted && row.needs_review"
@@ -967,11 +942,11 @@ function onHeaderCommand(command: string): void {
                本列是**题目维度**，所以叫「待录分」；状态条的「待批改」是
                **学生维度**。两者不能互换：原来状态条写「待录分 N 人」，
                词是题的、单位是人的，老师会去找「哪 N 道题」。 -->
-          <el-table-column label="待录分" width="88">
+          <el-table-column label="待录分" min-width="88">
             <template #default="{ row }">
               <span
                 v-if="row.submitted && row.remaining_manual"
-                class="gw-num is-bad"
+                class="gw-num is-todo"
                 :title="`${row.remaining_manual} 道填空/主观题要人工录分`"
               >
                 {{ row.remaining_manual }} 题
@@ -979,7 +954,7 @@ function onHeaderCommand(command: string): void {
               <span v-else class="zf-dim">—</span>
             </template>
           </el-table-column>
-          <el-table-column label="得分" width="80">
+          <el-table-column label="得分" min-width="84">
             <template #default="{ row }">
               <b v-if="row.total_score !== null" class="gw-score">
                 {{ row.total_score }}
@@ -1039,26 +1014,11 @@ function onHeaderCommand(command: string): void {
           :stroke-width="10"
           :show-text="false"
         />
-        <div class="statgrid">
-          <div>
-            <div class="n">{{ progress.total }}</div>
-            <!-- ★「评分总数」读不出是题还是人，补成「条（人×题）」。 -->
-            <div class="l">评分条数（人×题）</div>
-          </div>
-          <div>
-            <div class="n ok">{{ progress.done }}</div>
-            <!-- ★ 这里是**条**口径（人×题），不是整份卷：写「已批改」会与
-                 名单状态里的「已批改 N 人」撞词，两个数字还差着人数倍。 -->
-            <div class="l">已出分</div>
-          </div>
-          <div>
-            <div class="n warn">{{ progress.needs_review }}</div>
-            <div class="l">待复核</div>
-          </div>
-          <div>
-            <div class="n">{{ machineJudged }}</div>
-            <div class="l">机器已判</div>
-          </div>
+        <div class="gw-kpis">
+          <StatTile density="sm" align="center" label="评分条数（人×题）" :value="progress.total" />
+          <StatTile density="sm" align="center" label="已出分" :value="progress.done" tone="success" />
+          <StatTile density="sm" align="center" label="待复核" :value="progress.needs_review" tone="warning" />
+          <StatTile density="sm" align="center" label="机器已判" :value="machineJudged" />
         </div>
       </div>
     </section>
@@ -1234,14 +1194,35 @@ function onHeaderCommand(command: string): void {
       class="grading-detail-dialog"
     >
       <div v-if="detailRow" class="detail-head">
-        <span>状态：<b>{{ statusLabel(detailRow) }}</b></span>
-        <span>批改状态：<b>{{ gradingStateLabel(detailRow) }}</b></span>
+        <span>状态：<b>{{ rowStateLabel(detailRow) }}</b></span>
         <span>交卷：{{ timeText(detailRow.submitted_at) }}</span>
         <span>得分：<b>{{ detailRow.total_score ?? '—' }}</b></span>
         <span>
           客观题：{{ detailRow.scored_auto }} / {{ detailRow.auto_item_count }}
           · 待人工 {{ detailRow.remaining_manual }}
         </span>
+        <div style="margin-left: auto; display: flex; gap: 6px; align-items: center">
+          <el-radio-group v-model="detailItemFilter" size="small">
+            <el-radio-button value="all">全部</el-radio-button>
+            <el-radio-button value="manual">待录分</el-radio-button>
+            <el-radio-button value="review">待复核</el-radio-button>
+            <el-radio-button value="wrong">错题</el-radio-button>
+          </el-radio-group>
+          <el-button
+            size="small"
+            :disabled="detailRosterIndex <= 0"
+            @click="stepDetailStudent(-1)"
+          >
+            上一位
+          </el-button>
+          <el-button
+            size="small"
+            :disabled="detailRosterIndex < 0 || detailRosterIndex >= filteredRosterRows.length - 1"
+            @click="stepDetailStudent(1)"
+          >
+            下一位
+          </el-button>
+        </div>
       </div>
       <div class="detail-body">
         <aside v-if="scanPages.length" class="scan-pane">
@@ -1290,7 +1271,7 @@ function onHeaderCommand(command: string): void {
           </div>
           <el-table
             v-loading="detailLoading"
-            :data="detailItems"
+            :data="filteredDetailItems"
             size="small"
             max-height="55vh"
           >
@@ -1386,67 +1367,12 @@ function onHeaderCommand(command: string): void {
     </el-dialog>
 
     <!-- ★★ 整题逐问给分（按人批这边的入口） -->
-    <el-dialog
+    <SubScoreDialog
       v-model="subDialogVisible"
-      :title="`第 ${subDialogItem?.seq ?? ''} 题 · 逐问给分`"
-      width="720px"
-      append-to-body
-      :close-on-click-modal="false"
-    >
-      <div v-if="subDialogItem" class="subs">
-        <div class="subs__head">
-          <span class="subs__title">
-            共 {{ subList.length }} 问 · 合计
-            <b>{{ round1(subSum) }}</b> / {{ Number(subDialogItem.max_score).toFixed(0) }} 分
-          </span>
-          <span class="subs__tools">
-            <el-button size="small" text @click="fillSubs('full')">各问满分</el-button>
-            <el-button size="small" text @click="fillSubs('zero')">各问 0 分</el-button>
-          </span>
-        </div>
-        <div
-          v-for="q in subList"
-          :key="q.no"
-          class="subs__row"
-          :class="{ 'is-missing': subMissing.includes(q.no) }"
-        >
-          <span class="subs__no">({{ q.no }})</span>
-          <div class="subs__body">
-            <div class="subs__meta">
-              {{ q.type_label }} · {{ Number(q.score).toFixed(0) }} 分
-            </div>
-            <div v-if="q.stem_text" class="subs__stem">{{ q.stem_text }}</div>
-            <div class="subs__ans">
-              <span class="zf-dim">参考答案：</span>{{ q.answer_text || '—' }}
-            </div>
-            <div class="subs__ans">
-              <span class="zf-dim">学生作答：</span>{{ q.student_answer || '（未作答）' }}
-            </div>
-          </div>
-          <el-input-number
-            v-model="subInputs[q.no]"
-            :min="0"
-            :max="Number(q.score)"
-            :step="0.5"
-            :precision="1"
-            controls-position="right"
-            size="small"
-            placeholder="未给分"
-            class="subs__input"
-          />
-        </div>
-      </div>
-      <template #footer>
-        <el-button @click="subDialogVisible = false">取消</el-button>
-        <el-button
-          type="primary"
-          :loading="subDialogSaving"
-          @click="saveSubScores"
-        >
-          保存
-        </el-button>
-      </template>
-    </el-dialog>
+      :item="subDialogItem"
+      :saving="subDialogSaving"
+      @submit="saveSubScores"
+    />
   </div>
 </template>
 
@@ -1465,11 +1391,11 @@ function onHeaderCommand(command: string): void {
   grid-column: 1 / -1;
 }
 .gw-roster,
-.gw-scores {
-  grid-column: 1;
-}
-.gw-progress,
+.gw-scores,
 .gw-queue {
+  grid-column: 1 / -1;
+}
+.gw-progress {
   grid-column: 2;
 }
 @media (max-width: 1280px) {
@@ -1478,26 +1404,11 @@ function onHeaderCommand(command: string): void {
     flex-direction: column;
   }
 }
-.statgrid {
+.gw-kpis {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
   gap: var(--zf-space-3);
   margin-top: var(--zf-space-3);
-}
-.statgrid .n {
-  font-size: var(--zf-text-lg);
-  font-weight: var(--zf-weight-semibold);
-  font-variant-numeric: tabular-nums;
-}
-.statgrid .n.ok {
-  color: var(--zf-success);
-}
-.statgrid .n.warn {
-  color: var(--zf-warning);
-}
-.statgrid .l {
-  font-size: var(--zf-text-xs);
-  color: var(--zf-text-secondary);
 }
 
 /* ════ 学生名单：状态条 + 紧凑行 ════ */
@@ -1516,6 +1427,15 @@ function onHeaderCommand(command: string): void {
   background: var(--zf-bg-subtle);
   color: var(--zf-text-secondary);
   font-variant-numeric: tabular-nums;
+}
+.gw-chip--btn {
+  border: 1px solid transparent;
+  font: inherit;
+  font-size: var(--zf-text-xs);
+  cursor: pointer;
+}
+.gw-chip--btn.is-active {
+  border-color: var(--zf-brand);
 }
 .gw-chip.is-ok {
   background: var(--zf-success-bg, #e8f5ec);
@@ -1550,7 +1470,11 @@ function onHeaderCommand(command: string): void {
   font-size: var(--zf-text-sm);
 }
 .gw-num.is-bad {
-  color: var(--zf-danger, #c0392b);
+  color: var(--zf-danger-text);
+}
+.gw-num.is-todo {
+  color: var(--zf-brand);
+  font-weight: var(--zf-weight-medium);
 }
 .gw-score {
   font-size: var(--zf-text-base);

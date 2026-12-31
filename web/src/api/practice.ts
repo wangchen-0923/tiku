@@ -112,6 +112,7 @@ export interface GenerateSlot {
   difficulty_band?: string
   difficulty_range?: number[]
   question_id: number
+  stem_preview?: string
   reason: string
 }
 

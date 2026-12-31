@@ -20,9 +20,11 @@ import { useRouter } from 'vue-router'
 
 import * as api from '@/api/paper'
 import type { ComposeMode, PaperBrief, PaperPurpose } from '@/api/paper'
-import { flattenNodes, getCourseTree, listCourses } from '@/api/knowledge'
-import type { Course } from '@/api/knowledge'
+import { getCourseTree, listCourses } from '@/api/knowledge'
+import type { Course, CourseTree } from '@/api/knowledge'
+import KnowledgeNodeTreePicker from '@/components/KnowledgeNodeTreePicker.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import FilterBar from '@/components/ui/FilterBar.vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import RowActions, { type RowAction } from '@/components/ui/RowActions.vue'
 import SelectionBar, { type BatchAction } from '@/components/ui/SelectionBar.vue'
@@ -62,7 +64,7 @@ const form = reactive({
       difficulty_range: [1, 5] as [number, number],
       title: '一、单项选择题',
     },
-  ],
+  ] as api.ComposeSection[],
 })
 
 const PURPOSE_LABEL: Record<string, string> = {
@@ -82,7 +84,11 @@ const expectTotal = computed(() =>
 )
 const expectScore = computed(() =>
   form.sections.reduce(
-    (s, x) => s + (Number(x.count) || 0) * (Number(x.score_each) || 0),
+    (s, x) =>
+      s +
+      (x.type === 'FILL_BLANK' && Number(x.target_score) > 0
+        ? Number(x.target_score)
+        : (Number(x.count) || 0) * (Number(x.score_each) || 0)),
     0,
   ),
 )
@@ -127,6 +133,7 @@ function openCreate(): void {
   form.knowledge_nodes = []
   form.difficulty_expect = undefined
   form.random_seed = undefined
+  aiBlueprintIntent.value = ''
   form.sections = [
     {
       type: 'SINGLE_CHOICE',
@@ -137,6 +144,51 @@ function openCreate(): void {
     },
   ]
   dialog.value = true
+  void loadNodeOptions()
+}
+
+const aiBlueprintIntent = ref('')
+const aiBlueprintLoading = ref(false)
+
+async function handleAiBlueprint(): Promise<void> {
+  if (!form.course_id) {
+    ElMessage.warning('请先选择课程')
+    return
+  }
+  const intent = aiBlueprintIntent.value.trim()
+  if (!intent) {
+    ElMessage.warning('请先输入组卷意图，例如：期中测验，20 题 100 分')
+    return
+  }
+  aiBlueprintLoading.value = true
+  try {
+    const plan = await api.planPaperBlueprint({
+      course_id: form.course_id,
+      intent,
+      purpose: form.purpose,
+      node_ids: form.knowledge_nodes.length ? [...form.knowledge_nodes] : undefined,
+    })
+    if (plan.sections?.length) {
+      form.sections = plan.sections.map((s) => ({
+        type: s.type,
+        count: s.count,
+        score_each: s.score_each,
+        difficulty_range: s.difficulty_range,
+        title: s.title,
+      }))
+    }
+    if (plan.focus_node_ids?.length) {
+      form.knowledge_nodes = plan.focus_node_ids
+    }
+    const scopeTxt = plan.matched_scope_summary ? `（${plan.matched_scope_summary}）` : ''
+    ElMessage.success(
+      `已按 AI 蓝图回填 ${plan.total_questions} 题 / ${plan.estimated_total_score} 分${scopeTxt}`,
+    )
+  } catch (e) {
+    ElMessage.error(String((e as Error)?.message ?? e))
+  } finally {
+    aiBlueprintLoading.value = false
+  }
 }
 
 /**
@@ -147,24 +199,19 @@ function openCreate(): void {
  * ★ 必须摊平成 `level === 'NODE'`：把章/任务的 id 传进
  *   `knowledge_nodes` 筛不出任何题，表现为「候选池为空」而不是报错。
  */
-const nodeOptions = ref<Array<{ id: number; name: string; path: string }>>([])
+const courseTree = ref<CourseTree | null>(null)
 const nodesLoading = ref(false)
 
 async function loadNodeOptions(): Promise<void> {
   if (!form.course_id) {
-    nodeOptions.value = []
+    courseTree.value = null
     return
   }
   nodesLoading.value = true
   try {
-    const tree = await getCourseTree(form.course_id)
-    nodeOptions.value = flattenNodes(tree).map((n) => ({
-      id: n.id,
-      name: n.name,
-      path: `${n.chapterName} / ${n.taskName}`,
-    }))
+    courseTree.value = await getCourseTree(form.course_id)
   } catch (e) {
-    nodeOptions.value = []
+    courseTree.value = null
     ElMessage.error((e as Error).message || '读取知识点失败')
   } finally {
     nodesLoading.value = false
@@ -172,22 +219,15 @@ async function loadNodeOptions(): Promise<void> {
 }
 
 watch(
-  () => form.compose_mode,
-  (mode) => {
-    if (mode === 'DIAGNOSIS') void loadNodeOptions()
-  },
-)
-
-watch(
   () => form.course_id,
   () => {
     // 换课程后旧知识点 id 必然失效，必须清空 —— 留着就是错卷
     form.knowledge_nodes = []
-    if (form.compose_mode === 'DIAGNOSIS') void loadNodeOptions()
+    if (dialog.value) void loadNodeOptions()
   },
 )
 
-async function handleCreate(): Promise<void> {
+async function handleCreate(autoCompose = false): Promise<void> {
   if (!form.course_id || !form.title.trim()) {
     ElMessage.warning('请填写课程与标题')
     return
@@ -211,12 +251,6 @@ async function handleCreate(): Promise<void> {
       title: form.title.trim(),
       purpose: form.purpose,
       compose_mode: form.compose_mode,
-      // ★ MANUAL 模式**不传** `compose_config`，而不是传 `{}`。
-      //   传 `{}` 会存一个「有 compose_config 但没有 sections」的空壳，
-      //   而 `parse_config` 见到它会报「sections 必须是非空数组」——
-      //   于是手动组卷的卷子被当成「配置坏了」。
-      // ★ DIAGNOSIS 与 RULE 同构，只是多一个 `knowledge_nodes`：
-      //   后端 `parse_required_nodes()` 只认这个键（不是 `required_nodes`）。
       compose_config:
         form.compose_mode === 'MANUAL'
           ? undefined
@@ -225,17 +259,31 @@ async function handleCreate(): Promise<void> {
                 ...s,
                 count: Number(s.count),
                 score_each: Number(s.score_each),
+                ...(s.type === 'FILL_BLANK' && Number(s.target_score) > 0
+                  ? { target_score: Number(s.target_score) }
+                  : {}),
               })),
-              ...(form.compose_mode === 'DIAGNOSIS'
+              ...(form.knowledge_nodes.length
                 ? { knowledge_nodes: [...form.knowledge_nodes] }
                 : {}),
             },
       difficulty_expect: form.difficulty_expect ?? null,
-      // ★ 留空则后端随机生成；填了就能「同 seed 复现同一份卷」
       random_seed: form.random_seed ?? null,
     })
+    if (autoCompose && needsSections) {
+      try {
+        await api.composeByRule(p.id, { allow_partial: false })
+        ElMessage.success('已创建并完成组卷')
+      } catch (ce) {
+        // 候选不足等业务分支：照样跳到组卷页看缺口清单
+        ElMessage.warning(
+          ce instanceof Error ? `已创建，但自动组卷有提示：${ce.message}` : '已创建，请到工作台查看缺口',
+        )
+      }
+    } else {
+      ElMessage.success('已创建，正在打开组卷工作台')
+    }
     dialog.value = false
-    ElMessage.success('已创建，正在打开组卷工作台')
     await router.push({ name: 'PaperCompose', params: { id: p.id } })
   } catch (e) {
     ElMessage.error(String((e as Error)?.message ?? e))
@@ -250,6 +298,7 @@ function rowActions(row: PaperBrief): RowAction[] {
     { key: 'compose', label: row.status === 'DRAFT' ? '继续编辑' : '查看' },
     { key: 'preview', label: '预览' },
     { key: 'duplicate', label: '复制为草稿' },
+    { key: 'variant', label: '生成等值 B 卷' },
   ]
   if (row.can_edit !== false) acts.push({ key: 'rename', label: '重命名' })
   if (row.status === 'FINALIZED' && row.can_edit !== false) {
@@ -263,6 +312,7 @@ function onRowAction(key: string, row: PaperBrief): void {
   if (key === 'compose') void router.push({ name: 'PaperCompose', params: { id: row.id } })
   else if (key === 'preview') void router.push({ name: 'PaperExport', params: { id: row.id } })
   else if (key === 'duplicate') void handleDuplicate(row)
+  else if (key === 'variant') void handleVariantPaper(row)
   else if (key === 'delete') void handleDelete(row)
   else if (key === 'rename') void handleRename(row)
   else if (key === 'archive') void handleArchive(row)
@@ -323,6 +373,18 @@ async function handleDuplicate(row: PaperBrief): Promise<void> {
     await api.duplicatePaper(row.id)
     ElMessage.success('已派生为新卷（草稿）')
     await load()
+  } catch (e) {
+    ElMessage.error(String((e as Error)?.message ?? e))
+  }
+}
+
+async function handleVariantPaper(row: PaperBrief): Promise<void> {
+  try {
+    const res = await api.generateVariantPaper(row.id, { variant_label: 'B' })
+    ElMessage.success(
+      `已生成等值 ${res.variant_label} 卷（替换 ${res.replaced_count}/${res.total_items} 题）`,
+    )
+    await router.push({ name: 'PaperCompose', params: { id: res.paper_id } })
   } catch (e) {
     ElMessage.error(String((e as Error)?.message ?? e))
   }
@@ -434,6 +496,7 @@ function reportBatch(verb: string, r: BatchResult): void {
   <div class="zf-stack">
     <PageHeader title="试卷">
       <template #actions>
+        <el-button @click="router.push({ name: 'SheetList' })">答题卡排版</el-button>
         <el-button type="primary" @click="openCreate">新建试卷</el-button>
       </template>
     </PageHeader>
@@ -448,7 +511,7 @@ function reportBatch(verb: string, r: BatchResult): void {
     />
 
     <section class="zf-card">
-      <div class="pp-listhead">
+      <FilterBar flat>
         <span class="pp-listhead__t">全部试卷</span>
         <span class="zf-dim">共 {{ total }} 份</span>
         <div class="sp"></div>
@@ -491,8 +554,10 @@ function reportBatch(verb: string, r: BatchResult): void {
             :value="c.id"
           />
         </el-select>
-        <el-button size="small" @click="load">刷新</el-button>
-      </div>
+        <template #right>
+          <el-button size="small" @click="load">刷新</el-button>
+        </template>
+      </FilterBar>
       <SelectionBar
         :count="selected.length"
         :total="rows.length"
@@ -613,36 +678,41 @@ function reportBatch(verb: string, r: BatchResult): void {
           </el-radio-group>
         </el-form-item>
 
-        <el-form-item v-if="form.compose_mode === 'DIAGNOSIS'" label="薄弱知识点">
-          <el-select
+        <el-form-item
+          v-if="form.compose_mode === 'RULE' || form.compose_mode === 'DIAGNOSIS'"
+          label="知识点范围"
+        >
+          <KnowledgeNodeTreePicker
             v-model="form.knowledge_nodes"
-            multiple
-            filterable
-            collapse-tags
-            collapse-tags-tooltip
+            :tree="courseTree"
             :loading="nodesLoading"
-            placeholder="选择本次要针对的知识点"
-            style="width: 100%"
-          >
-            <el-option
-              v-for="n in nodeOptions"
-              :key="n.id"
-              :label="`${n.path} / ${n.name}`"
-              :value="n.id"
-            />
-          </el-select>
-          <p
-            v-if="!nodesLoading && !nodeOptions.length"
-            class="zf-muted"
-            style="font-size: var(--zf-text-xs); margin: 4px 0 0"
-          >
-            该课程还没有知识点，学情组卷用不了；先到「知识体系」补知识点。
-          </p>
+            max-height="220px"
+          />
         </el-form-item>
 
         <template
           v-if="form.compose_mode === 'RULE' || form.compose_mode === 'DIAGNOSIS'"
         >
+          <el-form-item label="AI 蓝图">
+            <div class="zf-row" style="width: 100%">
+              <el-input
+                v-model="aiBlueprintIntent"
+                size="small"
+                placeholder="输入教学意图（如：期中摸底，20题100分，偏基础）"
+                style="flex: 1"
+                @keyup.enter="handleAiBlueprint"
+              />
+              <el-button
+                size="small"
+                type="primary"
+                plain
+                :loading="aiBlueprintLoading"
+                @click="handleAiBlueprint"
+              >
+                AI 规划蓝图
+              </el-button>
+            </div>
+          </el-form-item>
           <el-divider content-position="left">抽题规则</el-divider>
           <div
             v-for="(s, idx) in form.sections"
@@ -656,7 +726,16 @@ function reportBatch(verb: string, r: BatchResult): void {
                 placeholder="大题标题"
                 style="width: 180px"
               />
-              <el-select v-model="s.type" size="small" style="width: 130px">
+              <el-select
+                v-model="s.type"
+                size="small"
+                style="width: 130px"
+                @change="(v: string) => {
+                  if (v === 'FILL_BLANK' && !(Number(s.target_score) > 0)) {
+                    s.target_score = Math.max(s.score_each || 1, (s.count || 1) * (s.score_each || 1))
+                  }
+                }"
+              >
                 <el-option
                   v-for="o in typeOptions"
                   :key="o.value"
@@ -682,7 +761,23 @@ function reportBatch(verb: string, r: BatchResult): void {
                 controls-position="right"
                 style="width: 100px"
               />
-              <span class="zf-dim">分</span>
+              <span class="zf-dim">{{ s.type === 'FILL_BLANK' ? '分/空' : '分' }}</span>
+              <template v-if="s.type === 'FILL_BLANK'">
+                <span class="zf-dim">· 总分</span>
+                <el-input-number
+                  :model-value="Number(s.target_score) > 0 ? Number(s.target_score) : (Number(s.count) || 1) * (Number(s.score_each) || 1)"
+                  size="small"
+                  :min="Number(s.score_each) || 0.5"
+                  :max="500"
+                  :step="Number(s.score_each) || 0.5"
+                  controls-position="right"
+                  style="width: 96px"
+                  @update:model-value="(v: number | undefined) => { s.target_score = v ?? null }"
+                />
+                <span class="zf-dim">
+                  分({{ Math.round((Number(s.target_score) > 0 ? Number(s.target_score) : (Number(s.count) || 1) * (Number(s.score_each) || 1)) / (Number(s.score_each) || 1)) }}空)
+                </span>
+              </template>
               <el-button
                 v-if="form.sections.length > 1"
                 size="small"
@@ -733,7 +828,15 @@ function reportBatch(verb: string, r: BatchResult): void {
       </el-form>
       <template #footer>
         <el-button @click="dialog = false">取消</el-button>
-        <el-button type="primary" :loading="creating" @click="handleCreate">
+        <template v-if="form.compose_mode === 'RULE' || form.compose_mode === 'DIAGNOSIS'">
+          <el-button :loading="creating" @click="handleCreate(false)">
+            仅创建空卷
+          </el-button>
+          <el-button type="primary" :loading="creating" @click="handleCreate(true)">
+            创建并立即组卷
+          </el-button>
+        </template>
+        <el-button v-else type="primary" :loading="creating" @click="handleCreate(false)">
           创建并打开
         </el-button>
       </template>

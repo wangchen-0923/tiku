@@ -180,7 +180,10 @@ class MasterySelector:
 
     @staticmethod
     def classroom_mastery_summary(
-        org_id: int, student_ids: list[int], min_confidence: float | None = None
+        org_id: int,
+        student_ids: list[int],
+        min_confidence: float | None = None,
+        roster_count: int | None = None,
     ) -> dict[str, Any]:
         """班级画布首屏用的**每人一行**汇总（不是知识点矩阵）。
 
@@ -205,7 +208,9 @@ class MasterySelector:
         return {
             "min_confidence": min_conf,
             "required_samples": required,
-            **MasterySelector._students_of(buckets, min_conf, required),
+            **MasterySelector._students_of(
+                buckets, min_conf, required, roster_count=roster_count
+            ),
         }
 
     @staticmethod
@@ -213,6 +218,8 @@ class MasterySelector:
         buckets: dict[tuple[int, int | None], dict[str, Any]],
         min_conf: float,
         required: float,
+        *,
+        roster_count: int | None = None,
     ) -> dict[str, Any]:
         """按**学生**聚合 —— 建立在**任务级**结果之上，不是知识点级。
 
@@ -296,7 +303,7 @@ class MasterySelector:
             "students": students,
             "cells": cells,
             "class": {
-                "student_count": len(students),
+                "student_count": roster_count if roster_count is not None else len(students),
                 "measured_count": len(vals),
                 "avg_mastery": round(sum(vals) / len(vals), 4) if vals else None,
             },
@@ -412,6 +419,8 @@ class MasterySelector:
         buckets: dict[tuple[int, int | None], dict[str, Any]],
         min_conf: float,
         required: float,
+        *,
+        roster_count: int | None = None,
     ) -> list[dict[str, Any]]:
         """按**任务**聚合（`class_task_progress` 与 `classroom_overview` 共用）。
 
@@ -488,7 +497,7 @@ class MasterySelector:
                     if t["sum_weight"] > 0 else None
                 ),
                 "measured_students": t["measured_count"],
-                "student_count": t["student_count"],
+                "student_count": roster_count if roster_count is not None else t["student_count"],
                 "mastered_students": t["mastered_students"],
                 "weak_students": t["weak_students"],
                 "node_count": t["node_count"],
@@ -506,7 +515,10 @@ class MasterySelector:
 
     @staticmethod
     def classroom_overview(
-        org_id: int, student_ids: list[int], min_confidence: float | None = None
+        org_id: int,
+        student_ids: list[int],
+        min_confidence: float | None = None,
+        roster_count: int | None = None,
     ) -> dict[str, Any]:
         """班级首屏**一次取齐**：每人一行 + 每任务一行。
 
@@ -527,14 +539,18 @@ class MasterySelector:
         buckets = MasterySelector._bucketize(
             list(MasterySelector.for_class(org_id, student_ids))
         )
-        summary = MasterySelector._students_of(buckets, min_conf, required)
+        summary = MasterySelector._students_of(
+            buckets, min_conf, required, roster_count=roster_count
+        )
         return {
             "min_confidence": min_conf,
             "required_samples": required,
             "students": summary["students"],
             "cells": summary["cells"],
             "class": summary["class"],
-            "tasks": MasterySelector._tasks_of(buckets, min_conf, required),
+            "tasks": MasterySelector._tasks_of(
+                buckets, min_conf, required, roster_count=roster_count
+            ),
         }
 
     @staticmethod
@@ -891,10 +907,30 @@ class ClassStatSelector:
     ) -> dict[str, Any]:
         """分数分布（教师看板）。
 
-        ★ 只统计**有汇总行**的学生：缺考的学生没有 `total_score`，
-          把他算进「0 分档」会让分布图出现一个假的低分峰。
+        ★ 优先从 `ScoreResult` 现算（与 `MeasurementSelector` / `exams.py` 同源），
+          仅当 `ScoreResult` 无有效成绩时回退 `StudentTotalScore` 兼容旧数据。
         """
+        from django.db.models import Sum
+
+        from apps.common.constants import ScoreState
+        from apps.grading.models import ScoreResult
         from apps.response.models import StudentTotalScore
+
+        sr_scores = list(
+            ScoreResult.objects.for_org(org_id)
+            .filter(assignment_id=assignment_id)
+            .exclude(state__in=[ScoreState.VOID, ScoreState.PENDING])
+            .values("student_id")
+            .annotate(total=Sum("score"))
+            .values_list("total", flat=True)
+        )
+        if sr_scores:
+            vals = [float(x or 0) for x in sr_scores]
+            return {
+                "count": len(vals),
+                "avg": sum(vals) / len(vals),
+                "scores": vals,
+            }
 
         rows = list(
             StudentTotalScore.objects.for_org(org_id)

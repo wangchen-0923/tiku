@@ -291,3 +291,77 @@ class StudentResultView(APIView):
             "effect_measured_at": ps.effect_measured_at.isoformat()
             if ps.effect_measured_at else None,
         })
+
+
+class StudentGraphCoursesView(APIView):
+    """`GET /api/v1/p/graph/courses/` 学生个人图谱可读课程列表。"""
+
+    permission_classes: list = []
+    authentication_classes: list = []
+
+    def get(self, request: Request) -> Response:
+        from apps.knowledge import graph_service
+
+        ident = _identity(request)
+        items = graph_service.student_graph_courses(
+            org_id=int(ident["org_id"]),
+            student_id=int(ident["student_identity_id"]),
+        )
+        return ok({"items": items})
+
+
+class StudentCourseGraphView(APIView):
+    """`GET /api/v1/p/graph/courses/{course_id}/` 学生个人知识图谱（强制本人掌握度）。"""
+
+    permission_classes: list = []
+    authentication_classes: list = []
+
+    def get(self, request: Request, course_id: int) -> Response:
+        from apps.knowledge import graph_service
+
+        ident = _identity(request)
+        org_id = int(ident["org_id"])
+        course = graph_service._student_visible_courses_qs(org_id).filter(pk=course_id).first()
+        if course is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="课程不存在")
+
+        data = graph_service.student_course_graph(
+            org_id=org_id,
+            course=course,
+            student_id=int(ident["student_identity_id"]),
+        )
+        return ok(data)
+
+
+class StudentNodeTraceWeakView(APIView):
+    """`GET /api/v1/p/graph/nodes/{node_id}/trace-weak/` 学生前置溯源 + ACTIVE 知识卡。"""
+
+    permission_classes: list = []
+    authentication_classes: list = []
+
+    def get(self, request: Request, node_id: int) -> Response:
+        from apps.knowledge import graph_service
+        from apps.knowledge.models import KnowledgeNode
+
+        ident = _identity(request)
+        org_id = int(ident["org_id"])
+        node = (
+            KnowledgeNode.objects.for_org(org_id)
+            .filter(pk=node_id, deprecated_at__isnull=True, status="ACTIVE")
+            .select_related("course")
+            .first()
+        )
+        if node is None or node.course is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="知识点不存在")
+        if not graph_service._student_visible_courses_qs(org_id).filter(pk=node.course_id).exists():
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="知识点不存在")
+
+        depth_raw = request.query_params.get("max_depth")
+        max_depth = int(depth_raw) if depth_raw and depth_raw.isdigit() else 3
+        data = graph_service.student_node_trace_weak(
+            org_id=org_id,
+            node=node,
+            student_id=int(ident["student_identity_id"]),
+            max_depth=max_depth,
+        )
+        return ok(data)

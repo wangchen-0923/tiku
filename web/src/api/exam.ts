@@ -100,6 +100,21 @@ export async function getExamSpec(courseId: number): Promise<ExamSpec> {
   return http.get<ExamSpec>(`/api/v1/exams/specs/${courseId}/`)
 }
 
+export async function saveExamSpec(
+  courseId: number,
+  rules: Record<string, unknown>,
+  derivedFrom?: Record<string, unknown>,
+): Promise<ExamSpec> {
+  return http.put<ExamSpec>(`/api/v1/exams/specs/${courseId}/`, {
+    rules,
+    ...(derivedFrom ? { derived_from: derivedFrom } : {}),
+  })
+}
+
+export async function resetExamSpec(courseId: number): Promise<ExamSpec> {
+  return http.post<ExamSpec>(`/api/v1/exams/specs/${courseId}/reset/`, {})
+}
+
 // ══════════════════════════════════════════════════════════════
 //  录入（P0-5 框选录入用）
 // ══════════════════════════════════════════════════════════════
@@ -115,6 +130,8 @@ export interface ExamPaper {
   id: number
   course_id: number
   course_name: string
+  folder_id?: number | null
+  folder_name?: string
   title: string
   exam_type: string
   exam_type_display: string
@@ -124,6 +141,8 @@ export interface ExamPaper {
   item_count: number | null
   /** 已录题数（后端现算） */
   recorded_count: number
+  /** AI 学习标杆题数 */
+  exemplar_count?: number
   total_score: string | null
   source_file_id: number | null
   /** ★ 框选录入的批次锚点。null = 还没上传原卷 */
@@ -162,8 +181,11 @@ export interface ExamItemRecord {
   /** 卷面难度系数 0~1，字符串（DRF Decimal）；拿不到就是 null */
   difficulty_p: string | null
   score: string | null
+  figure_layout?: '' | 'below' | 'right' | 'grid2'
   /** 框选录入的来源位置 `{page, bbox}`；不是框选的题这里是空对象 */
   source_ref: { page?: number; bbox?: number[] }
+  is_exemplar?: boolean
+  exemplar_note?: string
   /**
    * AI 采纳留痕 `{field: {before, audit_id, count, at}}`。
    * ★ 有值说明这个字段被 AI 改过，`before` 是**录入时的原文**。
@@ -187,6 +209,7 @@ export interface ExamPaperWriteBody {
   total_score?: number | null
   source_file_id?: number | null
   source_batch_id?: number | null
+  folder_id?: number | null
   note?: string
 }
 
@@ -200,19 +223,106 @@ export interface ExamItemWriteBody {
   cognitive_level?: string
   difficulty_p?: number | null
   score?: number | null
+  figure_layout?: '' | 'below' | 'right' | 'grid2'
   node_ids?: number[]
   primary_node_id?: number | null
   figure_asset_ids?: number[]
   /** 来源框 `{page, bbox}`（页图 px）。★ 录入页靠它把已录题画回画布上 */
   source_ref?: { page?: number; bbox?: number[] }
+  is_exemplar?: boolean
+  exemplar_note?: string
+}
+
+export interface ListPapersParams {
+  courseId?: number
+  folderId?: number | null
+  examType?: string
+  q?: string
+  pageSize?: number
 }
 
 export async function listPapers(
-  courseId?: number,
+  courseIdOrParams?: number | ListPapersParams,
 ): Promise<{ items: ExamPaper[] }> {
-  return http.get<{ items: ExamPaper[] }>('/api/v1/exams/papers/', {
-    ...(courseId ? { course_id: courseId } : {}),
-  })
+  const params: ListPapersParams = typeof courseIdOrParams === 'number'
+    ? { courseId: courseIdOrParams }
+    : (courseIdOrParams || {})
+  const query: Record<string, string | number> = {}
+  if (params.courseId) query.course_id = params.courseId
+  if (params.folderId !== undefined && params.folderId !== null) query.folder_id = params.folderId
+  if (params.examType) query.exam_type = params.examType
+  if (params.q) query.q = params.q
+  if (params.pageSize) query.page_size = params.pageSize
+  return http.get<{ items: ExamPaper[] }>('/api/v1/exams/papers/', query)
+}
+
+export async function deletePaper(paperId: number): Promise<{ deleted: boolean }> {
+  return http.del<{ deleted: boolean }>(`/api/v1/exams/papers/${paperId}/`)
+}
+
+export interface ExamFolderNode {
+  id: number
+  name: string
+  parent_id: number | null
+  sort_order: number
+  paper_count: number
+  total_paper_count: number
+  children: ExamFolderNode[]
+}
+
+export interface ExamFolderFlat {
+  id: number
+  name: string
+  parent_id: number | null
+  sort_order: number
+  depth: number
+  path: string
+  paper_count: number
+}
+
+export interface ExamFolderTreeResp {
+  all_count: number
+  unfiled_count: number
+  tree: ExamFolderNode[]
+  flat: ExamFolderFlat[]
+}
+
+export async function listExamFolders(params?: {
+  course_id?: number
+  exam_type?: string
+}): Promise<ExamFolderTreeResp> {
+  const query: Record<string, string | number> = {}
+  if (params?.course_id) query.course_id = params.course_id
+  if (params?.exam_type) query.exam_type = params.exam_type
+  return http.get<ExamFolderTreeResp>('/api/v1/exams/folders/', query)
+}
+
+export async function createExamFolder(body: {
+  name: string
+  parent_id?: number | null
+  sort_order?: number
+}): Promise<{ id: number; name: string; parent_id: number | null; sort_order: number }> {
+  return http.post('/api/v1/exams/folders/', body)
+}
+
+export async function updateExamFolder(
+  id: number,
+  body: { name?: string; parent_id?: number | null; sort_order?: number },
+): Promise<{ id: number; name: string; parent_id: number | null; sort_order: number }> {
+  return http.patch(`/api/v1/exams/folders/${id}/`, body)
+}
+
+export async function deleteExamFolder(
+  id: number,
+): Promise<{ deleted: boolean; moved_papers: number; moved_children: number }> {
+  return http.del(`/api/v1/exams/folders/${id}/`)
+}
+
+export async function verifyPaper(
+  paperId: number,
+  verified = true,
+): Promise<ExamPaper> {
+  return http.post<ExamPaper>(`/api/v1/exams/papers/${paperId}/verify/`, { verified })
 }
 
 export async function createPaper(
@@ -228,18 +338,121 @@ export async function patchPaper(
   return http.patch<ExamPaper>(`/api/v1/exams/papers/${paperId}/`, body)
 }
 
-export async function verifyPaper(
-  paperId: number,
-): Promise<ExamPaper> {
-  return http.post<ExamPaper>(`/api/v1/exams/papers/${paperId}/verify/`)
-}
-
 export async function listItems(
   paperId: number,
 ): Promise<{ items: ExamItemRecord[] }> {
   return http.get<{ items: ExamItemRecord[] }>(
     `/api/v1/exams/papers/${paperId}/items/`,
   )
+}
+
+export async function listPaperItems(
+  paperId: number,
+  params: { is_exemplar?: boolean; q?: string } = {},
+): Promise<{ items: ExamItemRecord[] }> {
+  const query: Record<string, string | number> = {}
+  if (params.is_exemplar !== undefined) query.is_exemplar = params.is_exemplar ? 1 : 0
+  if (params.q) query.q = params.q
+  return http.get<{ items: ExamItemRecord[] }>(
+    `/api/v1/exams/papers/${paperId}/items/`,
+    query,
+  )
+}
+
+export interface ExamExemplarSummary {
+  id: number
+  paper_id: number
+  paper_title: string
+  year: number | null
+  region: string
+  seq: number
+  question_type: string
+  stem_text: string
+  options: Array<{ label: string; text: string }>
+  answer_text: string
+  analysis_text: string
+  cognitive_level: string
+  is_exemplar: boolean
+  exemplar_note: string
+  tier: string
+}
+
+export interface ExamLearningContext {
+  course_id: number
+  verified_paper_count: number
+  verified_item_count: number
+  exemplar_count: number
+  exemplars: ExamExemplarSummary[]
+  spec: ExamSpec
+  profile_summary: Array<{
+    node_id: number
+    total: number
+    top_level: string | null
+    top_type: string | null
+    figure_ratio: number
+    trend: string
+    hint: string
+  }>
+}
+
+export interface ExamSpecDeriveResult {
+  course_id: number
+  applied: boolean
+  stats: {
+    paper_count: number
+    item_count: number
+    exemplar_count: number
+    type_distribution: Record<string, number>
+    cognitive_distribution: Record<string, number>
+    with_figure_count: number
+    figure_ratio: number
+    avg_stem_chars: number
+    p90_stem_chars: number
+    option_count_mode: number
+    top_cognitive_level: string
+  }
+  suggested_rules: Record<string, unknown>
+  spec: ExamSpec
+}
+
+export async function listExemplars(params: {
+  course_id?: number
+  node_id?: number
+  question_type?: string
+  q?: string
+  all?: boolean
+} = {}): Promise<{ items: ExamItemRecord[] }> {
+  const query: Record<string, string | number> = {}
+  if (params.course_id) query.course_id = params.course_id
+  if (params.node_id) query.node_id = params.node_id
+  if (params.question_type) query.question_type = params.question_type
+  if (params.q) query.q = params.q
+  if (params.all) query.all = 1
+  return http.get<{ items: ExamItemRecord[] }>('/api/v1/exams/exemplars/', query)
+}
+
+export async function deriveExamSpec(
+  courseId: number,
+  apply = false,
+): Promise<ExamSpecDeriveResult> {
+  return http.post<ExamSpecDeriveResult>(
+    `/api/v1/exams/specs/${courseId}/derive/`,
+    { apply },
+  )
+}
+
+export async function getExamLearningContext(params: {
+  course_id?: number
+  node_ids?: number[]
+  question_type?: string
+  limit?: number
+}): Promise<ExamLearningContext> {
+  const query: Record<string, string | number> = {}
+  if (params.course_id) query.course_id = params.course_id
+  if (params.node_ids?.length) query.node_ids = params.node_ids.join(',')
+  if (params.question_type) query.question_type = params.question_type
+  if (params.limit) query.limit = params.limit
+  return http.get<ExamLearningContext>('/api/v1/exams/learning-context/', query)
 }
 
 export async function createItem(

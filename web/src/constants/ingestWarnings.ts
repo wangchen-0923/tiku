@@ -40,6 +40,7 @@ export const INGEST_WARNINGS: Record<string, WarningSpec> = {
   AI_ANSWER_UNAVAILABLE: { text: 'AI 没生成答案，请手动填写', tone: 'danger' },
   AI_ANSWER_LOW_CONFIDENCE: { text: 'AI 答案把握不大，请核对', tone: 'warn' },
   AI_ANSWER_BAD_PAYLOAD: { text: 'AI 返回格式异常，请手动填写', tone: 'danger' },
+  AI_ANSWER_CONFLICT: { text: '多 AI 答案不一致，请核对', tone: 'warn' },
 
   // ── AI：知识点 ──
   AI_NODE_UNAVAILABLE: { text: '没匹配到知识点，请手动选择', tone: 'danger' },

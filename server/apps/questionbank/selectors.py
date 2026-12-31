@@ -15,6 +15,7 @@ from typing import Any
 
 from django.db.models import Count, Q, QuerySet
 
+from apps.common.exceptions import ValidationFailed
 from apps.questionbank.models import (
     KnowledgeLinkSource,
     Question,
@@ -23,6 +24,82 @@ from apps.questionbank.models import (
     QuestionOption,
     QuestionRelation,
 )
+
+
+def _apply_keyword_filter(qs: QuerySet[Question], keyword: str) -> QuerySet[Question]:
+    """统一关键词筛选：支持 `#123` / 纯数字精确命中题号，以及题干/选项/解析模糊匹配。"""
+    kw_clean = keyword.strip()
+    if not kw_clean:
+        return qs
+    kw_cond = (
+        Q(stem_text__icontains=kw_clean)
+        | Q(explanation_text__icontains=kw_clean)
+        | Q(options__content_text__icontains=kw_clean)
+    )
+    num_str = kw_clean[1:] if kw_clean.startswith("#") else kw_clean
+    if num_str.isdigit():
+        kw_cond |= Q(pk=int(num_str))
+    return qs.filter(kw_cond).distinct()
+
+
+def _apply_quality_issue_filter(qs: QuerySet[Question], quality_issue: str) -> QuerySet[Question]:
+    """统一质检问题筛选（`list_questions` 与 `usable_for_paper` 单一事实源）。"""
+    qi = quality_issue.strip().lower()
+    if not qi:
+        return qs
+    if qi == "composite_figure":
+        return (
+            qs.filter(
+                type__in=["SINGLE_CHOICE", "MULTIPLE_CHOICE"],
+                has_figure=True,
+                images__attach_point="STEM",
+                images__deleted_at__isnull=True,
+            )
+            .filter(
+                Q(options__content_text__regex=r"^\s*(见图.*|图\s*[A-Da-d]?|选项\s*[A-Da-d]?|[A-Da-d])\s*$")
+                | Q(options__content_text="")
+            )
+            .exclude(
+                images__attach_point__startswith="OPTION_",
+                images__deleted_at__isnull=True,
+            )
+            .distinct()
+        )
+    if qi == "missing_fig_or_opt":
+        return (
+            qs.filter(
+                (Q(stem_text__icontains="如图") | Q(stem_text__regex=r"图\s*[0-9]+"))
+                & Q(has_figure=False)
+            )
+            | qs.filter(
+                type="SINGLE_CHOICE",
+                options__content_text="",
+            ).exclude(
+                images__attach_point__startswith="OPTION_",
+                images__deleted_at__isnull=True,
+            )
+        ).distinct()
+    if qi == "dirty_text_formula":
+        return qs.filter(
+            Q(stem_text__contains="$^")
+            | Q(stem_text__contains="\\ext{")
+            | Q(explanation_text__contains="$^")
+            | Q(explanation_text__contains="\\ext{")
+            | Q(explanation_text__contains="**")
+            | Q(explanation_text__contains="###")
+        ).distinct()
+    if qi == "template_explanation":
+        return qs.filter(
+            Q(explanation_text="")
+            | Q(explanation_text__icontains="据考点定义判定")
+        )
+    if qi == "missing_meta":
+        return qs.filter(
+            Q(knowledge_links__isnull=True)
+            | Q(cognitive_level="")
+            | Q(cognitive_level__isnull=True)
+        ).distinct()
+    raise ValidationFailed(detail=f"不支持的 quality_issue 筛选值：{quality_issue}")
 
 
 #: ★★ 「难度未标注」告警阈值：**未人工标注的题占比**超过它就要提醒。
@@ -76,6 +153,8 @@ class QuestionSelector:
     def list_questions(
         org_id: int,
         *,
+        course_id: int | None = None,
+        chapter_ids: list[int] | None = None,
         question_types: list[str] | None = None,
         statuses: list[str] | None = None,
         difficulty_bands: list[str] | None = None,
@@ -86,6 +165,7 @@ class QuestionSelector:
         keyword: str = "",
         has_figure: bool | None = None,
         bank_kind: str | None = None,
+        quality_issue: str = "",
     ) -> QuerySet[Question]:
         """题库列表（**不过滤可用性**）。
 
@@ -115,6 +195,8 @@ class QuestionSelector:
 
         if bank_kind:
             qs = qs.filter(bank__kind=bank_kind)
+        if course_id is not None:
+            qs = qs.filter(course_id=course_id)
         if question_types:
             qs = qs.filter(type__in=question_types)
         if statuses:
@@ -123,6 +205,22 @@ class QuestionSelector:
             qs = qs.filter(difficulty_band__in=difficulty_bands)
         if cognitive_levels:
             qs = _apply_cognitive_filter(qs, cognitive_levels)
+        if chapter_ids:
+            from apps.knowledge.models import Task as _Task
+
+            chapter_task_ids = set(
+                _Task.objects.for_org(org_id)
+                .filter(chapter_id__in=[int(c) for c in chapter_ids])
+                .values_list("pk", flat=True)
+            )
+            if not chapter_task_ids:
+                return qs.none()
+            if task_ids:
+                task_ids = [t for t in task_ids if t in chapter_task_ids]
+                if not task_ids:
+                    return qs.none()
+            else:
+                task_ids = list(chapter_task_ids)
         if task_ids:
             qs = qs.filter(task_id__in=task_ids)
         if node_ids:
@@ -132,11 +230,11 @@ class QuestionSelector:
         if source_types:
             qs = qs.filter(source_type__in=source_types)
         if keyword:
-            # ★ 用 `icontains`：老师习惯搜「公差」这类词，
-            #   精确匹配会让他觉得「明明有这道题却搜不到」
-            qs = qs.filter(stem_text__icontains=keyword)
+            qs = _apply_keyword_filter(qs, keyword)
         if has_figure is not None:
             qs = qs.filter(has_figure=has_figure)
+        if quality_issue:
+            qs = _apply_quality_issue_filter(qs, quality_issue)
 
         # ★ 需要预取关联：列表序列化器会读 `task.name`、`bank.kind`
         #   与 `source_question.updated_at`（漂移角标），
@@ -448,6 +546,7 @@ class QuestionSelector:
     def usable_for_paper(
         org_id: int,
         *,
+        course_id: int | None = None,
         chapter_ids: list[int] | None = None,
         task_ids: list[int] | None = None,
         node_ids: list[int] | None = None,
@@ -457,6 +556,8 @@ class QuestionSelector:
         difficulty_bands: list[str] | None = None,
         cognitive_levels: list[str] | None = None,
         keyword: str = "",
+        has_figure: bool | None = None,
+        quality_issue: str = "",
     ) -> QuerySet[Question]:
         """取可用于组卷的题目。
 
@@ -484,6 +585,8 @@ class QuestionSelector:
           **参数名对了，但没接到查询上**。
         """
         qs = Question.objects.for_org(org_id).usable_for_paper()
+        if course_id is not None:
+            qs = qs.filter(course_id=course_id)
 
         # ★★ 章节 → 任务集合（2026-11-24 知识体系升级）。
         #
@@ -557,11 +660,12 @@ class QuestionSelector:
             qs = qs.filter(difficulty_band__in=difficulty_bands)
         if cognitive_levels:
             qs = _apply_cognitive_filter(qs, cognitive_levels)
+        if has_figure is not None:
+            qs = qs.filter(has_figure=has_figure)
+        if quality_issue:
+            qs = _apply_quality_issue_filter(qs, quality_issue)
         if keyword:
-            qs = qs.filter(
-                Q(stem_text__icontains=keyword)
-                | Q(stem_html__icontains=keyword)
-            )
+            qs = _apply_keyword_filter(qs, keyword)
 
         # ★★ `.distinct()` 只在**按知识点过滤**时才需要。
         #

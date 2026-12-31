@@ -227,7 +227,7 @@ watch(() => props.modelValue, (v) => {
 .sfd__count {
   margin-left: auto;
   font-size: var(--zf-text-xs);
-  color: var(--zf-text-muted);
+  color: var(--zf-text-tertiary);
 }
 .sfd__list {
   list-style: none;
@@ -259,7 +259,7 @@ watch(() => props.modelValue, (v) => {
 .sfd__empty {
   padding: var(--zf-space-4);
   text-align: center;
-  color: var(--zf-text-muted);
+  color: var(--zf-text-tertiary);
   font-size: var(--zf-text-sm);
 }
 </style>

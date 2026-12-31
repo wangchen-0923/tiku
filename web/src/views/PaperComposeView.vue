@@ -21,18 +21,17 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import * as api from '@/api/paper'
+import { approveQuestion } from '@/api/questionbank'
 import {
   flattenNodes, getCourseTree,
   listSelectableTags, type SelectableTagGroups,
 } from '@/api/knowledge'
-import type { KnowledgeTag, TreeNode } from '@/api/knowledge'
+import type { CourseTree, KnowledgeTag, TreeNode } from '@/api/knowledge'
+import AiGenerateDrawer from '@/components/AiGenerateDrawer.vue'
+import KnowledgeNodeTreePicker from '@/components/KnowledgeNodeTreePicker.vue'
 import MathInput from '@/components/MathInput.vue'
-// ★★ `MathText` 必须显式引入（V-175）。
-//   模板里 `<MathText>` 是**首字母大写**，但 Vue 在 `script setup` 里
-//   找不到它时**不会报错**，而是把它当成未知元素渲染成 `<mathtext>` 标签 ——
-//   于是候选池的「题干」列整列空白，而接口 200、字段也有值。
-//   实测就是这一列：19850 等 6 行全空，老师只会以为题没导进去。
 import MathText from '@/components/MathText.vue'
+import QuestionDetailDrawer from '@/components/QuestionDetailDrawer.vue'
 import { usePaperStore } from '@/stores/paper'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import InlineReason from '@/components/ui/InlineReason.vue'
@@ -43,6 +42,7 @@ const router = useRouter()
 const store = usePaperStore()
 
 const paperId = computed(() => Number(route.params.id))
+const courseTree = ref<CourseTree | null>(null)
 const nodeOptions = ref<Array<TreeNode & { taskName: string }>>([])
 const showNodePicker = ref(false)
 /**
@@ -80,37 +80,63 @@ const candidatesInPaper = computed(() => store.selectedIdSet)
  *   老师看到的是「复制完了，但新卷还是定稿的、还是不能改」，
  *   第一反应是复制没生效，再点一次 → 复制出第二份。
  */
+async function loadTree(cid: number): Promise<void> {
+  try {
+    const tree = await getCourseTree(cid)
+    courseTree.value = tree
+    nodeOptions.value = flattenNodes(tree)
+    chapterOptions.value = tree.parts.flatMap((p) =>
+      p.chapters.map((ch) => ({ id: ch.id, name: ch.name })))
+  } catch {
+    courseTree.value = null
+    nodeOptions.value = []
+    chapterOptions.value = []
+  }
+}
+
+async function loadTags(): Promise<void> {
+  try {
+    const groups = await listSelectableTags()
+    tagGroups.value = groups
+    tagOptions.value = [
+      ...groups.presets, ...groups.copies, ...groups.personal,
+    ]
+  } catch {
+    tagOptions.value = []
+  }
+}
+
 async function loadAll(): Promise<void> {
   if (!paperId.value) return
   store.reset()
   await store.load(paperId.value)
-  if (store.paper) {
-    await store.loadCandidates()
-    await store.refreshFinalizeCheck()
-    void loadCoverage()
-    const cid = store.paper.course_id
-    try {
-      const tree = await getCourseTree(cid)
-      nodeOptions.value = flattenNodes(tree)
-      chapterOptions.value = tree.parts.flatMap((p) =>
-        p.chapters.map((ch) => ({ id: ch.id, name: ch.name })))
-    } catch {
-      nodeOptions.value = []
-      chapterOptions.value = []
-    }
-    try {
-      const groups = await listSelectableTags()
-      tagGroups.value = groups
-      // 平铺供兼容其它引用；筛选控件本身用分组 el-option-group。
-      tagOptions.value = [
-        ...groups.presets, ...groups.copies, ...groups.personal,
-      ]
-    } catch {
-      // ★ 标签加载失败**不能**让整个组卷页不可用：标签只是锦上添花的
-      //   筛选条件，课程树才是必需项。
-      tagOptions.value = []
-    }
+  if (!store.paper) return
+  const cid = store.paper.course_id
+  if (store.canEdit) {
+    await Promise.allSettled([
+      store.loadCandidates(),
+      store.loadCandidateSummary(),
+      store.refreshFinalizeCheck(),
+      loadCoverage(),
+      loadTree(cid),
+      loadTags(),
+    ])
+  } else {
+    // 已定稿/只读卷跳过候选池、定稿检查与个人标签请求
+    await Promise.allSettled([
+      loadCoverage(),
+      loadTree(cid),
+    ])
   }
+}
+
+async function syncAfterChange(): Promise<void> {
+  await Promise.allSettled([
+    store.refreshFinalizeCheck(),
+    loadCoverage(),
+    store.loadCandidates(),
+    store.loadCandidateSummary(),
+  ])
 }
 
 onMounted(() => void loadAll())
@@ -141,11 +167,163 @@ async function loadCoverage(): Promise<void> {
   coverageLoading.value = true
   try {
     coverage.value = await api.getPaperCoverage(paperId.value)
+    void loadBlueprintTable()
   } catch (e) {
     coverage.value = null
     ElMessage.warning(e instanceof Error ? e.message : '体检数据加载失败')
   } finally {
     coverageLoading.value = false
+  }
+}
+
+// ── Phase 3–4：AI 蓝图、等值 B 卷、AI 变式对比、语义审卷、双向细目表 ──
+const aiBlueprintIntent = ref('')
+const aiBlueprintLoading = ref(false)
+
+async function handleAiBlueprint(): Promise<void> {
+  if (!store.paper?.course_id) return
+  const intent = aiBlueprintIntent.value.trim()
+  if (!intent) {
+    ElMessage.warning('请先输入组卷教学意图')
+    return
+  }
+  aiBlueprintLoading.value = true
+  try {
+    const plan = await api.planPaperBlueprint({
+      course_id: store.paper.course_id,
+      intent,
+      purpose: store.paper.purpose,
+      node_ids: store.selectedNodeIds.length ? [...store.selectedNodeIds] : undefined,
+    })
+    if (plan.sections?.length) {
+      store.config.sections = plan.sections.map((s) => ({
+        type: s.type,
+        title: s.title,
+        count: s.count,
+        score_each: s.score_each,
+        difficulty_range: s.difficulty_range,
+      }))
+    }
+    if (plan.exclude_recent_days >= 0) {
+      store.config.exclude_recent_days = plan.exclude_recent_days
+    }
+    if (plan.focus_node_ids?.length) {
+      store.selectedNodeIds = plan.focus_node_ids
+    }
+    store.markDirty()
+    void store.loadCandidateSummary()
+    const scopeTxt = plan.matched_scope_summary ? `（${plan.matched_scope_summary}）` : ''
+    ElMessage.success(
+      `已回填 AI 蓝图：${plan.total_questions} 题 / ${plan.estimated_total_score} 分${scopeTxt}`,
+    )
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : 'AI 规划蓝图失败')
+  } finally {
+    aiBlueprintLoading.value = false
+  }
+}
+
+async function handleGenerateVariantPaper(): Promise<void> {
+  if (!store.paper) return
+  try {
+    const res = await api.generateVariantPaper(store.paper.id, { variant_label: 'B' })
+    ElMessage.success(
+      `已生成等值 ${res.variant_label} 卷（替换 ${res.replaced_count}/${res.total_items} 题）`,
+    )
+    await router.push({ name: 'PaperCompose', params: { id: res.paper_id } })
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '生成 B 卷失败')
+  }
+}
+
+const variantDialog = ref(false)
+const variantLoading = ref(false)
+const variantTargetItem = ref<api.PaperItem | null>(null)
+const variantData = ref<api.AIVariantQuestionResult | null>(null)
+
+async function openVariantModal(row: api.PaperItem): Promise<void> {
+  if (!store.paper) return
+  variantTargetItem.value = row
+  variantData.value = null
+  variantDialog.value = true
+  variantLoading.value = true
+  try {
+    variantData.value = await api.generateItemVariant(store.paper.id, row.id)
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '生成变式题失败')
+    variantDialog.value = false
+  } finally {
+    variantLoading.value = false
+  }
+}
+
+async function approveAndReplaceVariant(): Promise<void> {
+  if (!variantTargetItem.value || !variantData.value) return
+  variantLoading.value = true
+  try {
+    await approveQuestion(variantData.value.new_question_id, { action: 'APPROVE' })
+    const res = await store.replaceQuestion(variantTargetItem.value.id, {
+      target_question_id: variantData.value.new_question_id,
+      reason: 'AI 变式替换',
+    })
+    if (res.ok) {
+      ElMessage.success(`第 ${variantTargetItem.value.seq} 题已审定并替换为 AI 变式题`)
+      variantDialog.value = false
+      void syncAfterChange()
+    } else {
+      ElMessage.error(store.error || '替换失败')
+    }
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '审定或替换失败')
+  } finally {
+    variantLoading.value = false
+  }
+}
+
+const semanticAuditLoading = ref(false)
+const semanticAuditResult = ref<api.AISemanticAuditResult | null>(null)
+
+async function handleSemanticAudit(): Promise<void> {
+  if (!store.paper) return
+  semanticAuditLoading.value = true
+  try {
+    semanticAuditResult.value = await api.auditPaperSemantics(store.paper.id)
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : 'AI 语义审卷失败')
+  } finally {
+    semanticAuditLoading.value = false
+  }
+}
+
+const blueprintLoading = ref(false)
+const blueprintTable = ref<api.BlueprintTableResult | null>(null)
+const designSummaryLoading = ref(false)
+
+async function loadBlueprintTable(): Promise<void> {
+  if (!paperId.value) return
+  blueprintLoading.value = true
+  try {
+    blueprintTable.value = await api.getPaperBlueprintTable(paperId.value)
+  } catch {
+    blueprintTable.value = null
+  } finally {
+    blueprintLoading.value = false
+  }
+}
+
+async function handleExplainDesign(): Promise<void> {
+  if (!store.paper) return
+  designSummaryLoading.value = true
+  try {
+    const summary = await api.explainPaperDesign(store.paper.id)
+    if (blueprintTable.value) {
+      blueprintTable.value = { ...blueprintTable.value, ai_design_summary: summary }
+    }
+    ElMessage.success('已生成试卷命题说明')
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '生成命题说明失败')
+  } finally {
+    designSummaryLoading.value = false
   }
 }
 
@@ -174,12 +352,30 @@ watch(
   () => void store.loadCandidates(),
 )
 watch(
-  () => store.candidateFilters,
+  () => [
+    store.candidateFilters.types,
+    store.candidateFilters.difficultyBands,
+    store.candidateFilters.chapterIds,
+    store.candidateFilters.nodeIds,
+    store.candidateFilters.tagIds,
+  ],
   () => {
     store.candidatePage = 1
     void store.loadCandidates()
   },
   { deep: true },
+)
+
+let kwTimer: ReturnType<typeof setTimeout> | null = null
+watch(
+  () => store.candidateFilters.keyword,
+  () => {
+    if (kwTimer) clearTimeout(kwTimer)
+    kwTimer = setTimeout(() => {
+      store.candidatePage = 1
+      void store.loadCandidates()
+    }, 300)
+  },
 )
 
 // ══════════════════════════════════════════════════
@@ -261,9 +457,11 @@ async function handleCompose(allowPartial = false): Promise<void> {
       `组卷完成：${store.lastResult?.item_count} 题 / ` +
         `${store.lastResult?.total_score} 分`,
     )
+    void syncAfterChange()
   } else if (r === 'gaps') {
     // ★ 业务分支，不是失败。不弹红色错误。
     ElMessage.warning('题量不足，请看下方缺口清单')
+    void syncAfterChange()
   } else {
     ElMessage.error(store.error || '组卷失败')
   }
@@ -281,11 +479,179 @@ async function handleAdd(qid: number): Promise<void> {
     Number(sec?.score_each ?? 4),
   )
   ElMessage[ok ? 'success' : 'error'](ok ? '已加入卷面' : store.error)
+  if (ok) void syncAfterChange()
+}
+
+// ── 候选池批量加题 ──
+const selectedCandidateRows = ref<api.CandidateItem[]>([])
+const candidateTableRef = ref<{ clearSelection: () => void } | null>(null)
+
+async function handleBatchAdd(): Promise<void> {
+  const rows = selectedCandidateRows.value.filter(
+    (r) => !candidatesInPaper.value.has(r.id),
+  )
+  if (!rows.length || !store.paper) return
+  const ok = await store.addQuestions(
+    rows.map((r) => r.id),
+    store.config.sections[0]?.title || '',
+    Number(store.config.sections[0]?.score_each ?? 4),
+  )
+  if (ok) {
+    ElMessage.success(`已批量加入 ${rows.length} 道题`)
+    selectedCandidateRows.value = []
+    candidateTableRef.value?.clearSelection()
+    void syncAfterChange()
+  } else {
+    ElMessage.error(store.error || '批量加入失败')
+  }
 }
 
 async function handleRemove(itemId: number): Promise<void> {
   const ok = await store.removeQuestion(itemId)
   ElMessage[ok ? 'success' : 'error'](ok ? '已移出卷面' : store.error)
+  if (ok) void syncAfterChange()
+}
+
+// ── 卷面微调（行内改分 / 上下移 / 一键换题）──
+async function handleScoreEdit(itemId: number, val: number | undefined): Promise<void> {
+  const items = store.paper?.items ?? []
+  const newScore = Number(val)
+  if (!items.length || !(newScore > 0)) return
+  const cur = items.find((i) => i.id === itemId)
+  if (!cur || Number(cur.score) === newScore) return
+  const ok = await store.reorderItems(
+    items.map((it) => ({
+      item_id: it.id,
+      score: it.id === itemId ? newScore : Number(it.score),
+      section_title: it.section_title,
+    })),
+  )
+  if (ok) {
+    ElMessage.success('已更新分值')
+    void syncAfterChange()
+  } else {
+    ElMessage.error(store.error || '改分失败')
+  }
+}
+
+async function handleMoveItem(idx: number, delta: -1 | 1): Promise<void> {
+  const items = [...(store.paper?.items ?? [])]
+  const targetIdx = idx + delta
+  if (targetIdx < 0 || targetIdx >= items.length) return
+  const [moved] = items.splice(idx, 1)
+  items.splice(targetIdx, 0, moved)
+  const ok = await store.reorderItems(
+    items.map((it) => ({
+      item_id: it.id,
+      score: Number(it.score),
+      section_title: it.section_title,
+    })),
+  )
+  if (ok) {
+    void syncAfterChange()
+  } else {
+    ElMessage.error(store.error || '调序失败')
+  }
+}
+
+async function handleReplaceItem(row: api.PaperItem): Promise<void> {
+  const res = await store.replaceQuestion(row.id)
+  if (res.ok) {
+    ElMessage.success(`已替换第 ${row.seq} 题（${res.reason}）`)
+    void syncAfterChange()
+  } else if (res.needAi) {
+    ElMessage.warning(res.reason || '暂无可换题目，可直接用 AI 补题')
+    openAiGapFill({
+      questionType: row.question_type,
+      count: 1,
+      nodeIds: store.selectedNodeIds,
+    })
+  } else {
+    ElMessage.error(store.error || '换题失败')
+  }
+}
+
+// ── 配分建议弹窗 ──
+const allocDialog = ref(false)
+const allocLoading = ref(false)
+const allocTarget = ref<number>(100)
+const allocPlan = ref<api.AllocationPlan | null>(null)
+
+async function openAllocDialog(): Promise<void> {
+  if (!store.paper) return
+  allocTarget.value = Number(store.paper.target_total_score || 100)
+  allocDialog.value = true
+  await loadAllocPlan()
+}
+
+async function loadAllocPlan(): Promise<void> {
+  if (!store.paper) return
+  allocLoading.value = true
+  try {
+    allocPlan.value = await api.getScoreAllocation(store.paper.id, allocTarget.value)
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '计算配分失败')
+  } finally {
+    allocLoading.value = false
+  }
+}
+
+async function applyAlloc(): Promise<void> {
+  if (!store.paper || !allocPlan.value) return
+  allocLoading.value = true
+  try {
+    await api.setTargetTotal(store.paper.id, allocTarget.value)
+    await api.applyAllocationFromPlan(store.paper.id, allocPlan.value)
+    await store.load(store.paper.id)
+    allocDialog.value = false
+    ElMessage.success('已按建议写入卷面配分')
+    void syncAfterChange()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '写入配分失败')
+  } finally {
+    allocLoading.value = false
+  }
+}
+
+// ── 缺口联动 AI 补题 ──
+const aiDrawerOpen = ref(false)
+const aiPresetType = ref<string>('SINGLE_CHOICE')
+const aiPresetCount = ref<number>(3)
+const aiPresetNodes = ref<number[]>([])
+const detailDrawerOpen = ref(false)
+const detailQuestionId = ref<number | null>(null)
+
+function openAiGapFill(opts: {
+  questionType?: string
+  count?: number
+  nodeIds?: number[]
+} = {}): void {
+  aiPresetType.value = opts.questionType || store.config.sections[0]?.type || 'SINGLE_CHOICE'
+  aiPresetCount.value = Math.min(10, Math.max(1, Number(opts.count || 3)))
+  aiPresetNodes.value = opts.nodeIds?.length ? [...opts.nodeIds] : [...store.selectedNodeIds]
+  aiDrawerOpen.value = true
+}
+
+async function onAiAdoptToPaper(payload: { questionId: number; questionType: string }): Promise<void> {
+  const sec =
+    store.config.sections.find((s) => s.type === payload.questionType) ??
+    store.config.sections[0]
+  const ok = await store.addQuestions(
+    [payload.questionId],
+    sec?.title || api.typeLabel(payload.questionType),
+    Number(sec?.score_each ?? 4),
+  )
+  if (ok) {
+    ElMessage.success(`题 #${payload.questionId} 已审核通过并加入卷面`)
+    void syncAfterChange()
+  } else {
+    ElMessage.error(store.error || '加入卷面失败')
+  }
+}
+
+function openQuestionDetail(qid: number): void {
+  detailQuestionId.value = qid
+  detailDrawerOpen.value = true
 }
 
 async function handleFinalize(): Promise<void> {
@@ -375,6 +741,8 @@ function onHeaderCommand(command: string): void {
     void handleSaveConfig()
   } else if (command === 'finalize') {
     void handleFinalize()
+  } else if (command === 'variant') {
+    void handleGenerateVariantPaper()
   } else if (command === 'back') {
     void router.push({ name: 'PaperList' })
   }
@@ -385,6 +753,14 @@ function onHeaderCommand(command: string): void {
   <div v-loading="store.loading" class="zf-stack">
     <PageHeader>
       <template #title>
+        <el-button
+          size="small"
+          plain
+          class="pc-back-btn"
+          @click="router.push({ name: 'PaperList' })"
+        >
+          ← 试卷列表
+        </el-button>
         {{ store.paper?.title ?? '组卷' }}
         <el-tag
           v-if="store.paper"
@@ -437,7 +813,12 @@ function onHeaderCommand(command: string): void {
               >
                 定稿
               </el-dropdown-item>
-              <el-dropdown-item command="back">返回试卷列表</el-dropdown-item>
+              <el-dropdown-item
+                command="variant"
+                :disabled="!store.paper?.items.length"
+              >
+                生成等值 B 卷
+              </el-dropdown-item>
             </el-dropdown-menu>
           </template>
         </el-dropdown>
@@ -491,74 +872,74 @@ function onHeaderCommand(command: string): void {
       </template>
     </el-alert>
 
-    <!-- ── 组卷结果 ── -->
-    <el-card v-if="store.lastResult" shadow="never">
+    <!-- ── 组卷结果 / 缺口清单 ── -->
+    <el-card v-if="store.lastResult || store.lastGaps.length" shadow="never">
       <template #header>
-        <span>上次组卷结果</span>
+        <span>{{ store.lastResult ? '上次组卷结果' : '组卷缺口提示' }}</span>
         <el-tag
           v-if="!store.lastGaps.length"
           size="small"
           type="success"
-          style="margin-left: 8px"
+          class="pc-ml-2"
         >
           成功
         </el-tag>
-        <el-tag v-else size="small" type="warning" style="margin-left: 8px">
+        <el-tag v-else size="small" type="warning" class="pc-ml-2">
           有缺口
         </el-tag>
       </template>
-      <div class="result-grid">
-        <div><div class="num">{{ store.lastResult.item_count }}</div><div class="lbl">题量</div></div>
-        <div><div class="num">{{ store.lastResult.total_score }}</div><div class="lbl">总分</div></div>
-        <div><div class="num">{{ store.lastResult.difficulty_mean.toFixed(2) }}</div><div class="lbl">平均难度</div></div>
-        <div><div class="num">{{ store.lastResult.seed }}</div><div class="lbl">seed</div></div>
-      </div>
+      <template v-if="store.lastResult">
+        <div class="result-grid">
+          <div><div class="num">{{ store.lastResult.item_count }}</div><div class="lbl">题量</div></div>
+          <div><div class="num">{{ store.lastResult.total_score }}</div><div class="lbl">总分</div></div>
+          <div><div class="num">{{ store.lastResult.difficulty_mean.toFixed(2) }}</div><div class="lbl">平均难度</div></div>
+          <div><div class="num">{{ store.lastResult.seed }}</div><div class="lbl">seed</div></div>
+        </div>
 
-      <el-table :data="store.lastResult.sections" size="small" style="margin-top: 12px">
-        <el-table-column prop="title" label="大题" min-width="140" />
-        <el-table-column label="题量" width="90">
-          <template #default="{ row }">{{ row.got }}/{{ row.need }}</template>
-        </el-table-column>
-        <el-table-column label="每道分" width="90" prop="score_each" />
-        <el-table-column label="难度区间" width="130">
-          <template #default="{ row }">
-            {{ row.effective_difficulty_range[0] }}–{{ row.effective_difficulty_range[1] }}
+        <el-table :data="store.lastResult.sections" size="small" class="pc-mt-3">
+          <el-table-column prop="title" label="大题" min-width="140" />
+          <el-table-column label="题量" width="90">
+            <template #default="{ row }">{{ row.got }}/{{ row.need }}</template>
+          </el-table-column>
+          <el-table-column label="每道分" width="90" prop="score_each" />
+          <el-table-column label="难度区间" width="130">
+            <template #default="{ row }">
+              {{ row.effective_difficulty_range[0] }}–{{ row.effective_difficulty_range[1] }}
+            </template>
+          </el-table-column>
+          <el-table-column label="降级" width="110">
+            <template #default="{ row }">
+              <el-tag v-if="row.degrade_level === 0" size="small" type="success">
+                未降级
+              </el-tag>
+              <el-tag v-else size="small" type="warning">
+                第 {{ row.degrade_level }} 级
+              </el-tag>
+            </template>
+          </el-table-column>
+        </el-table>
+
+        <!-- ★ 知识点分布：`kp_max` 生效后到底分散成什么样。 -->
+        <p v-if="store.lastResult.node_spread" class="spread-line">
+          知识点覆盖 <b>{{ store.lastResult.node_spread.nodes }}</b> 个，
+          最集中的出了 <b>{{ store.lastResult.node_spread.max_count }}</b> 道
+          <template v-if="store.lastResult.node_spread.over_limit > 0">
+            —— 有 {{ store.lastResult.node_spread.over_limit }} 个超过
+            {{ store.lastResult.node_spread.limit }} 道上限（候选不足时自动放宽）
           </template>
-        </el-table-column>
-        <el-table-column label="降级" width="110">
-          <template #default="{ row }">
-            <el-tag v-if="row.degrade_level === 0" size="small" type="success">
-              未降级
-            </el-tag>
-            <el-tag v-else size="small" type="warning">
-              第 {{ row.degrade_level }} 级
-            </el-tag>
-          </template>
-        </el-table-column>
-      </el-table>
+        </p>
 
-      <!-- ★ 知识点分布：`kp_max` 生效后到底分散成什么样。
-           ### 后端早就返回了 `node_spread`，前端一直没消费 ——
-           ### 那等于「有判据、没入口」（AGENTS 2.3）。 -->
-      <p v-if="store.lastResult.node_spread" class="spread-line">
-        知识点覆盖 <b>{{ store.lastResult.node_spread.nodes }}</b> 个，
-        最集中的出了 <b>{{ store.lastResult.node_spread.max_count }}</b> 道
-        <template v-if="store.lastResult.node_spread.over_limit > 0">
-          —— 有 {{ store.lastResult.node_spread.over_limit }} 个超过
-          {{ store.lastResult.node_spread.limit }} 道上限（候选不足时自动放宽）
-        </template>
-      </p>
-
-      <!-- ★ 降级警告：说清「放宽了什么、没放宽什么」 -->
-      <el-alert
-        v-for="(w, i) in store.lastResult.warnings"
-        :key="i"
-        type="warning"
-        :closable="false"
-        show-icon
-        style="margin-top: 8px"
-        :title="w.message"
-      />
+        <!-- ★ 降级警告：说清「放宽了什么、没放宽什么」 -->
+        <el-alert
+          v-for="(w, i) in store.lastResult.warnings"
+          :key="i"
+          type="warning"
+          :closable="false"
+          show-icon
+          class="pc-mt-2"
+          :title="w.message"
+        />
+      </template>
 
       <!-- ★ 缺口：不弹错误，给决策依据 -->
       <div v-if="store.lastGaps.length" class="gaps">
@@ -572,15 +953,27 @@ function onHeaderCommand(command: string): void {
           <el-table-column prop="need" label="需要" width="80" />
           <el-table-column prop="got" label="凑到" width="80" />
           <el-table-column prop="short" label="缺" width="80" />
+          <el-table-column v-if="store.canEdit" label="" width="110">
+            <template #default="{ row }">
+              <el-button
+                size="small"
+                type="primary"
+                link
+                @click="openAiGapFill({ questionType: row.type, count: row.short })"
+              >
+                AI 补题
+              </el-button>
+            </template>
+          </el-table-column>
         </el-table>
-        <p class="zf-muted" style="margin: 8px 0 0; font-size: var(--zf-text-xs)">
+        <p class="zf-muted pc-gap-hint">
           可以：① 调小题量；② 放宽难度区间；③ 增加知识点范围；④ 点下面的
           「允许不足额组卷」先把能组的组出来。
         </p>
         <el-button
           v-if="store.canEdit"
           size="small"
-          style="margin-top: 8px"
+          class="pc-mt-2"
           :loading="store.saving"
           @click="handleCompose(true)"
         >
@@ -625,7 +1018,7 @@ function onHeaderCommand(command: string): void {
                 toolbar="popover"
                 placeholder="大题标题（如：一、选择题）"
                 :disabled="!store.canEdit"
-                style="flex: 1"
+                class="pc-flex-1"
                 @blur="store.markDirty()"
               />
               <el-button
@@ -643,8 +1036,13 @@ function onHeaderCommand(command: string): void {
                 v-model="s.type"
                 size="small"
                 :disabled="!store.canEdit"
-                style="width: 130px"
-                @change="store.markDirty()"
+                class="pc-w-130"
+                @change="(v: string) => {
+                  if (v === 'FILL_BLANK' && !(Number(s.target_score) > 0)) {
+                    s.target_score = Math.max(s.score_each || 1, (s.count || 1) * (s.score_each || 1))
+                  }
+                  store.markDirty()
+                }"
               >
                 <el-option
                   v-for="o in typeOptions"
@@ -660,7 +1058,7 @@ function onHeaderCommand(command: string): void {
                 :max="200"
                 :disabled="!store.canEdit"
                 controls-position="right"
-                style="width: 100px"
+                class="pc-w-100"
                 @change="store.markDirty()"
               />
               <span class="zf-dim">题 ×</span>
@@ -672,10 +1070,37 @@ function onHeaderCommand(command: string): void {
                 :step="0.5"
                 :disabled="!store.canEdit"
                 controls-position="right"
-                style="width: 100px"
+                class="pc-w-100"
                 @change="store.markDirty()"
               />
-              <span class="zf-dim">分</span>
+              <span class="zf-dim">{{ s.type === 'FILL_BLANK' ? '分/空' : '分' }}</span>
+              <template v-if="s.type === 'FILL_BLANK'">
+                <span class="zf-dim">· 大题总分</span>
+                <el-input-number
+                  :model-value="Number(s.target_score) > 0 ? Number(s.target_score) : (Number(s.count) || 1) * (Number(s.score_each) || 1)"
+                  size="small"
+                  :min="Number(s.score_each) || 0.5"
+                  :max="500"
+                  :step="Number(s.score_each) || 0.5"
+                  :disabled="!store.canEdit"
+                  controls-position="right"
+                  class="pc-w-100"
+                  @update:model-value="(v: number | undefined) => { s.target_score = v ?? null; store.markDirty() }"
+                />
+                <span class="zf-dim">
+                  分（{{ Math.round((Number(s.target_score) > 0 ? Number(s.target_score) : (Number(s.count) || 1) * (Number(s.score_each) || 1)) / (Number(s.score_each) || 1)) }} 空）
+                </span>
+              </template>
+              <span
+                v-if="store.candidateSummary"
+                class="avail-badge"
+                :class="{
+                  'avail-badge--short':
+                    (store.candidateSummary.by_type[s.type]?.total ?? 0) < s.count,
+                }"
+              >
+                可用 {{ store.candidateSummary.by_type[s.type]?.total ?? 0 }} 题
+              </span>
             </div>
             <div class="sec-body">
               <span class="zf-dim">难度</span>
@@ -683,7 +1108,7 @@ function onHeaderCommand(command: string): void {
                 v-model="s.difficulty_range[0]"
                 size="small"
                 :disabled="!store.canEdit"
-                style="width: 74px"
+                class="pc-w-74"
                 @change="store.markDirty()"
               >
                 <el-option v-for="n in DIFF_STEPS" :key="n" :label="n" :value="n" />
@@ -693,7 +1118,7 @@ function onHeaderCommand(command: string): void {
                 v-model="s.difficulty_range[1]"
                 size="small"
                 :disabled="!store.canEdit"
-                style="width: 74px"
+                class="pc-w-74"
                 @change="store.markDirty()"
               >
                 <el-option v-for="n in DIFF_STEPS" :key="n" :label="n" :value="n" />
@@ -701,14 +1126,11 @@ function onHeaderCommand(command: string): void {
             </div>
           </div>
 
-          <!-- ★ 知识点分布：同一知识点最多出几道。
-               0 = 不限制（恢复改之前的行为，同 seed 逐题一致）。
-               ★ 放在「知识点范围」**之前**：先定题数 → 再定分布 → 最后定范围，
-                 这也是老师组卷时的思考顺序。 -->
+          <!-- 知识点分布 -->
           <div class="sec">
             <div class="sec-head">
               <span class="lbl">知识点分布</span>
-              <span class="zf-dim" style="font-size: var(--zf-text-xs)">
+              <span class="zf-dim pc-xs">
                 同一知识点最多
               </span>
               <el-input-number
@@ -718,15 +1140,61 @@ function onHeaderCommand(command: string): void {
                 :max="10"
                 :disabled="!store.canEdit"
                 controls-position="right"
-                style="width: 92px"
+                class="pc-w-92"
                 @change="store.markDirty()"
               />
-              <span class="zf-dim" style="font-size: var(--zf-text-xs)">道</span>
-              <!-- ★ 「0 = 不限制」是**参数语义**，不是提示文字：删了就看不懂 0 是什么。
-                   而「候选不足会自动放宽」属于用一次就知道的行为说明，删掉。 -->
-              <span class="zf-dim" style="font-size: var(--zf-text-xs)">
+              <span class="zf-dim pc-xs">道</span>
+              <span class="zf-dim pc-xs">
                 （0 = 不限制）
               </span>
+            </div>
+          </div>
+
+          <!-- 近期去重 -->
+          <div class="sec">
+            <div class="sec-head">
+              <span class="lbl">近期去重</span>
+              <span class="zf-dim pc-xs">
+                避开近
+              </span>
+              <el-input-number
+                v-model="store.config.exclude_recent_days"
+                size="small"
+                :min="0"
+                :max="365"
+                :disabled="!store.canEdit"
+                controls-position="right"
+                class="pc-w-92"
+                @change="store.markDirty()"
+              />
+              <span class="zf-dim pc-xs">
+                天用过的题（0 = 不限制）
+              </span>
+            </div>
+          </div>
+
+          <!-- AI 蓝图规划 -->
+          <div v-if="store.canEdit" class="sec">
+            <div class="sec-head">
+              <span class="lbl">AI 蓝图</span>
+            </div>
+            <div class="zf-row">
+              <el-input
+                v-model="aiBlueprintIntent"
+                size="small"
+                placeholder="教学意图（如：期中摸底，20题100分）"
+                class="pc-flex-1"
+                @keyup.enter="handleAiBlueprint"
+              />
+              <el-button
+                size="small"
+                type="primary"
+                plain
+                :loading="aiBlueprintLoading"
+                @click="handleAiBlueprint"
+              >
+                规划
+              </el-button>
             </div>
           </div>
 
@@ -743,7 +1211,7 @@ function onHeaderCommand(command: string): void {
                 选择
               </el-button>
             </div>
-            <div class="zf-dim" style="font-size: var(--zf-text-xs)">
+            <div class="zf-dim pc-xs">
               <template v-if="store.selectedNodeIds.length">
                 已选 {{ store.selectedNodeIds.length }} 个知识点
                 <span class="zf-dim">（组卷时不会放宽知识点范围）</span>
@@ -755,59 +1223,140 @@ function onHeaderCommand(command: string): void {
           <div class="sum">
             合计 <b>{{ store.expectedCount }}</b> 题 /
             <b>{{ store.expectedScore }}</b> 分
+            <span v-if="store.hasFillBlank" class="zf-dim pc-xs">
+              （填空按每空计）
+            </span>
           </div>
         </div>
       </section>
 
       <!-- ══════════ 右：卷面 ══════════ -->
-      <section class="zf-card">
+      <section class="zf-card paper-card">
         <div class="zf-card__head">
           <h2 class="zf-card__title">当前卷面</h2>
-          <span class="zf-dim" style="font-size: var(--zf-text-xs)">
-            {{ store.actualCount }} 题 / {{ store.actualScore }} 分
-          </span>
+          <div class="zf-row">
+            <span class="zf-dim pc-xs">
+              {{ store.actualCount }} 题 / {{ store.actualScore }} 分
+            </span>
+            <el-button
+              v-if="store.canEdit && store.paper?.items.length"
+              size="small"
+              @click="openAllocDialog"
+            >
+              智能配分
+            </el-button>
+          </div>
         </div>
-        <div class="zf-card__body">
-          <el-table
-            :data="store.paper?.items ?? []"
-            size="small"
-            max-height="420"
-          >
-            <el-table-column prop="seq" label="#" width="48" />
-            <el-table-column label="题型" width="86">
-              <template #default="{ row }">
-                <el-tag size="small" type="info">
-                  {{ api.typeLabel(row.question_type) }}
-                </el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column label="题干" min-width="180" show-overflow-tooltip>
-              <template #default="{ row }">
-                <MathText mode="text" :source="row.stem_preview" />
-              </template>
-            </el-table-column>
-            <el-table-column label="难度" width="62">
-              <template #default="{ row }">
-                {{ row.difficulty ?? '—' }}
-              </template>
-            </el-table-column>
-            <el-table-column prop="score" label="分" width="56" />
-            <el-table-column v-if="store.canEdit" label="" width="62">
-              <template #default="{ row }">
-                <el-button
-                  size="small"
-                  type="danger"
-                  text
-                  @click="handleRemove(row.id)"
-                >
-                  移出
-                </el-button>
+        <div class="zf-card__body paper-card__body">
+          <div class="paper-table-wrap">
+            <el-table
+              :data="store.paper?.items ?? []"
+              size="small"
+              height="100%"
+              class="pc-w-full"
+            >
+              <el-table-column prop="seq" label="#" width="36" />
+              <el-table-column label="题型" width="76">
+                <template #default="{ row }">
+                  <el-tag size="small" type="info">
+                    {{ api.typeLabel(row.question_type) }}
+                  </el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column label="题干" min-width="110" show-overflow-tooltip>
+                <template #default="{ row }">
+                  <span
+                    class="stem-link"
+                    role="button"
+                    tabindex="0"
+                    @click="openQuestionDetail(row.question_id)"
+                    @keydown.enter="openQuestionDetail(row.question_id)"
+                  >
+                    <MathText mode="text" :source="row.stem_preview" />
+                  </span>
+                </template>
+              </el-table-column>
+              <el-table-column label="难度" width="44">
+                <template #default="{ row }">
+                  {{ row.difficulty ?? '—' }}
+                </template>
+              </el-table-column>
+              <el-table-column label="分" width="84">
+                <template #default="{ row }">
+                  <div class="score-cell">
+                    <el-input-number
+                      v-if="store.canEdit"
+                      :model-value="Number(row.score)"
+                      :min="0.5"
+                      :max="100"
+                      :step="0.5"
+                      size="small"
+                      :controls="false"
+                      class="pc-w-52"
+                      @change="(v: number | undefined) => handleScoreEdit(row.id, v)"
+                    />
+                    <span v-else>{{ row.score }}</span>
+                    <span
+                      v-if="row.question_type === 'FILL_BLANK' && (row.blank_count ?? 1) > 1"
+                      class="zf-dim pc-blank-badge"
+                    >
+                      {{ row.blank_count }}空
+                    </span>
+                  </div>
+                </template>
+              </el-table-column>
+            <el-table-column v-if="store.canEdit" label="操作" width="172">
+              <template #default="{ row, $index }">
+                <div class="row-acts">
+                  <el-button
+                    size="small"
+                    text
+                    :disabled="$index === 0"
+                    title="上移"
+                    @click="handleMoveItem($index, -1)"
+                  >
+                    ↑
+                  </el-button>
+                  <el-button
+                    size="small"
+                    text
+                    :disabled="$index === (store.paper?.items.length ?? 0) - 1"
+                    title="下移"
+                    @click="handleMoveItem($index, 1)"
+                  >
+                    ↓
+                  </el-button>
+                  <el-button
+                    size="small"
+                    type="primary"
+                    text
+                    @click="handleReplaceItem(row)"
+                  >
+                    换题
+                  </el-button>
+                  <el-button
+                    size="small"
+                    text
+                    @click="openVariantModal(row)"
+                  >
+                    AI变式
+                  </el-button>
+                  <el-button
+                    size="small"
+                    type="danger"
+                    text
+                    @click="handleRemove(row.id)"
+                  >
+                    移出
+                  </el-button>
+                </div>
               </template>
             </el-table-column>
             <template #empty>
               <EmptyState text="卷面还没有题。点上面的「按规则组卷」自动抽， 或从下方候选池手动加入。" />
             </template>
           </el-table>
+          </div>
         </div>
       </section>
     </div>
@@ -817,13 +1366,47 @@ function onHeaderCommand(command: string): void {
            留着它 = 550px 的「1929 道可用题」摆在那里，却一道也加不进去。 -->
     <section v-if="store.canEdit" class="zf-card">
       <div class="zf-card__head">
-        <h2 class="zf-card__title">候选池</h2>
-        <span class="zf-dim" style="font-size: var(--zf-text-xs)">
-          共 {{ store.candidateTotal }} 道可用题
-        </span>
+        <div class="zf-row">
+          <h2 class="zf-card__title">候选池</h2>
+          <span class="zf-dim pc-xs">
+            共 {{ store.candidateTotal }} 道可用题
+          </span>
+          <span
+            v-if="store.candidateSummary?.blocked_summary && (
+              (store.candidateSummary.blocked_summary.draft_count ?? 0)
+              + (store.candidateSummary.blocked_summary.missing_figure_count ?? 0)
+              + (store.candidateSummary.blocked_summary.unconfirmed_figure_count ?? 0)
+              + (store.candidateSummary.blocked_summary.unmarked_difficulty_count ?? 0)
+            ) > 0"
+            class="zf-dim pc-xs"
+          >
+            （未入池：草稿 {{ store.candidateSummary.blocked_summary.draft_count ?? 0 }} ·
+            缺图 {{ store.candidateSummary.blocked_summary.missing_figure_count ?? 0 }} ·
+            待审图 {{ store.candidateSummary.blocked_summary.unconfirmed_figure_count ?? 0 }} ·
+            未标难度 {{ store.candidateSummary.blocked_summary.unmarked_difficulty_count ?? 0 }}）
+          </span>
+        </div>
+        <el-button
+          v-if="selectedCandidateRows.length"
+          size="small"
+          type="primary"
+          :loading="store.saving"
+          @click="handleBatchAdd"
+        >
+          批量加入已选 {{ selectedCandidateRows.length }} 题
+        </el-button>
       </div>
       <div class="zf-card__body">
-        <div class="zf-row" style="margin-bottom: 12px">
+        <div class="zf-row pc-mb-3">
+          <el-input
+            v-model="store.candidateFilters.keyword"
+            clearable
+            size="small"
+            placeholder="搜索题干关键词"
+            class="pc-w-190"
+            @keyup.enter="store.loadCandidates()"
+            @clear="store.loadCandidates()"
+          />
           <el-select
             v-model="store.candidateFilters.types"
             multiple
@@ -831,7 +1414,7 @@ function onHeaderCommand(command: string): void {
             clearable
             size="small"
             placeholder="题型"
-            style="width: 240px"
+            class="pc-w-240"
           >
             <el-option
               v-for="o in typeOptions"
@@ -847,7 +1430,7 @@ function onHeaderCommand(command: string): void {
             clearable
             size="small"
             placeholder="难度档"
-            style="width: 200px"
+            class="pc-w-200"
           >
             <el-option
               v-for="(l, v) in api.DIFFICULTY_BAND_LABEL"
@@ -866,7 +1449,7 @@ function onHeaderCommand(command: string): void {
             clearable
             size="small"
             placeholder="章节"
-            style="width: 200px"
+            class="pc-w-200"
           >
             <el-option
               v-for="c in chapterOptions"
@@ -888,7 +1471,7 @@ function onHeaderCommand(command: string): void {
             clearable
             size="small"
             placeholder="知识点"
-            style="width: 260px"
+            class="pc-w-260"
           >
             <!-- ★ 只列 **NODE 级** 知识点：`nodeOptions` 是整棵课程树
                  （章 / 任务 / 知识点都在里面），不过滤的话下拉里会出现
@@ -919,7 +1502,7 @@ function onHeaderCommand(command: string): void {
               filterable
               size="small"
               placeholder="标签 / 考纲"
-              style="width: 220px"
+              class="pc-w-220"
             >
               <!-- ★ 三组分层：选「高考」时要能分清是平台预置还是自己的副本，
                    两者成员清单可能不同，组卷口径也不同。 -->
@@ -953,11 +1536,26 @@ function onHeaderCommand(command: string): void {
         </div>
 
         <el-table
+          ref="candidateTableRef"
           v-loading="store.candidateLoading"
           :data="store.candidates"
+          row-key="id"
           size="small"
           max-height="380"
+          @selection-change="(rows: api.CandidateItem[]) => (selectedCandidateRows = rows)"
         >
+          <el-table-column
+            type="selection"
+            width="42"
+            :selectable="(row: api.CandidateItem) => !candidatesInPaper.has(row.id)"
+          />
+          <el-table-column type="expand" width="32">
+            <template #default="{ row }">
+              <div class="cand-expand">
+                <MathText mode="text" :source="row.stem || row.stem_preview" />
+              </div>
+            </template>
+          </el-table-column>
           <el-table-column prop="id" label="ID" width="70" />
           <el-table-column label="题型" width="86">
             <template #default="{ row }">
@@ -1029,11 +1627,11 @@ function onHeaderCommand(command: string): void {
         </el-tag>
       </div>
       <div class="zf-card__body">
-        <p class="zf-muted" style="margin: 0 0 8px">
+        <p class="zf-muted pc-mb-2">
           {{ store.finalizeInfo.summary }}
         </p>
         <div v-if="store.finalizeInfo.blocking.length">
-          <div class="lbl" style="color: var(--zf-danger)">阻断项（必须解决）</div>
+          <div class="lbl pc-lbl-danger">阻断项（必须解决）</div>
           <el-table :data="store.finalizeInfo.blocking" size="small">
             <el-table-column label="码" width="70" prop="code" />
             <el-table-column label="说明" min-width="200">
@@ -1044,8 +1642,8 @@ function onHeaderCommand(command: string): void {
             <el-table-column label="详情" min-width="240" prop="detail" />
           </el-table>
         </div>
-        <div v-if="store.finalizeInfo.warnings.length" style="margin-top: 10px">
-          <div class="lbl" style="color: var(--zf-warning)">告警（可忽略）</div>
+        <div v-if="store.finalizeInfo.warnings.length" class="pc-mt-25">
+          <div class="lbl pc-lbl-warning">告警（可忽略）</div>
           <el-table :data="store.finalizeInfo.warnings" size="small">
             <el-table-column label="码" width="70" prop="code" />
             <el-table-column label="说明" min-width="200">
@@ -1091,7 +1689,7 @@ function onHeaderCommand(command: string): void {
       </div>
       <div class="zf-card__body">
         <template v-if="coverage">
-          <p class="zf-muted" style="margin: 0 0 10px">
+          <p class="zf-muted pc-mb-25">
             {{ coverage.summary }}
             <span class="zf-dim">
               （知识点只统计<b>已人工确认</b>的标注，AI 待确认不计入）
@@ -1099,7 +1697,7 @@ function onHeaderCommand(command: string): void {
           </p>
 
           <!-- 顶部：总分与题量对照 -->
-          <div class="zf-counts" style="margin-bottom: 14px">
+          <div class="zf-counts pc-mb-35">
             <div class="zf-count">
               <div class="zf-count__n">{{ coverage.item_count }}</div>
               <div class="zf-count__l">题量</div>
@@ -1129,15 +1727,15 @@ function onHeaderCommand(command: string): void {
           </div>
 
           <!-- 阻断 / 告警 -->
-          <div v-if="coverage.blocking.length" style="margin-bottom: 12px">
-            <div class="lbl" style="color: var(--zf-danger)">阻断项（必须解决）</div>
+          <div v-if="coverage.blocking.length" class="pc-mb-3">
+            <div class="lbl pc-lbl-danger">阻断项（必须解决）</div>
             <el-table :data="coverage.blocking" size="small">
               <el-table-column label="码" width="110" prop="code" />
               <el-table-column label="说明" min-width="320" prop="message" />
             </el-table>
           </div>
-          <div v-if="coverage.warnings.length" style="margin-bottom: 12px">
-            <div class="lbl" style="color: var(--zf-warning)">告警（可忽略）</div>
+          <div v-if="coverage.warnings.length" class="pc-mb-3">
+            <div class="lbl pc-lbl-warning">告警（可忽略）</div>
             <el-table :data="coverage.warnings" size="small">
               <el-table-column label="码" width="110" prop="code" />
               <el-table-column label="说明" min-width="320" prop="message" />
@@ -1147,22 +1745,30 @@ function onHeaderCommand(command: string): void {
           <!-- 缺口清单 -->
           <div
             v-if="coverage.knowledge.missing_required.length"
-            style="margin-bottom: 12px"
+            class="pc-mb-3"
           >
-            <div class="lbl" style="color: var(--zf-danger)">
-              蓝图必需但零覆盖的考点
+            <div class="lbl pc-lbl-warning">
+              范围内未覆盖的考点（告警，不阻断）
             </div>
             <div class="zf-row">
               <el-tag
-                v-for="id in coverage.knowledge.missing_required"
-                :key="id"
+                v-for="(id, idx) in coverage.knowledge.missing_required"
+                :key="typeof id === 'object' && id ? (id as any).node_id : id ?? idx"
                 size="small"
-                type="danger"
+                type="warning"
               >
-                节点 #{{ id }}
+                {{ typeof id === 'object' && id ? ((id as any).name || `节点 #${(id as any).node_id}`) : `节点 #${id}` }}
               </el-tag>
               <el-button size="small" type="primary" plain @click="fillMissingNodes">
                 去补题（勾选为组卷范围）
+              </el-button>
+              <el-button
+                v-if="store.canEdit"
+                size="small"
+                type="primary"
+                @click="openAiGapFill({ nodeIds: coverage.knowledge.missing_required.map((n: any) => typeof n === 'number' ? n : n.node_id), count: 3 })"
+              >
+                AI 补出缺口题
               </el-button>
             </div>
           </div>
@@ -1179,12 +1785,12 @@ function onHeaderCommand(command: string): void {
               >
                 <el-table-column label="考点" min-width="160">
                   <template #default="{ row }">
-                    {{ row.node_name }}
+                    {{ row.node_name || row.name }}
                     <el-tag
                       v-if="row.required"
                       size="small"
                       type="info"
-                      style="margin-left: 4px"
+                      class="pc-ml-1"
                     >
                       必需
                     </el-tag>
@@ -1205,7 +1811,7 @@ function onHeaderCommand(command: string): void {
             <div>
               <div class="lbl">
                 难度分布
-                <span class="zf-dim" style="font-weight: normal">
+                <span class="zf-dim pc-fw-normal">
                   （目标 易 30% / 中 30% / 难 40%，
                   容差 ±{{ (coverage.difficulty.tolerance * 100).toFixed(0) }}%）
                 </span>
@@ -1240,7 +1846,7 @@ function onHeaderCommand(command: string): void {
           </div>
 
           <!-- 重复题 -->
-          <div v-if="coverage.duplicates.length" style="margin-top: 12px">
+          <div v-if="coverage.duplicates.length" class="pc-mt-3">
             <div class="lbl">重复题</div>
             <el-table :data="coverage.duplicates" size="small">
               <el-table-column label="类型" width="90">
@@ -1270,29 +1876,256 @@ function onHeaderCommand(command: string): void {
       </div>
     </section>
 
-    <!-- 知识点选择器 -->
-    <el-dialog v-model="showNodePicker" title="选择知识点范围" width="620px">
-      <el-checkbox-group v-model="store.selectedNodeIds">
-        <div class="nodes">
-          <el-checkbox
-            v-for="n in nodeOptions"
-            :key="n.id"
-            :value="n.id"
-            style="display: block; margin: 4px 0"
+    <!-- ══════════ AI 语义审卷（非阻断） ══════════ -->
+    <section class="zf-card">
+      <div class="zf-card__head">
+        <div class="zf-row">
+          <h2 class="zf-card__title">AI 语义审卷</h2>
+          <el-tag
+            v-if="semanticAuditResult"
+            size="small"
+            :type="semanticAuditResult.findings.length ? 'warning' : 'success'"
           >
-            <span class="zf-mono">{{ n.code }}</span>
-            {{ n.name }}
-            <span class="zf-dim">（{{ n.taskName }}）</span>
-          </el-checkbox>
+            参考评分 {{ semanticAuditResult.overall_score }}
+          </el-tag>
         </div>
-      </el-checkbox-group>
+        <el-button
+          size="small"
+          type="primary"
+          plain
+          :loading="semanticAuditLoading"
+          :disabled="!store.paper?.items.length"
+          @click="handleSemanticAudit"
+        >
+          开始语义审卷
+        </el-button>
+      </div>
+      <div class="zf-card__body">
+        <template v-if="semanticAuditResult">
+          <p class="pc-mb-25">{{ semanticAuditResult.summary }}</p>
+          <el-table
+            v-if="semanticAuditResult.findings.length"
+            :data="semanticAuditResult.findings"
+            size="small"
+          >
+            <el-table-column prop="severity" label="级别" width="84">
+              <template #default="{ row }">
+                <el-tag
+                  size="small"
+                  :type="row.severity === 'HIGH' ? 'danger' : row.severity === 'MEDIUM' ? 'warning' : 'info'"
+                >
+                  {{ row.severity }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="题号" width="110">
+              <template #default="{ row }">
+                {{ row.item_orders.length ? `第 ${row.item_orders.join('、')} 题` : '整卷' }}
+              </template>
+            </el-table-column>
+            <el-table-column prop="message" label="问题描述" min-width="220" />
+            <el-table-column prop="suggestion" label="调整建议" min-width="200" />
+          </el-table>
+          <p v-else class="zf-dim pc-m0">未发现语义撞题或前后泄密风险。</p>
+        </template>
+        <EmptyState v-else text="点击「开始语义审卷」检查撞题、泄密与设问歧义（不阻断定稿）。" />
+      </div>
+    </section>
+
+    <!-- ══════════ 双向细目表与命题说明 ══════════ -->
+    <section v-loading="blueprintLoading" class="zf-card">
+      <div class="zf-card__head">
+        <h2 class="zf-card__title">双向细目表与命题说明</h2>
+        <div class="zf-row">
+          <el-button size="small" @click="loadBlueprintTable">刷新细目表</el-button>
+          <el-button
+            size="small"
+            type="primary"
+            plain
+            :loading="designSummaryLoading"
+            :disabled="!blueprintTable?.total_items"
+            @click="handleExplainDesign"
+          >
+            生成 AI 命题说明
+          </el-button>
+        </div>
+      </div>
+      <div class="zf-card__body">
+        <template v-if="blueprintTable && blueprintTable.total_items">
+          <el-table :data="blueprintTable.rows" size="small">
+            <el-table-column prop="node_name" label="知识点" min-width="180" />
+            <el-table-column
+              v-for="tt in blueprintTable.type_totals"
+              :key="tt.type"
+              :label="tt.label"
+              width="115"
+            >
+              <template #default="{ row }">
+                <span v-if="row.by_type[tt.type]">
+                  {{ row.by_type[tt.type].count }} 题 / {{ row.by_type[tt.type].score }} 分
+                </span>
+                <span v-else class="zf-dim">—</span>
+              </template>
+            </el-table-column>
+            <el-table-column prop="total_count" label="合计题数" width="88" />
+            <el-table-column prop="total_score" label="合计分值" width="88" />
+          </el-table>
+          <div
+            v-if="blueprintTable.ai_design_summary"
+            class="pc-design-box"
+          >
+            <div class="pc-box-title">命题说明</div>
+            <p class="pc-mb-2">{{ blueprintTable.ai_design_summary.design_summary }}</p>
+            <ul
+              v-if="blueprintTable.ai_design_summary.teaching_suggestions?.length"
+              class="pc-box-list"
+            >
+              <li
+                v-for="(sg, idx) in blueprintTable.ai_design_summary.teaching_suggestions"
+                :key="idx"
+              >
+                {{ sg }}
+              </li>
+            </ul>
+          </div>
+        </template>
+        <EmptyState v-else text="卷面暂无题目，加题后自动生成双向细目表。" />
+      </div>
+    </section>
+
+    <!-- AI 变式题对比弹窗 -->
+    <el-dialog v-model="variantDialog" title="AI 变式题对比审核" width="760px">
+      <div v-loading="variantLoading" class="zf-stack">
+        <template v-if="variantData">
+          <div class="pc-variant-grid">
+            <div class="pc-variant-card">
+              <div class="pc-box-title">原题（#{{ variantData.orig_question.id }}）</div>
+              <p class="pc-mb-2">{{ variantData.orig_question.stem }}</p>
+              <div
+                v-for="o in variantData.orig_question.options"
+                :key="o.label"
+                class="zf-dim pc-xs"
+              >
+                {{ o.label }}. {{ o.content_text }}
+              </div>
+            </div>
+            <div class="pc-variant-card pc-variant-card--new">
+              <div class="pc-box-title">
+                AI 变式（#{{ variantData.new_question_id }} · {{ variantData.status }}）
+              </div>
+              <p class="pc-mb-2">{{ variantData.stem }}</p>
+              <div
+                v-for="o in variantData.options"
+                :key="o.label"
+                class="zf-dim pc-xs"
+              >
+                {{ o.label }}. {{ o.content_text }}
+              </div>
+              <p v-if="variantData.figure_spec" class="zf-dim pc-xs pc-mt-15">
+                配图规范：{{ variantData.figure_spec }}
+              </p>
+              <p class="zf-dim pc-xs pc-mt-15">
+                解析：{{ variantData.analysis }}
+              </p>
+            </div>
+          </div>
+        </template>
+      </div>
+      <template #footer>
+        <el-button @click="variantDialog = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="variantLoading"
+          :disabled="!variantData"
+          @click="approveAndReplaceVariant"
+        >
+          审定并替换入卷
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 知识点选择器 -->
+    <el-dialog v-model="showNodePicker" title="选择知识点范围" width="680px">
+      <KnowledgeNodeTreePicker
+        v-model="store.selectedNodeIds"
+        :tree="courseTree"
+        max-height="420px"
+      />
       <template #footer>
         <el-button @click="showNodePicker = false">关闭</el-button>
-        <el-button type="primary" @click="store.markDirty(); showNodePicker = false">
+        <el-button
+          type="primary"
+          @click="store.markDirty(); showNodePicker = false; void store.loadCandidateSummary()"
+        >
           确定
         </el-button>
       </template>
     </el-dialog>
+
+    <!-- 智能配分弹窗 -->
+    <el-dialog v-model="allocDialog" title="目标总分与一键配分" width="560px">
+      <div v-loading="allocLoading" class="zf-stack">
+        <div class="zf-row">
+          <span class="zf-dim">期望总分</span>
+          <el-input-number
+            v-model="allocTarget"
+            :min="1"
+            :max="1000"
+            :step="5"
+            size="small"
+            class="pc-w-140"
+          />
+          <el-button size="small" @click="loadAllocPlan">重新计算</el-button>
+        </div>
+        <template v-if="allocPlan && !allocPlan.needs_target">
+          <el-table :data="allocPlan.allocations ?? []" size="small">
+            <el-table-column label="题型" min-width="110">
+              <template #default="{ row }">{{ api.typeLabel(row.type) }}</template>
+            </el-table-column>
+            <el-table-column label="数量" width="80">
+              <template #default="{ row }">{{ row.count }}{{ row.unit || '题' }}</template>
+            </el-table-column>
+            <el-table-column prop="current_score" label="现单分" width="84" />
+            <el-table-column prop="suggested_score" label="建议单分" width="84" />
+            <el-table-column prop="subtotal" label="小计" width="84" />
+          </el-table>
+          <p v-if="allocPlan.messages?.length" class="zf-muted pc-xs pc-m0">
+            {{ allocPlan.messages.join('；') }}
+          </p>
+        </template>
+      </div>
+      <template #footer>
+        <el-button @click="allocDialog = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="allocLoading"
+          :disabled="!allocPlan || !Object.keys(allocPlan.expanded ?? {}).length"
+          @click="applyAlloc"
+        >
+          一键写入卷面
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 缺口联动 AI 补题 -->
+    <AiGenerateDrawer
+      v-model="aiDrawerOpen"
+      :preset-course-id="store.paper?.course_id"
+      :preset-node-ids="aiPresetNodes"
+      :preset-question-type="aiPresetType"
+      :preset-count="aiPresetCount"
+      :target-paper-id="store.paper?.id"
+      @generated="syncAfterChange"
+      @adopt-to-paper="onAiAdoptToPaper"
+      @open-question="openQuestionDetail"
+    />
+
+    <QuestionDetailDrawer
+      v-model="detailDrawerOpen"
+      :question-id="detailQuestionId"
+      :course-id="store.paper?.course_id"
+      @saved="syncAfterChange"
+    />
   </div>
 </template>
 
@@ -1324,7 +2157,7 @@ function onHeaderCommand(command: string): void {
   padding: var(--zf-space-2) var(--zf-space-3);
   border: 1px solid var(--zf-border);
   border-radius: var(--zf-radius-sm);
-  background: var(--zf-bg-surface, #fff);
+  background: var(--zf-bg-surface);
   font-size: var(--zf-text-sm);
   color: var(--zf-text-secondary);
 }
@@ -1339,6 +2172,37 @@ function onHeaderCommand(command: string): void {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
   gap: var(--zf-space-4);
+  align-items: stretch;
+}
+.paper-card {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.paper-card__body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.paper-table-wrap {
+  flex: 1;
+  min-height: 460px;
+  position: relative;
+}
+.paper-table-wrap :deep(.el-table) {
+  position: absolute;
+  inset: 0;
+}
+@media (max-width: 960px) {
+  .paper-table-wrap {
+    height: 520px;
+  }
+}
+.score-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 .sec {
   border: 1px solid var(--zf-border-subtle);
@@ -1417,9 +2281,83 @@ function onHeaderCommand(command: string): void {
   font-size: var(--zf-text-xs);
 }
 /* ★ 偏斜的柱用告警色：光看百分比看不出「偏了多少」 */
-.bar--skew { background: var(--zf-warning, #e6a23c); }
+.bar--skew { background: var(--zf-warning); }
 
 @media (max-width: 1100px) {
   .grid2 { grid-template-columns: 1fr; }
 }
+.avail-badge {
+  margin-left: auto;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+.avail-badge--short {
+  color: var(--zf-danger);
+  font-weight: var(--zf-weight-medium);
+}
+.cand-expand {
+  padding: 6px 16px;
+  font-size: var(--zf-text-sm);
+  line-height: 1.7;
+  color: var(--zf-text-primary);
+  background: var(--zf-bg-subtle);
+}
+.row-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  white-space: nowrap;
+}
+.row-acts :deep(.el-button) {
+  padding: 4px 5px;
+}
+.row-acts :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+.stem-link {
+  cursor: pointer;
+  transition: color 0.15s;
+}
+.stem-link:hover {
+  color: var(--zf-primary);
+  text-decoration: underline;
+}
+.pc-back-btn { margin-right: 8px; vertical-align: middle; }
+.pc-xs { font-size: var(--zf-text-xs); }
+.pc-m0 { margin: 0; }
+.pc-ml-1 { margin-left: 4px; }
+.pc-ml-2 { margin-left: 8px; }
+.pc-mt-15 { margin-top: 6px; }
+.pc-mt-2 { margin-top: 8px; }
+.pc-mt-25 { margin-top: 10px; }
+.pc-mt-3 { margin-top: 12px; }
+.pc-mb-2 { margin: 0 0 8px; }
+.pc-mb-25 { margin: 0 0 10px; }
+.pc-mb-3 { margin-bottom: 12px; }
+.pc-mb-35 { margin-bottom: 14px; }
+.pc-flex-1 { flex: 1; }
+.pc-fw-normal { font-weight: var(--zf-weight-normal); }
+.pc-w-full { width: 100%; }
+.pc-w-52 { width: 52px; }
+.pc-w-74 { width: 74px; }
+.pc-w-92 { width: 92px; }
+.pc-w-100 { width: 100px; }
+.pc-w-130 { width: 130px; }
+.pc-w-140 { width: 140px; }
+.pc-w-190 { width: 190px; }
+.pc-w-200 { width: 200px; }
+.pc-w-220 { width: 220px; }
+.pc-w-240 { width: 240px; }
+.pc-w-260 { width: 260px; }
+.pc-gap-hint { margin: 8px 0 0; font-size: var(--zf-text-xs); }
+.pc-blank-badge { font-size: var(--zf-text-2xs); white-space: nowrap; }
+.pc-lbl-danger { color: var(--zf-danger); }
+.pc-lbl-warning { color: var(--zf-warning); }
+.pc-design-box { margin-top: 12px; padding: 12px; border: 1px solid var(--zf-border); border-radius: var(--zf-radius-md); }
+.pc-box-title { font-weight: var(--zf-weight-semibold); margin-bottom: 6px; }
+.pc-box-list { margin: 0; padding-left: 18px; }
+.pc-variant-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.pc-variant-card { padding: 12px; border: 1px solid var(--zf-border); border-radius: var(--zf-radius-md); }
+.pc-variant-card--new { border-color: var(--zf-brand); }
 </style>

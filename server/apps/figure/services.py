@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import random
 from typing import Any
 
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -55,6 +56,12 @@ class FigureFamilyService:
         ★ 任一方为空时**跳过**该项：`subject_shape` 是辅助标注，不是必填。
           底图留空（只做 F1 单图出题）时不该被逼着编一个形体名。
         """
+        if not (view_kind or "").strip():
+            raise ZfError(
+                ErrorCode.FIGURE_FAMILY_MISMATCH,
+                detail="该图尚未标注视图种类，不能加入图族 —— 请先补充视图种类再入族",
+                extra={"family_id": family.pk, "expected": family.view_kind, "actual": view_kind},
+            )
         if view_kind != family.view_kind:
             raise ZfError(
                 ErrorCode.FIGURE_FAMILY_MISMATCH,
@@ -248,6 +255,30 @@ class FigureFamilyService:
         return n_members
 
     @staticmethod
+    def format_completeness(
+        *,
+        n_correct: int,
+        n_distractor: int,
+        n_total: int,
+        min_correct: int = 1,
+        min_distractor: int = 3,
+    ) -> dict[str, Any]:
+        """格式化图族完整性（单一事实源，供单查与列表 annotation 共用）。"""
+        missing: list[str] = []
+        if n_correct < min_correct:
+            missing.append(f"还缺 {min_correct - n_correct} 张正确画法")
+        if n_distractor < min_distractor:
+            missing.append(f"还缺 {min_distractor - n_distractor} 张干扰画法")
+        return {
+            "n_correct": n_correct,
+            "n_distractor": n_distractor,
+            "n_total": n_total,
+            "required": {"correct": min_correct, "distractor": min_distractor},
+            "is_complete": n_correct >= min_correct and n_distractor >= min_distractor,
+            "missing": missing,
+        }
+
+    @staticmethod
     def completeness(*, family: FigureFamily) -> dict[str, Any]:
         """族够不够出题（现算）。
 
@@ -261,22 +292,13 @@ class FigureFamilyService:
             n_distractor=Count("id", filter=Q(family_role=FamilyRole.DISTRACTOR)),
             n_total=Count("id"),
         )
-        n_correct = row["n_correct"] or 0
-        n_distractor = row["n_distractor"] or 0
-        need_c, need_d = family.min_correct, family.min_distractor
-        missing: list[str] = []
-        if n_correct < need_c:
-            missing.append(f"还缺 {need_c - n_correct} 张正确画法")
-        if n_distractor < need_d:
-            missing.append(f"还缺 {need_d - n_distractor} 张干扰画法")
-        return {
-            "n_correct": n_correct,
-            "n_distractor": n_distractor,
-            "n_total": row["n_total"] or 0,
-            "required": {"correct": need_c, "distractor": need_d},
-            "is_complete": n_correct >= need_c and n_distractor >= need_d,
-            "missing": missing,
-        }
+        return FigureFamilyService.format_completeness(
+            n_correct=row["n_correct"] or 0,
+            n_distractor=row["n_distractor"] or 0,
+            n_total=row["n_total"] or 0,
+            min_correct=family.min_correct,
+            min_distractor=family.min_distractor,
+        )
 
     @classmethod
     @transaction.atomic
@@ -392,20 +414,14 @@ class FigureOptionSetService:
     """F3 选项组：从族里选 4 张图绑到 A~D。"""
 
     @classmethod
-    def build(
+    def pick_slots(
         cls,
         *,
         family: FigureFamily,
-        question_id: int | None = None,
         arrangement: str = Arrangement.FIXED,
         distractor_kinds: list[str] | None = None,
-    ) -> FigureOptionSet:
-        """按族生成一个选项组。
-
-        ★★ 族不完整时**必须抛错**，不能「有几张绑几张」：绑 2 张会生成一道
-          只有 A、B 两个选项的题，渲染出来像是不小心删了两个选项，老师会在
-          别处补，最后补出「两个正确答案」。宁可拒绝。
-        """
+    ) -> list[dict[str, Any]]:
+        """只读抽取 4 个槽位（不写库，供前端预览与建题前选图使用）。"""
         state = FigureFamilyService.completeness(family=family)
         if not state["is_complete"]:
             raise ZfError(
@@ -414,7 +430,7 @@ class FigureOptionSetService:
                 extra={"family_id": family.pk, **state},
             )
 
-        base = family.assets.filter(deleted_at__isnull=True)
+        base = family.assets.filter(deleted_at__isnull=True).select_related("file")
         correct = list(base.filter(family_role=FamilyRole.CORRECT)[:1])
         distractors_qs = base.filter(family_role=FamilyRole.DISTRACTOR)
         if distractor_kinds:
@@ -431,10 +447,85 @@ class FigureOptionSetService:
         distractors = list(distractors_qs.order_by("id")[: family.min_distractor])
 
         picked = correct + distractors
-        slots = [
-            {"label": OPTION_LABELS[i], "figure_id": a.pk}
+        if arrangement == Arrangement.SHUFFLE:
+            random.shuffle(picked)
+
+        return [
+            {
+                "label": OPTION_LABELS[i],
+                "figure_id": a.pk,
+                "asset_id": a.file_id,
+                "title": a.title,
+                "is_correct": a.family_role == FamilyRole.CORRECT,
+                "width": a.file.width,
+                "height": a.file.height,
+            }
             for i, a in enumerate(picked)
         ]
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        family: FigureFamily,
+        question_id: int | None = None,
+        arrangement: str = Arrangement.FIXED,
+        distractor_kinds: list[str] | None = None,
+        slots: list[dict[str, Any]] | None = None,
+    ) -> FigureOptionSet:
+        """按族生成一个选项组。
+
+        ★★ 族不完整时**必须抛错**，不能「有几张绑几张」：绑 2 张会生成一道
+          只有 A、B 两个选项的题，渲染出来像是不小心删了两个选项，老师会在
+          别处补，最后补出「两个正确答案」。宁可拒绝。
+        """
+        if slots is not None:
+            if len(slots) != 4:
+                raise ZfError(
+                    ErrorCode.COMMON_VALIDATION_ERROR,
+                    detail=f"选项组必须正好 4 个槽位 A~D（当前 {len(slots)} 个）",
+                )
+            labels = [str(s.get("label") or "").upper() for s in slots if isinstance(s, dict)]
+            if sorted(labels) != ["A", "B", "C", "D"]:
+                raise ZfError(
+                    ErrorCode.COMMON_VALIDATION_ERROR,
+                    detail=f"槽位标签必须是 A/B/C/D 且不重复：{labels}",
+                )
+            fig_ids = [int(s["figure_id"]) for s in slots if isinstance(s, dict) and s.get("figure_id")]
+            if len(set(fig_ids)) != 4:
+                raise ZfError(
+                    ErrorCode.COMMON_VALIDATION_ERROR,
+                    detail="选项组中不能包含重复底图",
+                )
+            members = list(
+                family.assets.filter(deleted_at__isnull=True, pk__in=fig_ids)
+            )
+            if len(members) != 4:
+                raise ZfError(
+                    ErrorCode.COMMON_VALIDATION_ERROR,
+                    detail="选项组中存在不属于该族或已删除的底图",
+                )
+            n_correct = sum(1 for m in members if m.family_role == FamilyRole.CORRECT)
+            n_distractor = sum(1 for m in members if m.family_role == FamilyRole.DISTRACTOR)
+            if n_correct != 1 or n_distractor != 3:
+                raise ZfError(
+                    ErrorCode.COMMON_VALIDATION_ERROR,
+                    detail="选项组必须恰包含 1 张正确画法与 3 张干扰画法",
+                )
+            stored_slots = [
+                {"label": str(s["label"]).upper(), "figure_id": int(s["figure_id"])}
+                for s in slots
+            ]
+        else:
+            picked = cls.pick_slots(
+                family=family,
+                arrangement=arrangement,
+                distractor_kinds=distractor_kinds,
+            )
+            stored_slots = [
+                {"label": s["label"], "figure_id": s["figure_id"]}
+                for s in picked
+            ]
 
         # ★ 必须在 create() **之前**判题目是否存在：
         #   `figure_option_set.question_id` 上有 PG 外键约束，`INSERT` 会先被
@@ -455,7 +546,7 @@ class FigureOptionSetService:
             org_id=family.org_id,
             family=family,
             question_id=question_id,
-            slots=slots,
+            slots=stored_slots,
             arrangement=arrangement,
         )
         try:
@@ -561,8 +652,8 @@ class FigureAssetService:
         course_id: int,
         asset_id: int,
         title: str,
-        figure_type: str,
-        view_kind: str,
+        figure_type: str = FigureType.OTHER,
+        view_kind: str = "",
         complexity: int = 1,
         subject_shape: str = "",
         tags: list[str] | None = None,
@@ -620,3 +711,61 @@ class FigureAssetService:
             .delete()
         )
         return deleted
+
+    @classmethod
+    @transaction.atomic
+    def collect_from_asset(
+        cls,
+        *,
+        org_id: int,
+        course_id: int,
+        asset_id: int,
+        title: str,
+        figure_type: str = FigureType.OTHER,
+        view_kind: str = "",
+        subject_shape: str = "",
+        node_ids: list[int] | None = None,
+        source_type: str = FigureSourceType.SELF_DRAWN,
+        created_by_id: int | None = None,
+    ) -> tuple[FigureAsset, bool]:
+        """从已有题目/导入配图一键收录进图库（幂等去重）。
+
+        返回 `(FigureAsset, already_existed)`：若同机构同 `file_id` 已在图库中，
+        直接返回既有记录，避免同一张图片重复入库。
+        """
+        from apps.common.constants import AssetKind
+        from apps.media.models import Asset
+
+        if not Asset.objects.filter(
+            pk=asset_id, org_id=org_id, kind=AssetKind.QUESTION_FIGURE
+        ).exists():
+            raise ZfError(
+                ErrorCode.COMMON_NOT_FOUND,
+                detail="图片资源不存在或不属于本机构",
+            )
+
+        existing = (
+            FigureAsset.objects.for_org(org_id)
+            .filter(file_id=asset_id, deleted_at__isnull=True)
+            .select_related("file", "family", "created_by")
+            .first()
+        )
+        if existing is not None:
+            return existing, True
+
+        obj = cls.create(
+            org_id=org_id,
+            course_id=course_id,
+            asset_id=asset_id,
+            title=title.strip()[:200],
+            figure_type=figure_type or FigureType.OTHER,
+            view_kind=view_kind or "",
+            subject_shape=(subject_shape or "").strip()[:100],
+            source_type=source_type or FigureSourceType.SELF_DRAWN,
+            status=LifecycleStatus.ACTIVE,
+            created_by_id=created_by_id,
+        )
+        for nid in node_ids or []:
+            if nid:
+                cls.attach_node(asset=obj, node_id=int(nid), source="TEACHER")
+        return obj, False

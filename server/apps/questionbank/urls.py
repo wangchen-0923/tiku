@@ -11,6 +11,18 @@ from __future__ import annotations
 
 from django.urls import path
 
+from apps.questionbank.collection_views import (
+    MyQuestionTagsView,
+    QuestionBatchUpdateView,
+    QuestionCollectionCloneView,
+    QuestionCollectionDetailView,
+    QuestionCollectionItemsView,
+    QuestionCollectionListCreateView,
+    QuestionExportDocxView,
+    QuickPasteCommitView,
+    QuickPastePreviewView,
+    SharedCollectionListView,
+)
 from apps.questionbank.views import (
     FigureAttachView,
     FigureBatchConfirmView,
@@ -42,14 +54,59 @@ from apps.questionbank.views import (
     QuestionStatsView,
     QuestionSubmitToPublicView,
 )
+from apps.questionbank.studio_views import (
+    FigureCropView,
+    FigureEraseView,
+    FigureSliceDividersView,
+    FigureSmartSplitApplyView,
+    FigureSmartSplitPreviewView,
+    QuestionDraftAIOptimizeView,
+    QuestionDraftAISolveView,
+    QuestionDraftAISuggestMetaView,
+)
 
 app_name = "questionbank"
 
 urlpatterns: list = [
     # ── 静态路径（必须在前）──
     path("stats/", QuestionStatsView.as_view(), name="stats"),
+    path("quick-paste/preview/", QuickPastePreviewView.as_view(),
+         name="quick-paste-preview"),
+    path("quick-paste/commit/", QuickPasteCommitView.as_view(),
+         name="quick-paste-commit"),
+    path("batch-update/", QuestionBatchUpdateView.as_view(),
+         name="batch-update"),
+    path("export-docx/", QuestionExportDocxView.as_view(),
+         name="export-docx"),
+    path("my-tags/", MyQuestionTagsView.as_view(), name="my-tags"),
+    path("collections/", QuestionCollectionListCreateView.as_view(),
+         name="collection-list-create"),
+    path("collections/shared/", SharedCollectionListView.as_view(),
+         name="collection-shared"),
+    path("collections/<int:pk>/", QuestionCollectionDetailView.as_view(),
+         name="collection-detail"),
+    path("collections/<int:pk>/items/", QuestionCollectionItemsView.as_view(),
+         name="collection-items"),
+    path("collections/<int:pk>/clone/", QuestionCollectionCloneView.as_view(),
+         name="collection-clone"),
     path("pending-figures/", QuestionPendingFiguresView.as_view(),
          name="pending-figures"),
+    path("figures/smart-split/preview/", FigureSmartSplitPreviewView.as_view(),
+         name="figure-smart-split-preview"),
+    path("figures/smart-split/apply/", FigureSmartSplitApplyView.as_view(),
+         name="figure-smart-split-apply"),
+    path("figures/slice-dividers/", FigureSliceDividersView.as_view(),
+         name="figure-slice-dividers"),
+    path("figures/erase/", FigureEraseView.as_view(),
+         name="figure-erase"),
+    path("figures/crop/", FigureCropView.as_view(),
+         name="figure-crop"),
+    path("ai-solve/", QuestionDraftAISolveView.as_view(),
+         name="question-draft-ai-solve"),
+    path("ai-optimize/", QuestionDraftAIOptimizeView.as_view(),
+         name="question-draft-ai-optimize"),
+    path("ai-suggest-meta/", QuestionDraftAISuggestMetaView.as_view(),
+         name="question-draft-ai-suggest-meta"),
     # ★★ 静态段 `figures/batch-confirm/` 必须排在 `figures/<int:pk>/...` 之前：
     #   `batch-confirm` 不是整数，`<int:pk>` 匹配不到它，所以其实也安全 ——
     #   但保持「静态在前」这条规则始终成立，不靠推理。

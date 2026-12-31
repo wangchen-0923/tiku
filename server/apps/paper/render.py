@@ -59,6 +59,7 @@ class PaperPdfRenderer:
         header: dict[str, Any] | None = None,
         assets: dict[int, bytes] | None = None,
         subtitle: str = "",
+        col_layout: dict[str, Any] | None = None,
     ) -> None:
         self.title = title
         self.subtitle = subtitle
@@ -69,6 +70,7 @@ class PaperPdfRenderer:
         self.ph = page_height_mm
         self.m = margin_mm
         self.uw = usable_width_mm
+        self.col_layout = col_layout or {}
         self.header = header or L.measure_header(
             title=title, subtitle=subtitle, config=config,
             usable_width_mm=usable_width_mm)
@@ -113,29 +115,32 @@ class PaperPdfRenderer:
 
     def draw_header(self, *, first_page: bool = True) -> None:
         if not first_page:
-            self.draw_running_head()
+            if self.cfg.get("show_running_head", False):
+                self.draw_running_head()
             return
         h = self.header or {}
+        hx = float(h.get("x_mm") if h.get("x_mm") is not None else self.m)
+        hw = float(h.get("width_mm") if h.get("width_mm") is not None else self.uw)
         title = h.get("title") or {}
         for i, s in enumerate(title.get("lines") or []):
             y = float(title.get("y_mm") or 0) + i * float(
                 title.get("line_h_mm") or 0)
-            self.text(self.pw / 2, y, s,
+            self.text(hx + hw / 2.0, y, s,
                       size=float(title.get("font_pt") or 16), align="center")
 
         sub = h.get("subtitle") or {}
         if sub.get("text"):
-            self.text(self.pw / 2, float(sub.get("y_mm") or 0),
+            self.text(hx + hw / 2.0, float(sub.get("y_mm") or 0),
                       sub["text"], size=float(sub.get("font_pt") or 10.5),
                       align="center", color=GRAY_DIM)
 
         # ★ 考生信息：标签 + **画出来的**下划线
         for item in (h.get("student_items") or []):
-            x = self.m + float(item.get("x_mm") or 0)
+            x = hx + float(item.get("x_mm") or 0)
             y = float(item.get("y_mm") or 0)
             self.text(x, y, item.get("label") or "",
                       size=float(self.cfg["base_font_pt"]))
-            ux = self.m + float(item.get("underline_x_mm") or 0)
+            ux = hx + float(item.get("underline_x_mm") or 0)
             uw = float(item.get("underline_w_mm") or 0)
             if uw > 0:
                 self.line(ux, y + 1.8, ux + uw, y + 1.8,
@@ -143,19 +148,19 @@ class PaperPdfRenderer:
 
         extra = h.get("student_extra") or {}
         if extra.get("text"):
-            self.text(self.m, float(extra.get("y_mm") or 0), extra["text"],
+            self.text(hx, float(extra.get("y_mm") or 0), extra["text"],
                       size=float(extra.get("font_pt") or 10.5))
 
         notes = h.get("notes") or {}
         for i, s in enumerate(notes.get("lines") or []):
             y = float(notes.get("y_mm") or 0) + i * float(
                 notes.get("line_h_mm") or 0)
-            self.text(self.m, y, s,
+            self.text(hx, y, s,
                       size=float(notes.get("font_pt") or 9.5),
                       color=GRAY_DIM)
 
         for y in (h.get("rules") or []):
-            self.line(self.m, y, self.pw - self.m, y,
+            self.line(hx, y, hx + hw, y,
                       color=GRAY_LINE, width=0.6)
 
     def draw_running_head(self) -> None:
@@ -163,15 +168,73 @@ class PaperPdfRenderer:
         y = self.m - 1.5
         if y <= 0:
             return
+        hx = float(self.col_layout.get("content_left_mm") or self.m)
+        hw = float(self.col_layout.get("usable_width_mm") or self.uw)
         head_title = ((self.header.get("title") or {}).get("text")
                       or self.title)
-        self.text(self.m, y, head_title, size=cfg["base_font_pt"] - 1.5,
+        self.text(hx, y, head_title, size=cfg["base_font_pt"] - 1.5,
                   color=GRAY_DIM)
-        self.text(self.pw - self.m, y, "（续）",
+        self.text(hx + hw, y, "（续）",
                   size=cfg["base_font_pt"] - 1.5, align="right",
                   color=GRAY_DIM)
-        self.line(self.m, y + 1.0, self.pw - self.m, y + 1.0,
+        self.line(hx, y + 1.0, hx + hw, y + 1.0,
                   color=GRAY_LINE, width=0.3)
+
+    def _draw_column_dividers(self) -> None:
+        dividers = self.col_layout.get("divider_xs") or []
+        if not dividers:
+            return
+        self.c.saveState()
+        self.c.setStrokeColor(GRAY_LINE)
+        self.c.setLineWidth(0.5)
+        self.c.setDash(3, 3)
+        for dx in dividers:
+            self.c.line(self._x(dx), self._y(self.m),
+                        self._x(dx), self._y(self.ph - self.m))
+        self.c.restoreState()
+
+    def _draw_binding_line(self, *, first_page: bool) -> None:
+        bl = self.col_layout.get("binding_line") or (self.header or {}).get(
+            "binding_line")
+        if not bl or not bl.get("enabled"):
+            return
+        line_x = float(bl.get("line_x_mm") or self.m)
+        zone_left = float(bl.get("zone_left_mm") or 5.0)
+        zone_w = float(bl.get("zone_width_mm") or 20.0)
+        self.c.saveState()
+        self.c.setStrokeColor(GRAY_DIM)
+        self.c.setLineWidth(0.6)
+        self.c.setDash(3, 3)
+        self.c.line(self._x(line_x), self._y(self.m),
+                    self._x(line_x), self._y(self.ph - self.m))
+        self.c.restoreState()
+
+        # 密封线内不要答题（竖排）
+        self.c.saveState()
+        self.c.translate(self._x(line_x - 3.0), self._y(self.ph / 2.0))
+        self.c.rotate(90)
+        self.c.setFont(self.font, 7.5)
+        self.c.setFillColor(GRAY_DIM)
+        self.c.drawCentredString(0, 0, bl.get("seal_text") or "密封线内不要答题")
+        self.c.restoreState()
+
+        if first_page:
+            fields = bl.get("fields") or []
+            extra = bl.get("extra_text") or ""
+            parts = [f"{f.get('label', '')}________" for f in fields]
+            if extra:
+                parts.append(extra)
+            if parts:
+                line_str = "   ".join(parts)
+                fsize = min(float(self.cfg["base_font_pt"]), 9.5)
+                self.c.saveState()
+                self.c.translate(self._x(zone_left + zone_w * 0.45),
+                                 self._y(self.ph / 2.0))
+                self.c.rotate(90)
+                self.c.setFont(self.font, fsize)
+                self.c.setFillColor(BLACK)
+                self.c.drawCentredString(0, 0, line_str)
+                self.c.restoreState()
 
     # ── 分节标题（含汇总行）──
 
@@ -179,22 +242,24 @@ class PaperPdfRenderer:
         lines = getattr(block, "title_lines", None) or []
         if not lines:
             return
+        bx = float(getattr(block, "col_x_mm", 0) or self.m)
         size = float(self.cfg["base_font_pt"]) + 1.5
         line_h = float(getattr(block, "line_h_mm", 0)
                        or (size * 1.9 * _PT_TO_MM))
         for i, ln in enumerate(lines):
-            self.text(self.m, block.y_mm + i * line_h
+            self.text(bx, block.y_mm + i * line_h
                       + size * _PT_TO_MM * 0.9, ln, size=size)
 
     # ── 题干 ──
 
     def draw_q_stems(self, block: Any) -> None:
+        bx = float(getattr(block, "col_x_mm", 0) or self.m)
         size = float(self.cfg["base_font_pt"])
         line_h = float(getattr(block, "line_h_mm", 0)
                        or (size * self.cfg["line_spacing"] * _PT_TO_MM))
         for i, ln in enumerate(getattr(block, "stem_lines", None) or []):
             if ln:
-                self.text(self.m, block.y_mm + i * line_h
+                self.text(bx, block.y_mm + i * line_h
                           + size * _PT_TO_MM * 0.9, ln, size=size)
         if block.seq is not None and block.seq not in self.seqs_drawn:
             self.seqs_drawn.append(block.seq)
@@ -202,13 +267,14 @@ class PaperPdfRenderer:
     # ── 选项（无框）──
 
     def draw_choice_row(self, block: Any) -> None:
+        bx = float(getattr(block, "col_x_mm", 0) or self.m)
         size = float(getattr(block, "option_font_pt", 0)
                      or (self.cfg["base_font_pt"] - 1.5))
         line_h = float(getattr(block, "line_h_mm", 0)
                        or (self.cfg["base_font_pt"]
                            * self.cfg["line_spacing"] * _PT_TO_MM))
         for cell in (getattr(block, "option_cells", None) or []):
-            x = self.m + float(cell.get("x_mm") or 0)
+            x = bx + float(cell.get("x_mm") or 0)
             y0 = block.y_mm + float(cell.get("y_mm") or 0)
             for i, ln in enumerate(cell.get("lines") or []):
                 if ln:
@@ -220,18 +286,19 @@ class PaperPdfRenderer:
     # ── 主观题（只印题号 + 题干）──
 
     def draw_subjective(self, block: Any) -> None:
+        bx = float(getattr(block, "col_x_mm", 0) or self.m)
         size = float(self.cfg["base_font_pt"])
         line_h = float(getattr(block, "line_h_mm", 0)
                        or (size * self.cfg["line_spacing"] * _PT_TO_MM))
         label = getattr(block, "seq_label", "") or ""
         body_top = block.y_mm
         if label:
-            self.text(self.m, block.y_mm + line_h * 0.9, label, size=size,
+            self.text(bx, block.y_mm + line_h * 0.9, label, size=size,
                       bold=True)
             body_top += line_h
         for i, ln in enumerate(getattr(block, "stem_lines", None) or []):
             if ln:
-                self.text(self.m, body_top + i * line_h
+                self.text(bx, body_top + i * line_h
                           + size * _PT_TO_MM * 0.9, ln, size=size)
         if block.seq is not None and block.seq not in self.seqs_drawn:
             self.seqs_drawn.append(block.seq)
@@ -319,6 +386,8 @@ class PaperPdfRenderer:
             if i:
                 self.c.showPage()
             self.draw_header(first_page=(i == 0))
+            self._draw_column_dividers()
+            self._draw_binding_line(first_page=(i == 0))
             for block in page.blocks:
                 if block.kind == "q_stems":
                     self.draw_q_stems(block)

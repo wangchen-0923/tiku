@@ -2065,7 +2065,7 @@ onBeforeUnmount(() => {
 
 .zf-entry__back {
   font-size: var(--zf-text-sm);
-  color: var(--zf-text-link);
+  color: var(--zf-brand);
   text-decoration: none;
 }
 
@@ -2199,7 +2199,7 @@ onBeforeUnmount(() => {
 
 .zf-pill.is-empty {
   color: var(--zf-text-tertiary);
-  background: var(--zf-bg-muted);
+  background: var(--zf-bg-subtle);
 }
 
 .zf-pill.is-filled {
@@ -2330,13 +2330,13 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  font-size: 13px;
+  font-size: var(--zf-text-sm);
 }
 
 /* ★ 改前划掉、改后加重：只靠颜色区分在投影/打印场景下会看不见。 */
 .zf-ai__hit {
   text-decoration: line-through;
-  color: var(--zf-danger);
+  color: var(--zf-danger-text);
   font-family: var(--zf-font-mono);
 }
 
@@ -2346,14 +2346,14 @@ onBeforeUnmount(() => {
 
 .zf-ai__new {
   color: var(--zf-brand);
-  font-weight: 600;
+  font-weight: var(--zf-weight-semibold);
   font-family: var(--zf-font-mono);
 }
 
 .zf-ai__kind {
-  font-size: 10px;
+  font-size: var(--zf-text-xs);
   padding: 0 5px;
-  border-radius: 6px;
+  border-radius: var(--zf-radius-md);
   line-height: 15px;
 }
 
@@ -2363,13 +2363,13 @@ onBeforeUnmount(() => {
 }
 
 .zf-ai__kind.is-content {
-  color: var(--zf-danger);
+  color: var(--zf-danger-text);
   background: var(--zf-danger-bg);
 }
 
 .zf-ai__reason {
   margin-top: 2px;
-  font-size: 11px;
+  font-size: var(--zf-text-xs);
   color: var(--zf-text-secondary);
 }
 
@@ -2382,9 +2382,9 @@ onBeforeUnmount(() => {
 
 .zf-ai__tip {
   margin-top: 6px;
-  font-size: 11px;
+  font-size: var(--zf-text-xs);
   color: var(--zf-text-secondary);
-  line-height: 1.5;
+  line-height: var(--zf-leading-normal);
 }
 
 /* ══════════════════════════════════════════════════════════
@@ -2397,7 +2397,7 @@ onBeforeUnmount(() => {
   margin-bottom: var(--zf-space-3);
   padding: var(--zf-space-3);
   border: 1px solid rgba(124, 58, 237, 0.28);
-  border-radius: var(--zf-radius-md, 10px);
+  border-radius: var(--zf-radius-md);
   background: rgba(124, 58, 237, 0.04);
 }
 
@@ -2409,13 +2409,13 @@ onBeforeUnmount(() => {
 }
 
 .zf-bulk__title {
-  font-size: 13px;
-  font-weight: 600;
+  font-size: var(--zf-text-sm);
+  font-weight: var(--zf-weight-semibold);
   color: var(--zf-text-primary);
 }
 
 .zf-bulk__stat {
-  font-size: 11px;
+  font-size: var(--zf-text-xs);
   color: var(--zf-text-secondary);
 }
 
@@ -2434,8 +2434,8 @@ onBeforeUnmount(() => {
 
 .zf-bulk__hint {
   margin: 6px 0 0;
-  font-size: 11px;
-  line-height: 1.5;
+  font-size: var(--zf-text-xs);
+  line-height: var(--zf-leading-normal);
   color: var(--zf-text-secondary);
 }
 
@@ -2461,8 +2461,8 @@ onBeforeUnmount(() => {
   background: none;
   cursor: pointer;
   text-align: left;
-  font-size: 12px;
-  font-weight: 600;
+  font-size: var(--zf-text-xs);
+  font-weight: var(--zf-weight-semibold);
   color: var(--zf-text-primary);
 }
 
@@ -2483,7 +2483,7 @@ onBeforeUnmount(() => {
   gap: 6px;
   padding: 5px 0 5px var(--zf-space-3);
   border-top: 1px solid var(--zf-border-subtle);
-  font-size: 12px;
+  font-size: var(--zf-text-xs);
 }
 
 /* ★ 过期与已处理都要「看起来不一样」，但方式不同：
@@ -2499,9 +2499,9 @@ onBeforeUnmount(() => {
 
 .zf-bulk__tag {
   flex: none;
-  font-size: 10px;
+  font-size: var(--zf-text-xs);
   padding: 0 5px;
-  border-radius: 6px;
+  border-radius: var(--zf-radius-md);
   line-height: 15px;
 }
 
@@ -2511,7 +2511,7 @@ onBeforeUnmount(() => {
 }
 
 .zf-bulk__tag.is-content {
-  color: var(--zf-danger);
+  color: var(--zf-danger-text);
   background: var(--zf-danger-bg);
 }
 
@@ -2529,18 +2529,18 @@ onBeforeUnmount(() => {
 }
 
 .zf-bulk__diff del {
-  color: var(--zf-danger);
+  color: var(--zf-danger-text);
 }
 
 .zf-bulk__diff ins {
   color: var(--zf-brand);
-  font-weight: 600;
+  font-weight: var(--zf-weight-semibold);
   text-decoration: none;
 }
 
 .zf-bulk__arrow {
   color: var(--zf-text-secondary);
-  margin: 0 4px;
+  margin: 0 var(--zf-space-1);
 }
 
 .zf-bulk__reason {
@@ -2549,22 +2549,22 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 11px;
+  font-size: var(--zf-text-xs);
 }
 
 .zf-bulk__state {
   flex: none;
-  font-size: 11px;
+  font-size: var(--zf-text-xs);
   color: var(--zf-text-secondary);
 }
 
 .zf-bulk__btn {
   flex: none;
-  padding: 0 8px;
-  font-size: 11px;
+  padding: 0 var(--zf-space-2);
+  font-size: var(--zf-text-xs);
   line-height: 20px;
   border: 1px solid var(--zf-border);
-  border-radius: 6px;
+  border-radius: var(--zf-radius-md);
   background: var(--zf-bg-surface);
   color: var(--zf-text-primary);
   cursor: pointer;
@@ -2582,7 +2582,7 @@ onBeforeUnmount(() => {
 
 .zf-bulk__empty {
   margin: 6px 0 0;
-  font-size: 11px;
+  font-size: var(--zf-text-xs);
   color: var(--zf-text-secondary);
 }
 
@@ -2611,9 +2611,9 @@ onBeforeUnmount(() => {
   width: 92px;
   height: 68px;
   border: 1px solid var(--zf-border);
-  border-radius: 4px;
+  border-radius: var(--zf-radius-sm);
   overflow: hidden;
-  background: var(--zf-bg-muted);
+  background: var(--zf-bg-subtle);
 }
 
 .zf-figs__item img {
@@ -2631,9 +2631,9 @@ onBeforeUnmount(() => {
   border: 0;
   padding: 0;
   line-height: 18px;
-  font-size: 13px;
+  font-size: var(--zf-text-sm);
   cursor: pointer;
-  color: #fff;
+  color: var(--zf-text-inverse);
   background: rgba(0, 0, 0, 0.45);
 }
 
@@ -2646,15 +2646,15 @@ onBeforeUnmount(() => {
   padding: 0 5px;
   border: 0;
   line-height: 18px;
-  font-size: 11px;
+  font-size: var(--zf-text-xs);
   cursor: pointer;
-  color: #fff;
-  background: rgba(183, 121, 31, 0.85);
+  color: var(--zf-text-inverse);
+  background: var(--zf-warning-solid);
 }
 
 /* 禁用原因用告警色，不用默认灰 —— 灰字看起来像「说明」，不像「不能点」 */
 .zf-field__tip.is-warn {
-  color: #b7791f;
+  color: var(--zf-warning-text);
 }
 
 .zf-entry__actions {
@@ -2678,7 +2678,7 @@ onBeforeUnmount(() => {
 }
 
 .zf-item-row:hover {
-  background: var(--zf-bg-muted);
+  background: var(--zf-bg-subtle);
 }
 
 .zf-item-row.is-active {

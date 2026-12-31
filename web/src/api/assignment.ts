@@ -29,6 +29,12 @@ export type AssignmentStatus =
   | 'PUBLISHED'
   | 'CLOSED'
   | 'ARCHIVED'
+
+/** 归档前置条件唯一事实源：已发布或已关闭的作业可归档 */
+export function canArchiveAssignment(status?: string | null): boolean {
+  return status === 'PUBLISHED' || status === 'CLOSED'
+}
+
 export type AnswerVisibility = 'AFTER_SUBMIT' | 'AFTER_GRADE' | 'NEVER'
 export type ScoreVisibility = 'TOTAL' | 'DETAIL' | 'NONE'
 
@@ -79,8 +85,12 @@ export interface AssignmentBrief {
    * 老师仍可在批改工作台逐生重批。
    */
   auto_grade_on_submit: boolean
+  handed_count?: number
+  total_students?: number
   created_at: string
   updated_at?: string
+  /** 后端下发的写权限判据（禁止前端再按 status 推断能否编辑） */
+  can_edit?: boolean
 }
 
 export interface SubmissionStats {
@@ -104,6 +114,7 @@ export interface AssignmentDetail extends AssignmentBrief {
   sheet_validation: SheetValidation | null
   /** ★ 学生扫码入口令牌。只有教师端详情才有 */
   publish_token: string
+  reviewed_at?: string | null
   updated_at: string
   /** ★ 只有 `GET /assignments/{id}/` 会带 `stats` */
   stats?: SubmissionStats
@@ -364,6 +375,18 @@ export const ASSIGNMENT_STATUS_LABEL: Record<string, string> = {
   PUBLISHED: '已发布',
   CLOSED: '已关闭',
   ARCHIVED: '已归档',
+}
+
+export const ANSWER_VISIBILITY_LABEL: Record<AnswerVisibility, string> = {
+  AFTER_GRADE: '批改后可见',
+  AFTER_SUBMIT: '交卷后立即见',
+  NEVER: '不公开答案',
+}
+
+export const SCORE_VISIBILITY_LABEL: Record<ScoreVisibility, string> = {
+  TOTAL: '仅看总分',
+  DETAIL: '总分与逐题得分',
+  NONE: '不公开成绩',
 }
 
 export const ASSIGNMENT_STATUS_TONE: Record<

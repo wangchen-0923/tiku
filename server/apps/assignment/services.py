@@ -590,15 +590,17 @@ class AssignmentService:
 
         sheet_validation = None
         if a.sheet_template_id:
-            # ★ 发布与作业页绑定走同一服务：校验 + 写试卷绑定 + 写作业字段。
+            # ★ 发布与作业页绑定走同一服务：先跑一次绑定（含校验 + 写试卷绑定），
+            #   再从结果取验证详情，避免同一次发布重复校验两遍。
             AssignmentService.bind_sheet(
                 org_id=org_id, assignment_id=a.id,
                 template_id=a.sheet_template_id, operator_id=operator_id,
             )
-            sheet_validation = AssignmentService._validate_sheet_binding(
+            from apps.sheet.services import BindingService
+
+            sheet_validation = BindingService.validate(
                 org_id=org_id, paper_id=a.paper_id,
-                sheet_template_id=a.sheet_template_id, require=True,
-            )
+                template_id=a.sheet_template_id)
         if a.start_at >= a.end_at:
             raise ValidationFailed(detail="任务时间窗非法（结束不晚于开始）")
 
@@ -904,7 +906,6 @@ class AssignmentService:
         a.status = AssignmentStatus.CLOSED
         a.save(update_fields=["status", "updated_at"])
 
-        stats = AssignmentService.submission_stats(org_id, assignment_id)
         audit_log.record_strict(
             A_ASSIGNMENT_CLOSE, a, operator_id,
             before=before, after={"status": a.status}, reason=reason,
@@ -1118,105 +1119,24 @@ class AssignmentService:
 
     @staticmethod
     def hand_in_stats(org_id: int, assignment_id: int) -> dict[str, int]:
-        """收交统计（教师看板 / 座位图层图例用）。
+        """收交统计（转发到 AssignmentSelector 单一事实源）。"""
+        from apps.assignment.selectors import AssignmentSelector
 
-        ★ 三个数必须一起给：已交 / 未交 / **未登记**。
-          只给「已交 N / 总 M」会把未登记的人算成未交，
-          而「还没点名」和「学生没交」是两件事。
-        """
-        from apps.common.constants import HandInStatus
-
-        rows = (
-            AssignmentStudent.objects.for_org(org_id)
-            .filter(assignment_id=assignment_id)
-            .values("status", "hand_in")
-        )
-        handed = missing = unknown = 0
-        for r in rows:
-            if r["status"] in (
-                AssignmentStudentStatus.SUBMITTED,
-                AssignmentStudentStatus.SCANNED,
-            ):
-                handed += 1
-            elif r["hand_in"] == HandInStatus.HANDED:
-                handed += 1
-            elif r["hand_in"] == HandInStatus.MISSING:
-                missing += 1
-            else:
-                unknown += 1
-        # 未绑定账号 = 名单里有这一行但没有学生 id（发布时没建身份行）。
-        # 这些人**无法登记收交**，界面要能说出来，否则老师会一直点不动。
-        unbound = (
-            AssignmentStudent.objects.for_org(org_id)
-            .filter(assignment_id=assignment_id, student_id__isnull=True)
-            .count()
-        )
-        return {
-            "total": handed + missing + unknown,
-            "handed": handed,
-            "missing": missing,
-            "unknown": unknown,
-            "unbound": unbound,
-        }
+        return AssignmentSelector.hand_in_stats(org_id, assignment_id)
 
     @staticmethod
     def hand_in_map(org_id: int, assignment_id: int) -> dict[int, str]:
-        """`{student_id: 已交/未交/未登记}` —— 座位收交图层上色用。
+        """`{student_id: 已交/未交/未登记}`（转发到 AssignmentSelector）。"""
+        from apps.assignment.selectors import AssignmentSelector
 
-        ★ 一次查询算出全部，不在前端逐人拼 `status` 与 `hand_in`：
-          拼接规则只允许存在 `effective_hand_in()` 一处。
-        """
-        from apps.common.constants import HandInStatus
-
-        out: dict[int, str] = {}
-        for r in (
-            AssignmentStudent.objects.for_org(org_id)
-            .filter(assignment_id=assignment_id)
-            .values("student_id", "status", "hand_in")
-        ):
-            sid = r["student_id"]
-            if sid is None:
-                continue
-            if r["status"] in (
-                AssignmentStudentStatus.SUBMITTED,
-                AssignmentStudentStatus.SCANNED,
-            ) or r["hand_in"] == HandInStatus.HANDED:
-                out[sid] = HandInStatus.HANDED
-            elif r["hand_in"] == HandInStatus.MISSING:
-                out[sid] = HandInStatus.MISSING
-            else:
-                out[sid] = HandInStatus.UNKNOWN
-        return out
+        return AssignmentSelector.hand_in_map(org_id, assignment_id)
 
     @staticmethod
     def missing_list(org_id: int, assignment_id: int) -> list[dict[str, str]]:
-        """未交名单（学号 + 姓名），供「复制发给课代表」。
+        """未交名单（转发到 AssignmentSelector）。"""
+        from apps.assignment.selectors import AssignmentSelector
 
-        ★★ 只含**明确未交**（`MISSING`）的人。
-          「未登记」不进名单 —— 老师没点名就不能把学生列进通报。
-          如果全班都还没登记，这个列表是空的，界面要说「还没登记收交」，
-          而不是显示「全部未交」。
-
-        ★ 用**发布时的身份快照**（`student_no/student_name`），不是名册现值：
-          名单会被复制出去发给课代表，必须是「这次作业的那个人」。
-        """
-        from apps.common.constants import HandInStatus
-
-        rows = (
-            AssignmentStudent.objects.for_org(org_id)
-            .filter(assignment_id=assignment_id)
-            .exclude(
-                status__in=[AssignmentStudentStatus.SUBMITTED,
-                            AssignmentStudentStatus.SCANNED]
-            )
-            .filter(hand_in=HandInStatus.MISSING)
-            .values("student_no", "student_name")
-            .order_by("student_no")
-        )
-        return [
-            {"student_no": r["student_no"] or "", "student_name": r["student_name"] or ""}
-            for r in rows
-        ]
+        return AssignmentSelector.missing_list(org_id, assignment_id)
 
     # ══════════════════════════════════════════════════════════
     #  一套卷子的进度时间线（P2）
@@ -1526,46 +1446,10 @@ class AssignmentService:
     # ══════════════════════════════════════════════════════════
     @staticmethod
     def submission_stats(org_id: int, assignment_id: int) -> dict[str, Any]:
-        """交卷统计。★ 教师看板用。"""
-        from django.db.models import Count
+        """交卷统计（转发到 AssignmentSelector 单一事实源）。"""
+        from apps.assignment.selectors import AssignmentSelector
 
-        rows = (
-            AssignmentStudent.objects.for_org(org_id)
-            .filter(assignment_id=assignment_id)
-            .values("status")
-            .annotate(n=Count("id"))
-        )
-        by_status = {r["status"]: r["n"] for r in rows}
-        total = sum(by_status.values())
-        submitted = (
-            by_status.get(AssignmentStudentStatus.SUBMITTED, 0)
-            + by_status.get(AssignmentStudentStatus.SCANNED, 0)
-            + by_status.get("GRADED", 0)
-        )
-        # ★ 已批改 / 待批改按 grading_state 统计（含人工录分进度）
-        graded = pending_grade = 0
-        try:
-            from apps.grading.selectors import GradingSelector
-
-            counts = GradingSelector.roster(
-                org_id, assignment_id).get("counts") or {}
-            graded = int(counts.get("graded") or 0)
-            pending_grade = int(counts.get("pending_grade") or 0)
-        except Exception:      # noqa: BLE001 —— 统计失败不阻断详情
-            graded = pending_grade = 0
-        return {
-            "total": total,
-            "by_status": by_status,
-            "submitted": submitted,
-            "absent": by_status.get(AssignmentStudentStatus.ABSENT, 0),
-            "pending": total - submitted - by_status.get(
-                AssignmentStudentStatus.ABSENT, 0
-            ),
-            #: ★ 规格 3.2：四个可点击数字
-            "graded": graded,
-            "pending_grade": pending_grade,
-            "submitted_ratio": round(submitted / total, 4) if total else 0.0,
-        }
+        return AssignmentSelector.submission_stats(org_id, assignment_id)
 
     # ══════════════════════════════════════════════════════════
     #  学生侧：进入与提交
@@ -1735,37 +1619,49 @@ class AssignmentService:
                     detail="乱序只能在草稿且未绑定答题卡时修改；"
                            "绑卡后逐生顺序已冻结")
 
-        if "sheet_template_id" in changes:
+        has_sheet_change = "sheet_template_id" in changes
+        new_sheet_id = changes.get("sheet_template_id")
+        if has_sheet_change:
             if a.status != AssignmentStatus.DRAFT:
                 raise ValidationFailed(
                     detail="任务已发布，不能再改绑答题卡（已印出的卡依赖它）；"
                            "请重建任务")
+            # ★★ 必须先判锁定再改库：此前直接把新 sheet_template_id 写进库再调 bind_sheet，
+            #   导致 bind_sheet 里 `a.sheet_template_id != template_id` 恒假，409 锁定被完全绕过。
+            if a.sheet_template_id and new_sheet_id != a.sheet_template_id:
+                AssignmentService.assert_sheet_bind_mutable(org_id, a)
             new_shuffle_q = bool(changes.get(
                 "shuffle_questions", a.shuffle_questions))
             new_shuffle_o = bool(changes.get(
                 "shuffle_options", a.shuffle_options))
-            if changes.get("sheet_template_id") and (
-                    new_shuffle_q or new_shuffle_o):
+            if new_sheet_id and (new_shuffle_q or new_shuffle_o):
                 raise ValidationFailed(detail=SHUFFLE_SCAN_BLOCK)
             AssignmentService._validate_sheet_binding(
                 org_id=org_id, paper_id=a.paper_id,
-                sheet_template_id=changes.get("sheet_template_id"),
+                sheet_template_id=new_sheet_id,
             )
 
-        for key, value in changes.items():
+        # ★ 非空新卡交给 bind_sheet 原子写入（含考号位数校验与绑定记录）；
+        #   这里不提前覆盖 a.sheet_template_id，否则 bind_sheet 无法识别「换卡」。
+        direct_changes = {
+            k: v for k, v in changes.items()
+            if not (k == "sheet_template_id" and v is not None)
+        }
+        for key, value in direct_changes.items():
             setattr(a, key, value)
         if a.start_at >= a.end_at:
             raise ValidationFailed(
                 detail="结束时间必须晚于开始时间（时间窗左闭右开）")
 
-        a.save(update_fields=[*changes.keys(), "updated_at"])
-        if changes.get("sheet_template_id"):
-            # ★ 与新建作业同一服务：校验 + upsert 试卷绑定 + 写作业字段。
+        if direct_changes:
+            a.save(update_fields=[*direct_changes.keys(), "updated_at"])
+        if new_sheet_id is not None:
             AssignmentService.bind_sheet(
                 org_id=org_id, assignment_id=a.id,
-                template_id=int(changes["sheet_template_id"]),
+                template_id=int(new_sheet_id),
                 operator_id=operator_id,
             )
+            a.refresh_from_db()
         after = {k: _jsonable(getattr(a, k)) for k in changes}
 
         audit_log.record_strict(

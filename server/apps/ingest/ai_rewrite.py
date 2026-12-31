@@ -1061,6 +1061,9 @@ def apply_suggestion(
             return {"ok": False, "code": blocked}
         target["stem_text"] = text
     elif kind == "explanation":
+        from apps.questionbank.explain_service import clean_explanation_markdown
+
+        text = clean_explanation_markdown(text)
         before = str(view.get("explanation") or "")
         blocked = check_rewrite(before, text) if before else (
             CODE_EMPTY if not text.strip() else None)
@@ -1099,6 +1102,12 @@ def apply_suggestion(
             return {"ok": False, "code": CODE_BAD_PAYLOAD}
         target["answer"] = parsed
         target["answer_raw"] = text
+        # ★ 已有答案后，立即清理顶层残留的 ANSWER_MISSING 告警，避免「填了还提示未填写」
+        if raw.get("warnings"):
+            raw["warnings"] = [
+                w for w in raw["warnings"]
+                if not str(w).startswith("ANSWER_MISSING")
+            ]
         # ★ 格式规范不改「答案是谁给的」：原来标着 `ANSWER_FILE` 的，
         #   规范完还是那份答案册来的。只有从无到有才算 AI 给的。
         if not format_only:

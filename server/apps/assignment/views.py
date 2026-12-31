@@ -22,9 +22,12 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 import logging
 
 from django.db import transaction
+from django.db.models import Count
+from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.request import Request
@@ -32,6 +35,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.assignment.models import Assignment, AssignmentStudent
+from apps.assignment.selectors import AssignmentSelector
 from apps.assignment.serializers import (
     HandInSerializer,
     AssignmentCloseSerializer,
@@ -56,6 +60,8 @@ from apps.common.pagination import StandardPagination
 from apps.common.scoping import (
     assert_classroom_manage,
     assert_classroom_scope,
+    assert_content_readable,
+    assert_content_writable,
     scope_assets,
 )
 from apps.common.permissions import IsTeacherAccount
@@ -77,10 +83,21 @@ def _org_id(request: Request) -> int:
 
 
 def _must_get(org_id: int, assignment_id: int) -> Assignment:
-    a = Assignment.objects.for_org(org_id).filter(
-        pk=assignment_id).select_related("paper", "classroom").first()
+    a = AssignmentSelector.get_assignment(org_id, assignment_id)
     if a is None:
         raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="任务不存在")
+    return a
+
+
+def _must_get_readable(request: Request, org_id: int, assignment_id: int) -> Assignment:
+    a = _must_get(org_id, assignment_id)
+    assert_content_readable(request.user, a, what="该作业")
+    return a
+
+
+def _must_get_writable(request: Request, org_id: int, assignment_id: int) -> Assignment:
+    a = _must_get(org_id, assignment_id)
+    assert_content_writable(request.user, a, what="该作业")
     return a
 
 
@@ -97,45 +114,40 @@ class AssignmentListCreateView(APIView):
     def get(self, request: Request) -> Response:
         org_id = _org_id(request)
         q = request.query_params
-        qs = Assignment.objects.for_org(org_id).select_related(
-            "paper", "classroom")
-        if q.get("status"):
-            qs = qs.filter(status=q["status"])
-        if q.get("classroom_id"):
-            qs = qs.filter(classroom_id=int(q["classroom_id"]))
-        if q.get("paper_id"):
-            qs = qs.filter(paper_id=int(q["paper_id"]))
-        keyword = (q.get("keyword") or "").strip()
-        if keyword:
-            qs = qs.filter(title__icontains=keyword)
-        # ★ 作业是教师亲手布置的，**没有「公共作业」这回事** ——
-        #   教师只看自己布置的；学校账户看本校全部（检查进度）。
-        # ★ 2026-11-22：这里原来调 `scope_owned_or_public`，与本注释自相矛盾
-        #   （那个函数会额外放行「学校账户建的」与「无主的」作业）。
-        #   换成 `scope_queryset` 才是注释描述的行为。
-        # ★★ D1（2026-11-23 复核补做）：默认**只看自己**布置的作业，
-        #   管理员也一样。原来走 `scope_queryset`，ORG_ALL 放行本校全部，
-        #   admin 的作业列表混着全校的作业。
-        #   要看某位教师的作业走资产管理页（`?owner_id=`）。
-        qs = scope_assets(qs, request.user, owner_id=q.get("owner_id"))
-        qs = qs.order_by("-id")
+        qs = AssignmentSelector.list_assignments(
+            org_id,
+            user=request.user,
+            status=q.get("status") or None,
+            classroom_id=int(q["classroom_id"]) if q.get("classroom_id") else None,
+            paper_id=int(q["paper_id"]) if q.get("paper_id") else None,
+            keyword=q.get("keyword") or "",
+            owner_id=q.get("owner_id"),
+        )
 
         paginator = StandardPagination()
         page = paginator.paginate_queryset(qs, request, view=self)
+        aids = [a.id for a in page]
+        hand_in_counts = AssignmentSelector.hand_in_counts_for_assignments(org_id, aids)
         return paginator.get_paginated_response(
-            AssignmentListSerializer(page, many=True).data)
+            AssignmentListSerializer(
+                page,
+                many=True,
+                context={"request": request, "hand_in_counts": hand_in_counts},
+            ).data
+        )
 
     def post(self, request: Request) -> Response:
         org_id = _org_id(request)
         s = AssignmentCreateSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         v = s.validated_data
-        # ★★ 只能给自己建的班发作业。
-        #   不校验的话，教师 A 传一个别人的 classroom_id 就能把作业
-        #   发到 B 的班里 —— 而作业是「教师只看自己数据」里最敏感的一类：
-        #   它带着学生名单、成绩、批改结果。列表收窄了、创建却不校验，
-        #   等于只锁了前门。
+        # ★★ 只能给自己建的班发作业，且只能使用自己有权查看的试卷。
         assert_classroom_manage(request.user, v["classroom_id"], what="该班级")
+        from apps.paper.models import Paper
+
+        paper = Paper.objects.for_org(org_id).filter(pk=v["paper_id"]).first()
+        if paper is not None:
+            assert_content_readable(request.user, paper, what="该试卷")
         a = AssignmentService.create_assignment(
             org_id=org_id,
             paper_id=v["paper_id"],
@@ -155,7 +167,7 @@ class AssignmentListCreateView(APIView):
             created_by_id=request.user.id,
         )
         return created(AssignmentDetailSerializer(
-            _must_get(org_id, a.id)).data)
+            _must_get(org_id, a.id), context={"request": request}).data)
 
 
 class AssignmentDetailView(APIView):
@@ -165,8 +177,8 @@ class AssignmentDetailView(APIView):
 
     def get(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        a = _must_get(org_id, pk)
-        data = AssignmentDetailSerializer(a).data
+        a = _must_get_readable(request, org_id, pk)
+        data = AssignmentDetailSerializer(a, context={"request": request}).data
         data["stats"] = AssignmentService.submission_stats(org_id, pk)
         return ok(data)
 
@@ -178,7 +190,7 @@ class AssignmentDetailView(APIView):
           乱序已逐生冻结，换卷换班等于换一场考试。
         """
         org_id = _org_id(request)
-        _must_get(org_id, pk)
+        _must_get_writable(request, org_id, pk)
         s = AssignmentUpdateSerializer(data=request.data or {})
         s.is_valid(raise_exception=True)
         a = AssignmentService.update_settings(
@@ -186,7 +198,8 @@ class AssignmentDetailView(APIView):
             changes=dict(s.validated_data),
             operator_id=request.user.id,
         )
-        data = AssignmentDetailSerializer(a).data
+        data = AssignmentDetailSerializer(
+            _must_get(org_id, a.id), context={"request": request}).data
         data["stats"] = AssignmentService.submission_stats(org_id, pk)
         return ok(data, message="设置已保存")
 
@@ -198,6 +211,7 @@ class AssignmentBindSheetView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
+        _must_get_writable(request, org_id, pk)
         tid = request.data.get("template_id") or request.data.get(
             "sheet_template_id")
         try:
@@ -209,7 +223,7 @@ class AssignmentBindSheetView(APIView):
             operator_id=request.user.id,
         )
         a = _must_get(org_id, pk)
-        data = AssignmentDetailSerializer(a).data
+        data = AssignmentDetailSerializer(a, context={"request": request}).data
         data["stats"] = AssignmentService.submission_stats(org_id, pk)
         return ok(data, message="答题卡已绑定")
 
@@ -226,7 +240,7 @@ class AssignmentPublishView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        _must_get(org_id, pk)
+        _must_get_writable(request, org_id, pk)
         s = AssignmentPublishSerializer(data=request.data or {})
         s.is_valid(raise_exception=True)
         res = AssignmentService.publish(
@@ -246,7 +260,7 @@ class AssignmentCloseView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        _must_get(org_id, pk)
+        _must_get_writable(request, org_id, pk)
         s = AssignmentCloseSerializer(data=request.data or {})
         s.is_valid(raise_exception=True)
         a = AssignmentService.close(
@@ -254,7 +268,12 @@ class AssignmentCloseView(APIView):
             operator_id=request.user.id,
             reason=s.validated_data.get("reason", ""),
         )
-        return ok(AssignmentDetailSerializer(a).data, message="已关闭")
+        return ok(
+            AssignmentDetailSerializer(
+                _must_get(org_id, a.id), context={"request": request}
+            ).data,
+            message="已关闭",
+        )
 
 
 class AssignmentArchiveView(APIView):
@@ -264,10 +283,15 @@ class AssignmentArchiveView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        _must_get(org_id, pk)
+        _must_get_writable(request, org_id, pk)
         a = AssignmentService.archive(
             org_id=org_id, assignment_id=pk, operator_id=request.user.id)
-        return ok(AssignmentDetailSerializer(a).data, message="已归档")
+        return ok(
+            AssignmentDetailSerializer(
+                _must_get(org_id, a.id), context={"request": request}
+            ).data,
+            message="已归档",
+        )
 
 
 class AssignmentDeleteView(APIView):
@@ -277,7 +301,7 @@ class AssignmentDeleteView(APIView):
 
     def delete(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        _must_get(org_id, pk)
+        _must_get_writable(request, org_id, pk)
         AssignmentService.delete_draft(
             org_id=org_id, assignment_id=pk, operator_id=request.user.id)
         return ok({"id": pk}, message="草稿作业已删除")
@@ -292,7 +316,7 @@ class AssignmentScanCardsView(APIView):
         from apps.omr.selectors import ScanCardSelector
 
         org_id = _org_id(request)
-        _must_get(org_id, pk)
+        _must_get_readable(request, org_id, pk)
         return ok(ScanCardSelector.assignment_scan_cards(org_id, pk))
 
 
@@ -309,18 +333,16 @@ class AssignmentStudentsView(APIView):
 
     def get(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        _must_get(org_id, pk)
-        qs = AssignmentStudent.objects.for_org(org_id).filter(
-            assignment_id=pk
-        ).select_related("student").order_by("student_no", "id")
-        if request.query_params.get("status"):
-            qs = qs.filter(status=request.query_params["status"])
+        _must_get_readable(request, org_id, pk)
+        qs = AssignmentSelector.list_assignment_students(
+            org_id, pk, status=request.query_params.get("status") or None
+        )
 
         # ★ 学号与姓名**直接来自 `assignment_student` 的身份快照**
         #   （2026-10-16 修）：原来学号要去名册表按 `student_id` 取，
         #   而未绑账号的学生 `student_id` 为空 → 整列空白。
         paginator = StandardPagination()
-        page = paginator.paginate_queryset(list(qs), request, view=self)
+        page = paginator.paginate_queryset(qs, request, view=self)
         return paginator.get_paginated_response(
             AssignmentStudentSerializer(page, many=True).data)
 
@@ -338,9 +360,8 @@ class AssignmentStudentDetailView(APIView):
 
     def get(self, request: Request, pk: int, sid: int) -> Response:
         org_id = _org_id(request)
-        _must_get(org_id, pk)
-        row = AssignmentStudent.objects.for_org(org_id).filter(
-            assignment_id=pk, student_id=sid).select_related("student").first()
+        _must_get_readable(request, org_id, pk)
+        row = AssignmentSelector.get_assignment_student(org_id, pk, sid)
         if row is None:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND,
                           detail="该学生不在本任务名单里")
@@ -360,7 +381,7 @@ class MarkAbsentView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        _must_get(org_id, pk)
+        _must_get_writable(request, org_id, pk)
         s = MarkAbsentSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         n = AssignmentService.mark_absent(
@@ -389,7 +410,7 @@ class HandInView(APIView):
 
     def get(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        _must_get(org_id, pk)
+        _must_get_readable(request, org_id, pk)
         return ok({
             "stats": AssignmentService.hand_in_stats(org_id, pk),
             "map": {
@@ -401,7 +422,7 @@ class HandInView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        _must_get(org_id, pk)
+        _must_get_writable(request, org_id, pk)
         s = HandInSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         res = AssignmentService.set_hand_in(
@@ -433,7 +454,7 @@ class AssignmentProgressView(APIView):
 
     def get(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        _must_get(org_id, pk)
+        _must_get_readable(request, org_id, pk)
         return ok(AssignmentService.progress_timeline(org_id, pk))
 
 
@@ -444,7 +465,7 @@ class MarkReviewedView(APIView):
 
     def post(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        _must_get(org_id, pk)
+        _must_get_writable(request, org_id, pk)
         reviewed = bool((request.data or {}).get("reviewed", True))
         res = AssignmentService.mark_reviewed(
             org_id=org_id, assignment_id=pk, reviewed=reviewed,
@@ -719,6 +740,14 @@ class StudentSubmitView(APIView):
                 ErrorCode.ASSIGNMENT_ALREADY_SUBMITTED,
                 detail="你已交卷，不能重复提交",
             )
+        now = timezone.now()
+        # ★ 给正在作答的学生 60 秒网络宽限（仅在截止边界之后，不提前放行开考前）
+        in_window = a.start_at <= now < (a.end_at + timedelta(seconds=60))
+        if not in_window and not a.allow_late:
+            raise ZfError(
+                ErrorCode.ASSIGNMENT_WINDOW_CLOSED,
+                detail="已超过作答截止时间，无法提交（如需补交请联系老师开启允许迟交）",
+            )
 
         s = StudentSubmitSerializer(data=request.data or {})
         s.is_valid(raise_exception=True)
@@ -735,13 +764,14 @@ class StudentSubmitView(APIView):
                     "labels": [str(x).upper() for x in (ans.get("labels") or [])],
                     "blanks": [str(x) for x in (ans.get("blanks") or [])],
                     "subs": dict(ans.get("subs") or {}),
+                    "text": str(ans.get("text") or ""),
                 }
                 elapsed = int(ans.get("elapsed_ms") or 0)
                 with transaction.atomic():
                     if is_final:
                         # ★★ final=true 才写正式作答记录。
                         #   走 `record_online`：它内部完成乱序还原，且同时支持
-                        #   选项题、填空题与整题（调用方只给卷面题号）。
+                        #   选项题、填空题、独立主观题与整题（调用方只给卷面题号）。
                         ResponseService.record_online(
                             org_id=a.org_id, assignment_id=a.id,
                             student_id=row.student_id,
@@ -749,6 +779,7 @@ class StudentSubmitView(APIView):
                             marked_labels=payload["labels"],
                             blanks=payload["blanks"],
                             subs=payload["subs"],
+                            text=payload["text"],
                             source="ONLINE",
                             elapsed_ms=elapsed,
                         )
@@ -827,6 +858,191 @@ class StudentSubmitView(APIView):
                     else f"草稿已保存（{saved} 题）"))
 
 
+class StudentFigureContentView(APIView):
+    """`GET /api/v1/s/{publish_token}/figures/{asset_id}/` 学生端安全取图。
+
+    ★ 鉴权 + 白名单：必须带有效 `X-Session-Token`，且 `asset_id` 必须属于
+      本作业试卷快照引用的题干图或选项图；否则返回 404。
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes: list = []
+
+    def get(self, request: Request, publish_token: str, asset_id: int) -> HttpResponse:
+        a = _resolve_by_publish_token(publish_token)
+        row = _require_session(request, a)
+        if row is None:
+            raise ZfError(ErrorCode.AUTH_TOKEN_EXPIRED, detail="请先绑定身份")
+
+        from apps.media.models import Asset
+        from apps.media.services import MediaService
+        from apps.paper.models import PaperItem
+
+        allowed_ids: set[int] = set()
+        for snap in (
+            PaperItem.objects.for_org(a.org_id)
+            .filter(paper_id=a.paper_id)
+            .values_list("snapshot_json", flat=True)
+        ):
+            s = snap or {}
+            for img in snapshot_images(s):
+                aid = img.get("asset_id")
+                if aid is not None:
+                    allowed_ids.add(int(aid))
+            for opt in (s.get("options") or []):
+                if isinstance(opt, dict) and opt.get("image_asset_id") is not None:
+                    allowed_ids.add(int(opt["image_asset_id"]))
+            for sq in (s.get("sub_questions") or []):
+                if not isinstance(sq, dict):
+                    continue
+                for opt in (sq.get("options") or []):
+                    if isinstance(opt, dict) and opt.get("image_asset_id") is not None:
+                        allowed_ids.add(int(opt["image_asset_id"]))
+
+        if int(asset_id) not in allowed_ids:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="配图不存在")
+
+        asset = Asset.objects.for_org(a.org_id).filter(pk=asset_id).first()
+        if asset is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="配图不存在")
+
+        data = MediaService.read_bytes(org_id=a.org_id, asset_id=int(asset_id))
+        resp = HttpResponse(data, content_type=asset.mime or "application/octet-stream")
+        resp["Cache-Control"] = "private, max-age=300"
+        resp["Content-Length"] = str(len(data))
+        return resp
+
+
+class StudentResultView(APIView):
+    """`GET /api/v1/s/{publish_token}/result/` 学生交卷后按可见性规则看结果。"""
+
+    permission_classes = [AllowAny]
+    authentication_classes: list = []
+
+    def get(self, request: Request, publish_token: str) -> Response:
+        a = _resolve_by_publish_token(publish_token)
+        row = _require_session(request, a)
+        if row is None:
+            raise ZfError(ErrorCode.AUTH_TOKEN_EXPIRED, detail="请先绑定身份")
+        if not row.has_submitted:
+            raise ZfError(
+                ErrorCode.COMMON_INVALID_STATE_TRANSITION,
+                detail="尚未交卷，不能查看结果",
+            )
+
+        from apps.common.constants import SCORE_FINAL_STATES
+        from apps.grading.models import ScoreResult
+        from apps.paper.models import PaperItem
+        from apps.questionbank.answer_text import answer_text_of
+        from apps.response.models import StudentTotalScore
+
+        ordering = _ordering_for(a, row)
+        items_by_id = {
+            it.id: it
+            for it in PaperItem.objects.for_org(a.org_id)
+            .filter(paper_id=a.paper_id)
+            .select_related("question")
+        }
+        scores_by_pid = {
+            sr.paper_item_id: sr
+            for sr in ScoreResult.objects.for_org(a.org_id).filter(
+                assignment=a, student_id=row.student_id
+            )
+        }
+        total_row = StudentTotalScore.objects.for_org(a.org_id).filter(
+            assignment=a, student_id=row.student_id
+        ).first()
+
+        item_ids = list(ordering.question_order)
+        graded_done = bool(item_ids) and all(
+            (sr := scores_by_pid.get(pid)) is not None
+            and str(sr.state) in SCORE_FINAL_STATES
+            for pid in item_ids
+        )
+
+        score_vis = str(a.score_visibility)
+        ans_vis = str(a.answer_visibility)
+        show_score = score_vis in ("TOTAL", "DETAIL")
+        show_score_detail = score_vis == "DETAIL"
+        show_answer = (ans_vis == "AFTER_SUBMIT") or (
+            ans_vis == "AFTER_GRADE" and graded_done
+        )
+
+        summary = None
+        if show_score:
+            max_total = sum(
+                (float(items_by_id[pid].score) for pid in item_ids if pid in items_by_id),
+                0.0,
+            )
+            if total_row is not None and (graded_done or total_row.graded_at is not None):
+                summary = {
+                    "pending_grade": False,
+                    "total_score": str(total_row.total_score),
+                    "max_score": str(round(max_total, 2)),
+                    "passed": total_row.passed,
+                    "correct_count": total_row.correct_count,
+                    "wrong_count": total_row.wrong_count,
+                    "blank_count": total_row.blank_count,
+                }
+            else:
+                summary = {
+                    "pending_grade": True,
+                    "total_score": None,
+                    "max_score": str(round(max_total, 2)),
+                    "passed": None,
+                    "correct_count": 0,
+                    "wrong_count": 0,
+                    "blank_count": 0,
+                }
+
+        items: list[dict] = []
+        if show_score_detail or show_answer:
+            for idx, pid in enumerate(item_ids, 1):
+                it = items_by_id.get(pid)
+                if it is None:
+                    continue
+                snap = it.snapshot_json or {}
+                q = it.question
+                q_type = str(snap.get("type") or q.type)
+                entry: dict = {
+                    "sheet_seq": idx,
+                    "type": q_type,
+                    "max_score": str(it.score),
+                    "stem_text": str(snap.get("stem_text") or q.stem_text or ""),
+                }
+                if show_score_detail:
+                    sr = scores_by_pid.get(pid)
+                    entry["score"] = str(sr.score) if sr is not None else None
+                    entry["is_correct"] = sr.is_correct if sr is not None else None
+                    entry["state"] = str(sr.state) if sr is not None else "PENDING"
+                if show_answer:
+                    subs = snap.get("sub_questions") or []
+                    if subs:
+                        entry["answer_text"] = "；".join(
+                            f"({sq.get('no')}) {answer_text_of(str(sq.get('qtype') or ''), sq.get('answer') or {})}"
+                            for sq in subs if isinstance(sq, dict)
+                        )
+                    else:
+                        entry["answer_text"] = answer_text_of(
+                            q_type, snap.get("answer") or q.answer or {}
+                        )
+                    entry["explanation_text"] = str(
+                        snap.get("explanation_text") or q.explanation_text or ""
+                    )
+                items.append(entry)
+
+        return ok({
+            "score_visibility": score_vis,
+            "answer_visibility": ans_vis,
+            "graded_done": graded_done,
+            "show_score": show_score,
+            "show_score_detail": show_score_detail,
+            "show_answer": show_answer,
+            "summary": summary,
+            "items": items,
+        })
+
+
 # ── 学生端辅助 ──
 
 
@@ -854,12 +1070,17 @@ def _match_student(
     from apps.accounts.services import StudentIdentityService
     from apps.org.models import ClassroomStudent
 
-    qs = ClassroomStudent.objects.for_org(org_id).filter(
-        classroom_id=classroom_id, student_no=str(student_no).strip())
-    if name.strip():
-        qs = qs.filter(name=str(name).strip())
-    row = qs.first()
+    row = ClassroomStudent.objects.for_org(org_id).filter(
+        classroom_id=classroom_id, student_no=str(student_no).strip()
+    ).first()
     if row is None:
+        return None
+
+    # ★ 双因子强制校验：只要名册记录有姓名，前端传入的姓名必须非空且严格匹配，
+    #   防止只凭学号绕过前端校验替他人答题。
+    expected_name = (row.name or "").strip()
+    given_name = (name or "").strip()
+    if expected_name and given_name != expected_name:
         return None
 
     if row.student_id is None:

@@ -1,0 +1,19 @@
+{
+  "updatedAt": "2026-12-31T02:41:00.451Z",
+  "exemptFiles": [
+    "src/styles/tokens.css",
+    "src/styles/element-theme.css",
+    "src/styles/reset.css"
+  ],
+  "exemptFontSizeFiles": [
+    "src/components/SheetPreview.vue"
+  ],
+  "counts": {
+    "hexColors": 387,
+    "fontSizePx": 366,
+    "borderRadiusPx": 103,
+    "inlineStyles": 342,
+    "deepSelectors": 91,
+    "customMetricClasses": 0
+  }
+}

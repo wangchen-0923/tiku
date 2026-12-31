@@ -27,17 +27,22 @@ from django.db import transaction
 
 from apps.audit.models import AuditAction
 from apps.audit.services import audit_log
+from apps.common.constants import QuestionType
 from apps.common.exceptions import ErrorCode, ZfError
 from apps.knowledge.models import Course, KnowledgeNode
 from apps.media.models import Asset
 
 from .models import (
     DEFAULT_SPEC_RULES,
+    ExamFolder,
     ExamItem,
+    ExamItemFigure,
+    ExamItemNode,
     ExamPaper,
     ExamProofreadSuggestion,
     ExamSpec,
     ExamSuggestionStatus,
+    ExamType,
 )
 
 logger = logging.getLogger(__name__)
@@ -48,6 +53,289 @@ def _course_or_404(org_id: int, course_id: int) -> Course:
     if course is None:
         raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="课程不存在")
     return course
+
+
+def _normalize_ingest_answer(raw: dict[str, Any]) -> str:
+    """把导题 raw_segment 里的答案结构归一为真题库 answer_text。"""
+    ans = raw.get("answer")
+    if isinstance(ans, dict):
+        if ans.get("choice"):
+            return str(ans["choice"]).strip().upper()
+        if ans.get("choices"):
+            return "".join(str(c).strip().upper() for c in ans["choices"] if c)
+        if "value" in ans and ans["value"] is not None:
+            val = ans["value"]
+            if isinstance(val, bool) or raw.get("qtype") == QuestionType.TRUE_FALSE:
+                return "对" if val in (True, "true", "True", "对", "T") else "错"
+            if isinstance(val, list):
+                return "".join(str(c).strip() for c in val if c)
+            return str(val).strip()
+        if ans.get("blanks"):
+            return "；".join(str(b).strip() for b in ans["blanks"] if str(b).strip())
+        if ans.get("text"):
+            return str(ans["text"]).strip()
+    elif isinstance(ans, list):
+        return "".join(str(c).strip() for c in ans if c)
+    elif ans not in (None, ""):
+        return str(ans).strip()
+    return str(raw.get("answer_raw") or "").strip()
+
+
+def _folder_or_400(org_id: int, folder_id: int) -> ExamFolder:
+    folder = ExamFolder.objects.for_org(org_id).filter(pk=folder_id).first()
+    if folder is None:
+        raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR, detail="文件夹不存在")
+    return folder
+
+
+class ExamFolderService:
+    """真题文件夹树（机构内，最多 5 级，安全删除不删真题卷）。"""
+
+    MAX_DEPTH = 5
+
+    @staticmethod
+    def must_get(org_id: int, folder_id: int) -> ExamFolder:
+        folder = ExamFolder.objects.for_org(org_id).filter(pk=folder_id).first()
+        if folder is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="文件夹不存在")
+        return folder
+
+    @staticmethod
+    def _depth_of(folders_by_id: dict[int, ExamFolder], folder_id: int) -> int:
+        depth = 0
+        cur_id: int | None = folder_id
+        seen: set[int] = set()
+        while cur_id is not None and cur_id in folders_by_id and cur_id not in seen:
+            seen.add(cur_id)
+            depth += 1
+            cur_id = folders_by_id[cur_id].parent_id
+        return depth
+
+    @staticmethod
+    def _subtree_height(children_map: dict[int | None, list[ExamFolder]], folder_id: int) -> int:
+        kids = children_map.get(folder_id) or []
+        if not kids:
+            return 1
+        return 1 + max(ExamFolderService._subtree_height(children_map, k.id) for k in kids)
+
+    @staticmethod
+    def descendant_ids(org_id: int, folder_id: int) -> list[int]:
+        ExamFolderService.must_get(org_id, folder_id)
+        rows = list(ExamFolder.objects.for_org(org_id).values_list("id", "parent_id"))
+        children_map: dict[int | None, list[int]] = {}
+        for fid, pid in rows:
+            children_map.setdefault(pid, []).append(fid)
+        out: list[int] = []
+        stack = [folder_id]
+        seen: set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            out.append(cur)
+            stack.extend(children_map.get(cur) or [])
+        return out
+
+    @staticmethod
+    def tree(
+        *,
+        org_id: int,
+        course_id: int | None = None,
+        exam_type: str | None = None,
+    ) -> dict[str, Any]:
+        from django.db.models import Count
+
+        folders = list(ExamFolder.objects.for_org(org_id).order_by("sort_order", "id"))
+        folders_by_id = {f.id: f for f in folders}
+
+        pqs = ExamPaper.objects.for_org(org_id)
+        if course_id:
+            pqs = pqs.filter(course_id=course_id)
+        if exam_type:
+            pqs = pqs.filter(exam_type=exam_type)
+
+        counts_by_folder: dict[int | None, int] = {}
+        for row in pqs.values("folder_id").annotate(cnt=Count("id")):
+            counts_by_folder[row["folder_id"]] = int(row["cnt"] or 0)
+
+        children_map: dict[int | None, list[ExamFolder]] = {}
+        for f in folders:
+            pid = f.parent_id if f.parent_id in folders_by_id else None
+            children_map.setdefault(pid, []).append(f)
+
+        flat: list[dict[str, Any]] = []
+
+        def build_node(f: ExamFolder, depth: int, prefix: str) -> dict[str, Any]:
+            direct_cnt = counts_by_folder.get(f.id, 0)
+            path = f"{prefix} / {f.name}" if prefix else f.name
+            flat_entry = {
+                "id": f.id,
+                "name": f.name,
+                "parent_id": f.parent_id,
+                "sort_order": f.sort_order,
+                "depth": depth,
+                "path": path,
+                "paper_count": direct_cnt,
+            }
+            flat.append(flat_entry)
+            child_nodes = [
+                build_node(c, depth + 1, path)
+                for c in (children_map.get(f.id) or [])
+            ]
+            total_cnt = direct_cnt + sum(c["total_paper_count"] for c in child_nodes)
+            return {
+                "id": f.id,
+                "name": f.name,
+                "parent_id": f.parent_id,
+                "sort_order": f.sort_order,
+                "paper_count": direct_cnt,
+                "total_paper_count": total_cnt,
+                "children": child_nodes,
+            }
+
+        tree_nodes = [build_node(root, 1, "") for root in (children_map.get(None) or [])]
+        all_count = sum(counts_by_folder.values())
+        unfiled_count = counts_by_folder.get(None, 0)
+        return {
+            "all_count": all_count,
+            "unfiled_count": unfiled_count,
+            "tree": tree_nodes,
+            "flat": flat,
+        }
+
+    @staticmethod
+    def _assert_sibling_unique(
+        *, org_id: int, parent_id: int | None, name: str, exclude_pk: int | None = None,
+    ) -> None:
+        qs = ExamFolder.objects.for_org(org_id).filter(parent_id=parent_id, name=name)
+        if exclude_pk:
+            qs = qs.exclude(pk=exclude_pk)
+        if qs.exists():
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail=f"同级目录下已存在「{name}」文件夹",
+            )
+
+    @staticmethod
+    @transaction.atomic
+    def create(
+        *,
+        org_id: int,
+        name: str,
+        parent_id: int | None = None,
+        sort_order: int = 0,
+    ) -> ExamFolder:
+        clean = str(name or "").strip()
+        if not clean:
+            raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR, detail="文件夹名称不能为空")
+        if len(clean) > 80:
+            raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR, detail="文件夹名称不能超过 80 字")
+
+        if parent_id is not None:
+            _folder_or_400(org_id, parent_id)
+            folders_by_id = {
+                f.id: f for f in ExamFolder.objects.for_org(org_id)
+            }
+            if ExamFolderService._depth_of(folders_by_id, parent_id) >= ExamFolderService.MAX_DEPTH:
+                raise ZfError(
+                    ErrorCode.COMMON_VALIDATION_ERROR,
+                    detail=f"文件夹最多支持 {ExamFolderService.MAX_DEPTH} 级嵌套",
+                )
+
+        ExamFolderService._assert_sibling_unique(
+            org_id=org_id, parent_id=parent_id, name=clean,
+        )
+        return ExamFolder.objects.create(
+            org_id=org_id,
+            parent_id=parent_id,
+            name=clean,
+            sort_order=int(sort_order or 0),
+        )
+
+    @staticmethod
+    @transaction.atomic
+    def update(*, org_id: int, folder_id: int, **fields: Any) -> ExamFolder:
+        folder = ExamFolderService.must_get(org_id, folder_id)
+        mutable = {"name", "parent_id", "sort_order"}
+        unknown = set(fields) - mutable
+        if unknown:
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail=f"不支持修改的字段：{sorted(unknown)}",
+            )
+
+        new_name = str(fields.get("name", folder.name)).strip()
+        if not new_name:
+            raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR, detail="文件夹名称不能为空")
+        if len(new_name) > 80:
+            raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR, detail="文件夹名称不能超过 80 字")
+
+        new_parent_id = fields["parent_id"] if "parent_id" in fields else folder.parent_id
+        if new_parent_id is not None:
+            _folder_or_400(org_id, new_parent_id)
+            if new_parent_id in ExamFolderService.descendant_ids(org_id, folder.id):
+                raise ZfError(
+                    ErrorCode.COMMON_VALIDATION_ERROR,
+                    detail="不能将文件夹移动到自身或子文件夹下",
+                )
+            folders = list(ExamFolder.objects.for_org(org_id))
+            folders_by_id = {f.id: f for f in folders}
+            children_map: dict[int | None, list[ExamFolder]] = {}
+            for f in folders:
+                children_map.setdefault(f.parent_id, []).append(f)
+            parent_depth = ExamFolderService._depth_of(folders_by_id, new_parent_id)
+            sub_h = ExamFolderService._subtree_height(children_map, folder.id)
+            if parent_depth + sub_h > ExamFolderService.MAX_DEPTH:
+                raise ZfError(
+                    ErrorCode.COMMON_VALIDATION_ERROR,
+                    detail=f"移动后深度超过 {ExamFolderService.MAX_DEPTH} 级上限",
+                )
+
+        if new_name != folder.name or new_parent_id != folder.parent_id:
+            ExamFolderService._assert_sibling_unique(
+                org_id=org_id, parent_id=new_parent_id, name=new_name, exclude_pk=folder.id,
+            )
+
+        folder.name = new_name
+        folder.parent_id = new_parent_id
+        if "sort_order" in fields and fields["sort_order"] is not None:
+            folder.sort_order = int(fields["sort_order"])
+        folder.save()
+        return folder
+
+    @staticmethod
+    @transaction.atomic
+    def remove(*, org_id: int, folder_id: int) -> dict[str, Any]:
+        folder = ExamFolderService.must_get(org_id, folder_id)
+        target_parent_id = folder.parent_id
+
+        moved_papers = ExamPaper.objects.for_org(org_id).filter(folder_id=folder.id).update(
+            folder_id=target_parent_id,
+        )
+
+        # 若提升后与目标同级重名，自动加后缀防撞唯一约束
+        existing_names = set(
+            ExamFolder.objects.for_org(org_id)
+            .filter(parent_id=target_parent_id)
+            .exclude(pk=folder.id)
+            .values_list("name", flat=True)
+        )
+        children = list(ExamFolder.objects.for_org(org_id).filter(parent_id=folder.id))
+        for child in children:
+            child.parent_id = target_parent_id
+            if child.name in existing_names:
+                suffix = f"（{folder.name}）"
+                child.name = f"{child.name[:80 - len(suffix)]}{suffix}"
+            existing_names.add(child.name)
+            child.save(update_fields=["parent", "name", "updated_at"])
+
+        folder.delete()
+        return {
+            "deleted": True,
+            "moved_papers": moved_papers,
+            "moved_children": len(children),
+        }
 
 
 class ExamPaperService:
@@ -98,6 +386,7 @@ class ExamPaperService:
         total_score=None,
         source_file_id: int | None = None,
         source_batch_id: int | None = None,
+        folder_id: int | None = None,
         note: str = "",
     ) -> ExamPaper:
         _course_or_404(org_id, course_id)
@@ -109,12 +398,16 @@ class ExamPaperService:
         )
         if source_file_id:
             _asset_or_400(org_id, source_file_id)
+        if folder_id is not None:
+            _folder_or_400(org_id, folder_id)
         return ExamPaper.objects.create(
             org_id=org_id, course_id=course_id, title=title,
             exam_type=exam_type, year=year, region=region,
             item_count=item_count, total_score=total_score,
             source_file_id=source_file_id,
-            source_batch_id=source_batch_id, note=note,
+            source_batch_id=source_batch_id,
+            folder_id=folder_id,
+            note=note,
         )
 
     @staticmethod
@@ -125,7 +418,7 @@ class ExamPaperService:
         mutable = {
             "title", "exam_type", "year", "region",
             "item_count", "total_score", "source_file_id",
-            "source_batch_id", "note",
+            "source_batch_id", "folder_id", "note",
         }
         unknown = set(fields) - mutable - {"verified"}
         if unknown:
@@ -158,6 +451,9 @@ class ExamPaperService:
 
         if "source_file_id" in fields and fields["source_file_id"]:
             _asset_or_400(org_id, fields["source_file_id"])
+
+        if "folder_id" in fields and fields["folder_id"] is not None:
+            _folder_or_400(org_id, fields["folder_id"])
 
         for k, v in fields.items():
             if k == "title":
@@ -217,6 +513,275 @@ class ExamPaperService:
         if paper is None:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="试卷不存在")
         return paper
+
+    @staticmethod
+    @transaction.atomic
+    def backup_from_ingest_batch(
+        *,
+        org_id: int,
+        batch_id: int,
+        user=None,
+        exam_meta: dict[str, Any] | None = None,
+        only_confirmed: bool = True,
+    ) -> dict[str, Any]:
+        """从导题校对批次同步备份一套已校对真题到真题库。
+
+        - 幂等：`source_batch_id=batch_id` 已存在时直接返回现有试卷信息。
+        - 数据快照：克隆题干、归一化选项/答案/解析/知识点/配图，独立于 `Question`，
+          保证题库后续改题不影响历史真题原貌。
+        - 直接置 `verified=True` 且 `item_count=len(valid_items)`，即刻进入画像与 AI 学习池。
+        """
+        from apps.ingest.models import IngestBatch, IngestItemStatus
+
+        batch = IngestBatch.objects.for_org(org_id).filter(pk=batch_id).first()
+        if batch is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="导入批次不存在")
+
+        meta: dict[str, Any] = dict(batch.exam_meta or {})
+        if exam_meta:
+            meta.update({k: v for k, v in exam_meta.items() if v is not None})
+
+        existing = ExamPaper.objects.for_org(org_id).filter(source_batch_id=batch.id).first()
+        if existing is not None:
+            if meta.get("backed_up_paper_id") != existing.id:
+                meta["enabled"] = True
+                meta["backed_up_paper_id"] = existing.id
+                batch.exam_meta = meta
+                batch.save(update_fields=["exam_meta"])
+            return {
+                "paper_id": existing.id,
+                "title": existing.title,
+                "year": existing.year,
+                "exam_type": existing.exam_type,
+                "region": existing.region,
+                "item_count": ExamPaperService.recorded_count(existing),
+                "created": False,
+                "already_backed_up": True,
+            }
+
+        raw_items = list(batch.items.order_by("seq"))
+        valid_items = []
+        for it in raw_items:
+            raw = it.raw_segment or {}
+            if (raw.get("kind") or "single") == "group":
+                continue
+            if it.status == IngestItemStatus.DISCARDED:
+                continue
+            if only_confirmed and it.status != IngestItemStatus.CONFIRMED and not it.question_id:
+                continue
+            stem = (raw.get("stem_text") or "").strip()
+            if not stem:
+                continue
+            valid_items.append(it)
+
+        if not valid_items:
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail="没有可备份的已确认题目（请先至少确认 1 道题）",
+            )
+
+        # 确定所属课程：meta.course_id -> batch.course_id -> scope[0] -> 题目知识点反推
+        course_id = meta.get("course_id") or batch.course_id
+        if not course_id:
+            scope_ids = list(batch.scope_course_ids or [])
+            if scope_ids:
+                course_id = scope_ids[0]
+        if not course_id:
+            node_ids = [
+                int((it.raw_segment or {}).get("node_id"))
+                for it in valid_items
+                if (it.raw_segment or {}).get("node_id")
+            ]
+            if node_ids:
+                first_node = KnowledgeNode.objects.for_org(org_id).filter(id__in=node_ids).first()
+                if first_node is not None:
+                    course_id = first_node.course_id
+        if not course_id:
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail="无法确定真题所属科目，请先选择课程或为题目挂载知识点",
+            )
+        _course_or_404(org_id, int(course_id))
+
+        year_val = meta.get("year")
+        if year_val in ("", None):
+            year_int: int | None = None
+        else:
+            try:
+                year_int = int(year_val)
+            except (TypeError, ValueError) as exc:
+                raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR, detail="真题年份必须是整数") from exc
+
+        exam_type = str(meta.get("exam_type") or ExamType.GAOKAO)
+        if exam_type not in ExamType.values:
+            raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR, detail=f"不支持的试卷类型：{exam_type}")
+
+        region = str(meta.get("region") or "").strip()[:64]
+        first_asset_id = None
+        for fk in (batch.file_keys or []):
+            if isinstance(fk, int) or (isinstance(fk, str) and fk.isdigit()):
+                if Asset.objects.for_org(org_id).filter(pk=int(fk)).exists():
+                    first_asset_id = int(fk)
+                    break
+
+        title = str(meta.get("title") or "").strip()
+        if not title:
+            title = f"导题真题 #{batch.id}"
+        title = title[:200]
+
+        # 处理同课程+同年+同卷名冲突，避免撞唯一约束
+        if ExamPaper.objects.for_org(org_id).filter(
+            course_id=int(course_id), year=year_int, title=title,
+        ).exists():
+            suffix = f"（批次#{batch.id}）"
+            title = f"{title[:200 - len(suffix)]}{suffix}"
+
+        paper = ExamPaper.objects.create(
+            org_id=org_id,
+            course_id=int(course_id),
+            title=title,
+            exam_type=exam_type,
+            year=year_int,
+            region=region,
+            item_count=len(valid_items),
+            verified=True,
+            source_file_id=first_asset_id,
+            source_batch_id=batch.id,
+            note=f"由导题校对批次 #{batch.id} 同步备份",
+        )
+
+        diff_to_p = {
+            1: Decimal("0.90"),
+            2: Decimal("0.75"),
+            3: Decimal("0.60"),
+            4: Decimal("0.40"),
+            5: Decimal("0.25"),
+        }
+
+        all_node_ids = {
+            int((it.raw_segment or {}).get("node_id"))
+            for it in valid_items
+            if (it.raw_segment or {}).get("node_id")
+        }
+        valid_nodes_map = {
+            n.id: n
+            for n in KnowledgeNode.objects.filter(id__in=all_node_ids)
+            if not n.course_id or n.course_id == int(course_id)
+        }
+
+        all_asset_ids = {
+            int(f.get("asset_id"))
+            for it in valid_items
+            for f in ((it.raw_segment or {}).get("figures") or [])
+            if isinstance(f, dict) and f.get("asset_id")
+        }
+        valid_asset_ids = set(
+            Asset.objects.for_org(org_id).filter(id__in=all_asset_ids).values_list("id", flat=True)
+        )
+
+        for seq_idx, it in enumerate(valid_items, start=1):
+            raw = it.raw_segment or {}
+            kind = raw.get("kind") or "single"
+            stem_text = (raw.get("stem_text") or "").strip()
+            if kind == "single":
+                sm_obj = raw.get("shared_material")
+                if isinstance(sm_obj, dict):
+                    mat_txt = (sm_obj.get("text") or sm_obj.get("prompt") or "").strip()
+                    if mat_txt and mat_txt not in stem_text:
+                        stem_text = f"{mat_txt}\n\n{stem_text}".strip()
+            elif kind == "multi":
+                subs = raw.get("sub_questions") or []
+                sub_lines = []
+                for s_idx, sub in enumerate(subs, start=1):
+                    if isinstance(sub, dict):
+                        s_txt = (sub.get("stem_text") or "").strip()
+                        if s_txt:
+                            sub_lines.append(f"({s_idx}) {s_txt}")
+                if sub_lines:
+                    stem_text = f"{stem_text}\n" + "\n".join(sub_lines)
+
+            norm_opts = []
+            for opt in (raw.get("options") or []):
+                if not isinstance(opt, dict):
+                    continue
+                lbl = str(opt.get("label") or "").strip().upper()
+                txt = opt.get("text") if "text" in opt else (opt.get("content_text") or "")
+                if lbl or str(txt).strip():
+                    norm_opts.append({"label": lbl, "text": str(txt).strip()})
+
+            answer_text = _normalize_ingest_answer(raw)
+            analysis_text = str(raw.get("explanation") or "").strip()
+            qtype = str(raw.get("qtype") or QuestionType.SINGLE_CHOICE)
+            if qtype not in QuestionType.values:
+                qtype = QuestionType.SINGLE_CHOICE
+
+            diff_raw = raw.get("difficulty")
+            try:
+                diff_p = diff_to_p.get(int(diff_raw)) if diff_raw is not None else None
+            except (TypeError, ValueError):
+                diff_p = None
+
+            exam_item = ExamItem.objects.create(
+                paper=paper,
+                seq=seq_idx,
+                question_type=qtype,
+                stem_text=stem_text,
+                options=norm_opts,
+                answer_text=answer_text,
+                analysis_text=analysis_text,
+                difficulty_p=diff_p,
+                figure_layout=str(raw.get("figure_layout") or ""),
+                source_ref={
+                    "ingest_batch_id": batch.id,
+                    "ingest_item_id": it.id,
+                    "question_id": it.question_id,
+                },
+            )
+
+            nid = raw.get("node_id")
+            if nid and int(nid) in valid_nodes_map:
+                ExamItemNode.objects.create(
+                    item=exam_item,
+                    knowledge_node_id=int(nid),
+                    is_primary=True,
+                )
+
+            seen_assets: set[int] = set()
+            fig_seq = 0
+            for f in (raw.get("figures") or []):
+                if not isinstance(f, dict) or not f.get("asset_id"):
+                    continue
+                aid = int(f["asset_id"])
+                if aid in valid_asset_ids and aid not in seen_assets:
+                    seen_assets.add(aid)
+                    fig_seq += 1
+                    ExamItemFigure.objects.create(
+                        item=exam_item,
+                        asset_id=aid,
+                        seq=fig_seq,
+                    )
+
+        meta["enabled"] = True
+        meta["course_id"] = int(course_id)
+        meta["year"] = year_int
+        meta["exam_type"] = exam_type
+        meta["region"] = region
+        meta["title"] = title
+        meta["mode"] = str(meta.get("mode") or "BOTH")
+        meta["backed_up_paper_id"] = paper.id
+        batch.exam_meta = meta
+        batch.save(update_fields=["exam_meta"])
+
+        return {
+            "paper_id": paper.id,
+            "title": paper.title,
+            "year": paper.year,
+            "exam_type": paper.exam_type,
+            "region": paper.region,
+            "item_count": len(valid_items),
+            "created": True,
+            "already_backed_up": False,
+        }
 
 
 class ExamItemService:
@@ -283,10 +848,13 @@ class ExamItemService:
         cognitive_level: str = "",
         difficulty_p=None,
         score=None,
+        figure_layout: str = "",
         node_ids: Iterable[int] | None = None,
         primary_node_id: int | None = None,
         figure_asset_ids: Iterable[int] | None = None,
         source_ref: dict | None = None,
+        is_exemplar: bool = False,
+        exemplar_note: str = "",
     ) -> ExamItem:
         paper = ExamPaperService.must_get(org_id, paper_id)
         ExamItemService._assert_seq_free(paper, seq)
@@ -304,13 +872,23 @@ class ExamItemService:
                 detail="主考点必须同时出现在知识点列表里",
             )
 
+        from apps.common.constants import VALID_FIGURE_LAYOUTS
+        if figure_layout not in VALID_FIGURE_LAYOUTS:
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail=f"不支持的 figure_layout：{figure_layout!r}",
+            )
+
         item = ExamItem.objects.create(
             paper=paper, seq=seq, question_type=question_type,
             stem_text=stem_text, options=list(options or []),
             answer_text=answer_text, analysis_text=analysis_text,
             cognitive_level=cognitive_level or "",
             difficulty_p=difficulty_p, score=score,
+            figure_layout=figure_layout,
             source_ref=dict(source_ref or {}),
+            is_exemplar=bool(is_exemplar),
+            exemplar_note=str(exemplar_note or "").strip()[:300],
         )
         ExamItemService._write_links(item, nodes, primary_node_id, assets)
         return item
@@ -333,7 +911,8 @@ class ExamItemService:
         mutable = {
             "seq", "question_type", "stem_text", "options",
             "answer_text", "analysis_text", "cognitive_level",
-            "difficulty_p", "score", "source_ref",
+            "difficulty_p", "score", "figure_layout", "source_ref",
+            "is_exemplar", "exemplar_note",
         }
         unknown = set(fields) - mutable
         if unknown:
@@ -347,6 +926,14 @@ class ExamItemService:
 
         if "stem_text" in fields and not str(fields["stem_text"]).strip():
             raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR, detail="题干不能为空")
+
+        if "figure_layout" in fields:
+            from apps.common.constants import VALID_FIGURE_LAYOUTS
+            if fields["figure_layout"] not in VALID_FIGURE_LAYOUTS:
+                raise ZfError(
+                    ErrorCode.COMMON_VALIDATION_ERROR,
+                    detail=f"不支持的 figure_layout：{fields['figure_layout']!r}",
+                )
 
         for k, v in fields.items():
             setattr(item, k, v)
@@ -585,6 +1172,107 @@ class ExamSpecService:
 # ══════════════════════════════════════════════════════════════
 #  小工具
 # ══════════════════════════════════════════════════════════════
+
+
+    @staticmethod
+    @transaction.atomic
+    def derive_from_papers(
+        *,
+        org_id: int,
+        course_id: int,
+        apply: bool = False,
+        user=None,
+    ) -> dict[str, Any]:
+        """从课程内已校对真题（verified=True）统计并反推命题规范。"""
+        import copy
+        from collections import Counter
+
+        _course_or_404(org_id, course_id)
+        items = list(
+            ExamItem.objects.for_org(org_id)
+            .filter(paper__course_id=course_id, paper__verified=True)
+            .select_related("paper")
+        )
+        paper_ids = {it.paper_id for it in items}
+        total = len(items)
+        exemplar_count = sum(1 for it in items if it.is_exemplar)
+
+        type_dist = Counter(it.question_type for it in items)
+        level_dist = Counter(it.cognitive_level for it in items if it.cognitive_level)
+        fig_item_ids = set(
+            ExamItemFigure.objects.filter(item__in=items).values_list("item_id", flat=True)
+        )
+        with_figure = len(fig_item_ids)
+        figure_ratio = round(with_figure / total, 4) if total else 0.0
+
+        stem_lengths = [len((it.stem_text or "").strip()) for it in items if (it.stem_text or "").strip()]
+        avg_stem_chars = round(sum(stem_lengths) / len(stem_lengths)) if stem_lengths else 0
+        p90_stem_chars = (
+            sorted(stem_lengths)[min(len(stem_lengths) - 1, int(len(stem_lengths) * 0.9))]
+            if stem_lengths else 120
+        )
+
+        opt_counts = [
+            len(it.options)
+            for it in items
+            if it.question_type in (QuestionType.SINGLE_CHOICE, QuestionType.MULTIPLE_CHOICE)
+            and isinstance(it.options, list) and len(it.options) >= 2
+        ]
+        most_common_opt_count = Counter(opt_counts).most_common(1)[0][0] if opt_counts else 4
+
+        top_level = level_dist.most_common(1)[0][0] if level_dist else "APPLY"
+
+        current_spec = ExamSpecService.get(org_id=org_id, course_id=course_id)
+        suggested_rules = copy.deepcopy(current_spec["rules"] or DEFAULT_SPEC_RULES)
+        if total > 0:
+            choice_key = "single_choice" if "single_choice" in suggested_rules else "choice"
+            choice_cfg = dict(suggested_rules.get(choice_key) or {})
+            choice_cfg["option_count"] = int(most_common_opt_count)
+            suggested_rules[choice_key] = choice_cfg
+
+            stem_cfg = dict(suggested_rules.get("stem") or {})
+            stem_cfg["max_chars"] = max(60, min(300, int(p90_stem_chars)))
+            suggested_rules["stem"] = stem_cfg
+
+            suggested_rules["cognitive_default"] = top_level
+
+        stats = {
+            "paper_count": len(paper_ids),
+            "item_count": total,
+            "exemplar_count": exemplar_count,
+            "type_distribution": dict(type_dist),
+            "cognitive_distribution": dict(level_dist),
+            "with_figure_count": with_figure,
+            "figure_ratio": figure_ratio,
+            "avg_stem_chars": avg_stem_chars,
+            "p90_stem_chars": p90_stem_chars,
+            "option_count_mode": most_common_opt_count,
+            "top_cognitive_level": top_level,
+        }
+
+        if apply and total > 0:
+            saved = ExamSpecService.upsert(
+                org_id=org_id,
+                course_id=course_id,
+                rules=suggested_rules,
+                derived_from=stats,
+                user=user,
+            )
+            return {
+                "course_id": course_id,
+                "applied": True,
+                "stats": stats,
+                "suggested_rules": saved["rules"],
+                "spec": saved,
+            }
+
+        return {
+            "course_id": course_id,
+            "applied": False,
+            "stats": stats,
+            "suggested_rules": suggested_rules,
+            "spec": current_spec,
+        }
 
 
 def _asset_or_400(org_id: int, asset_id: int) -> Asset:

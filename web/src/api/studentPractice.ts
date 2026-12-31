@@ -176,3 +176,103 @@ export async function getMyResult(psId: number): Promise<PracticeResult> {
     headers: authHeaders(),
   })
 }
+
+export interface StudentGraphCourse {
+  id: number
+  code: string
+  name: string
+  node_count: number
+  edge_count: number
+  sampled_count: number
+  mastered_count: number
+  learning_count: number
+  weak_count: number
+  untested_count: number
+}
+
+export interface StudentGraphNode {
+  id: number
+  code: string
+  name: string
+  chapter_id: number | null
+  chapter_name: string
+  task_id: number | null
+  task_name: string
+  exam_weight: number
+  entry_count: number
+  mastery: number | null
+  confidence: number | null
+  mastery_level: 'MASTERED' | 'LEARNING' | 'WEAK' | 'UNTESTED'
+}
+
+export interface StudentGraphEdge {
+  id: number
+  from_node_id: number
+  to_node_id: number
+  relation: 'PREREQUISITE' | 'RELATED'
+  weight: number
+}
+
+export interface StudentCourseGraphData {
+  course: { id: number; code: string; name: string }
+  chapters: Array<{ id: number; seq: number; name: string }>
+  nodes: StudentGraphNode[]
+  edges: StudentGraphEdge[]
+  stats: {
+    node_count: number
+    edge_count: number
+    mastered_count: number
+    learning_count: number
+    weak_count: number
+    untested_count: number
+  }
+}
+
+export interface StudentTraceWeakResult {
+  target_node_id: number
+  node_ids: number[]
+  edge_ids: number[]
+  ordered_chain: Array<{
+    id: number
+    name: string
+    is_target: boolean
+    depth: number
+    mastery: number | null
+    confidence: number | null
+    mastery_level: 'MASTERED' | 'LEARNING' | 'WEAK' | 'UNTESTED'
+  }>
+  cards: Array<{
+    id: number
+    title: string
+    entry_type: string
+    content: string
+    source_ref: string
+  }>
+}
+
+export async function listStudentGraphCourses(): Promise<{ items: StudentGraphCourse[] }> {
+  return request<{ items: StudentGraphCourse[] }>(`${base}/graph/courses/`, {
+    anonymous: true,
+    headers: authHeaders(),
+  })
+}
+
+export async function getStudentCourseGraph(courseId: number): Promise<StudentCourseGraphData> {
+  return request<StudentCourseGraphData>(`${base}/graph/courses/${courseId}/`, {
+    anonymous: true,
+    headers: authHeaders(),
+  })
+}
+
+export async function traceStudentNodeWeak(
+  nodeId: number,
+  maxDepth = 3,
+): Promise<StudentTraceWeakResult> {
+  return request<StudentTraceWeakResult>(
+    `${base}/graph/nodes/${nodeId}/trace-weak/?max_depth=${maxDepth}`,
+    {
+      anonymous: true,
+      headers: authHeaders(),
+    },
+  )
+}

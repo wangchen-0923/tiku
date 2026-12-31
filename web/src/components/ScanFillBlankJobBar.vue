@@ -160,7 +160,7 @@ defineExpose({ refresh: load, running })
 </script>
 
 <template>
-  <div class="sfb">
+  <div v-if="running || finished || !precheck || total > 0" class="sfb">
     <div class="sfb__head">
       <span class="sfb__title">一键后台批改填空题</span>
       <span v-if="running" class="sfb__badge">后台运行中</span>
@@ -262,7 +262,7 @@ defineExpose({ refresh: load, running })
   border: 1px solid var(--zf-border);
   border-radius: 8px;
   padding: 10px 12px;
-  background: var(--zf-surface);
+  background: var(--zf-bg-surface);
   margin-bottom: 8px;
 }
 .sfb__head {

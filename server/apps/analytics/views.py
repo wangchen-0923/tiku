@@ -233,10 +233,20 @@ def _classroom_students(org_id: int, classroom_id: int) -> list[int]:
 
     return [
         sid for sid in ClassroomStudent.objects.for_org(org_id)
-        .filter(classroom_id=classroom_id)
+        .filter(classroom_id=classroom_id, status="ACTIVE")
         .values_list("student_id", flat=True)
         if sid
     ]
+
+
+def _classroom_roster_count(org_id: int, classroom_id: int) -> int:
+    from apps.org.models import ClassroomStudent
+
+    return (
+        ClassroomStudent.objects.for_org(org_id)
+        .filter(classroom_id=classroom_id, status="ACTIVE")
+        .count()
+    )
 
 
 class ClassroomMasterySummaryView(APIView):
@@ -254,6 +264,7 @@ class ClassroomMasterySummaryView(APIView):
     def get(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
         assert_classroom_scope(request.user, int(pk))
+        roster_count = _classroom_roster_count(org_id, int(pk))
         sids = filter_students_in_scope(
             request.user, _classroom_students(org_id, int(pk))
         )
@@ -261,10 +272,12 @@ class ClassroomMasterySummaryView(APIView):
             return ok({
                 "min_confidence": 0.5,
                 "students": [],
-                "class": {"student_count": 0, "measured_count": 0,
+                "class": {"student_count": roster_count, "measured_count": 0,
                           "avg_mastery": None},
             }, message="这个班还没有学生")
-        return ok(MasterySelector.classroom_mastery_summary(org_id, sids))
+        return ok(MasterySelector.classroom_mastery_summary(
+            org_id, sids, roster_count=roster_count
+        ))
 
 
 class ClassroomOverviewView(APIView):
@@ -284,6 +297,7 @@ class ClassroomOverviewView(APIView):
     def get(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
         assert_classroom_scope(request.user, int(pk))
+        roster_count = _classroom_roster_count(org_id, int(pk))
         sids = filter_students_in_scope(
             request.user, _classroom_students(org_id, int(pk))
         )
@@ -293,10 +307,12 @@ class ClassroomOverviewView(APIView):
                 "required_samples": 5.0,
                 "students": [],
                 "tasks": [],
-                "class": {"student_count": 0, "measured_count": 0,
+                "class": {"student_count": roster_count, "measured_count": 0,
                           "avg_mastery": None},
             }, message="这个班还没有学生")
-        return ok(MasterySelector.classroom_overview(org_id, sids))
+        return ok(MasterySelector.classroom_overview(
+            org_id, sids, roster_count=roster_count
+        ))
 
 
 class ClassroomTaskProgressView(APIView):
@@ -685,7 +701,9 @@ def _item_stat_snapshot(org_id: int, assignment_id: int) -> dict:
             "avg_elapsed_ms": int(r.avg_elapsed_ms or 0),
             "sample_sufficient": r.sample_sufficient,
             "warnings": [] if r.sample_sufficient else ["样本不足"],
+            "sub_items": [],
         })
+    has_low = any(not it["sample_sufficient"] for it in items)
     return {
         "assignment_id": assignment_id,
         "title": a.title if a else "",
@@ -694,6 +712,7 @@ def _item_stat_snapshot(org_id: int, assignment_id: int) -> dict:
             "item_count": len(items),
             "cached": True,
             "min_samples": ItemStat.MIN_SAMPLES,
+            "warning": f"部分题目样本不足 {ItemStat.MIN_SAMPLES} 份，区分度仅供参考" if has_low else "",
         },
     }
 

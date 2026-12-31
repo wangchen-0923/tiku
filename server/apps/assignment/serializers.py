@@ -43,6 +43,8 @@ class AssignmentListSerializer(ContentPermissionMixin, serializers.ModelSerializ
     sheet_template_version = serializers.IntegerField(
         source="sheet_template.version", read_only=True, default=0)
     status_label = serializers.SerializerMethodField()
+    handed_count = serializers.SerializerMethodField()
+    total_students = serializers.SerializerMethodField()
 
     class Meta:
         model = Assignment
@@ -56,19 +58,23 @@ class AssignmentListSerializer(ContentPermissionMixin, serializers.ModelSerializ
             "answer_visibility", "score_visibility",
             "allow_late", "pass_ratio", "auto_practice",
             "auto_grade_on_submit",
+            "handed_count", "total_students",
             "created_at", "updated_at", "can_edit",
         ]
 
     def get_status_label(self, obj) -> str:
-        from apps.common.labels import unknown_label
+        return obj.get_status_display()
 
-        return {
-            "DRAFT": "草稿", "PUBLISHED": "已发布",
-            "CLOSED": "已关闭", "ARCHIVED": "已归档",
-        }.get(obj.status, unknown_label(obj.status))
+    def get_handed_count(self, obj) -> int:
+        pair = self.context.get("hand_in_counts", {}).get(obj.id)
+        return int(pair[0]) if pair else 0
+
+    def get_total_students(self, obj) -> int:
+        pair = self.context.get("hand_in_counts", {}).get(obj.id)
+        return int(pair[1]) if pair else 0
 
 
-class AssignmentDetailSerializer(serializers.ModelSerializer):
+class AssignmentDetailSerializer(ContentPermissionMixin, serializers.ModelSerializer):
     """教师端任务详情。
 
     ★ 含 `publish_token`（扫码入口链接要用），
@@ -99,17 +105,13 @@ class AssignmentDetailSerializer(serializers.ModelSerializer):
             "answer_visibility", "score_visibility",
             "allow_late", "pass_ratio", "auto_practice",
             "auto_grade_on_submit",
+            "reviewed_at",
             "publish_token",
-            "created_at", "updated_at",
+            "created_at", "updated_at", "can_edit",
         ]
 
     def get_status_label(self, obj) -> str:
-        from apps.common.labels import unknown_label
-
-        return {
-            "DRAFT": "草稿", "PUBLISHED": "已发布",
-            "CLOSED": "已关闭", "ARCHIVED": "已归档",
-        }.get(obj.status, unknown_label(obj.status))
+        return obj.get_status_display()
 
     def get_sheet_validation(self, obj):
         """实时校验结果（未绑卡时为 None）。
@@ -206,7 +208,7 @@ class AssignmentCreateSerializer(serializers.Serializer):
 
     paper_id = serializers.IntegerField()
     classroom_id = serializers.IntegerField()
-    title = serializers.CharField(max_length=200)
+    title = serializers.CharField(max_length=300)
     start_at = serializers.DateTimeField()
     end_at = serializers.DateTimeField()
     # ★ 2026-10-19：新建作业不再选答题卡；绑定只在作业详情完成。
@@ -403,6 +405,9 @@ class StudentAnswerItemSerializer(serializers.Serializer):
     #:     会把「小问序号→题型」的查库逻辑塞进校验层，而那一层拿不到卷面题。
     subs = serializers.DictField(
         child=serializers.JSONField(), required=False, default=dict)
+    #: 独立主观题（简答/计算/作图/分析/论述）原文作答。
+    text = serializers.CharField(
+        max_length=4000, required=False, allow_blank=True, default="")
     #: ★ 本题累计作答用时（毫秒）。前端分段计时上报；仅 final=true 时落正式作答。
     elapsed_ms = serializers.IntegerField(
         min_value=0, required=False, default=0)

@@ -39,7 +39,14 @@ from apps.common.pagination import StandardPagination
 from apps.common.permissions import IsTeacherAccount
 from apps.common.responses import ok
 from apps.common.scoping import deny_platform_detail, scope_of, Scope
-from apps.common.task_runs import kind_label, scoped_queryset, status_label
+from apps.common.task_runs import (
+    acknowledge,
+    attention_q,
+    enrich_task_runs,
+    kind_label,
+    scoped_queryset,
+    status_label,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,16 +64,45 @@ class TaskRunListSerializer(serializers.ModelSerializer):
     percent = serializers.IntegerField(read_only=True)
     is_terminal = serializers.BooleanField(read_only=True)
     duration_ms = serializers.SerializerMethodField()
+    biz_title = serializers.SerializerMethodField()
+    biz_exists = serializers.SerializerMethodField()
+    biz_meta = serializers.SerializerMethodField()
+    error_summary = serializers.SerializerMethodField()
+    created_by_name = serializers.SerializerMethodField()
 
     class Meta:
         model = TaskRun
         fields = (
             "id", "kind", "kind_label", "status", "status_label",
-            "biz_type", "biz_id",
+            "biz_type", "biz_id", "biz_title", "biz_exists", "biz_meta",
+            "error_summary", "created_by_name",
             "total", "done", "failed", "percent", "is_terminal",
             "duration_ms", "celery_task_id",
-            "created_at", "started_at", "finished_at",
+            "created_at", "started_at", "finished_at", "acknowledged_at",
         )
+
+    def _enriched(self, obj: TaskRun) -> dict:
+        enriched_map = self.context.get("enriched")
+        if isinstance(enriched_map, dict) and obj.id in enriched_map:
+            return enriched_map[obj.id]
+        return {}
+
+    def get_biz_title(self, obj: TaskRun) -> str:
+        return str(self._enriched(obj).get("biz_title", ""))
+
+    def get_biz_exists(self, obj: TaskRun) -> bool:
+        val = self._enriched(obj).get("biz_exists")
+        return True if val is None else bool(val)
+
+    def get_biz_meta(self, obj: TaskRun) -> dict:
+        meta = self._enriched(obj).get("biz_meta")
+        return meta if isinstance(meta, dict) else {}
+
+    def get_error_summary(self, obj: TaskRun) -> str:
+        return str(self._enriched(obj).get("error_summary", ""))
+
+    def get_created_by_name(self, obj: TaskRun) -> str:
+        return str(self._enriched(obj).get("created_by_name", ""))
 
     def get_kind_label(self, obj: TaskRun) -> str:
         return kind_label(obj.kind)
@@ -160,21 +196,25 @@ class TaskRunListView(APIView):
 
             qs = qs.exclude(status__in=list(TERMINAL_STATUSES))
 
+        mine = (request.query_params.get("mine") or "").strip()
+        if mine:
+            if mine in ("1", "true", "True"):
+                qs = qs.filter(created_by_id=request.user.pk)
+            elif mine not in ("0", "false", "False"):
+                raise ZfError(
+                    ErrorCode.COMMON_VALIDATION_ERROR,
+                    detail=f"mine 只能是 1 或 0，收到 {mine}",
+                )
+
         attention = (request.query_params.get("attention") or "").strip()
         if attention:
-            # ★ 「需要人处理」= 还在跑 + 有一部分没成 + 全失败。
-            #   全部成功与已取消**不需要任何人做事**，它们是台账不是待办；
-            #   混在默认视图里时，700 多条自动批改会把真正要处理的挤到看不见。
-            #   判据只写在这一处，前端不自己拼状态集合（拼错就静默漏一类）。
-            #   `attention=0` 取补集（已完成），前端不靠「拉全量再本地筛」。
+            # ★ 「需要人处理」= 未结束 + 未消解的 PARTIAL/FAILED（唯一判据在 attention_q）。
+            #   `attention=0` 取严格补集（全部成功 + 已取消 + 已消解异常），
+            #   保证 attention=1 与 attention=0 互斥且并集恒等于全量。
             if attention in ("1", "true", "True"):
-                qs = qs.exclude(
-                    status__in=[TaskRunStatus.SUCCESS, TaskRunStatus.CANCELLED]
-                )
+                qs = qs.filter(attention_q())
             elif attention in ("0", "false", "False"):
-                qs = qs.filter(
-                    status__in=[TaskRunStatus.SUCCESS, TaskRunStatus.CANCELLED]
-                )
+                qs = qs.exclude(attention_q())
             else:
                 raise ZfError(
                     ErrorCode.COMMON_VALIDATION_ERROR,
@@ -182,8 +222,12 @@ class TaskRunListView(APIView):
                 )
 
         page = StandardPagination().paginate_queryset(qs, request, view=self)
+        page_list = list(page or [])
+        enriched = enrich_task_runs(page_list)
         return ok({
-            "items": TaskRunListSerializer(page, many=True).data,
+            "items": TaskRunListSerializer(
+                page_list, many=True, context={"enriched": enriched},
+            ).data,
             "total": qs.count(),
         })
 
@@ -203,7 +247,107 @@ class TaskRunDetailView(APIView):
             #   连号扫一遍就能知道全校有多少任务、什么时候跑的。
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="任务不存在")
 
-        return ok(TaskRunDetailSerializer(run).data)
+        enriched = enrich_task_runs([run])
+        return ok(TaskRunDetailSerializer(run, context={"enriched": enriched}).data)
+
+
+class TaskRunAcknowledgeView(APIView):
+    """`POST /api/v1/tasks/{id}/acknowledge/` 标记单条异常已知悉，移出待处理。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        deny_platform_detail(request.user, "任务")
+
+        run = scoped_queryset(user=request.user).filter(pk=pk).first()
+        if run is None:
+            raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="任务不存在")
+
+        if run.status in (TaskRunStatus.PENDING, TaskRunStatus.RUNNING):
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail="运行中的任务无法标记已知悉",
+            )
+        if run.status in (TaskRunStatus.SUCCESS, TaskRunStatus.CANCELLED):
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail="该任务已结束，无需处理",
+            )
+
+        acknowledge(run.id)
+        run.refresh_from_db()
+        enriched = enrich_task_runs([run])
+        return ok(TaskRunListSerializer(run, context={"enriched": enriched}).data)
+
+
+class TaskRunAcknowledgeAllView(APIView):
+    """`POST /api/v1/tasks/acknowledge-all/` 批量标记当前筛选范围的异常已知悉。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    _ALLOWED_KEYS = frozenset({"kind", "mine", "only_missing_biz"})
+
+    def post(self, request: Request) -> Response:
+        from django.utils import timezone
+
+        deny_platform_detail(request.user, "任务")
+        body = request.data if isinstance(request.data, dict) else {}
+        unknown = set(body.keys()) - self._ALLOWED_KEYS
+        if unknown:
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail=f"未知参数：{', '.join(sorted(unknown))}",
+            )
+
+        qs = scoped_queryset(user=request.user).filter(
+            status__in=[TaskRunStatus.PARTIAL, TaskRunStatus.FAILED],
+            acknowledged_at__isnull=True,
+        )
+
+        kind = str(body.get("kind") or "").strip()
+        if kind:
+            if kind not in TaskKind.values:
+                raise ZfError(
+                    ErrorCode.COMMON_VALIDATION_ERROR,
+                    detail=f"未知任务类型 {kind}",
+                    extra={"allowed": list(TaskKind.values)},
+                )
+            qs = qs.filter(kind=kind)
+
+        mine = body.get("mine")
+        if mine is not None and not isinstance(mine, bool):
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail="mine 必须是布尔值",
+            )
+        if mine is True:
+            qs = qs.filter(created_by_id=request.user.pk)
+
+        only_missing = body.get("only_missing_biz")
+        if only_missing is not None and not isinstance(only_missing, bool):
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail="only_missing_biz 必须是布尔值",
+            )
+
+        now = timezone.now()
+        if only_missing is True:
+            candidates = list(qs)
+            enriched = enrich_task_runs(candidates)
+            missing_ids = [
+                r.id for r in candidates
+                if not enriched.get(r.id, {}).get("biz_exists", True)
+            ]
+            if not missing_ids:
+                return ok({"acknowledged": 0})
+            count = TaskRun.all_objects.filter(
+                pk__in=missing_ids,
+                acknowledged_at__isnull=True,
+            ).update(acknowledged_at=now, updated_at=now)
+            return ok({"acknowledged": count})
+
+        count = qs.update(acknowledged_at=now, updated_at=now)
+        return ok({"acknowledged": count})
 
 
 class TaskRunSummaryView(APIView):

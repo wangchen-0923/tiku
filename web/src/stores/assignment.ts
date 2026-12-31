@@ -43,7 +43,7 @@ export const useAssignmentStore = defineStore('assignment', () => {
   const canPublish = computed(() => detail.value?.status === 'DRAFT')
   const canClose = computed(() => detail.value?.status === 'PUBLISHED')
   const canArchive = computed(
-    () => detail.value?.status === 'CLOSED',
+    () => api.canArchiveAssignment(detail.value?.status),
   )
   const stats = computed(() => detail.value?.stats)
   const submittedRatio = computed(() =>

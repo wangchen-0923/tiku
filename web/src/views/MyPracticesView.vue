@@ -19,8 +19,10 @@ import { ElMessage } from 'element-plus'
 
 import * as SP from '@/api/studentPractice'
 import type { MineGroups } from '@/api/studentPractice'
+import StudentGraphPanel from '@/components/knowledge/StudentGraphPanel.vue'
 
 const route = useRoute()
+const viewSection = ref<'practices' | 'graph'>('practices')
 
 const code = ref(String(route.query.code ?? ''))
 const studentNo = ref('')
@@ -214,10 +216,18 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="mine-page">
+  <div class="mine-page" :class="{ 'mine-page--wide': identity && identity.has_password && !setupVisible && viewSection === 'graph' }">
     <header class="mine-head">
-      <h1>我的练习</h1>
+      <h1>{{ viewSection === 'graph' ? '个人知识图谱' : '我的练习' }}</h1>
       <div v-if="identity" class="who">
+        <el-radio-group
+          v-if="identity.has_password && !setupVisible"
+          v-model="viewSection"
+          size="small"
+        >
+          <el-radio-button value="practices">我的练习</el-radio-button>
+          <el-radio-button value="graph">知识图谱</el-radio-button>
+        </el-radio-group>
         <span>{{ identity.name }} · {{ identity.student_no }}</span>
         <el-button
           v-if="identity.has_password"
@@ -271,7 +281,7 @@ onMounted(() => {
     </section>
 
     <!-- 首次设密 / 改密 -->
-    <section v-if="identity && (!identity.has_password || setupVisible)" class="card setup-card">
+    <section v-else-if="identity && (!identity.has_password || setupVisible)" class="card setup-card">
       <h2>{{ identity.has_password ? '修改密码' : '首次使用，请设置密码' }}</h2>
       <p v-if="!identity.has_password" class="tip">
         设置后下次可直接用账号登录；账号：<b>{{ identity.username || '设置完成后显示' }}</b>
@@ -295,8 +305,14 @@ onMounted(() => {
       </el-form>
     </section>
 
-    <!-- 列表：有令牌后显示 -->
+    <!-- 列表 / 个人图谱：有令牌后显示 -->
     <template v-else>
+      <StudentGraphPanel
+        v-if="viewSection === 'graph'"
+        :pending-count="counts.pending"
+        @go-practices="viewSection = 'practices'"
+      />
+      <template v-else>
       <el-tabs v-model="activeTab" class="tabs">
         <el-tab-pane name="pending" :label="`待完成 (${counts.pending})`" />
         <el-tab-pane name="completed" :label="`已完成 (${counts.completed})`" />
@@ -344,6 +360,7 @@ onMounted(() => {
           </div>
         </div>
       </div>
+      </template>
     </template>
 
     <!-- 结果弹层 -->
@@ -386,11 +403,12 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.mine-page { max-width: 640px; margin: 0 auto; padding: 16px; }
+.mine-page { max-width: 640px; margin: 0 auto; padding: 16px; transition: max-width .2s ease; }
+.mine-page--wide { max-width: 1220px; }
 .mine-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
 .mine-head h1 { margin: 0; font-size: 20px; }
 .who { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--zf-text-secondary); }
-.card { background: var(--zf-surface); border: 1px solid var(--zf-border); border-radius: 10px; padding: 16px; }
+.card { background: var(--zf-bg-surface); border: 1px solid var(--zf-border); border-radius: 10px; padding: 16px; }
 .enter-card .tip { margin: 0 0 12px; font-size: 13px; color: var(--zf-text-secondary); }
 .enter-btn { width: 100%; }
 .mode-switch { margin-bottom: 16px; }
@@ -414,7 +432,7 @@ onMounted(() => {
 .review { color: #d97706; }
 .reasons { color: var(--zf-text-secondary); flex: 1; }
 .mastery { font-size: 12px; color: var(--zf-text-secondary); }
-.mastery-box { margin-top: 14px; padding: 12px; background: var(--zf-surface); border: 1px solid var(--zf-border); border-radius: 8px; }
+.mastery-box { margin-top: 14px; padding: 12px; background: var(--zf-bg-surface); border: 1px solid var(--zf-border); border-radius: 8px; }
 .mastery-title { margin: 0 0 8px; font-size: 13px; }
 .mastery-row { display: flex; align-items: center; gap: 10px; padding: 5px 0; font-size: 12px; border-bottom: 1px dashed var(--zf-border); }
 .mastery-row:last-child { border-bottom: none; }

@@ -639,6 +639,16 @@ class PracticeService:
             source_assignment_id=source_assignment_id,
         )
         if dry_run:
+            from apps.questionbank.models import Question
+
+            qids = [r.question_id for _, r in picked if r.question_id]
+            stems = (
+                dict(
+                    Question.objects.filter(id__in=qids).values_list("id", "stem_text")
+                )
+                if qids
+                else {}
+            )
             return {
                 "dry_run": True,
                 "student_id": student_id,
@@ -651,6 +661,7 @@ class PracticeService:
                         "difficulty_band": s.difficulty_band,
                         "difficulty_range": list(s.difficulty_range),
                         "question_id": r.question_id,
+                        "stem_preview": (stems.get(r.question_id) or "")[:80],
                         "reason": r.reason,
                     }
                     for s, r in picked

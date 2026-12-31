@@ -187,7 +187,7 @@ onMounted(load)
 
 .ms__count {
   margin-left: 4px;
-  color: var(--zf-text-dim);
+  color: var(--zf-text-tertiary);
   font-variant-numeric: tabular-nums;
 }
 
@@ -196,25 +196,25 @@ onMounted(load)
 }
 
 .ms__meta {
-  color: var(--zf-text-dim);
+  color: var(--zf-text-tertiary);
   font-size: var(--zf-text-sm);
   margin-top: 2px;
 }
 
 .ms__dropped {
-  color: var(--zf-color-warning, #e6a23c);
+  color: var(--zf-warning, #e6a23c);
 }
 
 .ms__reject {
   margin-top: 4px;
-  color: var(--zf-color-danger, #f56c6c);
+  color: var(--zf-danger, #f56c6c);
   font-size: var(--zf-text-sm);
   line-height: 1.5;
 }
 
 .ms__wait {
   margin-top: 4px;
-  color: var(--zf-text-dim);
+  color: var(--zf-text-tertiary);
   font-size: var(--zf-text-sm);
 }
 </style>

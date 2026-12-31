@@ -21,7 +21,9 @@ from django.urls import path
 from apps.assignment.views import (
     StudentBindView,
     StudentEntryView,
+    StudentFigureContentView,
     StudentPaperView,
+    StudentResultView,
     StudentSubmitView,
 )
 
@@ -32,6 +34,10 @@ urlpatterns: list = [
     path("<str:publish_token>/bind/", StudentBindView.as_view(), name="bind"),
     path("<str:publish_token>/paper/", StudentPaperView.as_view(),
          name="paper"),
+    path("<str:publish_token>/figures/<int:asset_id>/",
+         StudentFigureContentView.as_view(), name="figure-content"),
     path("<str:publish_token>/submit/", StudentSubmitView.as_view(),
          name="submit"),
+    path("<str:publish_token>/result/", StudentResultView.as_view(),
+         name="result"),
 ]

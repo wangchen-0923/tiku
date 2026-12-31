@@ -67,6 +67,8 @@ function pageHtml(page, layout, isFirst) {
   // ── 卷头 ──
   if (isFirst && layout.header) {
     const h = layout.header
+    const hx = h.x_mm ?? margin
+    const hw = h.width_mm ?? layout.usable_width_mm
     const title = h.title || {}
     for (let i = 0; i < (title.lines || []).length; i += 1) {
       const y = topOfBaseline(
@@ -74,8 +76,8 @@ function pageHtml(page, layout, isFirst) {
         title.font_pt ?? baseFont,
       )
       parts.push(
-        `<div class="ln ttl" style="${abs(0, y)}` +
-          `width:100%;text-align:center;font-size:${title.font_pt}pt;` +
+        `<div class="ln ttl" style="${abs(hx, y)}` +
+          `width:${mm(hw)};text-align:center;font-size:${title.font_pt}pt;` +
           `font-weight:700">${renderLine(title.lines[i])}</div>`,
       )
     }
@@ -84,8 +86,8 @@ function pageHtml(page, layout, isFirst) {
     if (sub.text) {
       const y = topOfBaseline(sub.y_mm ?? 0, sub.font_pt ?? baseFont)
       parts.push(
-        `<div class="ln sub" style="${abs(0, y)}` +
-          `width:100%;text-align:center;font-size:${sub.font_pt}pt">` +
+        `<div class="ln sub" style="${abs(hx, y)}` +
+          `width:${mm(hw)};text-align:center;font-size:${sub.font_pt}pt">` +
           `${renderLine(sub.text)}</div>`,
       )
     }
@@ -93,12 +95,12 @@ function pageHtml(page, layout, isFirst) {
     for (const item of h.student_items || []) {
       const y = topOfBaseline(item.y_mm ?? 0, baseFont)
       parts.push(
-        `<div class="ln" style="${abs(margin + (item.x_mm ?? 0), y)}` +
+        `<div class="ln" style="${abs(hx + (item.x_mm ?? 0), y)}` +
           `font-size:${baseFont}pt">${renderLine(item.label)}</div>`,
       )
       parts.push(
         `<div class="ul" style="${abs(
-          margin + (item.underline_x_mm ?? 0),
+          hx + (item.underline_x_mm ?? 0),
           (item.y_mm ?? 0) + 1.8,
         )}width:${mm(item.underline_w_mm)}"></div>`,
       )
@@ -107,7 +109,7 @@ function pageHtml(page, layout, isFirst) {
     if (h.student_extra && h.student_extra.text) {
       const y = topOfBaseline(h.student_extra.y_mm ?? 0, baseFont)
       parts.push(
-        `<div class="ln" style="${abs(margin, y)}` +
+        `<div class="ln" style="${abs(hx, y)}` +
           `font-size:${baseFont}pt">${renderLine(h.student_extra.text)}</div>`,
       )
     }
@@ -119,7 +121,7 @@ function pageHtml(page, layout, isFirst) {
         notes.font_pt ?? baseFont,
       )
       parts.push(
-        `<div class="ln notes" style="${abs(margin, y)}` +
+        `<div class="ln notes" style="${abs(hx, y)}` +
           `font-size:${notes.font_pt}pt;line-height:${mm(notes.line_h_mm)}">` +
           `${renderLine(notes.lines[i])}</div>`,
       )
@@ -127,14 +129,73 @@ function pageHtml(page, layout, isFirst) {
 
     for (const ry of h.rules || []) {
       parts.push(
-        `<div class="rule" style="${abs(margin, ry)}` +
-          `width:${mm(layout.usable_width_mm)}"></div>`,
+        `<div class="rule" style="${abs(hx, ry)}` +
+          `width:${mm(hw)}"></div>`,
       )
+    }
+  } else if (!isFirst && layout.config?.show_running_head) {
+    const ry = margin - 1.5
+    if (ry > 0) {
+      const hx = layout.col_layout?.content_left_mm ?? margin
+      const hw = layout.col_layout?.usable_width_mm ?? layout.usable_width_mm
+      const headTitle = layout.header?.title?.text || layout.title || ''
+      const rFont = Math.max(baseFont - 1.5, 6)
+      parts.push(
+        `<div class="ln sub" style="${abs(hx, topOfBaseline(ry, rFont))}` +
+          `font-size:${rFont}pt">${escapeHtml(headTitle)}</div>`,
+      )
+      parts.push(
+        `<div class="ln sub" style="${abs(hx, topOfBaseline(ry, rFont))}` +
+          `width:${mm(hw)};text-align:right;font-size:${rFont}pt">（续）</div>`,
+      )
+      parts.push(
+        `<div class="rule" style="${abs(hx, ry + 1.0)}width:${mm(hw)}"></div>`,
+      )
+    }
+  }
+
+  // ── 栏间分隔线 ──
+  for (const dx of layout.col_layout?.divider_xs || []) {
+    parts.push(
+      `<div class="col-div" style="${abs(dx, margin)}height:${mm(layout.usable_height_mm)}"></div>`,
+    )
+  }
+
+  // ── 左侧密封装订线 ──
+  const bl = layout.col_layout?.binding_line || layout.header?.binding_line
+  if (bl && bl.enabled) {
+    const lineX = bl.line_x_mm ?? margin
+    const zoneLeft = bl.zone_left_mm ?? 5
+    const zoneW = bl.zone_width_mm ?? 20
+    const sealY = margin + (layout.usable_height_mm ?? 200) / 2
+    parts.push(
+      `<div class="bind-line" style="${abs(lineX, margin)}height:${mm(layout.usable_height_mm)}"></div>`,
+    )
+    parts.push(
+      `<div class="bind-seal" style="left:${mm(lineX - 3.6)};top:${mm(sealY)}">` +
+        `${escapeHtml(bl.seal_text || '密封线内不要答题')}</div>`,
+    )
+    if (isFirst) {
+      const fSize = Math.min(baseFont, 9.5)
+      const itemsHtml = (bl.fields || [])
+        .map((f) => `${escapeHtml(f.label)}<span class="bind-ul"></span>`)
+        .join('<span class="bind-gap"></span>')
+      const extraHtml = bl.extra_text
+        ? `<span class="bind-gap"></span>${escapeHtml(bl.extra_text)}`
+        : ''
+      if (itemsHtml || extraHtml) {
+        parts.push(
+          `<div class="bind-fields" style="left:${mm(zoneLeft + zoneW * 0.42)};` +
+            `top:${mm(sealY)};width:${mm(layout.usable_height_mm - 12)};` +
+            `font-size:${fSize}pt">${itemsHtml}${extraHtml}</div>`,
+        )
+      }
     }
   }
 
   // ── 正文块 ──
   for (const b of page.blocks || []) {
+    const bx = b.col_x_mm ?? margin
     if (b.kind === 'stem') {
       for (let i = 0; i < (b.title_lines || []).length; i += 1) {
         const y = topOfBaseline(
@@ -142,7 +203,7 @@ function pageHtml(page, layout, isFirst) {
           baseFont + 1.5,
         )
         parts.push(
-          `<div class="ln sec" style="${abs(margin, y)}` +
+          `<div class="ln sec" style="${abs(bx, y)}` +
             `font-size:${baseFont + 1.5}pt">${renderLine(b.title_lines[i])}</div>`,
         )
       }
@@ -150,7 +211,7 @@ function pageHtml(page, layout, isFirst) {
       for (let i = 0; i < (b.stem_lines || []).length; i += 1) {
         const lh = stemLineH(b, baseFont)
         parts.push(
-          `<div class="ln" style="${abs(margin, topOfBaseline(b.y_mm + i * lh, baseFont))}` +
+          `<div class="ln" style="${abs(bx, topOfBaseline(b.y_mm + i * lh, baseFont))}` +
             `font-size:${baseFont}pt;line-height:${mm(lh)}">` +
             `${renderLine(b.stem_lines[i])}</div>`,
         )
@@ -162,7 +223,7 @@ function pageHtml(page, layout, isFirst) {
         for (let li = 0; li < (cell.lines || []).length; li += 1) {
           parts.push(
             `<div class="ln" style="${abs(
-              margin + (cell.x_mm ?? 0),
+              bx + (cell.x_mm ?? 0),
               topOfBaseline(b.y_mm + (cell.y_mm ?? 0) + li * lh, optFont),
             )}font-size:${optFont}pt;line-height:${mm(lh)}">` +
               `${renderLine(cell.lines[li])}</div>`,
@@ -174,7 +235,7 @@ function pageHtml(page, layout, isFirst) {
       if (b.seq_label) {
         parts.push(
           `<div class="ln" style="${abs(
-            margin,
+            bx,
             topOfBaseline(b.y_mm + lh * 0.9, baseFont),
           )}font-size:${baseFont}pt">${escapeHtml(b.seq_label)}</div>`,
         )
@@ -185,7 +246,7 @@ function pageHtml(page, layout, isFirst) {
           baseFont,
         )
         parts.push(
-          `<div class="ln" style="${abs(margin, y)}` +
+          `<div class="ln" style="${abs(bx, y)}` +
             `font-size:${baseFont}pt;line-height:${mm(lh)}">` +
             `${renderLine(b.stem_lines[i])}</div>`,
         )
@@ -193,12 +254,7 @@ function pageHtml(page, layout, isFirst) {
     } else if (b.kind === 'figure') {
       parts.push(figureHtml(b, baseFont, layout.figure_gap_mm ?? 1))
     } else if (b.kind === 'blank') {
-      parts.push(
-        `<div class="blank" style="${abs(margin, b.y_mm)}` +
-          `width:${mm(layout.usable_width_mm)};height:${mm(b.height_mm)};` +
-          `font-size:${(baseFont - 2).toFixed(1)}pt">` +
-          `空白区 ${b.height_mm}mm</div>`,
-      )
+      // ★ P0 修复：正式 PDF 空白区纯留白，不印虚线框或「空白区」文字
     }
   }
 
@@ -286,11 +342,18 @@ body {
 .sec { font-weight: 700 }
 .ul { position: absolute; height: 0; border-bottom: 1px solid #111827 }
 .rule { position: absolute; border-top: 1px solid #9aa3ad }
-.blank {
-  position: absolute; display: flex; align-items: center;
-  justify-content: center; border: 1px dashed #cbd5e1;
-  color: #94a3b8; background: #fafafa;
+.col-div { position: absolute; width: 0; border-left: 1px dashed #cbd5e1 }
+.bind-line { position: absolute; width: 0; border-left: 1px dashed #64748b }
+.bind-seal {
+  position: absolute; transform: translate(-50%, -50%) rotate(-90deg);
+  white-space: nowrap; font-size: 7.5pt; color: #64748b; letter-spacing: 3px;
 }
+.bind-fields {
+  position: absolute; transform: translate(-50%, -50%) rotate(-90deg);
+  white-space: nowrap; text-align: center; color: #111827;
+}
+.bind-ul { display: inline-block; width: 20mm; border-bottom: 1px solid #111827; vertical-align: bottom; margin-bottom: 1px }
+.bind-gap { display: inline-block; width: 6mm }
 .fig { position: absolute }
 .figmiss {
   display: flex; align-items: center; justify-content: center;

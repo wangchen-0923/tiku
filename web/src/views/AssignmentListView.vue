@@ -22,6 +22,7 @@ import type { CreateAssignmentBody } from '@/api/assignment'
 import { listPapers } from '@/api/paper'
 import type { PaperBrief } from '@/api/paper'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import FilterBar from '@/components/ui/FilterBar.vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import RowActions, { type RowAction } from '@/components/ui/RowActions.vue'
 import SelectionBar, { type BatchAction } from '@/components/ui/SelectionBar.vue'
@@ -41,6 +42,7 @@ const classrooms = ref<Array<{ id: number; name: string; grade: string }>>([])
 const filters = reactive({ status: '', keyword: '' })
 
 const dialog = ref(false)
+const isClone = ref(false)
 const creating = ref(false)
 const form = reactive({
   paper_id: undefined as number | undefined,
@@ -49,8 +51,10 @@ const form = reactive({
   range: null as [Date, Date] | null,
   shuffle_questions: false,
   shuffle_options: false,
+  answer_visibility: 'AFTER_GRADE' as A.AnswerVisibility,
+  score_visibility: 'TOTAL' as A.ScoreVisibility,
   allow_late: false,
-  pass_ratio: 0.6,
+  pass_pct: 60,
   // ★ 交卷自动批改（2026-10-17）：默认关，由老师显式勾选
   auto_grade_on_submit: false,
 })
@@ -85,7 +89,7 @@ onMounted(async () => {
   await load()
   try {
     const [p, c] = await Promise.allSettled([
-      listPapers({ pageSize: 100 }),
+      listPapers({ status: 'FINALIZED', pageSize: 100 }),
       import('@/api/org').then((m) => m.listClassrooms()),
     ])
     if (p.status === 'fulfilled') papers.value = p.value.items
@@ -96,14 +100,43 @@ onMounted(async () => {
 })
 
 function openCreate(): void {
+  isClone.value = false
   form.paper_id = undefined
   form.classroom_id = undefined
   form.title = ''
   form.range = null
   form.shuffle_questions = false
   form.shuffle_options = false
+  form.answer_visibility = 'AFTER_GRADE'
+  form.score_visibility = 'TOTAL'
   form.allow_late = false
-  form.pass_ratio = 0.6
+  form.pass_pct = 60
+  form.auto_grade_on_submit = false
+  dialog.value = true
+}
+
+function openClone(row: A.AssignmentBrief): void {
+  const s = new Date(row.start_at)
+  const e = new Date(row.end_at)
+  const spanMs =
+    !Number.isNaN(s.getTime()) && !Number.isNaN(e.getTime()) && e.getTime() > s.getTime()
+      ? e.getTime() - s.getTime()
+      : 2 * 3600 * 1000
+  const start = new Date()
+  const end = new Date(start.getTime() + spanMs)
+
+  isClone.value = true
+  form.paper_id = row.paper_id
+  form.classroom_id = undefined
+  form.title = `${row.title}（副本）`
+  form.range = [start, end]
+  form.shuffle_questions = row.shuffle_questions
+  form.shuffle_options = row.shuffle_options
+  form.answer_visibility = row.answer_visibility
+  form.score_visibility = row.score_visibility
+  form.allow_late = row.allow_late
+  form.pass_pct = Math.round(Number(row.pass_ratio ?? 0.6) * 100)
+  form.auto_grade_on_submit = row.auto_grade_on_submit
   dialog.value = true
 }
 async function handleCreate(): Promise<void> {
@@ -143,8 +176,10 @@ async function handleCreate(): Promise<void> {
     // ★ 答题卡不在新建时选；绑定只在作业详情页完成。
     shuffle_questions: form.shuffle_questions,
     shuffle_options: form.shuffle_options,
+    answer_visibility: form.answer_visibility,
+    score_visibility: form.score_visibility,
     allow_late: form.allow_late,
-    pass_ratio: form.pass_ratio,
+    pass_ratio: Math.min(1, Math.max(0, form.pass_pct / 100)),
     auto_grade_on_submit: form.auto_grade_on_submit,
   }
 
@@ -177,11 +212,10 @@ const batchKey = ref('')
 const tableRef = ref<{ clearSelection: () => void } | null>(null)
 
 const batchActions = computed<BatchAction[]>(() => {
-  const closable = selected.value.filter((r) => r.status === 'PUBLISHED')
-  const archivable = selected.value.filter(
-    (r) => r.status === 'PUBLISHED' || r.status === 'CLOSED',
-  )
-  const deletable = selected.value.filter((r) => r.status === 'DRAFT')
+  const writable = selected.value.filter((r) => r.can_edit !== false)
+  const closable = writable.filter((r) => r.status === 'PUBLISHED')
+  const archivable = writable.filter((r) => A.canArchiveAssignment(r.status))
+  const deletable = writable.filter((r) => r.status === 'DRAFT')
   const acts: BatchAction[] = []
   if (closable.length) {
     acts.push({ key: 'close', label: `关闭收卷 ${closable.length} 份` })
@@ -195,6 +229,10 @@ const batchActions = computed<BatchAction[]>(() => {
   return acts
 })
 
+function canSelectRow(row: A.AssignmentBrief): boolean {
+  return row.can_edit !== false
+}
+
 function onSelectionChange(rows: A.AssignmentBrief[]): void {
   selected.value = rows
 }
@@ -207,7 +245,7 @@ function clearSelection(): void {
 async function onBatch(key: string): Promise<void> {
   const targets = selected.value.filter((r) =>
     key === 'close' ? r.status === 'PUBLISHED'
-      : key === 'archive' ? (r.status === 'PUBLISHED' || r.status === 'CLOSED')
+      : key === 'archive' ? A.canArchiveAssignment(r.status)
         : r.status === 'DRAFT',
   )
   if (!targets.length) return
@@ -251,19 +289,28 @@ async function onBatch(key: string): Promise<void> {
 }
 
 function rowActions(row: A.AssignmentBrief): RowAction[] {
+  if (row.status === 'DRAFT') {
+    const draftActs: RowAction[] = [
+      { key: 'detail', label: '详情' },
+      { key: 'clone', label: '复制布置' },
+    ]
+    if (row.can_edit !== false) {
+      draftActs.push({ key: 'delete', label: '删除草稿', danger: true })
+    }
+    return draftActs
+  }
   const acts: RowAction[] = [
     { key: 'detail', label: '详情' },
-    { key: 'grading', label: '批改' },
-    { key: 'analytics', label: '学情' },
+    { key: 'grading', label: '按人批改' },
+    { key: 'analytics', label: '学情分析' },
+    { key: 'clone', label: '复制布置' },
   ]
+  if (row.can_edit === false) return acts
   if (row.status === 'PUBLISHED') {
     acts.push({ key: 'close', label: '关闭收卷', danger: true })
   }
-  if (row.status === 'PUBLISHED' || row.status === 'CLOSED') {
+  if (A.canArchiveAssignment(row.status)) {
     acts.push({ key: 'archive', label: '归档', danger: true })
-  }
-  if (row.status === 'DRAFT') {
-    acts.push({ key: 'delete', label: '删除草稿', danger: true })
   }
   return acts
 }
@@ -279,6 +326,10 @@ async function onRowAction(key: string, row: A.AssignmentBrief): Promise<void> {
   }
   if (key === 'analytics') {
     void router.push({ name: 'AssignmentAnalytics', params: { id: row.id } })
+    return
+  }
+  if (key === 'clone') {
+    openClone(row)
     return
   }
   try {
@@ -300,7 +351,7 @@ async function onRowAction(key: string, row: A.AssignmentBrief): Promise<void> {
       ElMessage.success('已归档')
     } else if (key === 'delete') {
       await ElMessageBox.confirm(
-        `删除草稿「${row.title}」？此操作会从列表移除草稿。`,
+        `删除草稿「${row.title}」？删除后不可恢复。`,
         '删除草稿',
         { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning' },
       )
@@ -318,9 +369,7 @@ async function onRowAction(key: string, row: A.AssignmentBrief): Promise<void> {
 //  列表单元格的紧凑格式化
 //
 //  ★★ 这个表格的目标是「一屏看完一次作业」：
-//     原来的列宽合计 1330px，1366 屏还要横向滚动才能看到「操作」。
-//     现在把「试卷 + 答题卡」并成一列双行、时间窗压成一行，
-//     列宽合计降到 ~940px，常见 1280 分辨率一屏即可看完。
+//     列宽合计控制在 ~960px 内，操作列固定右侧，常见 1280 分辨率一屏即可看完。
 //
 //  ★ 压缩显示不等于丢信息：完整内容一律进 tooltip。
 // ══════════════════════════════════════════════════
@@ -372,16 +421,19 @@ function sheetText(row: A.AssignmentBrief): string {
 
 const boardVisible = ref(false)
 const boardLoading = ref(false)
+const boardError = ref('')
 const board = ref<A.ProgressBoard | null>(null)
 
 /** 不传 classroom_id → 后端按「我教的班」跨班取。 */
 async function openBoard(): Promise<void> {
   boardVisible.value = true
   boardLoading.value = true
+  boardError.value = ''
   try {
     board.value = await A.getProgressBoard(undefined, 12)
-  } catch {
+  } catch (e) {
     board.value = null
+    boardError.value = String((e as Error)?.message ?? e)
   } finally {
     boardLoading.value = false
   }
@@ -415,7 +467,7 @@ function boardGo(item: A.ProgressBoardItem): void {
     />
 
     <section class="zf-card">
-      <div class="list-head">
+      <FilterBar flat>
         <span class="list-head__t">全部作业</span>
         <span class="zf-dim">共 {{ total }} 次</span>
         <div class="sp"></div>
@@ -443,8 +495,10 @@ function boardGo(item: A.ProgressBoardItem): void {
             :value="v"
           />
         </el-select>
-        <el-button size="small" @click="load">刷新</el-button>
-      </div>
+        <template #right>
+          <el-button size="small" @click="load">刷新</el-button>
+        </template>
+      </FilterBar>
       <SelectionBar
         :count="selected.length"
         :total="rows.length"
@@ -461,7 +515,7 @@ function boardGo(item: A.ProgressBoardItem): void {
         class="list-table"
         @selection-change="onSelectionChange"
       >
-        <el-table-column type="selection" width="44" fixed="left" />
+        <el-table-column type="selection" width="44" fixed="left" :selectable="canSelectRow" />
         <!-- ★ 不显示 ID 列：它对老师没有意义，64px 却是压不进一屏的主因之一。
              要 ID 时在详情页 URL 上就能看到。 -->
         <el-table-column label="标题" min-width="180" show-overflow-tooltip>
@@ -491,57 +545,54 @@ function boardGo(item: A.ProgressBoardItem): void {
              这两者在老师眼里是「这份作业考什么、用什么卡」，
              拆成两列各占 170/190px，实际大部分文字是溢出的。
              双行后 210px 就装得下，完整内容走 tooltip。 -->
-        <el-table-column label="试卷 / 答题卡" min-width="210">
+        <el-table-column label="试卷 / 答题卡" min-width="200">
           <template #default="{ row }">
             <el-tooltip placement="top" :show-after="300">
               <template #content>
                 <div>试卷：{{ row.paper_title }}</div>
-                <div>
-                  答题卡：{{ sheetText(row) }}
-                  <template v-if="!row.sheet_template_id">（发布前需绑定）</template>
-                </div>
+                <div>答题卡：{{ sheetText(row) }}</div>
               </template>
               <div class="pcell">
                 <div class="pcell__paper">{{ row.paper_title }}</div>
                 <div class="pcell__sheet">
-                  <template v-if="row.sheet_template_id">
-                    <el-tag size="small" type="success">卡</el-tag>
-                    <span class="pcell__name">{{ sheetText(row) }}</span>
-                  </template>
+                  <span v-if="row.sheet_template_id" class="pcell__name">
+                    {{ sheetText(row) }}
+                  </span>
                   <span v-else class="zf-dim">未绑定答题卡</span>
+                  <span
+                    v-if="row.shuffle_questions || row.shuffle_options"
+                    class="zf-dim"
+                    style="margin-left: 6px"
+                  >
+                    · {{ [row.shuffle_questions ? '题序' : '', row.shuffle_options ? '选项' : ''].filter(Boolean).join('/') }}乱序
+                  </span>
                 </div>
               </div>
             </el-tooltip>
           </template>
         </el-table-column>
-        <!-- ★ 时间窗一行显示：190px 够放「10-20 08:00 → 10-21 18:00」，
+        <!-- ★ 时间窗一行显示：176px 够放「10-20 08:00 → 10-21 18:00」，
              完整时间（含年份）在 tooltip 里。 -->
-        <el-table-column label="时间窗" width="190">
+        <el-table-column label="时间窗" width="176">
           <template #default="{ row }">
             <el-tooltip placement="top" :show-after="300" :content="fullRange(row.start_at, row.end_at)">
               <span class="zftime">{{ fmtRange(row.start_at, row.end_at) }}</span>
             </el-tooltip>
           </template>
         </el-table-column>
-        <el-table-column label="乱序" width="92">
+        <el-table-column label="收交" width="84">
           <template #default="{ row }">
-            <el-tag v-if="row.shuffle_questions" size="small" type="info" class="shuffle-tag">
-              题序
-            </el-tag>
-            <el-tag v-if="row.shuffle_options" size="small" type="info" class="shuffle-tag">
-              选项
-            </el-tag>
             <span
-              v-if="!row.shuffle_questions && !row.shuffle_options"
+              v-if="row.status === 'DRAFT' || row.handed_count === undefined || row.total_students === undefined"
               class="zf-dim"
-            >
-              关
+            >—</span>
+            <span v-else class="zftime">
+              {{ row.handed_count }}/{{ row.total_students }}
             </span>
           </template>
         </el-table-column>
-        <!-- ★ 列表直接给三条主链路，而不是只留「详情」再让老师多点两次：
-             作业列表最常见的下一步就是看批改进度或看学情。 -->
-        <el-table-column label="操作" width="170">
+        <!-- ★ 列表直接给主链路并固定右侧，确保 1280 屏不挤出视野。 -->
+        <el-table-column label="操作" width="148" fixed="right">
           <template #default="{ row }">
             <RowActions :items="rowActions(row)" @action="(k) => onRowAction(k, row)" />
           </template>
@@ -571,10 +622,10 @@ function boardGo(item: A.ProgressBoardItem): void {
       </div>
     </section>
 
-    <!-- ── 新建任务 ── -->
-    <el-dialog v-model="dialog" title="新建任务" width="680px">
-      <el-form label-width="96px">
-        <el-form-item label="试卷">
+    <!-- ── 新建 / 复制布置 ── -->
+    <el-dialog v-model="dialog" :title="isClone ? '复制布置' : '新建任务'" width="680px">
+      <el-form label-width="104px">
+        <el-form-item label="试卷" required>
           <el-select
             v-model="form.paper_id"
             filterable
@@ -597,11 +648,11 @@ function boardGo(item: A.ProgressBoardItem): void {
           </span>
         </el-form-item>
 
-        <el-form-item label="班级">
+        <el-form-item label="班级" required>
           <el-select
             v-model="form.classroom_id"
             filterable
-            placeholder="选择班级"
+            :placeholder="isClone ? '请选择目标班级' : '选择班级'"
             style="width: 260px"
           >
             <el-option
@@ -616,15 +667,15 @@ function boardGo(item: A.ProgressBoardItem): void {
             class="zf-dim"
             style="font-size: var(--zf-text-xs)"
           >
-            还没有班级与名册，请先在「机构」里建班并导入名册。
+            还没有班级与名册，请先在「班级」页建班并导入名册。
           </span>
         </el-form-item>
 
-        <el-form-item label="标题">
+        <el-form-item label="标题" required>
           <el-input v-model="form.title" placeholder="如：2026 秋季期中考试" />
         </el-form-item>
 
-        <el-form-item label="时间窗">
+        <el-form-item label="时间窗" required>
           <el-date-picker
             v-model="form.range"
             type="datetimerange"
@@ -638,35 +689,47 @@ function boardGo(item: A.ProgressBoardItem): void {
         <el-form-item label="乱序">
           <el-checkbox v-model="form.shuffle_questions">题目乱序</el-checkbox>
           <el-checkbox v-model="form.shuffle_options">选项乱序</el-checkbox>
-          <div class="zf-dim" style="width: 100%; font-size: var(--zf-text-xs)">
-            乱序按「每个学生」冻结；线下扫描作业必须关闭乱序，
-            纯线上作业可开启。答题卡在作业详情页绑定。
-          </div>
         </el-form-item>
 
         <el-form-item label="允许迟交">
           <el-switch v-model="form.allow_late" />
-          <span class="zf-dim" style="margin-left: 8px; font-size: var(--zf-text-xs)">
-            关闭后，到截止时间学生无法再进入答题
-          </span>
         </el-form-item>
 
         <el-form-item label="交卷自动批改">
           <el-switch v-model="form.auto_grade_on_submit" />
-          <span class="zf-dim" style="margin-left: 8px; font-size: var(--zf-text-xs)">
-            勾选后，学生一交卷就自动批改他这一份（客观题与填空题）；
-            发布后也能在作业详情页改
-          </span>
+        </el-form-item>
+
+        <el-form-item label="答案可见性">
+          <el-select v-model="form.answer_visibility" style="width: 220px">
+            <el-option
+              v-for="(l, v) in A.ANSWER_VISIBILITY_LABEL"
+              :key="v"
+              :label="l"
+              :value="v"
+            />
+          </el-select>
+        </el-form-item>
+
+        <el-form-item label="成绩可见性">
+          <el-select v-model="form.score_visibility" style="width: 220px">
+            <el-option
+              v-for="(l, v) in A.SCORE_VISIBILITY_LABEL"
+              :key="v"
+              :label="l"
+              :value="v"
+            />
+          </el-select>
         </el-form-item>
 
         <el-form-item label="及格线">
           <el-input-number
-            v-model="form.pass_ratio"
+            v-model="form.pass_pct"
             :min="0"
-            :max="1"
-            :step="0.05"
+            :max="100"
+            :step="5"
             controls-position="right"
           />
+          <span class="zf-dim" style="margin-left: 8px">%</span>
         </el-form-item>
       </el-form>
       <template #footer>
@@ -679,8 +742,13 @@ function boardGo(item: A.ProgressBoardItem): void {
   </div>
 
   <!-- ══════════ 卡住的作业（跨班） ══════════ -->
-  <el-drawer v-model="boardVisible" title="卡住的作业" :size="720" :modal="false">
+  <el-drawer v-model="boardVisible" title="卡住的作业" :size="720">
     <div v-loading="boardLoading" class="board">
+      <el-alert v-if="boardError" type="error" :closable="false" show-icon :title="boardError">
+        <template #default>
+          <el-button size="small" style="margin-top: 6px" @click="openBoard">重试</el-button>
+        </template>
+      </el-alert>
       <p v-if="board && board.shown < board.total" class="board__more">
         共 {{ board.total }} 份进行中，按「卡住多少」只列前 {{ board.shown }} 份
       </p>

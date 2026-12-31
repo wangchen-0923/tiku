@@ -18,11 +18,15 @@ import * as F from '@/api/figure'
 import type { FigureAsset } from '@/api/figure'
 import { ApiError } from '@/api/http'
 import FigureImage from '@/components/FigureImage.vue'
-import { FIGURE_TYPE_LABEL, VIEW_KIND_LABEL } from '@/constants/figure'
+import { FIGURE_TYPE_LABEL, FIGURE_TYPE_OPTIONS, VIEW_KIND_LABEL } from '@/constants/figure'
 
 const props = defineProps<{
   modelValue: boolean
   courseId: number | undefined
+  /** single=单选选图（建题/补图）；multiple=多选加入图族（默认） */
+  mode?: 'single' | 'multiple'
+  /** 弹窗标题 */
+  title?: string
   /** 族的视图：同视图的图排在前面 */
   viewKind?: string
   /** 族的形体：同形体的图才真正合规 */
@@ -40,7 +44,11 @@ const visible = computed({
   set: (v: boolean) => emit('update:modelValue', v),
 })
 
+const isSingle = computed(() => props.mode === 'single')
+const dialogTitle = computed(() => props.title ?? (isSingle.value ? '从图库选图' : '加入图族'))
+
 const keyword = ref('')
+const figureType = ref('')
 const rows = ref<FigureAsset[]>([])
 const loading = ref(false)
 const error = ref('')
@@ -52,13 +60,13 @@ function errMsg(e: unknown): string {
 }
 
 async function load(): Promise<void> {
-  if (!props.courseId) return
   loading.value = true
   error.value = ''
   try {
     const res = await F.listFigures({
-      course_id: props.courseId,
+      course_id: props.courseId || undefined,
       q: keyword.value.trim() || undefined,
+      figure_type: figureType.value || undefined,
       view_kind: props.viewKind || undefined,
       page_size: 60,
     })
@@ -76,6 +84,7 @@ watch(
   (open) => {
     if (!open) return
     keyword.value = ''
+    figureType.value = ''
     selected.value = []
     void load()
   },
@@ -91,9 +100,19 @@ function isShapeMatch(a: FigureAsset): boolean {
 }
 
 function toggle(a: FigureAsset): void {
+  if (isSingle.value) {
+    selected.value = selected.value[0] === a.id ? [] : [a.id]
+    return
+  }
   const i = selected.value.indexOf(a.id)
   if (i >= 0) selected.value.splice(i, 1)
   else selected.value.push(a.id)
+}
+
+function onDblClick(a: FigureAsset): void {
+  if (!isSingle.value) return
+  emit('picked', [a])
+  visible.value = false
 }
 
 function confirm(): void {
@@ -112,22 +131,36 @@ const selectedShapeMismatch = computed(() =>
 </script>
 
 <template>
-  <el-dialog v-model="visible" title="加入图族" width="760px" destroy-on-close>
+  <el-dialog v-model="visible" :title="dialogTitle" width="760px" destroy-on-close>
     <div class="pk">
       <div class="pk__bar">
         <el-input
           v-model="keyword"
           placeholder="搜图名"
           clearable
-          style="width: 220px"
+          style="width: 200px"
           @keyup.enter="load"
           @clear="load"
         />
+        <el-select
+          v-model="figureType"
+          placeholder="图形类型"
+          clearable
+          style="width: 136px"
+          @change="load"
+        >
+          <el-option
+            v-for="o in FIGURE_TYPE_OPTIONS"
+            :key="o.value"
+            :label="o.label"
+            :value="o.value"
+          />
+        </el-select>
         <span v-if="viewKind" class="zf-dim pk__scope">
           只显示「{{ VIEW_KIND_LABEL[viewKind] ?? viewKind }}」视图的图
         </span>
         <div class="pk__spacer" />
-        <span class="zf-dim">已选 {{ selected.length }}</span>
+        <span v-if="!isSingle" class="zf-dim">已选 {{ selected.length }}</span>
       </div>
 
       <el-alert
@@ -160,6 +193,7 @@ const selectedShapeMismatch = computed(() =>
             'is-warn': !isShapeMatch(a),
           }"
           @click="toggle(a)"
+          @dblclick="onDblClick(a)"
         >
           <FigureImage
             :asset-id="a.asset_id"
@@ -177,14 +211,14 @@ const selectedShapeMismatch = computed(() =>
       </div>
 
       <p v-if="!loading && !rows.length" class="pk__empty">
-        没有可加入的图。换个视图或先上传。
+        图库暂无可用图片
       </p>
     </div>
 
     <template #footer>
       <el-button @click="visible = false">取消</el-button>
       <el-button type="primary" :disabled="!selected.length" @click="confirm">
-        加入（{{ selected.length }}）
+        {{ isSingle ? '选用' : `加入（${selected.length}）` }}
       </el-button>
     </template>
   </el-dialog>

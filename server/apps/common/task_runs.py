@@ -19,9 +19,10 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import PurePosixPath
 from typing import Any
 
-from django.db.models import F
+from django.db.models import F, Q
 from django.utils import timezone
 
 from apps.common.models import (
@@ -201,6 +202,19 @@ def finish(
 
     TaskRun.all_objects.filter(pk=run_id).update(**fields)
 
+    # ★ 同对象后续成功时自动消解更早的未处理失败记录（不跨类型/不跨机构）
+    if status == TaskRunStatus.SUCCESS and run.biz_type and run.biz_id is not None:
+        now = fields["finished_at"]
+        TaskRun.all_objects.filter(
+            org_id=run.org_id,
+            kind=run.kind,
+            biz_type=run.biz_type,
+            biz_id=run.biz_id,
+            id__lt=run_id,
+            status__in=[TaskRunStatus.PARTIAL, TaskRunStatus.FAILED],
+            acknowledged_at__isnull=True,
+        ).update(acknowledged_at=now, updated_at=now)
+
 
 def fail(run_id: int, *, error: str, result: dict[str, Any] | None = None) -> None:
     """整体失败（含投递失败）。"""
@@ -213,6 +227,204 @@ def cancel(run_id: int, *, reason: str = "") -> None:
         run_id, status=TaskRunStatus.CANCELLED,
         error=reason or "手动取消",
     )
+
+
+def acknowledge(run_id: int) -> bool:
+    """将单条 PARTIAL/FAILED 任务标记为已知悉，移出待处理列表。"""
+    now = timezone.now()
+    updated = TaskRun.all_objects.filter(
+        pk=run_id,
+        status__in=[TaskRunStatus.PARTIAL, TaskRunStatus.FAILED],
+        acknowledged_at__isnull=True,
+    ).update(acknowledged_at=now, updated_at=now)
+    return updated > 0
+
+
+def acknowledge_for_biz(*, org_id: int, biz_type: str, biz_id: int) -> int:
+    """业务对象被删除时，同步消解其名下未处理的 PARTIAL/FAILED 任务。"""
+    if not biz_type or biz_id is None:
+        return 0
+    now = timezone.now()
+    return TaskRun.all_objects.filter(
+        org_id=org_id,
+        biz_type=biz_type,
+        biz_id=biz_id,
+        status__in=[TaskRunStatus.PARTIAL, TaskRunStatus.FAILED],
+        acknowledged_at__isnull=True,
+    ).update(acknowledged_at=now, updated_at=now)
+
+
+def attention_q() -> Q:
+    """「需要人处理」的唯一判据（未结束，或未消解的 PARTIAL/FAILED）。"""
+    return (
+        Q(status__in=[TaskRunStatus.PENDING, TaskRunStatus.RUNNING])
+        | Q(
+            status__in=[TaskRunStatus.PARTIAL, TaskRunStatus.FAILED],
+            acknowledged_at__isnull=True,
+        )
+    )
+
+
+#: 失败码中文翻译唯一映射（供 summarize_codes 与 ai_job 共用）
+CODE_LABELS: dict[str, str] = {
+    "AI_EXPLAIN_NO_KB": "缺少知识库未生成解析",
+    "AI_NODE_NO_MATCH": "未匹配到知识点",
+    "AI_UNAVAILABLE": "AI 服务暂不可用",
+    "AI_EXPLAIN_LOW_CONFIDENCE": "解析置信度不足",
+    "AI_EXPLAIN_CONTRADICTS_ANSWER": "解析与参考答案冲突",
+    "AI_INSUFFICIENT_CREDITS": "积分余额不足",
+}
+
+
+def summarize_codes(codes: dict[str, Any]) -> str:
+    """将 result.codes 字典提炼为可读单行中文摘要。"""
+    if not codes:
+        return ""
+    parts: list[str] = []
+    for code, cnt in codes.items():
+        n = int(cnt or 0)
+        if n <= 0:
+            continue
+        label = CODE_LABELS[code] if code in CODE_LABELS else code
+        parts.append(f"{label}（{n} 题）")
+    return "；".join(parts)[:200]
+
+
+def summarize_error(run: TaskRun) -> str:
+    """生成单行可读错误摘要：优先 error 首行，其次 result.codes / result.failed。"""
+    raw_err = (run.error or "").strip()
+    if raw_err:
+        first_line = next((ln.strip() for ln in raw_err.splitlines() if ln.strip()), "")
+        return first_line[:140]
+
+    res = run.result or {}
+    if isinstance(res, dict):
+        codes = res.get("codes")
+        if isinstance(codes, dict) and codes:
+            text = summarize_codes(codes)
+            if text:
+                return text[:140]
+        failed_list = res.get("failed")
+        if isinstance(failed_list, list) and failed_list:
+            first = failed_list[0]
+            msg = first.get("error", "") if isinstance(first, dict) else str(first)
+            msg = str(msg).strip()
+            if msg:
+                return (f"{msg}（共 {len(failed_list)} 项）" if len(failed_list) > 1 else msg)[:140]
+        last_err = str(res.get("last_error") or "").strip()
+        if last_err:
+            return last_err[:140]
+    return ""
+
+
+def _batch_label(batch) -> str:
+    meta = batch.exam_meta if isinstance(batch.exam_meta, dict) else {}
+    title = str(meta.get("title") or "").strip()
+    if title:
+        return title
+    keys = batch.file_keys if isinstance(batch.file_keys, list) else []
+    if keys and isinstance(keys[0], str) and keys[0].strip():
+        name = PurePosixPath(keys[0].strip()).name
+        if name:
+            return name
+    return f"导入批次 #{batch.id}"
+
+
+def enrich_task_runs(runs: list[TaskRun]) -> dict[int, dict[str, Any]]:
+    """批量回查当前页任务的业务对象名称、存活状态、发起人与错误摘要（零 N+1）。"""
+    if not runs:
+        return {}
+
+    ids_by_biz: dict[str, set[int]] = {}
+    user_ids: set[int] = set()
+    for r in runs:
+        bt = (r.biz_type or "").lower()
+        if bt and r.biz_id is not None:
+            ids_by_biz.setdefault(bt, set()).add(int(r.biz_id))
+        if r.created_by_id is not None:
+            user_ids.add(int(r.created_by_id))
+
+    user_names: dict[int, str] = {}
+    if user_ids:
+        from apps.accounts.models import User
+
+        for u in User._base_manager.filter(pk__in=user_ids).only("id", "real_name", "username"):
+            user_names[u.id] = (u.real_name or u.username or "").strip()
+
+    biz_info: dict[tuple[str, int], tuple[str, bool, dict[str, Any]]] = {}
+
+    if "ingest_batch" in ids_by_biz:
+        from apps.ingest.models import IngestBatch
+
+        for b in IngestBatch.objects.filter(pk__in=ids_by_biz["ingest_batch"]):
+            biz_info[("ingest_batch", b.id)] = (_batch_label(b), True, {})
+
+    if "assignment" in ids_by_biz:
+        from apps.assignment.models import Assignment
+
+        for a in Assignment.objects.filter(pk__in=ids_by_biz["assignment"]).only("id", "title"):
+            biz_info[("assignment", a.id)] = (a.title or f"作业 #{a.id}", True, {})
+
+    if "paper" in ids_by_biz:
+        from apps.paper.models import Paper
+
+        for p in Paper.objects.filter(pk__in=ids_by_biz["paper"]).only("id", "title"):
+            biz_info[("paper", p.id)] = (p.title or f"试卷 #{p.id}", True, {})
+
+    if "exam_paper" in ids_by_biz:
+        from apps.exam.models import ExamPaper
+
+        for e in ExamPaper.objects.filter(pk__in=ids_by_biz["exam_paper"]).only("id", "title"):
+            biz_info[("exam_paper", e.id)] = (e.title or f"真题 #{e.id}", True, {})
+
+    if "knowledge_node" in ids_by_biz:
+        from apps.knowledge.models import KnowledgeNode
+
+        for kn in KnowledgeNode.objects.filter(pk__in=ids_by_biz["knowledge_node"]).only("id", "name", "course_id"):
+            biz_info[("knowledge_node", kn.id)] = (
+                kn.name or f"知识点 #{kn.id}",
+                True,
+                {"course_id": kn.course_id},
+            )
+
+    if "knowledge_document" in ids_by_biz:
+        from apps.knowledge.models import KnowledgeDocument
+
+        for kd in KnowledgeDocument.objects.filter(pk__in=ids_by_biz["knowledge_document"]).only("id", "title", "course_id"):
+            biz_info[("knowledge_document", kd.id)] = (
+                kd.title or f"资料 #{kd.id}",
+                True,
+                {"course_id": kd.course_id},
+            )
+
+    if "question" in ids_by_biz:
+        from apps.questionbank.models import Question
+
+        for q in Question.objects.filter(pk__in=ids_by_biz["question"]).only("id", "stem_text"):
+            stem = (q.stem_text or "").strip()
+            title = (stem[:36] + "…") if len(stem) > 36 else (stem or f"题目 #{q.id}")
+            biz_info[("question", q.id)] = (title, True, {})
+
+    out: dict[int, dict[str, Any]] = {}
+    for r in runs:
+        bt = (r.biz_type or "").lower()
+        if bt and r.biz_id is not None:
+            hit = biz_info.get((bt, int(r.biz_id)))
+            if hit is not None:
+                biz_title, biz_exists, biz_meta = hit
+            else:
+                biz_title, biz_exists, biz_meta = ("", False, {})
+        else:
+            biz_title, biz_exists, biz_meta = ("", True, {})
+
+        out[r.id] = {
+            "biz_title": biz_title,
+            "biz_exists": biz_exists,
+            "biz_meta": biz_meta,
+            "error_summary": summarize_error(r),
+            "created_by_name": user_names.get(r.created_by_id, "") if r.created_by_id else "",
+        }
+    return out
 
 
 # ══════════════════════════════════════════════════════════════

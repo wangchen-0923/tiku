@@ -19,6 +19,7 @@ import * as O from '@/api/omr'
 import { getAssetBlob } from '@/api/paper'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
+import StatTile from '@/components/ui/StatTile.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -152,17 +153,6 @@ const previewDisplay = ref('')
 const previewRaw = ref('')
 let poll: ReturnType<typeof setInterval> | null = null
 let pollStartedAt = 0
-
-function goBack(): void {
-  if (assignmentId.value) {
-    router.push({
-      name: 'AssignmentDetail',
-      params: { id: assignmentId.value },
-    })
-  } else {
-    router.push({ name: 'SheetList' })
-  }
-}
 
 function recognitionText(mode: string): string {
   if (mode === 'THREAD') return '已开始识别'
@@ -387,23 +377,45 @@ async function retryRecognize(): Promise<void> {
   }
 }
 
+const assignDialog = ref(false)
+const assignCard = ref<O.ScanCard | null>(null)
+const assignStudents = ref<A.AssignmentStudentRow[]>([])
+const assignStudentsLoading = ref(false)
+const assignStudentId = ref<number | undefined>(undefined)
+
 async function assign(card: O.ScanCard): Promise<void> {
-  if (!students.value.length) {
-    ElMessage.warning('该作业还没有学生名单')
+  assignCard.value = card
+  assignStudentId.value = undefined
+  const aid = card.assignment_id || assignmentId.value
+  if (!aid) {
+    ElMessage.warning('该扫描卡缺少作业信息')
     return
   }
+  assignDialog.value = true
+  if (aid === assignmentId.value && students.value.length) {
+    assignStudents.value = students.value
+    return
+  }
+  assignStudentsLoading.value = true
   try {
-    const { value } = await ElMessageBox.prompt(
-      '输入学生学号（或从列表里复制）', '指派学生',
-      { confirmButtonText: '指派', cancelButtonText: '取消' },
-    )
-    const row = students.value.find((s) => s.student_no === value.trim())
-    if (!row) {
-      ElMessage.warning('名单里没有这个学号')
-      return
-    }
-    busy.value = true
-    await O.resolveStudent(card.id, row.student_id)
+    const d = await A.listAssignmentStudents(aid)
+    assignStudents.value = d.items
+  } catch {
+    assignStudents.value = []
+  } finally {
+    assignStudentsLoading.value = false
+  }
+}
+
+async function confirmAssignStudent(): Promise<void> {
+  const card = assignCard.value
+  if (!card || !assignStudentId.value) {
+    ElMessage.warning('请先选择学生')
+    return
+  }
+  busy.value = true
+  try {
+    await O.resolveStudent(card.id, assignStudentId.value)
     if (hasWritableAnswers(card)) {
       await O.reviewCard(card.id, {
         status: 'REVIEWED', write_responses: true,
@@ -412,11 +424,10 @@ async function assign(card: O.ScanCard): Promise<void> {
     } else {
       ElMessage.warning('已指派学生；该卡没有确定涂点，请重扫后复核')
     }
+    assignDialog.value = false
     await loadCards()
   } catch (e) {
-    if (e !== 'cancel') {
-      ElMessage.error(e instanceof Error ? e.message : '指派失败')
-    }
+    ElMessage.error(e instanceof Error ? e.message : '指派失败')
   } finally {
     busy.value = false
   }
@@ -527,11 +538,7 @@ const LOCATE_HINTS = [
 
 <template>
   <div class="zf-stack">
-    <PageHeader title="扫描识别">
-      <template #actions>
-        <el-button @click="goBack">返回答题卡</el-button>
-      </template>
-    </PageHeader>
+    <PageHeader title="扫描识别" />
 
     <el-alert v-if="error" type="error" :closable="false" show-icon
               :title="error" />
@@ -622,11 +629,11 @@ const LOCATE_HINTS = [
           :percentage="Math.round((progress.progress || 0) * 100)"
           :stroke-width="10"
         />
-        <div class="statgrid">
-          <div><div class="n">{{ progress.total }}</div><div class="l">总页数</div></div>
-          <div><div class="n ok">{{ progress.auto_ok }}</div><div class="l">成功</div></div>
-          <div><div class="n warn">{{ progress.needs_review }}</div><div class="l">待处理</div></div>
-          <div><div class="n bad">{{ progress.failed }}</div><div class="l">失败</div></div>
+        <div class="ss-kpis">
+          <StatTile density="sm" align="center" label="总页数" :value="progress.total" />
+          <StatTile density="sm" align="center" label="成功" :value="progress.auto_ok" tone="success" />
+          <StatTile density="sm" align="center" label="待处理" :value="progress.needs_review" tone="warning" />
+          <StatTile density="sm" align="center" label="失败" :value="progress.failed" tone="danger" />
         </div>
         <!-- ★ 识别成功了但客观题没批上，必须显式说出来：
              老师看到「成功 22」不会想到分数其实没落库。 -->
@@ -656,6 +663,25 @@ const LOCATE_HINTS = [
             </el-button>
           </div>
         </el-alert>
+        <div
+          v-if="assignmentId && progress.status === 'DONE'"
+          class="zf-row"
+          style="margin-top: 12px; gap: 8px"
+        >
+          <el-button
+            size="small"
+            type="primary"
+            @click="router.push({ name: 'AssignmentReview', params: { id: assignmentId } })"
+          >
+            按题阅卷
+          </el-button>
+          <el-button
+            size="small"
+            @click="router.push({ name: 'GradingWorkbench', params: { id: assignmentId } })"
+          >
+            按人批改
+          </el-button>
+        </div>
       </div>
     </section>
 
@@ -788,10 +814,6 @@ const LOCATE_HINTS = [
         <div class="phone__qr">
           <QRCode :value="phoneUrl" :size="200" level="M" />
         </div>
-        <p class="zf-muted" style="margin: 10px 0 0; font-size: var(--zf-text-xs)">
-          用手机扫上面这个码（微信或系统相机都行）。页面打开后会实时找答题卡的
-          四个角，<b>对准就自动拍</b>，不用点快门。拍完自动识别学号。
-        </p>
 
         <!-- ★★ 三个必须提前说清楚的前提，任何一条不满足老师就拍不成，
              而现场没有人在旁边帮他排查 -->
@@ -841,9 +863,7 @@ const LOCATE_HINTS = [
         </div>
 
         <p class="zf-dim" style="margin: 12px 0 0; font-size: var(--zf-text-xs)">
-          采集码 2 小时内有效，只能往这个批次传图、查这张卡、
-          读只含姓名学号的名册。读不到分数，也不能改分。
-          手机每拍一张，下面的待处理列表刷新就能看到。
+          采集码 2 小时内有效，拍完后刷新待处理列表即可查看。
         </p>
       </div>
       <el-empty v-else description="正在生成采集码…" :image-size="40" />
@@ -854,21 +874,44 @@ const LOCATE_HINTS = [
         </el-button>
       </template>
     </el-dialog>
+
+    <el-dialog v-model="assignDialog" title="指派学生" width="420px">
+      <el-select
+        v-model="assignStudentId"
+        filterable
+        :loading="assignStudentsLoading"
+        placeholder="输入学号或姓名搜索"
+        style="width: 100%"
+      >
+        <el-option
+          v-for="s in assignStudents"
+          :key="s.student_id"
+          :label="`${s.student_no} ${s.student_name}`"
+          :value="s.student_id"
+        />
+      </el-select>
+      <template #footer>
+        <el-button @click="assignDialog = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="busy"
+          :disabled="!assignStudentId"
+          @click="confirmAssignStudent"
+        >
+          确认指派
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <style scoped>
 .upload-hint { padding: 22px; color: var(--zf-text-secondary); }
-.statgrid {
+.ss-kpis {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(90px, 1fr));
-  gap: 12px; margin-top: 14px;
+  gap: var(--zf-space-3); margin-top: var(--zf-space-4);
 }
-.statgrid .n { font-size: var(--zf-text-xl); font-weight: 600; }
-.statgrid .n.ok { color: var(--zf-success); }
-.statgrid .n.warn { color: var(--zf-warning); }
-.statgrid .n.bad { color: var(--zf-danger); }
 .auto-grade-fail { margin-top: var(--zf-space-3); }
-.statgrid .l { font-size: var(--zf-text-xs); color: var(--zf-text-secondary); }
 .card-row {
   display: flex; gap: 12px; align-items: flex-start;
   padding: 10px 0; border-bottom: 1px dashed var(--zf-border-subtle);

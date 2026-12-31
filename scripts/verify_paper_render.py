@@ -44,7 +44,7 @@ from PIL import Image as PILImage  # noqa: E402
 from apps.paper import layout as L  # noqa: E402
 from apps.paper.export import PaperRenderData  # noqa: E402
 from apps.paper.render import PaperPdfRenderer  # noqa: E402
-from apps.paper.render_answer import render_answer_pdf  # noqa: E402
+from apps.paper.render_answer import render_answer_docx, render_answer_pdf  # noqa: E402
 from apps.paper.render_docx import render_paper_docx  # noqa: E402
 from apps.paper.textutil import font_report  # noqa: E402
 
@@ -186,6 +186,10 @@ def build() -> PaperRenderData:
         "show_notes": True,
         "show_page_number": True, "page_number_align": "right",
         "answer_bracket": True, "show_score": True,
+        "option_indent_mm": 0,
+        "section_space_before_mm": 0,
+        "section_space_after_mm": 0,
+        "question_gap_mm": 0,
         "option_cols_by_seq": {choice_seqs[4]: 2},
         "blank_blocks": [{"id": "b1", "after_seq": choice_seqs[2],
                           "height_mm": 20}],
@@ -582,6 +586,46 @@ files = sorted(OUT.glob("*"))
 for f in files:
     print(f"     {f.name:<28} {f.stat().st_size:>8} B")
 check("★ 产出 ≥ 4 个文件", len(files) >= 4, f"{len(files)} 个")
+
+# ══════════════════════════════════════════════════════════════
+section("R7 · ★★ 答案 Word & 答案与解析 PDF/Word")
+# ══════════════════════════════════════════════════════════════
+
+for _sq, _it in data.items.items():
+    _it["explanation_text"] = f"第 {_sq} 题详细解析：考察基础概念。"
+    _it["knowledge_nodes"] = ["机械制图", "极限与配合"]
+
+_rad = render_answer_docx(data, mode="answer")
+check("★★ 参考答案 Word 非空且 PK 头",
+      len(_rad.data) > 3000 and _rad.data[:2] == b"PK")
+
+_rap = render_answer_pdf(data, mode="analysis", include_stem=True)
+check("★★ 答案与解析 PDF 非空且含【答案】【解析】【考点】",
+      _rap.data[:5] == b"%PDF-" and len(_rap.data) > 1000)
+try:
+    import pymupdf
+
+    _da = pymupdf.open(stream=_rap.data, filetype="pdf")
+    _atx = "".join(p.get_text() for p in _da)
+    _da.close()
+    check("★★ 答案与解析 PDF 含解析与考点文本",
+          "答案与解析" in _atx and "【答案】" in _atx
+          and "【解析】" in _atx and "【考点】" in _atx)
+except Exception as e:  # noqa: BLE001
+    check("答案与解析 PDF 文本检查", False, str(e))
+
+_rax = render_answer_docx(data, mode="analysis", include_stem=True)
+check("★★ 答案与解析 Word 非空且含解析",
+      len(_rax.data) > 3000 and _rax.data[:2] == b"PK")
+try:
+    from docx import Document
+
+    _dx = Document(io.BytesIO(_rax.data))
+    _dtxt = "\n".join(p.text for p in _dx.paragraphs)
+    check("★★ 答案与解析 Word 含【答案】【解析】【考点】",
+          "【答案】" in _dtxt and "【解析】" in _dtxt and "【考点】" in _dtxt)
+except Exception as e:  # noqa: BLE001
+    check("答案与解析 Word 文本检查", False, str(e))
 
 print()
 print("=" * 72)

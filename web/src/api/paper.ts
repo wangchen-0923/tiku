@@ -13,8 +13,7 @@
  *       没有
  */
 
-import { http } from './http'
-import { fetchBlob } from './http'
+import { http, fetchBlob, fetchBlobWithFilename } from './http'
 import { downloadBlob } from './sheet'
 
 /** 分页信封（本项目是 `items`/`total`，不是 DRF 默认的 `results`/`count`）。 */
@@ -55,6 +54,7 @@ export interface PaperBrief {
   course_name: string
   /** ★ 字符串（Decimal） */
   total_score: string
+  target_total_score?: string | null
   item_count: number
   difficulty_expect: string
   compose_mode: ComposeMode
@@ -88,6 +88,7 @@ export interface PaperItem {
   stem_preview: string
   /** ★ 数字（不是字符串） */
   difficulty: number | null
+  blank_count?: number
   option_order: string[]
   layout_flags: string[]
   figure_display_scale: Record<string, number>
@@ -97,6 +98,7 @@ export interface ComposeSection {
   type: string
   count: number
   score_each: number
+  target_score?: number | null
   difficulty_range: [number, number]
   title?: string
 }
@@ -154,6 +156,7 @@ export interface CandidateItem {
   type: string
   subject: string
   grade_band: string
+  stem?: string
   stem_preview: string
   status: string
   source_type: string
@@ -340,6 +343,186 @@ export async function removeItem(
   return http.del<PaperDetail>(`/api/v1/papers/${paperId}/items/`, {
     item_id: itemId,
   })
+}
+
+export async function reorderItems(
+  paperId: number,
+  items: Array<{ item_id: number; score?: number | string; section_title?: string }>,
+): Promise<PaperDetail> {
+  return http.patch<PaperDetail>(`/api/v1/papers/${paperId}/items/reorder/`, {
+    items,
+  })
+}
+
+export interface ReplaceItemResult {
+  replaced_item_id: number
+  seq: number
+  old_question_id: number
+  new_question_id: number
+  match_reason: string
+  paper: PaperDetail
+}
+
+export async function replaceItem(
+  paperId: number,
+  itemId: number,
+  body?: { target_question_id?: number; reason?: string },
+): Promise<ReplaceItemResult> {
+  return http.post<ReplaceItemResult>(
+    `/api/v1/papers/${paperId}/items/${itemId}/replace/`,
+    body,
+  )
+}
+
+// ══════════════════════════════════════════════════
+//  Phase 3–4：AI 辅助与等值 B 卷 / 双向细目表
+// ══════════════════════════════════════════════════
+
+export interface AIBlueprintPlan {
+  type_counts: Record<string, number>
+  difficulty_mix: { easy: number; medium: number; hard: number }
+  focus_chapter_ids?: number[]
+  focus_task_ids?: number[]
+  focus_node_ids: number[]
+  matched_scope_summary?: string
+  exclude_recent_days: number
+  rationale: string
+  sections: Array<{
+    type: string
+    title: string
+    count: number
+    score_each: number
+    difficulty_range: [number, number]
+  }>
+  total_questions: number
+  estimated_total_score: number
+}
+
+export async function planPaperBlueprint(body: {
+  course_id: number
+  intent: string
+  purpose?: string
+  total_count?: number
+  total_score?: number
+  classroom_id?: number | null
+  node_ids?: number[]
+}): Promise<AIBlueprintPlan> {
+  return http.post<AIBlueprintPlan>('/api/v1/papers/ai/blueprint/', body)
+}
+
+export interface GenerateVariantPaperResult {
+  paper_id: number
+  variant_label: string
+  total_items: number
+  replaced_count: number
+  variant_matched_count: number
+  kp_matched_count: number
+  kept_count: number
+  paper: PaperDetail
+}
+
+export async function generateVariantPaper(
+  paperId: number,
+  body: { variant_label?: string; title?: string } = {},
+): Promise<GenerateVariantPaperResult> {
+  return http.post<GenerateVariantPaperResult>(
+    `/api/v1/papers/${paperId}/generate-variant-paper/`,
+    body,
+  )
+}
+
+export interface AISemanticAuditFinding {
+  severity: 'HIGH' | 'MEDIUM' | 'LOW' | string
+  issue_type: string
+  item_orders: number[]
+  message: string
+  suggestion: string
+}
+
+export interface AISemanticAuditResult {
+  source: 'AI'
+  fingerprint: string
+  overall_score: number
+  summary: string
+  findings: AISemanticAuditFinding[]
+}
+
+export async function auditPaperSemantics(
+  paperId: number,
+): Promise<AISemanticAuditResult> {
+  return http.post<AISemanticAuditResult>(
+    `/api/v1/papers/${paperId}/ai/semantic-audit/`,
+  )
+}
+
+export interface AIVariantQuestionResult {
+  new_question_id: number
+  status: string
+  source_type: string
+  question_type: string
+  stem: string
+  options: Array<{ label: string; content_text: string; is_correct?: boolean }>
+  answer: unknown
+  analysis: string
+  figure_spec: string
+  orig_question: {
+    id: number
+    stem: string
+    options: Array<{ label: string; content_text: string }>
+    answer: unknown
+    analysis: string
+  }
+}
+
+export async function generateItemVariant(
+  paperId: number,
+  itemId: number,
+): Promise<AIVariantQuestionResult> {
+  return http.post<AIVariantQuestionResult>(
+    `/api/v1/papers/${paperId}/items/${itemId}/ai/variant/`,
+  )
+}
+
+export interface BlueprintTableRow {
+  node_id: number
+  node_name: string
+  by_type: Record<string, { count: number; score: number }>
+  total_count: number
+  total_score: number
+}
+
+export interface AIDesignSummaryResult {
+  source: 'AI'
+  fingerprint: string
+  design_summary: string
+  teaching_suggestions: string[]
+}
+
+export interface BlueprintTableResult {
+  paper_id: number
+  title: string
+  total_items: number
+  total_score: number
+  type_totals: Array<{ type: string; label: string; count: number; score: number }>
+  difficulty_totals: Array<{ band: string; count: number; score: number }>
+  rows: BlueprintTableRow[]
+  ai_design_summary?: AIDesignSummaryResult | null
+}
+
+export async function getPaperBlueprintTable(
+  paperId: number,
+): Promise<BlueprintTableResult> {
+  return http.get<BlueprintTableResult>(
+    `/api/v1/papers/${paperId}/blueprint-table/`,
+  )
+}
+
+export async function explainPaperDesign(
+  paperId: number,
+): Promise<AIDesignSummaryResult> {
+  return http.post<AIDesignSummaryResult>(
+    `/api/v1/papers/${paperId}/ai/design-summary/`,
+  )
 }
 
 // ══════════════════════════════════════════════════
@@ -579,14 +762,32 @@ export interface PaperLayoutConfig {
    * 6–24，步长 0.5。
    */
   option_font_pt?: number | null
+  /** 全局选项排列（null=逐题自动 4→2→1，或统一 4/2/1 列） */
+  option_cols_default?: 4 | 2 | 1 | null
+  /** 选项左缩进（mm，0–15，默认 4） */
+  option_indent_mm?: number
+  /** 大题标题段前间距（mm，0–20，默认 4） */
+  section_space_before_mm?: number
+  /** 大题标题段后间距（mm，0–15，默认 2） */
+  section_space_after_mm?: number
+  /** 小题间距（mm，0–12，默认 1.5） */
+  question_gap_mm?: number
+  /** 分栏数（1/2/3） */
+  column_count?: 1 | 2 | 3
+  /** 栏间距（mm，4–30，默认 12） */
+  column_gap_mm?: number
+  /** 分栏分隔虚线 */
+  show_column_divider?: boolean
+  /** 左侧密封装订线（开启后考生信息置于左栏密封区，标题不变） */
+  show_binding_line?: boolean
+  /** 左侧密封区宽度（mm，16–32，默认 22） */
+  binding_width_mm?: number
+  /** 主观题默认作答留白（mm，0–120，0=不自动留白） */
+  subjective_blank_mm?: number
+  /** 续页页眉（第 2 页起顶部标题+（续）） */
+  show_running_head?: boolean
   /**
    * ★ 逐题选项排列：`{卷面题号: 4|2|1}`。
-   *
-   *   4 = 一行四列：A B C D
-   *   2 = 两行两列：A B / C D
-   *   1 = 四行一列：A / B / C / D
-   *
-   * ★ 这是「一道题的四个选项怎么摆」，不是「一行放几道题」。
    */
   option_cols_by_seq?: Record<string, 4 | 2 | 1>
   blank_blocks?: BlankBlock[]
@@ -657,6 +858,10 @@ export interface LayoutBlock {
   // blank
   blank_id: string
   after_seq: number
+  // column
+  col_index?: number
+  col_x_mm?: number
+  col_width_mm?: number
 }
 
 export interface LayoutPageNumber {
@@ -685,7 +890,32 @@ export interface LayoutStudentItem {
   seg_w_mm: number
 }
 
+export interface LayoutBindingLine {
+  enabled: boolean
+  zone_left_mm: number
+  zone_width_mm: number
+  line_x_mm: number
+  text_x_mm: number
+  fields: Array<{ name: string; label: string }>
+  extra_text: string
+  seal_text: string
+}
+
+export interface LayoutColumnInfo {
+  count: number
+  gap_mm: number
+  col_width_mm: number
+  content_left_mm: number
+  usable_width_mm: number
+  col_xs: number[]
+  divider_xs: number[]
+  binding_line: LayoutBindingLine | null
+}
+
 export interface LayoutHeader {
+  x_mm?: number
+  width_mm?: number
+  binding_line?: LayoutBindingLine | null
   title: LayoutHeaderLine
   subtitle: { text: string; y_mm: number; font_pt: number }
   /** 考生信息：首项 x=0，末项下划线右端=可用宽 */
@@ -724,6 +954,7 @@ export interface PaperLayoutResult {
   usable_height_mm: number
   header_height_mm: number
   header: LayoutHeader
+  col_layout?: LayoutColumnInfo
   page_count: number
   figure_gap_mm: number
   issues: LayoutIssue[]
@@ -778,30 +1009,83 @@ export async function exportPaper(
   fmt: 'pdf' | 'docx',
   opts: { layout?: PaperLayoutConfig } = {},
 ): Promise<void> {
-  const blob = await fetchBlob(`/api/v1/papers/${paperId}/export/`, {
-    method: 'POST',
-    body: {
-      format: fmt,
-      layout_config: opts.layout ?? {},
+  const { blob, filename } = await fetchBlobWithFilename(
+    `/api/v1/papers/${paperId}/export/`,
+    {
+      method: 'POST',
+      body: {
+        format: fmt,
+        layout_config: opts.layout ?? {},
+      },
     },
-  })
-  downloadBlob(blob, `试卷-${paperId}.${fmt}`)
+  )
+  downloadBlob(blob, filename || `试卷-${paperId}.${fmt}`)
 }
 
 /**
- * 导出**独立答案 PDF**（只印答案，不含题干/解析）。
- *
- * ★ 与试卷 PDF 分开：不是「带答案版」，而是单独的答案页。
+ * 导出**独立答案 / 答案与解析**（PDF / Word）。
  */
+export async function exportAnswer(
+  paperId: number,
+  opts: {
+    format?: 'pdf' | 'docx'
+    mode?: 'answer' | 'analysis'
+    include_stem?: boolean
+    layout?: PaperLayoutConfig
+  } = {},
+): Promise<void> {
+  const fmt = opts.format ?? 'pdf'
+  const mode = opts.mode ?? 'answer'
+  const { blob, filename } = await fetchBlobWithFilename(
+    `/api/v1/papers/${paperId}/export/answer/`,
+    {
+      method: 'POST',
+      body: {
+        format: fmt,
+        mode,
+        include_stem: opts.include_stem ?? true,
+        layout_config: opts.layout ?? {},
+      },
+    },
+  )
+  const label = mode === 'analysis' ? '答案与解析' : '答案'
+  downloadBlob(blob, filename || `试卷-${paperId}-${label}.${fmt}`)
+}
+
 export async function exportAnswerPdf(
   paperId: number,
   layout: PaperLayoutConfig = {},
 ): Promise<void> {
-  const blob = await fetchBlob(`/api/v1/papers/${paperId}/export/answer/`, {
-    method: 'POST',
-    body: { layout_config: layout },
-  })
-  downloadBlob(blob, `试卷-${paperId}-答案.pdf`)
+  await exportAnswer(paperId, { format: 'pdf', mode: 'answer', layout })
+}
+
+export interface PaperAnswerKeyItem {
+  seq: number
+  section_title: string
+  score: string
+  question_id: number
+  type: string
+  stem_text: string
+  options: Array<{ label: string; content_text: string }>
+  knowledge_nodes: string[]
+  answer: Record<string, unknown>
+  answer_text: string
+  explanation_text: string
+  explanation_html: string
+}
+
+export interface PaperAnswerKey {
+  paper_id: number
+  title: string
+  status: PaperStatus
+  items: PaperAnswerKeyItem[]
+}
+
+/** 取试卷的答案与解析（仅教师权限）。 */
+export async function getPaperAnswerKey(
+  paperId: number,
+): Promise<PaperAnswerKey> {
+  return http.get<PaperAnswerKey>(`/api/v1/papers/${paperId}/answer-key/`)
 }
 
 /** 取配图字节（认证 + 本机构校验）。前端再转 `URL.createObjectURL`。 */
@@ -824,8 +1108,34 @@ export interface CandidateQuery {
   tagIds?: number[]
   types?: string[]
   difficultyBands?: string[]
+  keyword?: string
   page?: number
   pageSize?: number
+}
+
+export interface CandidatesSummary {
+  total_usable: number
+  by_type: Record<string, { total: number; by_band: Record<string, number> }>
+  blocked_summary: {
+    total_private?: number
+    draft_count?: number
+    missing_figure_count?: number
+    unconfirmed_figure_count?: number
+    unmarked_difficulty_count?: number
+  }
+}
+
+export async function getCandidatesSummary(
+  q: Omit<CandidateQuery, 'page' | 'pageSize' | 'types' | 'difficultyBands' | 'keyword'> = {},
+): Promise<CandidatesSummary> {
+  return http.get<CandidatesSummary>('/api/v1/papers/candidates/summary/', {
+    paper_id: q.paperId,
+    course_id: q.courseId,
+    chapter_id: q.chapterIds?.length ? q.chapterIds.join(',') : undefined,
+    task_id: q.taskIds?.length ? q.taskIds.join(',') : undefined,
+    node_id: q.nodeIds?.length ? q.nodeIds.join(',') : undefined,
+    tag_id: q.tagIds?.length ? q.tagIds.join(',') : undefined,
+  })
 }
 
 export async function listCandidates(
@@ -842,6 +1152,7 @@ export async function listCandidates(
     difficulty_band: q.difficultyBands?.length
       ? q.difficultyBands.join(',')
       : undefined,
+    keyword: q.keyword?.trim() || undefined,
     page: q.page,
     page_size: q.pageSize,
   })
@@ -897,16 +1208,16 @@ export function typeLabel(t: string): string {
  *   所以这里必须把码表补全，否则老师看到的是 `B-03` 这种天书。
  */
 export const FINALIZE_CODE_LABEL: Record<string, string> = {
-  'B-01': '试卷必须有至少一道题',
+  'B-01': '卷面没有任何题目，无法定稿',
   'B-02': '存在未审核（非 APPROVED）的题目',
   'B-03': '存在配图未确认的题目',
   'B-04': '题干提到「如图」但实际无配图',
-  'B-05': '同一道题在卷内重复出现',
-  'B-06': '卷面配分合计与期望不符',
-  'W-01': '存在难度分布偏斜',
-  'W-02': '存在知识点覆盖缺口',
-  'W-03': '知识点覆盖率偏低',
-  'W-04': '卷面题量偏少',
+  'B-05': '题目在题库中已被删除',
+  'B-06': '同一道题在卷内重复出现',
+  'W-01': '存在配分为 0 的题目',
+  'W-02': '存在排版问题标记的题目',
+  'W-03': '知识点覆盖率低于 30%',
+  'W-04': '卷面实算总分与期望总分不一致',
 }
 
 export function finalizeCodeLabel(code: string): string {

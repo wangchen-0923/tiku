@@ -328,6 +328,9 @@ def match_explanation(line: str) -> str | None:
     return (m.group("value") or "").strip() if m else None
 
 
+_CALC_NOTE_RE = re.compile(r"(?:涉及计算的|计算过程请保留|计算结果保留)[^\n。；;]*")
+
+
 def infer_section_type_detail(title: str) -> dict[str, Any] | None:
     """从大题标题推断题型，**并给出判据**。
 
@@ -346,17 +349,29 @@ def infer_section_type_detail(title: str) -> dict[str, Any] | None:
     t = normalize_text(title)
     if not t:
         return None
+    # 优先仅在去掉括号说明后的第一行正式大题名匹配，避免括号内「错选、多选或未选」「涉及计算的…」劫持题型
+    first_line = t.splitlines()[0].strip()
+    head_only = re.sub(r"[（(][\s\S]*?[）)]", "", first_line).strip()
+    candidates = [c for c in (head_only, first_line) if c]
+    stripped_full = _CALC_NOTE_RE.sub("", t).strip()
+    if stripped_full and stripped_full not in candidates:
+        candidates.append(stripped_full)
+
     hits: list[dict[str, Any]] = []
-    for group, priority, pairs in SECTION_TYPE_GROUPS:
-        for kw, qtype in pairs:
-            if kw in t:
-                hits.append({
-                    "group": group,
-                    "priority": priority,
-                    "keyword": kw,
-                    "qtype": qtype,
-                })
-                break  # 组内只取最具体的那个
+    for scope_txt in candidates:
+        hits = []
+        for group, priority, pairs in SECTION_TYPE_GROUPS:
+            for kw, qtype in pairs:
+                if kw in scope_txt:
+                    hits.append({
+                        "group": group,
+                        "priority": priority,
+                        "keyword": kw,
+                        "qtype": qtype,
+                    })
+                    break  # 组内只取最具体的那个
+        if hits:
+            break
     if not hits:
         return None
     # ★ 组间取最强（priority 大的组赢）；同组内已在上面取过最具体的词条

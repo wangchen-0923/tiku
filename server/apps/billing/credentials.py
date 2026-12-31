@@ -250,6 +250,65 @@ def resolve(
     return None
 
 
+def resolve_by_id(
+    *, org_id: int, user_id: int | None, credential_id: int,
+) -> ResolvedCredential:
+    """按凭证 id 显式解析可用凭据（供多 AI 交叉复核精确路由）。"""
+    from apps.ai.providers import catalog
+
+    cred = (
+        ApiCredential.objects.for_org(org_id)
+        .filter(pk=credential_id, status=CredentialStatus.ACTIVE)
+        .exclude(vendor="")
+        .first()
+    )
+    if cred is None:
+        raise ValidationFailed(detail=f"指定 AI 凭证 #{credential_id} 不存在或已停用")
+    if cred.scope == CredentialScope.PERSONAL and cred.user_id != user_id:
+        raise ValidationFailed(detail="无权使用其他教师的个人 AI 凭证")
+    try:
+        key = decrypt_secret(cred.key_cipher)
+        base_url = catalog.base_url_for(cred.vendor, cred.base_url)
+        model = catalog.model_for(cred.vendor, cred.model)
+    except Exception as exc:  # noqa: BLE001
+        raise ValidationFailed(detail=f"凭证 #{credential_id} 配置或密钥无效：{exc}") from exc
+    return ResolvedCredential(
+        api_key=key,
+        base_url=base_url,
+        provider=cred.provider,
+        vendor=cred.vendor,
+        model=model,
+        source=cred.scope,
+        credential_id=cred.id,
+    )
+
+
+def list_usable(*, org_id: int, user_id: int | None) -> list[dict]:
+    """列出当前教师可用（机构级 + 本人个人级）的 ACTIVE 凭证元数据（不含密钥）。"""
+    from django.db.models import Q
+
+    qs = (
+        ApiCredential.objects.for_org(org_id)
+        .filter(status=CredentialStatus.ACTIVE)
+        .exclude(vendor="")
+    )
+    if user_id:
+        qs = qs.filter(Q(scope=CredentialScope.ORG) | Q(scope=CredentialScope.PERSONAL, user_id=user_id))
+    else:
+        qs = qs.filter(scope=CredentialScope.ORG)
+    rows: list[dict] = []
+    for c in qs.order_by("scope", "id"):
+        rows.append({
+            "id": c.id,
+            "scope": c.scope,
+            "vendor": c.vendor,
+            "provider": c.provider,
+            "model": c.model or "",
+            "label": f"{c.vendor} / {c.model or '默认模型'}（{'个人' if c.scope == CredentialScope.PERSONAL else '机构'}）",
+        })
+    return rows
+
+
 # ══════════════════════════════════════════════════════════════
 #  连通测试
 # ══════════════════════════════════════════════════════════════

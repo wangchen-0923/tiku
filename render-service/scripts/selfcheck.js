@@ -126,6 +126,30 @@ check('配图缺失时印占位而不是留白',
     }],
   }, { assets: {} }).includes('［配图缺失］'))
 
+const blankHtml = buildHtml({
+  ...fixtureLayout(),
+  col_layout: {
+    count: 2,
+    divider_xs: [148.5],
+    binding_line: {
+      enabled: true, zone_left_mm: 6, zone_width_mm: 22,
+      line_x_mm: 28, text_x_mm: 17,
+      fields: [{ name: '学号', label: '学号：' }],
+      extra_text: '', seal_text: '密封线内不要答题',
+    },
+  },
+  pages: [{
+    page_no: 1,
+    blocks: [{ kind: 'blank', y_mm: 80, height_mm: 25, blank_id: 'b1' }],
+    page_number: null,
+  }],
+})
+check('★ P0：正式 PDF 空白区纯留白（不印「空白区」字样）',
+  !blankHtml.includes('空白区 25mm'))
+check('★ 分栏分隔线与左侧密封装订线进入 HTML',
+  blankHtml.includes('col-div') && blankHtml.includes('密封线内不要答题')
+  && blankHtml.includes('学号：'))
+
 // ── 4. 可选：真出一次 PDF ──
 const wantPdf = process.argv.includes('--pdf')
 if (wantPdf) {

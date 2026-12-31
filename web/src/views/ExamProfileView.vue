@@ -476,7 +476,7 @@ function ratioText(row: ExamNodeHeat): string {
 .ex__bar-track {
   height: 8px;
   overflow: hidden;
-  background: var(--zf-bg-muted, #eef0f4);
+  background: var(--zf-bg-subtle, #eef0f4);
   border-radius: 4px;
 }
 
@@ -511,7 +511,7 @@ function ratioText(row: ExamNodeHeat): string {
 .ex__hint {
   margin-top: var(--zf-space-4);
   padding: var(--zf-space-3);
-  background: var(--zf-bg-muted, #f7f8fb);
+  background: var(--zf-bg-subtle, #f7f8fb);
   border-radius: var(--zf-radius-sm);
 }
 

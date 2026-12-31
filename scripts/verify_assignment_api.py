@@ -186,7 +186,7 @@ def _run(org_id: int) -> int:
 
     paper = PaperService.create_paper(
         org_id=org_id, course_id=course.id, title="TESTAPI 发布卷",
-        purpose="EXAM")
+        purpose="EXAM", created_by_id=teacher.id)
     PaperService.add_questions(
         org_id=org_id, paper_id=paper.id,
         items=[{"question_id": q.id, "score": 5} for q in qs],
@@ -487,7 +487,8 @@ def _run(org_id: int) -> int:
     a2 = AssignmentService.create_assignment(
         org_id=org_id, paper_id=paper.id, classroom_id=room.id,
         title="TESTAPI 任务2", start_at=now - timedelta(hours=1),
-        end_at=now + timedelta(hours=2), sheet_template_id=tpl.id)
+        end_at=now + timedelta(hours=2), sheet_template_id=tpl.id,
+        created_by_id=teacher.id)
     AssignmentService.publish(org_id=org_id, assignment_id=a2.id)
     r = sc.get(f"{S}/{a2.publish_token}/paper/", HTTP_X_SESSION_TOKEN=session)
     check("★★ 用任务 1 的 session 访问任务 2 被拒",

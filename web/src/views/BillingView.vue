@@ -592,7 +592,7 @@ onMounted(async () => {
           title="本月积分尚未发放"
           show-icon
           :closable="false"
-          style="margin: 12px 0"
+          class="bl__alert"
         >
           账期 {{ snapshot.period }} 还没有发放记录。发放后即可使用。
         </el-alert>
@@ -602,7 +602,7 @@ onMounted(async () => {
           title="积分余额偏低"
           show-icon
           :closable="false"
-          style="margin: 12px 0"
+          class="bl__alert"
         >
           余额已低于 {{ fmtNum(snapshot?.low_threshold) }} 分，请联系学校平台账户。
         </el-alert>
@@ -617,7 +617,7 @@ onMounted(async () => {
                 v-model="filters.direction"
                 placeholder="全部方向"
                 clearable
-                style="width: 150px"
+                class="bl__w-150"
                 @change="loadLedger(1)"
               >
                 <el-option
@@ -633,7 +633,7 @@ onMounted(async () => {
                 placeholder="全部账期"
                 value-format="YYYY-MM"
                 clearable
-                style="width: 160px"
+                class="bl__w-160"
                 @change="loadLedger(1)"
               />
               <el-button size="small" @click="resetFilters">重置</el-button>
@@ -644,7 +644,7 @@ onMounted(async () => {
               :data="rows"
               size="small"
               empty-text="还没有流水。AI 调用或积分发放后会出现记录"
-              style="width: 100%"
+              class="bl__w-full"
             >
               <el-table-column label="时间" width="170">
                 <template #default="{ row }">{{ fmtDate(row.created_at) }}</template>
@@ -687,7 +687,7 @@ onMounted(async () => {
               :total="total"
               :page-size="pageSize"
               :current-page="page"
-              style="margin-top: 12px"
+              class="bl__mt12"
               @current-change="loadLedger"
             />
           </div>
@@ -702,7 +702,7 @@ onMounted(async () => {
           title="服务端未配置 ZF_SECRET_KEK，Key 是用 SECRET_KEY 派生的密钥加密的"
           show-icon
           :closable="false"
-          style="margin-bottom: 12px"
+          class="bl__mb12"
         >
           开发环境可接受；<b>生产必须显式配置并备份</b>。
           否则一旦更换 SECRET_KEY，所有人已保存的 Key 会一起解不开，
@@ -722,7 +722,7 @@ onMounted(async () => {
               :data="keys"
               size="small"
               empty-text="还没有自定义 Key —— 不配也能用，只是走学校/平台的额度"
-              style="width: 100%"
+              class="bl__w-full"
             >
               <el-table-column label="作用域" width="100">
                 <template #default="{ row }">
@@ -799,7 +799,7 @@ onMounted(async () => {
 
       <!-- ════════════════ 学校配置 ════════════════ -->
       <el-tab-pane v-if="canManage" label="学校配置" name="org">
-        <section class="zf-card" style="margin-bottom: 12px">
+        <section class="zf-card bl__mb12">
           <div class="zf-card__head">
             <h2 class="zf-card__title">积分规则</h2>
             <el-button type="primary" size="small" :loading="savingSettings" @click="saveSettings">
@@ -814,7 +814,7 @@ onMounted(async () => {
                 :label="B.SETTING_META[f].label"
               >
                 <div class="bl__setting">
-                  <el-input v-model="settingsForm[f]" style="width: 200px">
+                  <el-input v-model="settingsForm[f]" class="bl__w-200">
                     <template v-if="settings?.[f]" #append>
                       <el-tag
                         size="small"
@@ -832,7 +832,7 @@ onMounted(async () => {
           </div>
         </section>
 
-        <section class="zf-card" style="margin-bottom: 12px">
+        <section class="zf-card bl__mb12">
           <div class="zf-card__head">
             <h2 class="zf-card__title">发放与对账</h2>
             <div class="zf-row">
@@ -850,7 +850,7 @@ onMounted(async () => {
               type="success"
               :closable="false"
               show-icon
-              style="margin-bottom: 12px"
+              class="bl__mb12"
             >
               账期 {{ grantResult.period }}：发放 {{ grantResult.granted_users }} 人，
               合计 {{ grantResult.total_credits }} 分；
@@ -875,7 +875,7 @@ onMounted(async () => {
                   title="对账未通过"
                   show-icon
                   :closable="false"
-                  style="margin-bottom: 8px"
+                  class="bl__mb8"
                 >
                   四类问题分开看：账本不平=程序缺陷，欠费=要补额度，
                   在途超时=等结算或人工关单，成本差=折算口径有问题。
@@ -912,7 +912,7 @@ onMounted(async () => {
               :data="orgAccounts"
               size="small"
               empty-text="本机构还没有积分账户"
-              style="width: 100%"
+              class="bl__w-full"
             >
               <el-table-column label="教师" min-width="160">
                 <template #default="{ row }">
@@ -973,7 +973,7 @@ onMounted(async () => {
           <el-select
             v-model="keyForm.vendor"
             placeholder="选择供应商"
-            style="width: 100%"
+            class="bl__w-full"
             @change="onVendorChange"
           >
             <el-option
@@ -990,7 +990,7 @@ onMounted(async () => {
             type="password"
             show-password
             autocomplete="off"
-            style="width: 100%"
+            class="bl__w-full"
           />
           <div class="bl__hint">保存后只显示末四位</div>
         </el-form-item>
@@ -1001,7 +1001,7 @@ onMounted(async () => {
           <el-select
             v-if="!currentVendor?.allow_custom_base_url"
             v-model="modelUi"
-            style="width: 100%"
+            class="bl__w-full"
           >
             <el-option label="Auto（推荐模型）" :value="AUTO_MODEL" />
             <el-option v-for="m in modelOptions" :key="m" :label="m" :value="m" />
@@ -1078,46 +1078,71 @@ onMounted(async () => {
 .bl {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--zf-space-3);
+}
+
+.bl__alert {
+  margin: var(--zf-space-3) 0;
+}
+.bl__mb12 {
+  margin-bottom: var(--zf-space-3);
+}
+.bl__mb8 {
+  margin-bottom: var(--zf-space-2);
+}
+.bl__mt12 {
+  margin-top: var(--zf-space-3);
+}
+.bl__w-full {
+  width: 100%;
+}
+.bl__w-150 {
+  width: 150px;
+}
+.bl__w-160 {
+  width: 160px;
+}
+.bl__w-200 {
+  width: 200px;
 }
 
 .bl__stats {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 12px;
+  gap: var(--zf-space-3);
 }
 .bl__stat {
   border: 1px solid var(--zf-border);
   border-radius: var(--zf-radius-lg);
-  padding: 14px 16px;
+  padding: 14px var(--zf-space-4);
   background: var(--zf-bg-surface);
 }
 .bl__stat-label {
-  font-size: 12px;
+  font-size: var(--zf-text-xs);
   color: var(--zf-text-tertiary);
 }
 .bl__stat-value {
   margin-top: 6px;
-  font-size: 26px;
-  font-weight: 600;
+  font-size: var(--zf-text-3xl);
+  font-weight: var(--zf-weight-semibold);
   line-height: 1.2;
   color: var(--zf-text-primary);
   font-variant-numeric: tabular-nums;
 }
 /* ★ 低余额用警示色不用红色：红色在本项目里表示「失败/异常」 */
 .bl__stat-value--low {
-  color: var(--zf-warning);
+  color: var(--zf-warning-text);
 }
 .bl__stat-sub {
-  margin-top: 4px;
-  font-size: 12px;
+  margin-top: var(--zf-space-1);
+  font-size: var(--zf-text-xs);
   color: var(--zf-text-tertiary);
 }
 
 .bl__filters {
   display: flex;
-  gap: 8px;
-  margin-bottom: 12px;
+  gap: var(--zf-space-2);
+  margin-bottom: var(--zf-space-3);
   flex-wrap: wrap;
 }
 .bl__num {
@@ -1128,14 +1153,14 @@ onMounted(async () => {
   color: var(--zf-text-secondary);
 }
 .bl__hint {
-  font-size: 12px;
+  font-size: var(--zf-text-xs);
   line-height: 1.6;
   color: var(--zf-text-tertiary);
   margin: 0;
 }
 .bl__dimline {
   margin-left: 6px;
-  font-size: 12px;
+  font-size: var(--zf-text-xs);
   color: var(--zf-text-tertiary);
 }
 .bl__form {
@@ -1144,18 +1169,18 @@ onMounted(async () => {
 .bl__setting {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: var(--zf-space-3);
   flex-wrap: wrap;
 }
 /* ── 添加模型（先测后存）── */
 .bl__vlabel {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--zf-space-2);
 }
 .bl__doclink {
-  font-size: 12px;
-  color: var(--zf-info, #185FA5);
+  font-size: var(--zf-text-xs);
+  color: var(--zf-brand);
   text-decoration: none;
 }
 .bl__doclink:hover {
@@ -1166,22 +1191,22 @@ onMounted(async () => {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: var(--zf-space-3);
   width: 100%;
 }
 /* ★ 测试结果就地显示：绿=连接正常，红=具体原因（不弹走） */
 .bl__probe {
-  font-size: 13px;
-  line-height: 1.5;
+  font-size: var(--zf-text-sm);
+  line-height: var(--zf-leading-normal);
 }
 .bl__probe--ok {
-  color: var(--zf-success);
+  color: var(--zf-success-text);
 }
 .bl__probe--fail {
-  color: var(--zf-danger);
+  color: var(--zf-danger-text);
 }
 .bl__probe--stale {
-  color: var(--zf-warning);
+  color: var(--zf-warning-text);
 }
 /* 还没测过：说清「保存为什么是灰的」，别让人猜 */
 .bl__probe--idle {
@@ -1189,6 +1214,6 @@ onMounted(async () => {
 }
 /* 存量未回填（vendor 为空）的行：显式标失效，不装作一家厂商 */
 .bl__invalid {
-  color: var(--zf-danger);
+  color: var(--zf-danger-text);
 }
 </style>

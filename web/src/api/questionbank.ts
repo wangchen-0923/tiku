@@ -18,7 +18,7 @@
  *   详情走 `/questions/{id}/`。
  */
 
-import { http } from './http'
+import { fetchBlob, http } from './http'
 
 /** 本项目的分页信封（注意是 `items` / `total`，不是 `results` / `count`）。 */
 export interface Paged<T> {
@@ -83,6 +83,17 @@ export interface QuestionBrief {
   source_question_id: number | null
   /** ★ 来源题已更新（漂移角标的数据源，只提示不自动同步） */
   source_drift: boolean
+  /** 自由标签（如 ["期末必考", "易错"]） */
+  tags?: string[]
+  /** 个人星标收藏 */
+  is_starred?: boolean
+  /** 选项排版：'' 自动 / '1x4' / '2x2' / '1x1' */
+  option_layout?: '' | '1x4' | '2x2' | '1x1'
+  figure_layout?: '' | 'below' | 'right' | 'grid2'
+  /** 列表卡片配图缩略图 */
+  figures?: QuestionFigure[]
+  /** 所属题夹摘要 */
+  collections?: { id: number; name: string }[]
 }
 
 // ══════════════════════════════════════════════════
@@ -263,11 +274,16 @@ export interface QuestionDetail {
   source_type: string
   /** 溯源与质量信号（AI 生成的题才有内容） */
   source_ref: QuestionSourceRef
+  figure_spec?: Record<string, unknown> | null
   status: string
   ai_evidence: unknown
   reviewed_at: string | null
   created_at: string
   updated_at: string
+  tags?: string[]
+  is_starred?: boolean
+  option_layout?: '' | '1x4' | '2x2' | '1x1'
+  figure_layout?: '' | 'below' | 'right' | 'grid2'
 }
 
 /** 干扰项质量提示（后端 `check_distractors` 的产出）。 */
@@ -329,6 +345,8 @@ export interface ListQuestionParams {
   /** ★ 只看「配图待确认」的题（挡住组卷，首页待办卡的入口） */
   figurePending?: boolean
   onlyUsable?: boolean
+  courseId?: number
+  chapterId?: number
   taskId?: number
   nodeId?: number
   /**
@@ -341,6 +359,16 @@ export interface ListQuestionParams {
   bank?: 'private' | 'public'
   /** 只看**没组过卷**的题（防同一份题反复出） */
   unused?: boolean
+  /** 题夹筛选 */
+  collectionId?: number
+  /** 标签筛选 */
+  tag?: string
+  /** 仅看星标收藏 */
+  starred?: boolean
+  /** 排序：newest / oldest / hardest / easiest / most_used / least_used / most_lost */
+  ordering?: string
+  /** 质检筛查：composite_figure / missing_fig_or_opt / dirty_text_formula / template_explanation / missing_meta */
+  qualityIssue?: string
 }
 
 export async function listQuestions(
@@ -371,9 +399,16 @@ export async function listQuestions(
     // ★ 只看没组过卷的题（A1 配套）。判据在后端走 `PaperItem`，
     //   与卡片上「组过 N 次」同源 —— 否则会出现「筛了没组过却显示组过 2 次」。
     unused: params.unused ? 'true' : undefined,
+    course_id: params.courseId,
+    chapter_id: params.chapterId,
     task_id: params.taskId,
     node_id: params.nodeId,
     bank: params.bank,
+    collection_id: params.collectionId,
+    tag: params.tag,
+    starred: params.starred ? 'true' : undefined,
+    ordering: params.ordering,
+    quality_issue: params.qualityIssue || undefined,
   })
 }
 
@@ -442,6 +477,14 @@ export interface CreateQuestionBody {
   source_type?: string
   source_ref?: string
   check_duplicate?: boolean
+  tags?: string[]
+  is_starred?: boolean
+  option_layout?: '' | '1x4' | '2x2' | '1x1'
+  figure_layout?: '' | 'below' | 'right' | 'grid2'
+  /** 教师自建私有题直接设为 APPROVED，无需走审核 */
+  auto_approve?: boolean
+  /** 创建后直接加入指定题夹 */
+  collection_id?: number | null
 }
 
 /** 新建。返回详情（`created` 201）。 */
@@ -477,6 +520,14 @@ export interface UpdateQuestionBody {
   node_ids?: number[]
   /** ★ 主知识点；不传 = 保留原主（不会被列表顺序悄悄改掉）。 */
   primary_node_id?: number | null
+  tags?: string[]
+  sub_questions?: SubQuestionInput[]
+  figure_order?: number[]
+  is_starred?: boolean
+  option_layout?: '' | '1x4' | '2x2' | '1x1'
+  figure_layout?: '' | 'below' | 'right' | 'grid2'
+  /** 已通过的私有题在编辑页原地保存，不退回草稿 */
+  in_place?: boolean
 }
 
 /** 编辑某题时可挂的知识点（主 / 次分开给，判据在后端）。 */
@@ -1359,4 +1410,411 @@ export async function batchConfirmFigures(
       reason,
     },
   )
+}
+
+// ══════════════════════════════════════════════════
+//  极速快贴 · 题夹 · 共享专题包 · 批量整理 · Word 导出
+// ══════════════════════════════════════════════════
+
+export interface QuickPasteItem {
+  index: number
+  question_type: string
+  stem_text: string
+  options: OptionInput[]
+  answer: Record<string, unknown>
+  explanation: string
+  difficulty?: number | null
+  tags?: string[]
+  warnings: string[]
+  duplicate?: {
+    id: number
+    stem_preview: string
+    similarity: number
+  } | null
+}
+
+export interface QuickPastePreviewResult {
+  items: QuickPasteItem[]
+  total: number
+}
+
+export async function previewQuickPaste(
+  rawText: string,
+  courseId?: number | null,
+): Promise<QuickPastePreviewResult> {
+  return http.post<QuickPastePreviewResult>(
+    '/api/v1/questions/quick-paste/preview/',
+    {
+      raw_text: rawText,
+      course_id: courseId ?? undefined,
+    },
+  )
+}
+
+export interface QuickPasteCommitBody {
+  course_id: number
+  items: Array<{
+    question_type: string
+    stem_text: string
+    options?: OptionInput[]
+    answer: Record<string, unknown>
+    explanation?: string
+    difficulty?: number | null
+    tags?: string[]
+  }>
+  auto_approve?: boolean
+  collection_id?: number | null
+  tags?: string[]
+  difficulty?: number | null
+}
+
+export interface QuickPasteCommitResult {
+  created_count: number
+  question_ids: number[]
+  failed: Array<{ index: number; error: string }>
+}
+
+export async function commitQuickPaste(
+  body: QuickPasteCommitBody,
+): Promise<QuickPasteCommitResult> {
+  return http.post<QuickPasteCommitResult>(
+    '/api/v1/questions/quick-paste/commit/',
+    body,
+  )
+}
+
+export interface BatchUpdateQuestionsBody {
+  question_ids: number[]
+  add_tags?: string[]
+  remove_tags?: string[]
+  difficulty?: number | null
+  cognitive_level?: string | null
+  is_starred?: boolean
+}
+
+export async function batchUpdateQuestions(
+  body: BatchUpdateQuestionsBody,
+): Promise<{ updated: number }> {
+  return http.post<{ updated: number }>(
+    '/api/v1/questions/batch-update/',
+    body,
+  )
+}
+
+export type DocxExportMode = 'student' | 'teacher' | 'answer_end'
+
+export interface ExportQuestionsDocxBody {
+  title?: string
+  mode: DocxExportMode
+  question_ids?: number[]
+  collection_id?: number | null
+}
+
+/** 导出题目为 Word (.docx) 并触发浏览器下载。 */
+export async function exportQuestionsDocx(
+  body: ExportQuestionsDocxBody,
+): Promise<void> {
+  const blob = await fetchBlob('/api/v1/questions/export-docx/', {
+    method: 'POST',
+    body,
+  })
+  const safeTitle = (body.title || '知否精选习题').replace(/[\\/:*?"<>|]/g, '_')
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `${safeTitle}.docx`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+export interface MyTagStat {
+  tag: string
+  count: number
+}
+
+export async function listMyTags(): Promise<MyTagStat[]> {
+  const res = await http.get<{ items: MyTagStat[] }>('/api/v1/questions/my-tags/')
+  return res.items ?? []
+}
+
+export type CollectionVisibility = 'PRIVATE' | 'SCHOOL' | 'PUBLIC'
+
+export interface QuestionCollection {
+  id: number
+  name: string
+  description: string
+  course_id: number | null
+  course_name: string
+  tags: string[]
+  visibility: CollectionVisibility
+  is_pinned: boolean
+  owner_id: number
+  owner_name: string
+  question_count: number
+  clone_count: number
+  source_collection_id: number | null
+  created_at: string
+  updated_at: string
+}
+
+export async function listCollections(): Promise<QuestionCollection[]> {
+  const res = await http.get<{ items: QuestionCollection[] }>(
+    '/api/v1/questions/collections/',
+  )
+  return res.items ?? []
+}
+
+export async function createCollection(body: {
+  name: string
+  description?: string
+  course_id?: number | null
+  tags?: string[]
+  visibility?: CollectionVisibility
+  is_pinned?: boolean
+  question_ids?: number[]
+}): Promise<QuestionCollection> {
+  return http.post<QuestionCollection>('/api/v1/questions/collections/', body)
+}
+
+export async function listSharedCollections(params: {
+  scope?: 'all' | 'school' | 'public'
+  courseId?: number | null
+  keyword?: string
+} = {}): Promise<QuestionCollection[]> {
+  const res = await http.get<{ items: QuestionCollection[] }>(
+    '/api/v1/questions/collections/shared/',
+    {
+      scope: params.scope ?? 'all',
+      course_id: params.courseId ?? undefined,
+      keyword: params.keyword || undefined,
+    },
+  )
+  return res.items ?? []
+}
+
+export async function getCollectionDetail(
+  id: number,
+): Promise<{ collection: QuestionCollection; items: QuestionBrief[] }> {
+  return http.get<{ collection: QuestionCollection; items: QuestionBrief[] }>(
+    `/api/v1/questions/collections/${id}/`,
+  )
+}
+
+export async function updateCollection(
+  id: number,
+  body: Partial<{
+    name: string
+    description: string
+    course_id: number | null
+    tags: string[]
+    visibility: CollectionVisibility
+    is_pinned: boolean
+  }>,
+): Promise<QuestionCollection> {
+  return http.patch<QuestionCollection>(
+    `/api/v1/questions/collections/${id}/`,
+    body,
+  )
+}
+
+export async function deleteCollection(id: number): Promise<{ deleted: boolean }> {
+  return http.del<{ deleted: boolean }>(`/api/v1/questions/collections/${id}/`)
+}
+
+export async function mutateCollectionItems(
+  id: number,
+  action: 'add' | 'remove',
+  questionIds: number[],
+): Promise<{ count: number; item_count: number }> {
+  return http.post<{ count: number; item_count: number }>(
+    `/api/v1/questions/collections/${id}/items/`,
+    { action, question_ids: questionIds },
+  )
+}
+
+export async function cloneCollection(
+  id: number,
+  body: {
+    new_name?: string
+    course_id?: number | null
+    question_ids?: number[]
+  } = {},
+): Promise<{
+  collection: QuestionCollection
+  cloned_count: number
+  question_ids: number[]
+}> {
+  return http.post<{
+    collection: QuestionCollection
+    cloned_count: number
+    question_ids: number[]
+  }>(`/api/v1/questions/collections/${id}/clone/`, body)
+}
+
+// ══════════════════════════════════════════════════
+//  QuestionStudio 智能拆图 / 精修 / 草稿 AI 能力
+// ══════════════════════════════════════════════════
+
+export interface SmartSplitPreviewResult {
+  asset_id: number
+  image_url: string
+  width: number
+  height: number
+  detector: 'vlm' | 'fallback_grid' | string
+  mode: string
+  layout_hint: string
+  labels_inside_boxes: boolean
+  stem_box: number[] | null
+  option_boxes: Record<string, number[]>
+  preview_crops: Record<string, string>
+  warnings: string[]
+}
+
+export interface SmartSplitApplyBody {
+  source_asset_id: number
+  stem_box?: number[] | null
+  option_boxes: Record<string, number[]>
+  strip_labels?: boolean
+  question_id?: number | null
+  source_image_id?: number | null
+  clear_placeholder_options?: boolean
+}
+
+export interface SmartSplitApplyResult {
+  stem_asset: { asset_id: number; url: string; width: number; height: number; filename: string } | null
+  option_assets: Record<string, { asset_id: number; url: string; width: number; height: number; filename: string }>
+  detached_image_id: number | null
+  created_figures: Array<{ id: number; attach_point: string; asset_id: number; url: string }>
+}
+
+export async function previewSmartSplitFigure(body: {
+  asset_id: number
+  question_id?: number | null
+  expected_options?: string[]
+  strip_labels?: boolean
+}): Promise<SmartSplitPreviewResult> {
+  return http.post<SmartSplitPreviewResult>('/api/v1/questions/figures/smart-split/preview/', body)
+}
+
+export async function applySmartSplitFigure(
+  body: SmartSplitApplyBody,
+): Promise<SmartSplitApplyResult> {
+  return http.post<SmartSplitApplyResult>('/api/v1/questions/figures/smart-split/apply/', body)
+}
+
+export async function sliceFigureByDividers(body: {
+  asset_id: number
+  layout: '1x4' | '2x2'
+  x_splits: number[]
+  y_split?: number | null
+  strip_labels?: boolean
+}): Promise<{ options: Record<string, { asset_id: number; url: string; width: number; height: number }> }> {
+  return http.post('/api/v1/questions/figures/slice-dividers/', body)
+}
+
+export async function eraseFigure(body: {
+  asset_id: number
+  strokes?: Array<{ points: Array<[number, number]>; radius: number }>
+  rects?: Array<[number, number, number, number]>
+  auto_trim?: boolean
+}): Promise<{ asset_id: number; url: string; width: number; height: number }> {
+  return http.post('/api/v1/questions/figures/erase/', body)
+}
+
+export async function cropFigure(body: {
+  asset_id: number
+  box: number[]
+  normalized?: boolean
+}): Promise<{ asset_id: number; url: string; width: number; height: number }> {
+  return http.post('/api/v1/questions/figures/crop/', body)
+}
+
+export interface DraftAISolveResult {
+  answer: Record<string, unknown> | null
+  answer_raw: string
+  explanation: string
+  review: {
+    status: string
+    multi_ai: boolean
+    failed_count: number
+    existing_answer: string
+    models: Array<{
+      slot: string
+      model: string
+      ok: boolean
+      error: string
+      answer: string
+      explanation: string
+      claimed_answer?: string
+      self_inconsistent?: boolean
+      confidence: number
+    }>
+  } | null
+  warnings: string[]
+  figures: Array<Record<string, unknown>>
+  skipped: boolean
+}
+
+export async function aiSolveQuestionDraft(body: {
+  question_id?: number | null
+  type: string
+  stem_text: string
+  options?: Array<{ label: string; content_text: string; image_asset_id?: number | null }>
+  figures?: Array<{ asset_id: number; attach_point: string; url?: string }>
+  answer?: Record<string, unknown> | null
+  answer_raw?: string
+  explanation?: string
+  sub_questions?: SubQuestionInput[]
+  mode?: 'all' | 'fill_missing' | 'review_existing'
+  override_multi?: boolean | null
+  force_explanation?: boolean
+}): Promise<DraftAISolveResult> {
+  return http.post<DraftAISolveResult>('/api/v1/questions/ai-solve/', body)
+}
+
+export interface DraftAIOptimizeSegment {
+  field: string
+  status: string
+  before: string
+  after: string
+  reason?: string
+  skip_reason?: string
+  warnings?: string[]
+  source_ref?: Record<string, unknown>
+}
+
+export async function aiOptimizeQuestionDraft(body: {
+  question_id?: number | null
+  course_id?: number | null
+  type: string
+  stem_text: string
+  options?: Array<{ label: string; content_text: string; image_asset_id?: number | null }>
+  figures?: Array<{ asset_id: number; attach_point: string; url?: string }>
+  answer?: Record<string, unknown> | null
+  answer_raw?: string
+  explanation?: string
+  sub_questions?: SubQuestionInput[]
+}): Promise<{ segments: Record<string, DraftAIOptimizeSegment> }> {
+  return http.post('/api/v1/questions/ai-optimize/', body)
+}
+
+export interface DraftAIMetaResult {
+  task_id: number | null
+  node_ids: number[]
+  difficulty: number
+  cognitive_level: 'REMEMBER' | 'UNDERSTAND' | 'APPLY' | 'ANALYZE'
+  reason: string
+}
+
+export async function aiSuggestQuestionMeta(body: {
+  question_id?: number | null
+  course_id: number
+  type: string
+  stem_text: string
+  options?: Array<{ label: string; content_text: string; image_asset_id?: number | null }>
+  explanation?: string
+}): Promise<DraftAIMetaResult> {
+  return http.post<DraftAIMetaResult>('/api/v1/questions/ai-suggest-meta/', body)
 }

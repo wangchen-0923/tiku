@@ -77,8 +77,8 @@ VENDORS: dict[str, VendorSpec] = {
         display_name="阿里云百炼（通义千问）",
         adapter="openai_compat",
         default_base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
-        default_model="qwen-plus",
-        models=("qwen-plus", "qwen-max", "qwen-flash", "qwen-long"),
+        default_model="qwen3.8-flash",
+        models=("qwen3.8-flash", "qwen-vl-max", "qwen-vl-plus", "qwen-plus", "qwen-max", "qwen-flash", "qwen-long"),
         doc_url="https://help.aliyun.com/zh/model-studio/"
                 "compatibility-of-openai-with-dashscope",
         aliases=("bailian", "dashscope", "aliyun", "qwen",

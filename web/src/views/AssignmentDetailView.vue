@@ -19,7 +19,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import AssignmentProgress from '@/components/AssignmentProgress.vue'
 import PublishWizard from '@/components/assignment/PublishWizard.vue'
 import type { AssignmentProgress as ProgressData, AssignmentProgressStep } from '@/api/assignment'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import { ApiError } from '@/api/http'
@@ -35,6 +35,7 @@ import ScanImageViewer from '@/components/ScanImageViewer.vue'
 import { useAssignmentStore } from '@/stores/assignment'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
+import StatTile from '@/components/ui/StatTile.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -209,18 +210,25 @@ async function loadScanDialogImages(
   }
 }
 
-/** 名单当前页显示标注缩略图（只加载当前 20 人，避免 45 份大图）。 */
+/** 名单当前页显示标注缩略图（限制并发 4 路，避免 20 条串行阻塞或打满浏览器连接）。 */
 async function loadAnnotatedThumbs(
   rows: A.AssignmentStudentRow[],
 ): Promise<void> {
-  for (const row of rows) {
-    const page = scanPageOf(row)
-    if (!page || annotatedThumbs.value[page.card_id]) continue
-    try {
-      const blob = await O.getAnnotatedCardBlob(page.card_id)
-      annotatedThumbs.value[page.card_id] = URL.createObjectURL(blob)
-    } catch { /* 标注图失败时回退校正图 */ }
-  }
+  const queue = rows
+    .map((row) => scanPageOf(row))
+    .filter((p): p is NonNullable<typeof p> => !!p && !annotatedThumbs.value[p.card_id])
+  if (!queue.length) return
+  let cursor = 0
+  const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+    while (cursor < queue.length) {
+      const p = queue[cursor++]
+      try {
+        const blob = await O.getAnnotatedCardBlob(p.card_id)
+        annotatedThumbs.value[p.card_id] = URL.createObjectURL(blob)
+      } catch { /* 标注图失败时回退校正图 */ }
+    }
+  })
+  await Promise.all(workers)
 }
 
 watch([pagedStudents, scan], () => {
@@ -333,8 +341,14 @@ async function onProgressAction(key: AssignmentProgressStep['key']): Promise<voi
   }
 }
 
-onMounted(async () => {
+async function initPage(): Promise<void> {
   store.reset()
+  report.value = null
+  bindTemplateId.value = undefined
+  bindErrors.value = []
+  scan.value = null
+  roster.value = null
+  progress.value = null
   await store.load(id.value)
   if (store.detail) {
     await loadBinding()
@@ -343,6 +357,12 @@ onMounted(async () => {
     await Promise.all([store.loadStudents(), loadScan(), loadRoster()])
   }
   await loadProgress()
+}
+
+onMounted(initPage)
+
+watch(id, async (newId, oldId) => {
+  if (newId && newId !== oldId) await initPage()
 })
 
 async function loadRoster(): Promise<void> {
@@ -396,33 +416,117 @@ async function loadScan(): Promise<void> {
   if (!store.detail || store.detail.status === 'DRAFT') return
   try {
     scan.value = await A.getAssignmentScanCards(id.value)
-    const ids = scan.value.students
-      .flatMap((s) => s.pages.map((p) => p.display_asset_id))
-      .filter((v): v is number => !!v && !scanThumbs.value[v])
-    for (const aid of ids.slice(0, 80)) {
-      try {
-        const blob = await getAssetBlob(aid)
-        scanThumbs.value[aid] = URL.createObjectURL(blob)
-      } catch { /* 缩略图失败不阻断 */ }
-    }
   } catch {
     scan.value = null
   }
 }
 
-async function openAsset(assetId: number): Promise<void> {
+const missingMappingCount = computed(
+  () => store.students.filter((s) => !s.has_mapping).length,
+)
+
+const syncingStudents = ref(false)
+async function syncStudents(): Promise<void> {
+  if (!store.detail || syncingStudents.value) return
+  syncingStudents.value = true
   try {
-    const blob = await getAssetBlob(assetId)
-    const url = URL.createObjectURL(blob)
-    window.open(url, '_blank')
-  } catch {
-    ElMessage.error('打开原图失败')
+    const r = await A.publishAssignment(id.value)
+    await Promise.all([store.loadStudents(), store.load(id.value), loadProgress()])
+    ElMessage.success(
+      r.students_created > 0
+        ? `已同步，新增 ${r.students_created} 名学生`
+        : '名单已是最新',
+    )
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '同步学生失败')
+  } finally {
+    syncingStudents.value = false
   }
 }
+
+const reviewedBusy = ref(false)
+async function toggleReviewed(): Promise<void> {
+  if (!store.detail || reviewedBusy.value) return
+  const next = !store.detail.reviewed_at
+  reviewedBusy.value = true
+  try {
+    await A.markReviewed(id.value, next)
+    await Promise.all([store.load(id.value), loadProgress()])
+    ElMessage.success(next ? '已标记讲评' : '已撤销讲评标记')
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '操作失败')
+  } finally {
+    reviewedBusy.value = false
+  }
+}
+
+const settingsDrawer = ref(false)
+const settingsForm = reactive({
+  range: null as [Date, Date] | null,
+  allow_late: false,
+  pass_pct: 60,
+  auto_practice: true,
+  auto_grade_on_submit: false,
+  answer_visibility: 'AFTER_GRADE' as A.AnswerVisibility,
+  score_visibility: 'TOTAL' as A.ScoreVisibility,
+})
+
+function openSettingsDrawer(): void {
+  const d = store.detail
+  if (!d) return
+  settingsForm.range =
+    d.start_at && d.end_at ? [new Date(d.start_at), new Date(d.end_at)] : null
+  settingsForm.allow_late = d.allow_late
+  settingsForm.pass_pct = Math.round(Number(d.pass_ratio ?? 0.6) * 100)
+  settingsForm.auto_practice = d.auto_practice
+  settingsForm.auto_grade_on_submit = d.auto_grade_on_submit
+  settingsForm.answer_visibility = d.answer_visibility
+  settingsForm.score_visibility = d.score_visibility
+  settingsDrawer.value = true
+}
+
+function extendEndAt(hours: number): void {
+  if (!settingsForm.range?.[0] || !settingsForm.range?.[1]) return
+  const start = settingsForm.range[0]
+  const base = Math.max(settingsForm.range[1].getTime(), Date.now())
+  settingsForm.range = [start, new Date(base + hours * 3600 * 1000)]
+}
+
+async function saveSettingsDrawer(): Promise<void> {
+  if (!settingsForm.range?.[0] || !settingsForm.range?.[1]) {
+    ElMessage.warning('请填写完整的起止时间')
+    return
+  }
+  const [startAt, endAt] = settingsForm.range
+  if (startAt >= endAt) {
+    ElMessage.warning('结束时间必须晚于开始时间')
+    return
+  }
+  const ok = await store.save({
+    start_at: startAt.toISOString(),
+    end_at: endAt.toISOString(),
+    allow_late: settingsForm.allow_late,
+    pass_ratio: Math.min(1, Math.max(0, settingsForm.pass_pct / 100)),
+    auto_practice: settingsForm.auto_practice,
+    auto_grade_on_submit: settingsForm.auto_grade_on_submit,
+    answer_visibility: settingsForm.answer_visibility,
+    score_visibility: settingsForm.score_visibility,
+  })
+  if (!ok) {
+    ElMessage.error(store.error || '保存失败')
+    return
+  }
+  settingsDrawer.value = false
+  ElMessage.success('设置已保存')
+}
+
+/** 后端下发的写权限判据（禁止仅凭 status 推断能否编辑）。 */
+const canWrite = computed(() => store.detail?.can_edit !== false)
 
 /** ★ 已关闭/已归档的任务不能再改设置（成绩已定稿，后端也会拦）。 */
 const canEditSettings = computed(
   () =>
+    canWrite.value &&
     !!store.detail &&
     store.detail.status !== 'CLOSED' &&
     store.detail.status !== 'ARCHIVED',
@@ -431,6 +535,7 @@ const canEditSettings = computed(
 /** 乱序只能在草稿且未绑答题卡时改（绑卡后逐生顺序已冻结）。 */
 const canEditShuffle = computed(
   () =>
+    canWrite.value &&
     !!store.detail &&
     store.detail.status === 'DRAFT' &&
     !store.detail.sheet_template_id,
@@ -511,8 +616,37 @@ async function handleClose(): Promise<void> {
 }
 
 async function handleArchive(): Promise<void> {
+  try {
+    await ElMessageBox.confirm(
+      '归档后作业将从默认列表收起，历史作答、成绩与学情保留。确定归档吗？',
+      '归档作业',
+      { confirmButtonText: '归档', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
   const ok = await store.archive()
   ElMessage[ok ? 'success' : 'error'](ok ? '已归档' : store.error)
+}
+
+async function handleDeleteDraft(): Promise<void> {
+  if (!store.detail) return
+  try {
+    await ElMessageBox.confirm(
+      `删除草稿「${store.detail.title}」？删除后不可恢复。`,
+      '删除草稿',
+      { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await A.deleteAssignment(id.value)
+    ElMessage.success('草稿已删除')
+    await router.push({ name: 'AssignmentList' })
+  } catch (e) {
+    ElMessage.error(String((e as Error)?.message ?? e))
+  }
 }
 
 async function handleMarkAbsent(): Promise<void> {
@@ -547,20 +681,20 @@ async function copyEntry(): Promise<void> {
 }
 
 function formatTime(s: string | null): string {
-  return s ? new Date(s).toLocaleString() : '—'
+  if (!s) return '—'
+  const d = new Date(s)
+  if (Number.isNaN(d.getTime())) return '—'
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
 }
 
 function onHeaderCommand(command: string): void {
-  if (command === 'back') {
-    void router.push({ name: 'AssignmentList' })
-  } else if (command === 'analytics') {
-    void router.push({ name: 'AssignmentAnalytics', params: { id: id.value } })
-  } else if (command === 'practice') {
-    void router.push({ name: 'AssignmentPractice', params: { id: id.value } })
-  } else if (command === 'close') {
+  if (command === 'close') {
     void handleClose()
   } else if (command === 'archive') {
     void handleArchive()
+  } else if (command === 'delete') {
+    void handleDeleteDraft()
   }
 }
 </script>
@@ -588,49 +722,53 @@ function onHeaderCommand(command: string): void {
       </template>
       <template #actions>
         <el-button
-          v-if="store.canPublish"
+          v-if="store.canPublish && canWrite"
           type="primary"
           @click="openPublish"
         >
           发布
         </el-button>
         <el-button
-          v-else-if="store.detail && store.detail.status !== 'DRAFT'"
-          type="primary"
-          @click="router.push({ name: 'GradingWorkbench', params: { id } })"
+          v-if="store.detail && canWrite && store.detail.status !== 'ARCHIVED'"
+          @click="openSettingsDrawer"
         >
-          批改
+          编辑设置
         </el-button>
-        <el-dropdown trigger="click" @command="onHeaderCommand">
+        <el-button
+          v-if="store.detail && store.detail.status !== 'DRAFT' && canWrite"
+          :loading="reviewedBusy"
+          @click="toggleReviewed"
+        >
+          {{ store.detail.reviewed_at ? '已讲评（撤销）' : '标记已讲评' }}
+        </el-button>
+        <el-dropdown
+          v-if="canWrite && (store.canClose || store.canArchive || store.canPublish)"
+          trigger="click"
+          @command="onHeaderCommand"
+        >
           <el-button>更多</el-button>
           <template #dropdown>
             <el-dropdown-menu>
               <el-dropdown-item
-                v-if="store.detail && store.detail.status !== 'DRAFT'"
-                command="analytics"
-              >
-                查看学情
-              </el-dropdown-item>
-              <el-dropdown-item
-                v-if="store.detail && store.detail.status !== 'DRAFT'"
-                command="practice"
-              >
-                精准练习
-              </el-dropdown-item>
-              <el-dropdown-item command="back">
-                返回作业列表
-              </el-dropdown-item>
-              <el-dropdown-item
                 v-if="store.canClose"
                 command="close"
+                class="ad-danger-item"
               >
                 关闭作答
               </el-dropdown-item>
               <el-dropdown-item
                 v-if="store.canArchive"
                 command="archive"
+                class="ad-danger-item"
               >
                 归档
+              </el-dropdown-item>
+              <el-dropdown-item
+                v-if="store.canPublish"
+                command="delete"
+                class="ad-danger-item"
+              >
+                删除草稿
               </el-dropdown-item>
             </el-dropdown-menu>
           </template>
@@ -665,14 +803,17 @@ function onHeaderCommand(command: string): void {
       :title="store.publishHint.text"
     >
       <template #default>
-        <p v-if="store.publishHint.items.length" style="margin: 4px 0 0">
+        <p v-if="store.publishHint.items.length" class="ad-mt-1">
           学号：{{ store.publishHint.items.join('、') }}
         </p>
       </template>
     </el-alert>
 
-    <!-- ══════════ 答题卡绑定（需求 6）══════════ -->
-    <section v-if="store.detail" class="zf-card">
+    <!-- ══════════ 答题卡绑定（草稿或未通过校验时展开）══════════ -->
+    <section
+      v-if="store.detail && (store.detail.status === 'DRAFT' || (store.detail.sheet_validation && !store.detail.sheet_validation.ok))"
+      class="zf-card"
+    >
       <div class="zf-card__head">
         <h2 class="zf-card__title">答题卡绑定</h2>
         <!-- ★ 需求 3：校验通过即锁定。这个标签要说明「为什么不能再改」，
@@ -692,13 +833,6 @@ function onHeaderCommand(command: string): void {
         <p v-if="store.detail.sheet_template_name" class="zf-muted">
           当前：{{ store.detail.sheet_template_name }}
           v{{ store.detail.sheet_template_version }}
-          <template v-if="sheetLocked">
-            <br />
-            <span class="zf-dim" style="font-size: var(--zf-text-xs)">
-              这张卡已校验通过并锁定，不能再更换（已打印的纸卡与系统
-              题号、选项位置、考号位数都已按它固定）。如需换卡请新建任务。
-            </span>
-          </template>
         </p>
         <p v-else-if="store.detail.status === 'DRAFT'" class="zf-muted">
           尚未绑定答题卡；发布前必须绑定（纯线上作业请开启逐生乱序后发布）。
@@ -721,17 +855,17 @@ function onHeaderCommand(command: string): void {
           :closable="false"
           show-icon
           title="线下扫描作业不支持逐生乱序，请先关闭乱序"
-          style="margin-top: 8px"
+          class="ad-mt-2"
         />
 
-        <div class="zf-row" style="margin: 10px 0">
+        <div class="zf-row ad-my-2">
           <el-select
             v-model="bindTemplateId"
             filterable
             clearable
-            :disabled="sheetLocked"
+            :disabled="sheetLocked || !canWrite"
             placeholder="选择要绑定的答题卡"
-            style="width: 320px"
+            class="ad-sheet-select"
           >
             <el-option
               v-for="c in report?.candidates ?? []"
@@ -743,12 +877,12 @@ function onHeaderCommand(command: string): void {
           <el-button
             type="primary"
             :loading="bindLoading"
-            :disabled="!bindTemplateId || sheetLocked"
+            :disabled="!bindTemplateId || sheetLocked || !canWrite"
             @click="bindCard"
           >
             绑定并校验
           </el-button>
-          <span class="zf-dim" style="font-size: var(--zf-text-xs)">
+          <span class="zf-dim ad-xs">
             试卷：{{ report?.paper_question_count ?? '—' }} 题 /
             {{ report?.paper_total_score ?? '—' }} 分
           </span>
@@ -760,9 +894,9 @@ function onHeaderCommand(command: string): void {
           :closable="false"
           show-icon
           title="绑定被阻断，差异如下"
-          style="margin-top: 8px"
+          class="ad-mt-2"
         >
-          <ul style="margin: 4px 0 0; padding-left: 18px">
+          <ul class="ad-alert-list">
             <li v-for="(msg, i) in bindErrors" :key="`be-${i}`">
               {{ msg }}
             </li>
@@ -777,7 +911,7 @@ function onHeaderCommand(command: string): void {
           show-icon
           title="答题卡与试卷不一致，发布会被阻断"
         >
-          <ul style="margin: 4px 0 0; padding-left: 18px">
+          <ul class="ad-alert-list">
             <li
               v-for="(b, i) in store.detail.sheet_validation.blocking"
               :key="`blk-${i}`"
@@ -789,21 +923,17 @@ function onHeaderCommand(command: string): void {
       </div>
     </section>
 
-    <!-- ══════════ 学生入口（发布后才给）══════════ -->
-    <section v-if="entryUrl" class="zf-card">
-      <div class="zf-card__head">
-        <h2 class="zf-card__title">学生答题入口</h2>
-        <el-tag size="small" type="success">已发布</el-tag>
-      </div>
-      <div class="zf-card__body entry">
+    <div v-if="entryUrl || stats" class="detail-top-grid">
+      <!-- ══════════ 学生入口（发布后才给）══════════ -->
+      <section v-if="entryUrl" class="zf-card">
+        <div class="zf-card__head">
+          <h2 class="zf-card__title">学生答题入口</h2>
+        </div>
+        <div class="zf-card__body entry">
         <div class="entry__qr">
           <QRCode :value="entryUrl" :size="168" level="M" />
         </div>
         <div class="entry__info">
-          <p class="zf-muted" style="margin: 0 0 8px">
-            学生用手机扫码进入；也可以把链接发到班级群。
-          </p>
-
           <!-- ★★ 这个警告是必须的：老师在本机用 localhost 打开系统时，
                二维码里编的就是 127.0.0.1 —— 学生手机扫它只会指向
                手机自己。不提示的话老师会以为二维码坏了。 -->
@@ -813,15 +943,15 @@ function onHeaderCommand(command: string): void {
             :closable="false"
             show-icon
             title="这个二维码学生扫不了"
-            style="margin-bottom: 10px"
+            class="ad-mb-2"
           >
             <template #default>
-              <p style="margin: 0; font-size: var(--zf-text-xs)">
+              <p class="ad-xs ad-m0">
                 当前地址是 <code>{{ studentBase }}</code>，
                 <code>localhost</code> / <code>127.0.0.1</code>
                 在手机上指向手机自己。
               </p>
-              <p style="margin: 6px 0 0; font-size: var(--zf-text-xs)">
+              <p class="ad-xs ad-mt-1">
                 改成你电脑的局域网 IP 再打开本页即可（形如
                 <code>http://192.168.x.x:5173</code>）；
                 或在 <code>web/.env.local</code> 里设置
@@ -833,7 +963,7 @@ function onHeaderCommand(command: string): void {
           <div class="entry__url">
             <code>{{ entryUrl }}</code>
           </div>
-          <div class="zf-row" style="margin-top: 12px">
+          <div class="zf-row ad-mt-3">
             <el-button size="small" @click="copyEntry">复制链接</el-button>
             <el-button
               size="small"
@@ -845,11 +975,6 @@ function onHeaderCommand(command: string): void {
               在这台机器上打开
             </el-button>
           </div>
-          <p class="zf-dim" style="margin: 12px 0 0; font-size: var(--zf-text-xs)">
-            链接里的 <code>publish_token</code> 是 32 位随机串，
-            等价于「任务级口令」。它只授权「进入这个任务」，
-            不授权「以谁的身份」——身份由学生填学号+姓名后确定。
-          </p>
         </div>
       </div>
     </section>
@@ -859,7 +984,7 @@ function onHeaderCommand(command: string): void {
       <div class="zf-card__head">
         <h2 class="zf-card__title">交卷情况</h2>
         <span class="zf-dim" style="font-size: var(--zf-text-xs)">
-          {{ stats.submitted }} / {{ stats.total }} 已交（{{ store.submittedRatio }}%）
+          {{ stats.submitted }} / {{ stats.total }} 已交（{{ store.submittedRatio }}%）<template v-if="stats.absent > 0"> · 缺考 {{ stats.absent }}</template>
         </span>
       </div>
       <div class="zf-card__body">
@@ -868,45 +993,47 @@ function onHeaderCommand(command: string): void {
           :stroke-width="10"
           :show-text="false"
         />
-        <div class="statgrid">
-          <button
-            class="stat stat--ok"
-            :class="{ active: quickFilter === 'submitted' }"
+        <div class="ad-kpis">
+          <StatTile
+            density="sm"
+            interactive
+            label="已交"
+            :value="stats.submitted"
+            tone="success"
+            :active="quickFilter === 'submitted'"
             @click="toggleQuickFilter('submitted')"
-          >
-            <span class="n ok">{{ stats.submitted }}</span>
-            <span class="l">已交</span>
-          </button>
-          <button
-            class="stat"
-            :class="{ active: quickFilter === 'not_submitted' }"
+          />
+          <StatTile
+            density="sm"
+            interactive
+            label="未交"
+            :value="stats.total - stats.submitted"
+            tone="warning"
+            :active="quickFilter === 'not_submitted'"
             @click="toggleQuickFilter('not_submitted')"
-          >
-            <span class="n warn">{{ stats.total - stats.submitted }}</span>
-            <span class="l">未交</span>
-          </button>
-          <button
-            class="stat"
-            :class="{ active: quickFilter === 'graded' }"
+          />
+          <StatTile
+            density="sm"
+            interactive
+            label="已批改"
+            :value="gradedCount"
+            tone="success"
+            :active="quickFilter === 'graded'"
             @click="toggleQuickFilter('graded')"
-          >
-            <span class="n ok">{{ gradedCount }}</span>
-            <span class="l">已批改</span>
-          </button>
-          <button
-            class="stat"
-            :class="{ active: quickFilter === 'pending_grade' }"
+          />
+          <StatTile
+            density="sm"
+            interactive
+            label="待批改"
+            :value="pendingGradeCount"
+            tone="danger"
+            :active="quickFilter === 'pending_grade'"
             @click="toggleQuickFilter('pending_grade')"
-          >
-            <span class="n bad">{{ pendingGradeCount }}</span>
-            <span class="l">待批改</span>
-          </button>
+          />
         </div>
-        <p class="zf-dim" style="margin: 8px 0 0; font-size: var(--zf-text-xs)">
-          共 {{ stats.total }} 人应考，缺考 {{ stats.absent }} 人。
-        </p>
       </div>
     </section>
+    </div>
 
     <!-- ══════════ 名单 ══════════ -->
     <section v-if="store.detail && store.detail.status !== 'DRAFT'" class="zf-card">
@@ -937,6 +1064,22 @@ function onHeaderCommand(command: string): void {
           </el-select>
           <el-button size="small" @click="store.loadStudents()">刷新</el-button>
           <el-button
+            v-if="store.detail.status === 'PUBLISHED' && canWrite"
+            size="small"
+            :loading="syncingStudents"
+            @click="syncStudents"
+          >
+            同步新学生
+          </el-button>
+          <el-button
+            v-if="canWrite && store.detail?.sheet_template_id && store.detail.status !== 'ARCHIVED'"
+            size="small"
+            @click="router.push({ name: 'SheetScan', query: { assignment_id: String(id) } })"
+          >
+            导入扫描件
+          </el-button>
+          <el-button
+            v-if="canWrite && store.detail?.status !== 'ARCHIVED'"
             size="small"
             :disabled="!selected.length"
             @click="handleMarkAbsent"
@@ -946,17 +1089,36 @@ function onHeaderCommand(command: string): void {
         </div>
       </div>
       <div class="zf-card__body">
+        <el-alert
+          v-if="missingMappingCount > 0"
+          type="warning"
+          :closable="false"
+          show-icon
+          :title="`有 ${missingMappingCount} 名学生缺少卷面乱序映射`"
+          class="ad-mb-2"
+        >
+          <template #default>
+            <el-button
+              v-if="canWrite"
+              size="small"
+              type="primary"
+              :loading="syncingStudents"
+              @click="syncStudents"
+            >
+              立即补齐映射
+            </el-button>
+          </template>
+        </el-alert>
         <div
           v-if="quickFilterLabel || statusFilter"
-          class="zf-row"
-          style="margin-bottom: 8px; gap: 8px; flex-wrap: wrap"
+          class="zf-row ad-filter-bar"
         >
           <el-tag v-if="quickFilterLabel" size="small" type="warning" closable
                   @close="clearListFilters">
             已按「{{ quickFilterLabel }}」筛选
           </el-tag>
           <el-tag v-if="statusFilter" size="small" type="info" closable
-                  @close="statusFilter = ''">
+                  @close="statusFilter = ''; listPage = 1">
             已按状态「{{ A.studentStatusLabel(statusFilter) }}」筛选
           </el-tag>
           <el-button size="small" text @click="clearListFilters">
@@ -967,10 +1129,13 @@ function onHeaderCommand(command: string): void {
           v-loading="store.studentsLoading"
           :data="pagedStudents"
           size="small"
-          height="60vh"
           @selection-change="(v: A.AssignmentStudentRow[]) => (selected = v)"
         >
-          <el-table-column type="selection" width="42" />
+          <el-table-column
+            type="selection"
+            width="42"
+            :selectable="(r: A.AssignmentStudentRow) => r.status === 'NOT_STARTED' || r.status === 'IN_PROGRESS'"
+          />
           <el-table-column prop="student_no" label="学号" width="120" />
           <el-table-column prop="student_name" label="姓名" width="120" />
           <el-table-column label="状态" width="130">
@@ -982,7 +1147,7 @@ function onHeaderCommand(command: string): void {
           </el-table-column>
           <el-table-column label="来源" width="80">
             <template #default="{ row }">
-              <el-tag v-if="row.status === 'SCANNED'" size="small" type="success">
+              <el-tag v-if="sourceText(row) === '扫描'" size="small" type="success">
                 扫描
               </el-tag>
               <span v-else class="zf-dim">{{ sourceText(row) }}</span>
@@ -993,8 +1158,7 @@ function onHeaderCommand(command: string): void {
               <img
                 v-if="scanThumbOf(row)"
                 :src="scanThumbOf(row)"
-                class="scan-thumb"
-                style="width: 54px; height: 70px"
+                class="scan-thumb scan-thumb--list"
                 alt="扫描图"
                 @click="openScan(row)"
               />
@@ -1027,30 +1191,16 @@ function onHeaderCommand(command: string): void {
                 link
                 @click="gradeStudent(row)"
               >
-                已批改
+                查看
               </el-button>
               <span v-else class="zf-dim">—</span>
             </template>
           </el-table-column>
-          <el-table-column label="进入时间" width="170">
+          <el-table-column label="进入时间" width="120">
             <template #default="{ row }">{{ formatTime(row.entered_at) }}</template>
           </el-table-column>
-          <el-table-column label="交卷时间" width="170">
+          <el-table-column label="交卷时间" width="120">
             <template #default="{ row }">{{ formatTime(row.submitted_at) }}</template>
-          </el-table-column>
-          <el-table-column label="乱序映射" width="116">
-            <template #default="{ row }">
-              <el-tooltip
-                content="已生成＝发布时已为该生冻结顺序，扫描与线上作答都按它还原"
-                placement="top"
-              >
-                <span class="mapping-help">?</span>
-              </el-tooltip>
-              <el-tag v-if="row.has_mapping" size="small" type="success">
-                已生成
-              </el-tag>
-              <span v-else class="zf-dim">—</span>
-            </template>
           </el-table-column>
           <template #empty>
             <EmptyState
@@ -1078,70 +1228,17 @@ function onHeaderCommand(command: string): void {
       </div>
     </section>
 
-    <!-- ══════════ 扫描页（需求 6）══════════ -->
-    <section v-if="scan" class="zf-card">
-      <div class="zf-card__head">
-        <h2 class="zf-card__title">扫描页</h2>
-        <div class="zf-row">
-          <span class="zf-dim" style="font-size: var(--zf-text-xs)">
-            共 {{ scan.total_pages }} 页 · 未归属 {{ scan.unassigned.length }} 页
-          </span>
-          <el-button
-            size="small"
-            type="primary"
-            @click="router.push({ name: 'SheetScan',
-                                  query: { assignment_id: String(id) } })"
-          >
-            导入扫描件
-          </el-button>
-        </div>
-      </div>
-      <div class="zf-card__body">
-        <el-table :data="scan.students" size="small">
-          <el-table-column prop="student_no" label="学号" width="120" />
-          <el-table-column prop="student_name" label="姓名" width="110" />
-          <el-table-column label="来源" width="90">
-            <template #default="{ row }">
-              <el-tag size="small"
-                      :type="row.source === 'SCAN' ? 'success' : 'info'">
-                {{ row.source === 'SCAN' ? '扫描' : '线上' }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="识别状态" width="110">
-            <template #default="{ row }">
-              <el-tag size="small">
-                {{ row.status_label || O.cardStatusLabel(row.status) }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="扫描图" min-width="240">
-            <template #default="{ row }">
-              <div class="scan-thumbs">
-                <template v-for="p in row.pages" :key="p.card_id">
-                  <img
-                    v-if="p.display_asset_id && scanThumbs[p.display_asset_id]"
-                    :src="scanThumbs[p.display_asset_id]"
-                    :title="`第 ${p.page_no ?? '?'} 页`"
-                    class="scan-thumb"
-                    @click="openAsset(p.display_asset_id)"
-                  />
-                </template>
-                <span v-if="!row.pages.length" class="zf-dim">—</span>
-              </div>
-            </template>
-          </el-table-column>
-        </el-table>
-        <p v-if="!scan.students.length" class="zf-dim">
-          还没有扫描页。点右上角「导入扫描件」。
-        </p>
-      </div>
-    </section>
-
     <!-- ══════════ 基本信息 ══════════ -->
     <section v-if="store.detail" class="zf-card">
       <div class="zf-card__head">
         <h2 class="zf-card__title">基本信息</h2>
+        <el-button
+          v-if="canEditSettings"
+          size="small"
+          @click="openSettingsDrawer"
+        >
+          编辑设置
+        </el-button>
       </div>
       <div class="zf-card__body">
         <div class="kv"><span class="k">时间窗</span>
@@ -1159,9 +1256,6 @@ function onHeaderCommand(command: string): void {
               @change="(v: string | number | boolean) => toggleShuffle('shuffle_questions', v)"
             />
             <template v-else>{{ store.detail.shuffle_questions ? '开' : '关' }}</template>
-            <span v-if="canEditShuffle" class="zf-dim shuffle-tip">
-              线下扫描作业必须关闭；纯线上作业可开启逐生乱序
-            </span>
           </span>
         </div>
         <div class="kv"><span class="k">选项乱序</span>
@@ -1181,6 +1275,12 @@ function onHeaderCommand(command: string): void {
         <div class="kv"><span class="k">及格线</span>
           <span class="v">{{ Math.round(store.detail.pass_ratio * 100) }}%</span>
         </div>
+        <div class="kv"><span class="k">答案 / 成绩可见性</span>
+          <span class="v">
+            {{ A.ANSWER_VISIBILITY_LABEL[store.detail.answer_visibility] }} ·
+            {{ A.SCORE_VISIBILITY_LABEL[store.detail.score_visibility] }}
+          </span>
+        </div>
         <!-- ★ 交卷自动批改（2026-10-17 新增）：发布后也能改，即时生效 -->
         <div class="kv">
           <span class="k">交卷自动批改</span>
@@ -1191,16 +1291,85 @@ function onHeaderCommand(command: string): void {
               :disabled="!canEditSettings"
               @change="toggleAutoGrade"
             />
-            <span class="zf-dim" style="margin-left: 8px; font-size: var(--zf-text-xs)">
-              勾选后，学生一交卷就自动批改他这一份（选择/判断；线上填空题也可）
-            </span>
           </span>
+        </div>
+        <div class="kv"><span class="k">讲评登记</span>
+          <span class="v">{{ formatTime(store.detail.reviewed_at ?? null) }}</span>
         </div>
         <div class="kv"><span class="k">首次发布</span>
           <span class="v">{{ formatTime(store.detail.published_at) }}</span>
         </div>
       </div>
     </section>
+
+    <!-- ══════════ 编辑作业设置抽屉 ══════════ -->
+    <el-drawer
+      v-model="settingsDrawer"
+      title="编辑作业设置"
+      size="520px"
+    >
+      <el-form label-width="110px" label-position="left">
+        <el-form-item label="作答时间窗">
+          <el-date-picker
+            v-model="settingsForm.range"
+            type="datetimerange"
+            range-separator="至"
+            start-placeholder="开始"
+            end-placeholder="结束"
+            class="ad-w-full"
+          />
+          <div class="zf-row ad-mt-1">
+            <el-button size="small" text @click="extendEndAt(1)">延长 1 小时</el-button>
+            <el-button size="small" text @click="extendEndAt(24)">延长 1 天</el-button>
+          </div>
+        </el-form-item>
+        <el-form-item label="允许迟交">
+          <el-switch v-model="settingsForm.allow_late" />
+        </el-form-item>
+        <el-form-item label="交卷自动批改">
+          <el-switch v-model="settingsForm.auto_grade_on_submit" />
+        </el-form-item>
+        <el-form-item label="自动生成练习">
+          <el-switch v-model="settingsForm.auto_practice" />
+        </el-form-item>
+        <el-form-item label="及格线">
+          <el-input-number
+            v-model="settingsForm.pass_pct"
+            :min="0"
+            :max="100"
+            :step="5"
+            controls-position="right"
+          />
+          <span class="zf-dim ad-ml-2">%</span>
+        </el-form-item>
+        <el-form-item label="答案可见性">
+          <el-select v-model="settingsForm.answer_visibility" class="ad-w-full">
+            <el-option
+              v-for="(l, v) in A.ANSWER_VISIBILITY_LABEL"
+              :key="v"
+              :label="l"
+              :value="v"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="成绩可见性">
+          <el-select v-model="settingsForm.score_visibility" class="ad-w-full">
+            <el-option
+              v-for="(l, v) in A.SCORE_VISIBILITY_LABEL"
+              :key="v"
+              :label="l"
+              :value="v"
+            />
+          </el-select>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="settingsDrawer = false">取消</el-button>
+        <el-button type="primary" :loading="store.saving" @click="saveSettingsDrawer">
+          保存设置
+        </el-button>
+      </template>
+    </el-drawer>
 
     <!-- ══════════ 扫描图对照：标注 / 校正 / 原图 ══════════ -->
     <el-dialog
@@ -1239,7 +1408,7 @@ function onHeaderCommand(command: string): void {
         </div>
       </div>
       <template #footer>
-        <span class="zf-dim" style="font-size: var(--zf-text-xs)">
+        <span class="zf-dim ad-xs">
           「标注」绿=正确 红=错误，未作答不标；「校正」是整页展示图；「原图」仅用于追溯。
         </span>
         <el-button @click="scanDialogVisible = false">关闭</el-button>
@@ -1280,47 +1449,11 @@ function onHeaderCommand(command: string): void {
   word-break: break-all;
   font-size: var(--zf-text-xs);
 }
-.statgrid {
+.ad-kpis {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(88px, 1fr));
   gap: var(--zf-space-3);
   margin-top: var(--zf-space-4);
-}
-.statgrid .n {
-  font-size: var(--zf-text-xl);
-  font-weight: var(--zf-weight-semibold);
-  font-variant-numeric: tabular-nums;
-}
-.statgrid .n.ok {
-  color: var(--zf-success);
-}
-.statgrid .n.warn {
-  color: var(--zf-warning);
-}
-.statgrid .n.bad {
-  color: var(--zf-danger);
-}
-.statgrid .l {
-  font-size: var(--zf-text-xs);
-  color: var(--zf-text-secondary);
-}
-/* 四个可点击数字：交卷/批改筛选 */
-.stat {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  padding: 8px 10px;
-  border: 1px solid var(--zf-border-subtle);
-  border-radius: var(--zf-radius-sm);
-  background: var(--zf-bg-surface);
-  cursor: pointer;
-  text-align: left;
-}
-.stat:hover { border-color: var(--zf-brand); }
-.stat.active {
-  border-color: var(--zf-brand);
-  box-shadow: 0 0 0 1px var(--zf-brand) inset;
 }
 .list-pager {
   display: flex;
@@ -1337,7 +1470,7 @@ function onHeaderCommand(command: string): void {
   border-radius: 50%;
   border: 1px solid var(--zf-border);
   color: var(--zf-text-secondary);
-  font-size: 11px;
+  font-size: var(--zf-text-2xs);
   cursor: help;
 }
 .shuffle-tip {
@@ -1378,7 +1511,7 @@ function onHeaderCommand(command: string): void {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: #f5f5f5;
+  background: var(--zf-bg-subtle);
 }
 @media (max-width: 768px) {
   :deep(.scan-image-dialog) { width: 96vw !important; }
@@ -1400,6 +1533,12 @@ function onHeaderCommand(command: string): void {
 .kv .v {
   text-align: right;
 }
+.detail-top-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: var(--zf-space-4);
+  align-items: start;
+}
 .scan-thumbs {
   display: flex;
   gap: 6px;
@@ -1411,5 +1550,23 @@ function onHeaderCommand(command: string): void {
   object-fit: contain;
   border: 1px solid var(--zf-border-subtle);
   cursor: zoom-in;
-  background: #fafafa;
-}</style>
+  background: var(--zf-bg-subtle);
+}
+.scan-thumb--list {
+  width: 54px;
+  height: 70px;
+}
+.ad-danger-item { color: var(--zf-danger); }
+.ad-xs { font-size: var(--zf-text-xs); }
+.ad-m0 { margin: 0; }
+.ad-mt-1 { margin-top: 6px; }
+.ad-mt-2 { margin-top: 8px; }
+.ad-mt-3 { margin-top: 12px; }
+.ad-mb-2 { margin-bottom: 10px; }
+.ad-my-2 { margin: 10px 0; }
+.ad-ml-2 { margin-left: 8px; }
+.ad-w-full { width: 100%; }
+.ad-sheet-select { width: 320px; }
+.ad-alert-list { margin: 4px 0 0; padding-left: 18px; }
+.ad-filter-bar { margin-bottom: 8px; gap: 8px; flex-wrap: wrap; }
+</style>

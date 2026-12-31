@@ -68,15 +68,24 @@ export function toneByValue(v: number | null | undefined): SeatTone {
   return 4
 }
 
+const TONE_COLOR_MAP: Record<SeatTone, string> = {
+  na: 'var(--zf-mastery-na)',
+  0: 'var(--zf-mastery-0)',
+  1: 'var(--zf-mastery-1)',
+  2: 'var(--zf-mastery-2)',
+  3: 'var(--zf-mastery-3)',
+  4: 'var(--zf-mastery-4)',
+}
+
 /** 色条颜色（CSS 变量，主题切换自动跟随）。 */
 export function toneColor(tone: SeatTone): string {
-  return tone === 'na' ? 'var(--zf-mastery-na)' : `var(--zf-mastery-${tone})`
+  return TONE_COLOR_MAP[tone]
 }
 
 /** 极浅底色：与 `tint(0.17)` 同观感。 */
 export function toneTint(tone: SeatTone): string {
   if (tone === 'na') return 'transparent'
-  return `color-mix(in srgb, var(--zf-mastery-${tone}) 14%, transparent)`
+  return `color-mix(in srgb, ${TONE_COLOR_MAP[tone]} 14%, transparent)`
 }
 
 /** `0.724` → `72%`。★ 整数百分比，不显示小数：座位格只有 120px 宽。 */

@@ -69,6 +69,11 @@ TEXT_KEYS: tuple[str, ...] = (
     #   两块都含卡 id 与标准号这类数字，必须当正文类处理，才不被数字正则 token 掉。
     "items",
     "entries",
+    "exam_exemplars",
+    "exam_spec",
+    "exam_learning_rule",
+    "exemplar_note",
+    "analysis_text",
 )
 
 #: 选项列表所在的键

@@ -630,14 +630,14 @@ onBeforeUnmount(() => {
       用 `max-height` 时内容一矮 `clientHeight` 就跟着矮，而「窗口」档
       正是用 `clientHeight` 算 fitH —— 会变成「图越算越小 → 容器更矮 →
       图更小」的反向循环。62vh 与原上限一致，视觉上不变；
-      父容器可用 `--zf-canvas-h` 覆盖。
+      父容器可用 `--sc-canvas-h` 覆盖。
 
    ★★ A5.2：`scrollbar-gutter: stable` 让滚动条**始终占位**，
       有没有垂直滚动条都不改变 `clientWidth` —— 这是断掉
       「滚动条 ↔ clientWidth ↔ fitScale」反馈环的第一刀。 */
 .zf-canvas__view {
   overflow: auto;
-  height: var(--zf-canvas-h, 62vh);
+  height: var(--sc-canvas-h, 62vh);
   max-height: 780px;
   scrollbar-gutter: stable;
   border-radius: 6px;

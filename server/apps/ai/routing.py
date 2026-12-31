@@ -46,6 +46,7 @@ VISION_TASKS: frozenset[str] = frozenset({
     #   走 p0_critical 队列、vision 限流桶、视觉模型的超时。
     #   ★ 与 `resegment_question`（文本行表）分开的原因见 `models.AITask`。
     "resegment_vision",
+    "ingest_page_vision",
     # ★ P0.5：把答题卡的精确题块图送给模型做卷面转录。
     #   真发图（SanitizedPayload.images），必须走视觉队列/视觉模型。
     "grading_crop_transcribe",
@@ -131,10 +132,17 @@ GRADING_TASKS: frozenset[str] = frozenset({
     "subjective_score_suggest",
 })
 
+PAPER_TASKS: frozenset[str] = frozenset({
+    "plan_paper_blueprint",
+    "audit_paper_semantics",
+    "generate_variant_question",
+    "explain_paper_design",
+})
+
 #: 全部任务
 ALL_TASKS: frozenset[str] = (
     VISION_TASKS | TEXT_TASKS | RETRIEVAL_TASKS | KB_IMPORT_TASKS
-    | GRADING_TASKS
+    | GRADING_TASKS | PAPER_TASKS
 )
 
 #: 「贵」任务：限流更严、额度优先级更低
@@ -183,6 +191,7 @@ CITATION_EXEMPT_TASKS: frozenset[str] = frozenset({
     # ★ 需求 4（2026-11-10）：视觉增强识别。输入只有「框内图像 + 行表」，
     #   判定依据在像素里，与知识库无关 —— 与 `ocr_question` 同一豁免理由。
     "resegment_vision",
+    "ingest_page_vision",
     # ★ 需求 2（2026-11-10）：格式规范只回答「这个写法对不对」，
     #   依据是排版规范，不是知识库条目。
     "format_fields",
@@ -192,6 +201,11 @@ CITATION_EXEMPT_TASKS: frozenset[str] = frozenset({
     # ★ P0.5（2026-11-20）：卷面题块转录。输入就是**那块卷面图**，
     #   要它把字认出来，与知识库无关。
     "grading_crop_transcribe",
+    # ★ 方案 64 智能组卷辅助（蓝图规划 / 语义审校 / 变式生成 / 命题说明）
+    "plan_paper_blueprint",
+    "audit_paper_semantics",
+    "generate_variant_question",
+    "explain_paper_design",
 })
 
 
@@ -298,6 +312,10 @@ DEFAULT_ROUTES: dict[str, list[ModelRoute]] = {
         ModelRoute("echo", "vision-strong", 3.0, 9.0),
         ModelRoute("echo", "vision-fast", 1.0, 3.0),
     ],
+    "ingest_page_vision": [
+        ModelRoute("echo", "vision-strong", 3.0, 9.0),
+        ModelRoute("echo", "vision-fast", 1.0, 3.0),
+    ],
     # ── 选项/答案格式规范（2026-11-10 需求 2）──
     # ★ 允许降到快档：只做「标点/空格/单位/公式写法」的统一，
     #   不需要推理；判错也是**可见**的（老师在弹窗里逐条比对后采纳）。
@@ -361,6 +379,23 @@ DEFAULT_ROUTES: dict[str, list[ModelRoute]] = {
         ModelRoute("echo", "text-strong", 2.0, 6.0),
     ],
     "revise_kb_source": [
+        ModelRoute("echo", "text-strong", 2.0, 6.0),
+    ],
+    # ── 智能组卷辅助（方案 64）──
+    "plan_paper_blueprint": [
+        ModelRoute("echo", "text-strong", 2.0, 6.0),
+        ModelRoute("echo", "text-fast", 0.5, 1.5),
+    ],
+    "audit_paper_semantics": [
+        ModelRoute("echo", "text-strong", 2.0, 6.0),
+        ModelRoute("echo", "text-fast", 0.5, 1.5),
+    ],
+    "generate_variant_question": [
+        ModelRoute("echo", "text-strong", 2.0, 6.0),
+        ModelRoute("echo", "text-fast", 0.5, 1.5),
+    ],
+    "explain_paper_design": [
+        ModelRoute("echo", "text-fast", 0.5, 1.5),
         ModelRoute("echo", "text-strong", 2.0, 6.0),
     ],
     # ── 检索类：向量化用最便宜的 ──

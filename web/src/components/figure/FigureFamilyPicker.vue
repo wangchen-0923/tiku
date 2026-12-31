@@ -24,7 +24,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   'update:modelValue': [v: boolean]
-  picked: [familyId: number]
+  picked: [payload: { familyId: number; arrangement: 'FIXED' | 'SHUFFLE' }]
 }>()
 
 const visible = computed({
@@ -36,6 +36,7 @@ const rows = ref<FamilyCandidate[]>([])
 const loading = ref(false)
 const error = ref('')
 const chosen = ref<number | null>(null)
+const arrangement = ref<'FIXED' | 'SHUFFLE'>('SHUFFLE')
 
 function errMsg(e: unknown): string {
   if (e instanceof ApiError) return e.message
@@ -46,7 +47,9 @@ async function load(): Promise<void> {
   loading.value = true
   error.value = ''
   try {
-    rows.value = await F.listFamilyCandidates()
+    rows.value = await F.listFamilyCandidates({
+      course_id: props.courseId || undefined,
+    })
   } catch (e) {
     error.value = errMsg(e)
   } finally {
@@ -59,6 +62,7 @@ watch(
   (open) => {
     if (!open) return
     chosen.value = null
+    arrangement.value = 'SHUFFLE'
     void load()
   },
   { immediate: true },
@@ -66,7 +70,7 @@ watch(
 
 function confirm(): void {
   if (!chosen.value) return
-  emit('picked', chosen.value)
+  emit('picked', { familyId: chosen.value, arrangement: arrangement.value })
   visible.value = false
 }
 </script>
@@ -112,10 +116,17 @@ function confirm(): void {
     </div>
 
     <template #footer>
-      <el-button @click="visible = false">取消</el-button>
-      <el-button type="primary" :disabled="!chosen" @click="confirm">
-        用它生成选项
-      </el-button>
+      <div class="fpk__foot">
+        <el-radio-group v-model="arrangement" size="small">
+          <el-radio-button value="SHUFFLE">随机排列</el-radio-button>
+          <el-radio-button value="FIXED">固定 A 为正确</el-radio-button>
+        </el-radio-group>
+        <div class="fpk__spacer" />
+        <el-button @click="visible = false">取消</el-button>
+        <el-button type="primary" :disabled="!chosen" @click="confirm">
+          用它生成选项
+        </el-button>
+      </div>
     </template>
   </el-dialog>
 </template>
@@ -183,5 +194,15 @@ function confirm(): void {
   line-height: 1.7;
   color: var(--zf-text-tertiary);
   text-align: center;
+}
+
+.fpk__foot {
+  display: flex;
+  align-items: center;
+  gap: var(--zf-space-2);
+}
+
+.fpk__spacer {
+  flex: 1;
 }
 </style>

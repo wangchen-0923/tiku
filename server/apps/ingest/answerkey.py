@@ -357,8 +357,30 @@ def parse_entries(lines: list[str]) -> dict[str, Any]:
         sec["numbers"].append(int(orig_no))
         last = entry
 
-    for line_no, raw in enumerate(lines, 1):
-        line = normalize_text(raw)
+    # 预处理：横向表格客观题答案（如「1 2 3 4 5」紧邻「D C A C B」）展开为单题行
+    expanded_lines: list[tuple[int, str]] = []
+    idx_ln = 0
+    n_raw = len(lines)
+    while idx_ln < n_raw:
+        cur_txt = normalize_text(lines[idx_ln])
+        if idx_ln + 1 < n_raw:
+            nxt_txt = normalize_text(lines[idx_ln + 1])
+            nums = [int(x) for x in re.findall(r"\b\d{1,2}\b", cur_txt)]
+            vals = re.findall(r"\b([A-Ha-h]|√|×|✓|✗|对|错|是|否)\b", nxt_txt)
+            if (
+                len(nums) >= 3
+                and nums == list(range(nums[0], nums[0] + len(nums)))
+                and len(vals) == len(nums)
+                and not re.search(r"[\u4e00-\u9fff]{3,}", cur_txt)
+            ):
+                for num_v, ans_v in zip(nums, vals):
+                    expanded_lines.append((idx_ln + 1, f"{num_v}. {ans_v.upper()}"))
+                idx_ln += 2
+                continue
+        expanded_lines.append((idx_ln + 1, cur_txt))
+        idx_ln += 1
+
+    for line_no, line in expanded_lines:
         if not line:
             continue
 
@@ -567,6 +589,8 @@ def match_items(
     asset_id: int | None = None,
     filename: str = "",
     source_type: str = "",
+    embedded: bool = False,
+    source_pages: list[int] | None = None,
 ) -> dict[str, Any]:
     """把答案册条目匹配到切题结果，**就地**写 `raw_segment`。返回批次级报告。
 
@@ -771,6 +795,8 @@ def match_items(
             matched += 1
             conflict += 1
         it["answer_file"] = info
+        if entry.get("explanation") and not str(it.get("explanation") or "").strip():
+            it["explanation"] = str(entry["explanation"]).strip()
 
     # ── 整题（kind=multi）：本轮不拆小问，但必须说出来 ──
     #
@@ -811,6 +837,8 @@ def match_items(
             "asset_id": asset_id,
             "filename": filename,
             "source_type": source_type,
+            "embedded": bool(embedded),
+            "source_pages": [int(p) for p in (source_pages or [])],
         },
         "items_total": len([p for p in paper if p["kind"] != "multi"]),
         "entries_total": len(entries),

@@ -106,8 +106,48 @@ DEFAULT_SPEC_RULES: dict = {
 
 
 # ══════════════════════════════════════════════════════════════
-#  2. 试卷
+#  2. 文件夹与试卷
 # ══════════════════════════════════════════════════════════════
+
+
+class ExamFolder(SoftDeleteModel):
+    """真题库文件夹（机构内多级目录树，安全软删不级联删卷）。"""
+
+    org = models.ForeignKey(
+        "org.Org", on_delete=models.PROTECT, related_name="exam_folders",
+        verbose_name=_("机构"),
+    )
+    parent = models.ForeignKey(
+        "self", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="children", verbose_name=_("上级文件夹"),
+    )
+    name = models.CharField(_("文件夹名称"), max_length=80)
+    sort_order = models.SmallIntegerField(_("排序"), default=0, db_default=0)
+
+    objects = OrgScopedManager()
+
+    class Meta:
+        verbose_name = verbose_name_plural = _("真题文件夹")
+        db_table = "exam_folder"
+        ordering = ["sort_order", "id"]
+        indexes = [
+            models.Index(fields=["org", "parent"], name="idx_exam_folder_org_parent"),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["org", "name"],
+                condition=models.Q(deleted_at__isnull=True, parent__isnull=True),
+                name="uq_exam_folder_root_name",
+            ),
+            models.UniqueConstraint(
+                fields=["org", "parent", "name"],
+                condition=models.Q(deleted_at__isnull=True, parent__isnull=False),
+                name="uq_exam_folder_child_name",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return self.name
 
 
 class ExamPaper(SoftDeleteModel):
@@ -120,6 +160,10 @@ class ExamPaper(SoftDeleteModel):
     course = models.ForeignKey(
         "knowledge.Course", on_delete=models.CASCADE, related_name="exam_papers",
         verbose_name=_("课程"),
+    )
+    folder = models.ForeignKey(
+        ExamFolder, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="papers", verbose_name=_("所属文件夹"),
     )
 
     title = models.CharField(_("卷名"), max_length=200)
@@ -175,6 +219,7 @@ class ExamPaper(SoftDeleteModel):
         indexes = [
             models.Index(fields=["org", "course", "year"], name="idx_exam_paper_course_year"),
             models.Index(fields=["org", "verified"], name="idx_exam_paper_verified"),
+            models.Index(fields=["org", "folder"], name="idx_exam_paper_folder"),
         ]
         constraints = [
             # ★ 同一机构内不许两套同课程同年同名的卷子：重复录入是最高频的
@@ -265,6 +310,14 @@ class ExamItem(SoftDeleteModel):
     score = models.DecimalField(
         _("分值"), max_digits=5, decimal_places=1, null=True, blank=True,
     )
+    figure_layout = models.CharField(
+        _("题干配图排列"),
+        max_length=16,
+        blank=True,
+        default="",
+        db_default="",
+        help_text=_("与题库 Question.figure_layout 共用同一套取值：'' / below / right / grid2"),
+    )
 
     source_ref = models.JSONField(
         _("来源位置"), default=dict, blank=True,
@@ -294,6 +347,14 @@ class ExamItem(SoftDeleteModel):
     ai_applied = models.JSONField(
         _("AI 采纳留痕"), default=dict, blank=True,
         help_text=_("`{field: {before, audit_id, count, at}}`；画像与导出回看原文用"),
+    )
+    is_exemplar = models.BooleanField(
+        _("AI 学习标杆"), default=False, db_default=False,
+        help_text=_("标星的高质量真题，AI 生题时优先召回作为出题范例"),
+    )
+    exemplar_note = models.CharField(
+        _("标杆出题要点"), max_length=300, blank=True, default="", db_default="",
+        help_text=_("简短标注这道真题值得 AI 学习的设问方式、情境或陷阱设计"),
     )
 
     knowledge_nodes = models.ManyToManyField(

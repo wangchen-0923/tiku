@@ -66,12 +66,14 @@ class PaperItemSerializer(serializers.ModelSerializer):
     question_type = serializers.SerializerMethodField()
     stem_preview = serializers.SerializerMethodField()
     difficulty = serializers.SerializerMethodField()
+    blank_count = serializers.SerializerMethodField()
 
     class Meta:
         model = PaperItem
         fields = [
             "id", "seq", "section_title", "score", "group_key",
             "question_id", "question_type", "stem_preview", "difficulty",
+            "blank_count",
             "option_order", "layout_flags", "figure_display_scale",
         ]
 
@@ -94,10 +96,23 @@ class PaperItemSerializer(serializers.ModelSerializer):
 
     def get_difficulty(self, obj) -> float | None:
         snap = obj.snapshot_json or {}
-        v = snap.get("difficulty")
+        v = snap.get("difficulty_effective")
+        if v is None:
+            v = snap.get("difficulty")
         if v is None:
             v = getattr(obj.question, "difficulty_effective", None)
         return float(v) if v is not None else None
+
+    def get_blank_count(self, obj) -> int:
+        from apps.paper.composer import blank_count_of
+
+        snap = obj.snapshot_json or {}
+        qtype = snap.get("type") or getattr(obj.question, "type", "")
+        ans = snap.get("answer")
+        if ans is None:
+            ans = getattr(obj.question, "answer", None)
+        stem = snap.get("stem_text") or getattr(obj.question, "stem_text", "")
+        return blank_count_of(ans, stem, qtype)
 
 
 class PaperDetailSerializer(ContentPermissionMixin, serializers.ModelSerializer):
@@ -127,9 +142,9 @@ class PaperDetailSerializer(ContentPermissionMixin, serializers.ModelSerializer)
 
     def get_items(self, obj) -> list[dict]:
         # ★ 不返回 snapshot_json 全文——见模块 docstring 第 1 条。
-        #   需要快照走 `/papers/{id}/preview/`。
-        qs = obj.items.all().select_related("question").order_by("seq")
-        return PaperItemSerializer(qs, many=True).data
+        #   直接复用 PaperSelector.get() 预取的 items，避免链式查询击穿预取缓存。
+        items = sorted(obj.items.all(), key=lambda x: x.seq)
+        return PaperItemSerializer(items, many=True).data
 
 
 class PaperPreviewSerializer(serializers.ModelSerializer):
@@ -155,7 +170,8 @@ class PaperPreviewSerializer(serializers.ModelSerializer):
 
     def get_items(self, obj) -> list[dict]:
         out = []
-        for it in obj.items.all().select_related("question").order_by("seq"):
+        items = sorted(obj.items.all(), key=lambda x: x.seq)
+        for it in items:
             snap = it.snapshot_json or {}
             out.append({
                 "id": it.id,
@@ -199,11 +215,46 @@ class PaperPreviewSerializer(serializers.ModelSerializer):
           按标题排序会让预览与打印件不一致。
         """
         seen: list[str] = []
-        for it in obj.items.all().order_by("seq"):
+        items = sorted(obj.items.all(), key=lambda x: x.seq)
+        for it in items:
             t = it.section_title or ""
             if t not in seen:
                 seen.append(t)
         return [{"title": t} for t in seen]
+
+
+class PaperCandidateSerializer(serializers.Serializer):
+    """组卷候选池轻量序列化器（无 N+1，仅返回组卷选题所需的摘要字段）。"""
+
+    id = serializers.IntegerField(read_only=True)
+    uuid = serializers.UUIDField(read_only=True)
+    type = serializers.CharField(read_only=True)
+    subject = serializers.CharField(read_only=True)
+    grade_band = serializers.CharField(read_only=True)
+    stem = serializers.CharField(source="stem_text", read_only=True, default="")
+    stem_preview = serializers.SerializerMethodField()
+    status = serializers.CharField(read_only=True)
+    source_type = serializers.CharField(read_only=True)
+    difficulty_effective = serializers.DecimalField(
+        max_digits=4, decimal_places=2, read_only=True
+    )
+    difficulty_band = serializers.CharField(read_only=True)
+    difficulty_source = serializers.CharField(read_only=True)
+    has_figure = serializers.BooleanField(read_only=True)
+    figure_count = serializers.IntegerField(read_only=True)
+    answer_count = serializers.IntegerField(read_only=True)
+    correct_rate = serializers.DecimalField(
+        max_digits=5, decimal_places=4, read_only=True, allow_null=True
+    )
+    task_id = serializers.IntegerField(read_only=True, allow_null=True)
+    task_name = serializers.CharField(
+        source="task.name", read_only=True, default=""
+    )
+    created_at = serializers.DateTimeField(read_only=True)
+
+    def get_stem_preview(self, obj) -> str:
+        s = (getattr(obj, "stem_text", "") or "").strip()
+        return truncate_keep_math(s, 80)
 
 
 class PaperItemInputSerializer(serializers.Serializer):
@@ -295,6 +346,25 @@ class PaperAddItemsSerializer(serializers.Serializer):
         required=False, allow_blank=True, default="")
     #: 是否允许加入未审核的题（**仅供草稿试排**）
     allow_unapproved = serializers.BooleanField(required=False, default=False)
+
+
+class PaperReorderItemInputSerializer(serializers.Serializer):
+    """卷面题重排/改分单项输入。"""
+
+    item_id = serializers.IntegerField(min_value=1)
+    score = serializers.DecimalField(
+        max_digits=6, decimal_places=2, min_value=Decimal("0.01"),
+        required=False, allow_null=True,
+    )
+    section_title = serializers.CharField(
+        required=False, allow_blank=True, max_length=200
+    )
+
+
+class PaperReorderItemsSerializer(serializers.Serializer):
+    """卷面题批量重排与行内改分输入。"""
+
+    items = PaperReorderItemInputSerializer(many=True, allow_empty=False)
 
 
 class PaperFinalizeSerializer(serializers.Serializer):

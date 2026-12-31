@@ -196,7 +196,8 @@ def _notify(
 
 def extract_lines(data: bytes, filename: str, *,
                   symbol_dict: dict[str, str] | None = None,
-                  progress_cb: Callable[[int, int], None] | None = None
+                  progress_cb: Callable[[int, int], None] | None = None,
+                  column_map: dict[str, int] | None = None,
                   ) -> dict[str, Any]:
     """取文本行。
 
@@ -237,7 +238,7 @@ def extract_lines(data: bytes, filename: str, *,
         return _extract_pdf(data, symbol_dict=symbol_dict,
                             progress_cb=progress_cb)
     if st == "XLSX":
-        out = _extract_xlsx(data)
+        out = _extract_xlsx(data, column_map=column_map)
         _notify(progress_cb, 1, 1)
         return out
     if st == "IMAGE":
@@ -1409,7 +1410,85 @@ def _extract_scanned_pdf(
 # ══════════════════════════════════════════════════════════════
 
 
-def _extract_xlsx(data: bytes) -> dict[str, Any]:
+def build_excel_template() -> bytes:
+    """生成标准题库导入 Excel 模板（含填写说明与 3 行示例）。"""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "题库导入模板"
+    headers = [
+        "题型", "题干", "选项A", "选项B", "选项C", "选项D",
+        "答案", "解析", "难度", "知识点", "标签",
+    ]
+    ws.append(headers)
+    head_fill = PatternFill("solid", fgColor="EEF2FF")
+    head_font = Font(bold=True, color="1E293B")
+    for col_idx in range(1, len(headers) + 1):
+        c = ws.cell(row=1, column=col_idx)
+        c.fill = head_fill
+        c.font = head_font
+
+    ws.append([
+        "单选/多选/判断/填空/简答/计算/作图/分析",
+        "必填，支持 $LaTeX$ 公式",
+        "选择题必填", "选择题必填", "选填", "选填",
+        "单选填A；多选填AB；判断填对或错；填空多空用；隔开",
+        "选填", "1-5（默认3）", "知识点名称（选填）", "逗号分隔（选填）",
+    ])
+    ws.append([
+        "单选", "下列配合中，属于基孔制间隙配合的是（ ）。",
+        "H7/f6", "H7/k6", "H7/s6", "K7/h6",
+        "A", "f6 基本偏差为负值，处于零线下方。", "2", "", "配合,期中",
+    ])
+    ws.append([
+        "判断", "表面粗糙度符号 Ra 的单位是毫米（mm）。",
+        "", "", "", "",
+        "错", "Ra 的单位是微米（μm）。", "1", "", "表面粗糙度",
+    ])
+    ws.append([
+        "填空", "标准公差等级分为____个等级。",
+        "", "", "", "",
+        "20", "GB/T 1800 规定共 20 个等级。", "2", "", "公差",
+    ])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def inspect_xlsx(data: bytes) -> dict[str, Any]:
+    """探查 Excel 表头与前 3 行样本，供前端列映射使用。"""
+    from openpyxl import load_workbook
+
+    try:
+        wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    except Exception as exc:  # noqa: BLE001
+        raise ExtractError("FILE_UNREADABLE", f"Excel 解析失败：{exc}") from exc
+    ws = wb.active
+    rows: list[list[str]] = []
+    for row in ws.iter_rows(values_only=True):
+        vals = [("" if v is None else str(v)).strip() for v in row]
+        if any(vals):
+            rows.append(vals)
+        if len(rows) >= 5:
+            break
+    if not rows:
+        raise ExtractError("EMPTY_DOCUMENT", "Excel 里没有读到任何内容")
+    header = rows[0]
+    guessed = _guess_columns([h.lower() for h in header]) or {}
+    return {
+        "headers": header,
+        "sample_rows": rows[1:4],
+        "guessed_map": guessed,
+    }
+
+
+def _extract_xlsx(
+    data: bytes,
+    *,
+    column_map: dict[str, int] | None = None,
+) -> dict[str, Any]:
     from openpyxl import load_workbook
 
     try:
@@ -1428,27 +1507,47 @@ def _extract_xlsx(data: bytes) -> dict[str, Any]:
     if not rows:
         raise ExtractError("EMPTY_DOCUMENT", "Excel 里没有读到任何内容")
 
-    # ★ Excel 走**结构化**通道：一行一题，直接把列映射成题目字段，
-    #   不再过切题正则 —— 表格本来就是结构化的，硬转成文本再切是自找错误。
     header = [h.lower() for h in rows[0]]
-    col = _guess_columns(header)
+    col = dict(column_map) if column_map and "stem" in column_map else _guess_columns(header)
     if col is None:
         raise ExtractError(
             "XLSX_NO_HEADER",
-            "Excel 首行未识别出题目列；请包含「题干」列（可选：选项/答案/解析）",
+            "Excel 首行未识别出题目列；请包含「题干」列或使用列映射指定表头",
         )
+
     items: list[dict[str, Any]] = []
     for i, row in enumerate(rows[1:], 1):
         stem = _cell(row, col.get("stem"))
-        if not stem:
+        if not stem or stem.startswith("必填，支持"):
             continue
+        opts: list[dict[str, str]] = []
+        for lbl, key in (("A", "opt_a"), ("B", "opt_b"), ("C", "opt_c"), ("D", "opt_d")):
+            val = _cell(row, col.get(key))
+            if val:
+                opts.append({"label": lbl, "content": val})
+        if not opts:
+            opts = _split_options(_cell(row, col.get("options")))
+
+        diff_raw = _cell(row, col.get("difficulty"))
+        diff_val: int | None = None
+        if diff_raw:
+            try:
+                d_int = int(float(diff_raw))
+                if 1 <= d_int <= 5:
+                    diff_val = d_int
+            except ValueError:
+                diff_val = None
+
         items.append({
-            "seq": i,
+            "seq": len(items) + 1,
             "stem_text": stem,
-            "options": _split_options(_cell(row, col.get("options"))),
+            "options": opts,
             "answer": _cell(row, col.get("answer")),
             "explanation": _cell(row, col.get("explanation")),
-            "qtype": "",
+            "qtype": _cell(row, col.get("qtype")),
+            "difficulty": diff_val,
+            "knowledge_name": _cell(row, col.get("knowledge")),
+            "tags_raw": _cell(row, col.get("tags")),
             "group_title": "",
             "warnings": [],
         })
@@ -1460,12 +1559,20 @@ def _extract_xlsx(data: bytes) -> dict[str, Any]:
 
 
 def _guess_columns(header: list[str]) -> dict[str, int] | None:
-    """按表头猜列。★ 只认中文与常见英文名，猜不到就返回 None。"""
+    """按表头猜列。★ 兼容单列选项与独立 4 列选项，猜不到返回 None。"""
     names = {
         "stem": ("题干", "题目", "试题", "stem", "question"),
         "options": ("选项", "options", "option"),
+        "opt_a": ("选项a", "a选项", "option_a"),
+        "opt_b": ("选项b", "b选项", "option_b"),
+        "opt_c": ("选项c", "c选项", "option_c"),
+        "opt_d": ("选项d", "d选项", "option_d"),
         "answer": ("答案", "answer"),
         "explanation": ("解析", "explanation", "analysis"),
+        "qtype": ("题型", "type", "qtype"),
+        "difficulty": ("难度", "difficulty"),
+        "knowledge": ("知识点", "knowledge", "node"),
+        "tags": ("标签", "tags", "tag"),
     }
     out: dict[str, int] = {}
     for key, words in names.items():

@@ -192,8 +192,10 @@ def _choice_lay(opts: dict[int, list[str]], *, cfg_extra=None,
     sec = make_section(
         qtype=qtype, seqs=sorted(opts),
         stems={sq: "题干" for sq in opts}, opts=opts)
-    return L.plan_layout(title="T", sections=[sec],
-                         config=cfg_extra or {})
+    base_cfg = {"option_indent_mm": 0}
+    if cfg_extra:
+        base_cfg.update(cfg_extra)
+    return L.plan_layout(title="T", sections=[sec], config=base_cfg)
 
 
 _layouts = {}
@@ -655,6 +657,102 @@ _nan = L.normalize_config({"margin_mm": float("nan"),
                            "base_font_pt": float("inf")})
 check("★★ NaN / inf 夹回默认",
       _nan["margin_mm"] == 20.0 and _nan["base_font_pt"] == 10.5)
+
+# ══════════════════════════════════════════════════════════════
+section("L10 · ★★ 缩进 / 间距 / 分栏 / 密封装订线 / 防孤行")
+# ══════════════════════════════════════════════════════════════
+
+check("★ 全局舒适默认值生效（缩进 4 / 段前 4 / 段后 2 / 小题 1.5）",
+      cfg["option_indent_mm"] == 4.0
+      and cfg["section_space_before_mm"] == 4.0
+      and cfg["section_space_after_mm"] == 2.0
+      and cfg["question_gap_mm"] == 1.5)
+
+_lay_ind = L.plan_layout(
+    title="T",
+    sections=[make_section(seqs=[1], opts={1: _short})],
+    config={"option_indent_mm": 6.0},
+)
+_row_ind = find_blocks(_lay_ind, "choice_row")[0]
+check("★★ 选项左缩进 6mm：cell[0].x_mm == 6.0",
+      abs(_row_ind.option_cells[0]["x_mm"] - 6.0) <= 0.01,
+      str(_row_ind.option_cells[0]["x_mm"]))
+
+_lay_glob = L.plan_layout(
+    title="T",
+    sections=[make_section(seqs=[1], opts={1: _short})],
+    config={"option_cols_default": 2},
+)
+check("★★ 全局选项排列 option_cols_default=2 生效",
+      find_blocks(_lay_glob, "choice_row")[0].option_cols == 2)
+
+_lay_2col = L.plan_layout(
+    title="A3 横向双栏测试",
+    sections=[make_section(
+        seqs=list(range(1, 31)),
+        stems={sq: f"第 {sq} 题题干" for sq in range(1, 31)},
+        opts={sq: _short for sq in range(1, 31)},
+    )],
+    config={
+        "page_size": "A3",
+        "orientation": "LANDSCAPE",
+        "column_count": 2,
+        "show_binding_line": True,
+        "student_fields": ["学号", "班级", "姓名"],
+    },
+)
+_j2 = L.layout_to_json(_lay_2col)
+check("★★ 分栏 JSON 不再顶层出现 `columns`（用 col_layout）",
+      "columns" not in _j2 and _j2["col_layout"]["count"] == 2)
+check("★★ 传统左栏顶置：卷头宽度等于第 1 栏宽",
+      abs(_j2["header"]["width_mm"] - _j2["col_layout"]["col_width_mm"]) <= 0.1,
+      f"{_j2['header']['width_mm']} vs {_j2['col_layout']['col_width_mm']}")
+check("★★ 开启左侧密封装订线：考生信息移至左栏、卷头标题保留",
+      _j2["header"]["student_items"] == []
+      and bool(_j2["header"]["title"]["lines"])
+      and _j2["col_layout"]["binding_line"]["enabled"] is True
+      and len(_j2["col_layout"]["binding_line"]["fields"]) == 3)
+_col1_blocks = [b for b in _j2["pages"][0]["blocks"] if b["col_index"] == 1]
+check("★★ 第 2 栏有内容且从页顶 margin 开始",
+      bool(_col1_blocks)
+      and _col1_blocks[0]["col_x_mm"] > _j2["col_layout"]["content_left_mm"]
+      and _col1_blocks[0]["y_mm"] == _j2["margin_mm"],
+      str(_col1_blocks[:1]))
+
+# 大题防孤行：构造底部只剩 10mm 空间时，第二大题标题应整块移到下一页
+_lay_orphan = L.plan_layout(
+    title="T",
+    sections=[
+        make_section(
+            title="一、第一大题",
+            seqs=list(range(1, 16)),
+            stems={sq: "题干" * 20 for sq in range(1, 16)},
+            opts={sq: _short for sq in range(1, 16)},
+        ),
+        make_section(
+            title="二、第二大题",
+            seqs=[16],
+            stems={16: "最后一题"},
+            opts={16: _short},
+        ),
+    ],
+    config={"page_size": "A5", "margin_mm": 15, "section_space_before_mm": 4},
+)
+_sec2_blk = [b for b in find_blocks(_lay_orphan, "stem") if "二、" in b.text][0]
+_q16_blk = [b for b in find_blocks(_lay_orphan, "q_stems") if b.seq == 16][0]
+_sec2_pg = next(p.page_no for p in _lay_orphan.pages if _sec2_blk in p.blocks)
+_q16_pg = next(p.page_no for p in _lay_orphan.pages if _q16_blk in p.blocks)
+check("★★ 大题防孤行：第二大题标题与第 16 题在同一页",
+      _sec2_pg == _q16_pg, f"title_pg={_sec2_pg} q16_pg={_q16_pg}")
+
+_lay_subj_blank = L.plan_layout(
+    title="T",
+    sections=[make_section(title="简答题", qtype="SHORT_ANSWER", seqs=[1])],
+    config={"subjective_blank_mm": 35},
+)
+check("★★ 主观题默认作答留白生成 auto-subj 空白块",
+      any(b.blank_id == "auto-subj-1" and b.height_mm == 35.0
+          for b in find_blocks(_lay_subj_blank, "blank")))
 
 print()
 print("=" * 72)

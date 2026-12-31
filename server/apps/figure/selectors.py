@@ -141,7 +141,9 @@ class FigureLibrary:
         return qs
 
     @staticmethod
-    def family_candidates(*, org_id: int, node_id: int | None = None) -> list[dict[str, Any]]:
+    def family_candidates(
+        *, org_id: int, node_id: int | None = None, course_id: int | None = None
+    ) -> list[dict[str, Any]]:
         """「出 F3 题时可选哪些族」——只列**够 1 正 3 错**的族。
 
         ★★ 这是 F3 的入口判据。半成品族**不出现在列表里**，而不是出现了
@@ -172,6 +174,8 @@ class FigureLibrary:
                 ),
             )
         )
+        if course_id:
+            qs = qs.filter(course_id=course_id)
         if node_id:
             qs = qs.filter(knowledge_node_id=node_id)
         rows = qs.order_by("name")
@@ -196,17 +200,22 @@ class FigureLibrary:
         return out
 
     @staticmethod
-    def family_detail(*, org_id: int, family_id: int) -> dict[str, Any] | None:
+    def family_detail(
+        *, org_id: int, family_id: int, user: Any = None
+    ) -> dict[str, Any] | None:
         """族的完整信息（含成员与完整性）。
 
         ★ 详情**允许**看半成品族（老师要能看见「还缺 2 张干扰图」才知道补什么），
           与 `family_candidates()` 的「只列完整的」是两个不同用途，别合并。
         """
+        from apps.common.scoping import can_write_content
+
         from .services import FigureFamilyService
 
         fam = (
             FigureFamily.objects.for_org(org_id)
             .filter(pk=family_id, deleted_at__isnull=True)
+            .select_related("created_by")
             .first()
         )
         if fam is None:
@@ -217,6 +226,7 @@ class FigureLibrary:
             .order_by("family_role", "id")
         )
         state = FigureFamilyService.completeness(family=fam)
+        can_edit = can_write_content(user, fam) if user is not None else False
         return {
             "id": fam.pk,
             "name": fam.name,
@@ -226,6 +236,9 @@ class FigureLibrary:
             "course_id": fam.course_id,
             "note": fam.note,
             "knowledge_node_id": fam.knowledge_node_id,
+            "created_by_id": fam.created_by_id,
+            "created_by_name": fam.created_by.real_name if fam.created_by else "",
+            "can_edit": can_edit,
             "members": [
                 {
                     "id": a.pk,
@@ -241,4 +254,194 @@ class FigureLibrary:
                 for a in members
             ],
             "completeness": state,
+        }
+
+    @staticmethod
+    def recommend(
+        *,
+        org_id: int,
+        question: Any = None,
+        course_id: int | None = None,
+        node_ids: list[int] | None = None,
+        spec: dict[str, Any] | None = None,
+        limit_assets: int = 6,
+        limit_families: int = 4,
+    ) -> dict[str, Any]:
+        """按题目（及其 `figure_spec` / 知识点）或显式检索线索推荐可用底图与图族。
+
+        只返回 `ACTIVE` 且本机构的图/完整图族；排除题目已挂的 `asset_id`。
+        """
+        import re
+        from .models import FigureType
+
+        used_asset_ids: set[int] = set()
+        q_node_ids: set[int] = set(node_ids or [])
+        q_type = ""
+        eff_spec = dict(spec or {})
+
+        if question is not None:
+            if not course_id:
+                course_id = getattr(question, "course_id", None)
+            q_type = getattr(question, "type", "") or ""
+            q_node_ids.update(
+                question.knowledge_links.values_list("knowledge_node_id", flat=True)
+            )
+            used_asset_ids.update(
+                question.images.filter(deleted_at__isnull=True).values_list(
+                    "asset_id", flat=True
+                )
+            )
+            raw_ref = getattr(question, "source_ref", None) or {}
+            if not eff_spec and isinstance(raw_ref, dict):
+                s = raw_ref.get("figure_spec")
+                if isinstance(s, dict):
+                    eff_spec = dict(s)
+
+        spec_kind = str(eff_spec.get("kind") or "").upper()
+        spec_fig_type = str(eff_spec.get("figure_type") or "").upper()
+        spec_view = str(eff_spec.get("view_kind") or "").upper()
+        spec_shape = str(eff_spec.get("subject_shape") or "").strip()
+        spec_desc = str(eff_spec.get("description") or "").strip()
+
+        # 提取描述/形体关键词（2字以上中文或字母数字词）
+        tokens: list[str] = []
+        for raw_text in (spec_shape, spec_desc):
+            for tok in re.findall(r"[\u4e00-\u9fa5]{2,8}|[A-Za-z0-9]{2,}", raw_text):
+                if tok not in tokens:
+                    tokens.append(tok)
+
+        # 1. 底图打分
+        asset_qs = (
+            FigureAsset.objects.for_org(org_id)
+            .filter(status=LifecycleStatus.ACTIVE)
+            .select_related("file", "family")
+            .prefetch_related("node_links")
+        )
+        if course_id:
+            asset_qs = asset_qs.filter(course_id=course_id)
+        if used_asset_ids:
+            asset_qs = asset_qs.exclude(file_id__in=used_asset_ids)
+
+        candidates = list(asset_qs.order_by("-updated_at")[:120])
+        fig_type_labels = dict(FigureType.choices)
+        view_labels = dict(ViewKind.choices)
+
+        scored_assets: list[tuple[int, FigureAsset, list[str]]] = []
+        for fa in candidates:
+            score = 0
+            reasons: list[str] = []
+            fa_nodes = {lk.knowledge_node_id for lk in fa.node_links.all()}
+            if q_node_ids and (fa_nodes & q_node_ids):
+                score += 40
+                reasons.append("同知识点")
+            if spec_fig_type and fa.figure_type == spec_fig_type:
+                score += 25
+                reasons.append("同图形类型")
+            if spec_view and fa.view_kind == spec_view:
+                score += 20
+                reasons.append("同视图")
+            if spec_shape and fa.subject_shape and fa.subject_shape == spec_shape:
+                score += 25
+                reasons.append("同形体")
+            if tokens:
+                haystack = f"{fa.title} {fa.subject_shape} {' '.join(fa.tags or [])}"
+                if any(t in haystack for t in tokens):
+                    score += 15
+                    reasons.append("名称相近")
+            if course_id and fa.course_id == course_id:
+                score += 10
+                if not reasons:
+                    reasons.append("同课程")
+            if score > 0:
+                scored_assets.append((score, fa, reasons[:2]))
+
+        scored_assets.sort(key=lambda item: (-item[0], -item[1].id))
+        has_strong_hit = any(s > 10 for s, _, _ in scored_assets)
+        top_assets = scored_assets[: (limit_assets if has_strong_hit else min(4, limit_assets))]
+
+        assets_out = [
+            {
+                "id": fa.pk,
+                "asset_id": fa.file_id,
+                "title": fa.title,
+                "figure_type": fa.figure_type,
+                "figure_type_display": fig_type_labels.get(fa.figure_type, fa.figure_type),
+                "view_kind": fa.view_kind,
+                "view_kind_display": view_labels.get(fa.view_kind, fa.view_kind) if fa.view_kind else "",
+                "subject_shape": fa.subject_shape,
+                "width": fa.file.width,
+                "height": fa.file.height,
+                "score": sc,
+                "match_reasons": rs,
+            }
+            for sc, fa, rs in top_assets
+        ]
+
+        # 2. 图族打分（选项图需求、或选择题无图时推荐）
+        families_out: list[dict[str, Any]] = []
+        want_families = spec_kind == "OPTION" or q_type in ("SINGLE_CHOICE", "MULTIPLE_CHOICE", "")
+        if want_families:
+            fam_qs = (
+                FigureFamily.objects.for_org(org_id)
+                .filter(status=LifecycleStatus.ACTIVE, deleted_at__isnull=True)
+                .prefetch_related("assets__file")
+            )
+            if course_id:
+                fam_qs = fam_qs.filter(course_id=course_id)
+            scored_fams: list[tuple[int, FigureFamily, list[str], list[FigureAsset]]] = []
+            for fam in fam_qs.order_by("-updated_at")[:60]:
+                alive_members = [a for a in fam.assets.all() if a.deleted_at is None]
+                nc = sum(1 for a in alive_members if a.family_role == FamilyRole.CORRECT)
+                nd = sum(1 for a in alive_members if a.family_role == FamilyRole.DISTRACTOR)
+                if nc < fam.min_correct or nd < fam.min_distractor:
+                    continue
+                score = 0
+                reasons = []
+                if spec_shape and fam.subject_shape == spec_shape:
+                    score += 40
+                    reasons.append("同形体")
+                if spec_view and fam.view_kind == spec_view:
+                    score += 30
+                    reasons.append("同视图")
+                if q_node_ids and fam.knowledge_node_id in q_node_ids:
+                    score += 30
+                    reasons.append("同知识点")
+                if tokens and any(t in f"{fam.name} {fam.subject_shape}" for t in tokens):
+                    score += 15
+                    reasons.append("名称相近")
+                if course_id and fam.course_id == course_id:
+                    score += 10
+                    if not reasons:
+                        reasons.append("同课程")
+                if score > 0:
+                    scored_fams.append((score, fam, reasons[:2], alive_members))
+            scored_fams.sort(key=lambda item: (-item[0], -item[1].id))
+            for sc, fam, rs, alive_members in scored_fams[:limit_families]:
+                families_out.append(
+                    {
+                        "id": fam.pk,
+                        "name": fam.name,
+                        "view_kind": fam.view_kind,
+                        "view_kind_display": view_labels.get(fam.view_kind, fam.view_kind),
+                        "subject_shape": fam.subject_shape,
+                        "score": sc,
+                        "match_reasons": rs,
+                        "members": [
+                            {
+                                "id": a.pk,
+                                "asset_id": a.file_id,
+                                "title": a.title,
+                                "family_role": a.family_role,
+                                "width": a.file.width,
+                                "height": a.file.height,
+                            }
+                            for a in alive_members[:4]
+                        ],
+                    }
+                )
+
+        return {
+            "spec": eff_spec or None,
+            "assets": assets_out,
+            "families": families_out,
         }

@@ -74,15 +74,19 @@ from apps.knowledge.card_views import (
     RewriteAcceptView,
     RewriteRejectView,
 )
+from apps.knowledge.graph_views import (
+    CourseGraphAutoBuildView,
+    CourseGraphView,
+    KnowledgeEdgeBulkCreateView,
+    KnowledgeEdgeCreateView,
+    KnowledgeEdgeDetailView,
+    NodeTraceWeakView,
+)
 from apps.knowledge.library_views import (
     KnowledgeBlockQualityView,
-    KnowledgeDocumentReviseView,
     KnowledgeDocumentApplyView,
     KnowledgeDocumentSegmentsView,
     KnowledgeSegmentActionView,
-    KnowledgeSemanticMountView,
-    KnowledgeBlockDetailView,
-    KnowledgeBlockQuestionsView,
     KnowledgeDocumentCommitView,
     KnowledgeDocumentDetailView,
     KnowledgeDocumentExtractView,
@@ -97,7 +101,6 @@ from apps.knowledge.library_views import (
     KnowledgeEvidenceTraceView,
     KnowledgeNodeDocumentsView,
     KnowledgeQuestionEvidencesView,
-    KnowledgeSegmentErrorView,
 )
 
 app_name = "knowledge"
@@ -199,22 +202,12 @@ urlpatterns: list = [
     #     配图确认后端支持 4 个动作、前端零调用，导致 question_image 长期 0 行。
     path("documents/<int:pk>/quality/", KnowledgeBlockQualityView.as_view(),
          name="document-quality"),
-    path("documents/<int:pk>/revise/", KnowledgeDocumentReviseView.as_view(),
-         name="document-revise"),
-    path("documents/<int:pk>/mount-semantic/", KnowledgeSemanticMountView.as_view(),
-         name="document-mount-semantic"),
     path("documents/<int:pk>/segments/", KnowledgeDocumentSegmentsView.as_view(),
          name="document-segments"),
     path("documents/<int:pk>/apply/", KnowledgeDocumentApplyView.as_view(),
          name="document-apply"),
     path("segments/<int:pk>/", KnowledgeSegmentActionView.as_view(),
          name="segment-action"),
-    path("blocks/<int:pk>/", KnowledgeBlockDetailView.as_view(),
-         name="block-detail"),
-    path("blocks/<int:pk>/mark-segment-error/", KnowledgeSegmentErrorView.as_view(),
-         name="block-mark-error"),
-    path("blocks/<int:pk>/questions/", KnowledgeBlockQuestionsView.as_view(),
-         name="block-questions"),
     path("nodes/<int:pk>/documents/", KnowledgeNodeDocumentsView.as_view(),
          name="node-documents"),
     # ── 知识卡：出处 / 重构候选 / 发布 ──
@@ -248,6 +241,13 @@ urlpatterns: list = [
     path("courses/", CourseListView.as_view(), name="courses"),
     path("courses/<int:pk>/", CourseDetailView.as_view(), name="course-detail"),
     path("courses/<int:pk>/tree/", CourseTreeView.as_view(), name="course-tree"),
+    path("courses/<int:pk>/graph/", CourseGraphView.as_view(), name="course-graph"),
+    path("courses/<int:pk>/graph/auto-build/", CourseGraphAutoBuildView.as_view(),
+         name="course-graph-auto-build"),
+    path("edges/bulk/", KnowledgeEdgeBulkCreateView.as_view(), name="edges-bulk"),
+    path("edges/", KnowledgeEdgeCreateView.as_view(), name="edges"),
+    path("edges/<int:pk>/", KnowledgeEdgeDetailView.as_view(), name="edge-detail"),
+    path("nodes/<int:pk>/trace-weak/", NodeTraceWeakView.as_view(), name="node-trace-weak"),
     path("courses/<int:pk>/nodes/", CourseNodesView.as_view(),
          name="course-nodes"),
     path("courses/<int:pk>/submit-to-public/",

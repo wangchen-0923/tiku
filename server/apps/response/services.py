@@ -591,6 +591,7 @@ class ResponseService:
         marked_labels: list[str] | None = None,
         blanks: list[str] | None = None,
         subs: dict[str, Any] | None = None,
+        text: str | None = None,
         source: str = ResponseSource.ONLINE,
         answered_at=None,
         elapsed_ms: int = 0,
@@ -627,7 +628,8 @@ class ResponseService:
         """
         from apps.grading.normalize import normalize_text
 
-        if not marked_labels and not blanks and not subs:
+        clean_text = str(text or "").strip()
+        if not marked_labels and not blanks and not subs and not clean_text:
             raise ValidationFailed(detail="作答内容为空")
 
         ordering = ResponseService.ordering_for(
@@ -681,6 +683,8 @@ class ResponseService:
         if clean_subs:
             # ★ 键名必须是 `subs`（`grading` 侧 `_auto_grade_multi()` 按它取）
             answer_json["subs"] = clean_subs
+        if clean_text:
+            answer_json["text"] = clean_text
 
         if clean_subs:
             # ★ 整题：raw/normalized 都存归一后的 JSON。
@@ -694,6 +698,9 @@ class ResponseService:
                 [normalize_text(b) for b in clean_blanks],
                 ensure_ascii=False,
             )
+        elif clean_text:
+            answer_raw = clean_text
+            answer_normalized = normalize_text(clean_text)
         else:
             answer_raw = ",".join(marked_labels or [])
             answer_normalized = ",".join(sorted(original))

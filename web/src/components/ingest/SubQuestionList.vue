@@ -352,13 +352,13 @@ function onScore(s: SubQuestion, v: number | undefined): void {
 
 .subq__count {
   font-size: 12px;
-  color: var(--zf-text-3, #8a8f99);
+  color: var(--zf-text-tertiary, #8a8f99);
 }
 
 .subq__empty {
   margin: 0;
   font-size: 13px;
-  color: var(--zf-text-3, #8a8f99);
+  color: var(--zf-text-tertiary, #8a8f99);
 }
 
 .subq__card {
@@ -366,7 +366,7 @@ function onScore(s: SubQuestion, v: number | undefined): void {
   flex-direction: column;
   gap: 8px;
   padding: 10px 12px;
-  border: 1px solid var(--zf-border-1, #e4e7ec);
+  border: 1px solid var(--zf-border, #e4e7ec);
   border-radius: 8px;
 }
 
@@ -392,7 +392,7 @@ function onScore(s: SubQuestion, v: number | undefined): void {
 
 .subq__score-unit {
   font-size: 12px;
-  color: var(--zf-text-3, #8a8f99);
+  color: var(--zf-text-tertiary, #8a8f99);
 }
 
 .subq__spacer {
@@ -422,7 +422,7 @@ function onScore(s: SubQuestion, v: number | undefined): void {
 
 .subq__lab {
   font-size: 12px;
-  color: var(--zf-text-3, #8a8f99);
+  color: var(--zf-text-tertiary, #8a8f99);
 }
 
 .subq__opt {
@@ -440,13 +440,13 @@ function onScore(s: SubQuestion, v: number | undefined): void {
 
 .subq__figs-label {
   font-size: 12px;
-  color: var(--zf-text-3, #8a8f99);
+  color: var(--zf-text-tertiary, #8a8f99);
 }
 
 .subq__fig-chip {
   font-size: 12px;
   padding: 1px 8px;
   border-radius: 10px;
-  background: var(--zf-fill-2, #f2f4f7);
+  background: var(--zf-bg-subtle, #f2f4f7);
 }
 </style>

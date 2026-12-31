@@ -31,6 +31,7 @@ from apps.common.responses import ok
 from apps.common.scoping import (
     assert_assignment_scope,
     assert_student_scope,
+    scope_assets,
     scope_scores,
 )
 from apps.grading.selectors import GradingSelector
@@ -83,6 +84,43 @@ class _AssignmentScopedView(APIView):
 # ══════════════════════════════════════════════════════════════
 #  列表 / 详情
 # ══════════════════════════════════════════════════════════════
+
+
+class GradingBoardView(APIView):
+    """`GET /api/v1/grading/board/` 跨班待批总控台。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request) -> Response:
+        from apps.assignment.models import Assignment
+
+        org_id = _org_id(request)
+        q = request.query_params
+        scope = q.get("scope", "todo")
+        if scope not in ("todo", "all"):
+            scope = "todo"
+        raw_cid = q.get("classroom_id")
+        classroom_id: int | None = None
+        if raw_cid not in (None, ""):
+            try:
+                classroom_id = int(raw_cid)
+            except (TypeError, ValueError):
+                raise ValidationFailed(detail="classroom_id 必须是整数")
+        try:
+            limit = min(max(int(q.get("limit", 30)), 1), 60)
+        except (TypeError, ValueError):
+            limit = 30
+
+        visible_qs = scope_assets(Assignment.objects.for_org(org_id), request.user)
+        return ok(
+            GradingSelector.grading_board(
+                org_id,
+                visible_qs,
+                scope=scope,
+                classroom_id=classroom_id,
+                limit=limit,
+            )
+        )
 
 
 class ScoreListView(APIView):

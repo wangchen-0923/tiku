@@ -4,7 +4,7 @@
 
    ★ 规则：**只用令牌，不写字面值**。
      写 `color: #4D6BFE` 是不可接受的——令牌改了它不会跟着改。
-     这条由 `npm run lint:style`（stylelint）与 code review 把关。
+     这条由 `pnpm lint:style`（style-ratchet.mjs + contrast-check.mjs）与 code review 把关。
    ══════════════════════════════════════════════════════════ */
 
 /* ── 布局骨架 ── */
@@ -135,12 +135,11 @@
   padding: 0;
 }
 
-/* ── 卡片 ── */
+/* ── 卡片（三层：页面底 → 无阴影白底面板 → subtle 分区）── */
 .zf-card {
   background: var(--zf-bg-surface);
   border: 1px solid var(--zf-border);
   border-radius: var(--zf-radius-lg);
-  box-shadow: var(--zf-shadow-sm);
   overflow: hidden;
 }
 
@@ -162,6 +161,12 @@
 
 .zf-card__body {
   padding: var(--zf-space-5);
+}
+
+.zf-card__section {
+  background: var(--zf-bg-subtle);
+  border-top: 1px solid var(--zf-border-subtle);
+  padding: var(--zf-space-4) var(--zf-space-5);
 }
 
 /* ── 列表页统一节奏 ─────────────────────────────────────────
@@ -200,13 +205,6 @@
 .zf-card__head .el-input__wrapper.is-focus,
 .zf-card__head .el-select__wrapper.is-focused {
   box-shadow: 0 0 0 1px var(--zf-brand) inset, 0 0 0 3px var(--zf-brand-subtle);
-}
-
-.el-table th.el-table__cell {
-  color: var(--zf-text-tertiary);
-  font-size: 11px;
-  font-weight: var(--zf-weight-medium);
-  letter-spacing: 0.03em;
 }
 
 .el-table .el-table__row {
@@ -248,8 +246,7 @@ button:focus-visible,
 .home__summary b,
 .tc__metric b,
 .tc__duration,
-.tc__total,
-.el-pagination__total {
+.tc__total {
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum";
 }
@@ -545,3 +542,108 @@ button:focus-visible,
   color: var(--zf-text-secondary);
   line-height: var(--zf-leading-loose);
 }
+
+/* ══════════════════════════════════════════════════════════
+   精密教研工作台通用原语（v2）
+   ══════════════════════════════════════════════════════════ */
+
+/* 深墨灰分段切换器：强调「当前态」，克制不刺眼 */
+.zf-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  background: var(--zf-bg-hover);
+  border: 1px solid var(--zf-border);
+  border-radius: var(--zf-radius-md);
+}
+
+.zf-segmented__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 var(--zf-space-3);
+  border: 0;
+  border-radius: var(--zf-radius-sm);
+  background: transparent;
+  color: var(--zf-text-secondary);
+  font: inherit;
+  font-size: var(--zf-text-xs);
+  font-weight: var(--zf-weight-medium);
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+  transition:
+    background-color var(--zf-duration-fast) var(--zf-ease-fast),
+    color var(--zf-duration-fast) var(--zf-ease-fast);
+}
+
+.zf-segmented__btn:hover {
+  color: var(--zf-text-primary);
+}
+
+.zf-segmented__btn.is-active {
+  background: var(--zf-accent-ink);
+  color: var(--zf-text-inverse);
+}
+
+.zf-segmented__cnt {
+  padding: 0 5px;
+  min-width: 18px;
+  height: 16px;
+  line-height: 16px;
+  text-align: center;
+  border-radius: var(--zf-radius-pill);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  background: rgba(24, 28, 36, 0.08);
+}
+
+.zf-segmented__btn.is-active .zf-segmented__cnt {
+  background: rgba(255, 255, 255, 0.22);
+  color: var(--zf-text-inverse);
+}
+
+/* 键盘快捷键徽标 */
+.zf-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border: 1px solid var(--zf-border-strong);
+  border-bottom-width: 2px;
+  border-radius: var(--zf-radius-sm);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-secondary);
+  font-family: var(--zf-font-mono);
+  font-size: 11px;
+  line-height: 1;
+}
+
+/* 试题与知识卡阅读正文（内容面：比控制面更舒展） */
+.zf-prose {
+  font-size: 14.5px;
+  line-height: 1.8;
+  color: var(--zf-text-primary);
+  word-break: break-word;
+}
+
+/* 选中无抖动卡片（用内阴影替代改 border-width） */
+.zf-card--selectable {
+  border: 0;
+  box-shadow: 0 0 0 1px var(--zf-border) inset, var(--zf-shadow-xs);
+  transition: box-shadow var(--zf-duration-fast) var(--zf-ease-fast);
+}
+
+.zf-card--selectable:hover {
+  box-shadow: 0 0 0 1px var(--zf-border-strong) inset, var(--zf-shadow-sm);
+}
+
+.zf-card--selectable.is-selected {
+  box-shadow: 0 0 0 2px var(--zf-brand) inset, var(--zf-shadow-xs);
+  background: color-mix(in srgb, var(--zf-brand-subtle) 28%, var(--zf-bg-surface));
+}
+

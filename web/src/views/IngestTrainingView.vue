@@ -771,10 +771,10 @@ onMounted(bootstrap)
   cursor: pointer;
 }
 
-.zf-trn__sample:hover { background: var(--zf-bg-hover, #f5f7fa); }
+.zf-trn__sample:hover { background: var(--zf-bg-hover); }
 
 .zf-trn__sample.is-active {
-  background: var(--zf-bg-selected, #ecf5ff);
+  background: var(--zf-brand-subtle);
   border-color: var(--zf-brand);
 }
 
@@ -797,9 +797,9 @@ onMounted(bootstrap)
   padding: var(--zf-space-2) var(--zf-space-2) var(--zf-space-2) var(--zf-space-3);
 }
 
-.zf-trn__item.is-ok { border-left-color: var(--zf-success, #67c23a); }
-.zf-trn__item.is-fix { border-left-color: var(--zf-warning, #e6a23c); }
-.zf-trn__item.is-open { background: var(--zf-bg-hover, #f5f7fa); }
+.zf-trn__item.is-ok { border-left-color: var(--zf-success); }
+.zf-trn__item.is-fix { border-left-color: var(--zf-warning); }
+.zf-trn__item.is-open { background: var(--zf-bg-hover); }
 
 .zf-trn__item-row {
   display: flex;
@@ -822,8 +822,8 @@ onMounted(bootstrap)
 .zf-trn__badge {
   font-size: var(--zf-text-xs, 12px);
   padding: 0 4px;
-  border-radius: 3px;
-  background: var(--zf-bg-tag, #f0f2f5);
+  border-radius: var(--zf-radius-xs);
+  background: var(--zf-bg-subtle);
   color: var(--zf-text-secondary);
 }
 
@@ -914,11 +914,11 @@ onMounted(bootstrap)
   cursor: pointer;
 }
 
-.zf-trn__reasons button:hover { background: var(--zf-bg-hover, #f5f7fa); }
+.zf-trn__reasons button:hover { background: var(--zf-bg-hover); }
 
 .zf-trn__reasons button.is-on {
   border-color: var(--zf-brand);
-  background: var(--zf-bg-selected, #ecf5ff);
+  background: var(--zf-brand-subtle);
 }
 
 .zf-trn__reason-n {
@@ -937,8 +937,8 @@ onMounted(bootstrap)
   margin-bottom: var(--zf-space-2);
 }
 
-.zf-trn__draft.is-active { border-color: var(--zf-success, #67c23a); }
-.zf-trn__draft.is-draft { border-color: var(--zf-warning, #e6a23c); }
+.zf-trn__draft.is-active { border-color: var(--zf-success); }
+.zf-trn__draft.is-draft { border-color: var(--zf-warning); }
 
 .zf-trn__draft-head {
   display: flex;
@@ -973,7 +973,7 @@ onMounted(bootstrap)
 .zf-trn__cols th:first-child,
 .zf-trn__cols td:first-child { text-align: left; }
 
-.zf-trn__cols td.is-up { color: var(--zf-success, #67c23a); font-weight: 600; }
+.zf-trn__cols td.is-up { color: var(--zf-success); font-weight: 600; }
 
 .zf-trn__noreplay {
   margin: 6px 0 0;

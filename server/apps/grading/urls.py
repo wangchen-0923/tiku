@@ -15,6 +15,7 @@ from apps.grading.views import (
     ConfirmScoreView,
     CorrectAnswerView,
     ErrorTagCandidateView,
+    GradingBoardView,
     GradingProgressView,
     GradingRosterView,
     GradingStudentItemsView,
@@ -47,6 +48,8 @@ from apps.grading.views import (
 app_name = "grading"
 
 urlpatterns: list = [
+    # ── 跨班待批总控台（静态在前）──
+    path("board/", GradingBoardView.as_view(), name="board"),
     # ── 评分列表 / 详情（静态在前）──
     path("scores/", ScoreListView.as_view(), name="scores"),
     path("scores/<int:pk>/", ScoreDetailView.as_view(), name="score-detail"),

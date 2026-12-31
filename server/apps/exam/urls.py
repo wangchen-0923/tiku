@@ -12,9 +12,13 @@ from django.urls import path
 
 from .views import (
     ExamCourseHeatView,
+    ExamExemplarListView,
+    ExamFolderDetailView,
+    ExamFolderListCreateView,
     ExamItemAIApplyView,
     ExamItemAIProofreadView,
     ExamItemDetailView,
+    ExamLearningContextView,
     ExamNodeProfileView,
     ExamPaperAIProofreadView,
     ExamPaperDetailView,
@@ -22,6 +26,7 @@ from .views import (
     ExamPaperListCreateView,
     ExamPaperSuggestionListView,
     ExamPaperVerifyView,
+    ExamSpecDeriveView,
     ExamSpecResetView,
     ExamSpecView,
     ExamSuggestionAdoptView,
@@ -29,7 +34,9 @@ from .views import (
 )
 
 urlpatterns = [
-    # 卷子
+    # 文件夹与卷子
+    path("folders/", ExamFolderListCreateView.as_view(), name="exam-folders"),
+    path("folders/<int:pk>/", ExamFolderDetailView.as_view(), name="exam-folder-detail"),
     path("papers/", ExamPaperListCreateView.as_view(), name="exam-papers"),
     path("papers/<int:pk>/", ExamPaperDetailView.as_view(), name="exam-paper-detail"),
     path(
@@ -100,5 +107,17 @@ urlpatterns = [
         "specs/<int:course_id>/reset/",
         ExamSpecResetView.as_view(),
         name="exam-spec-reset",
+    ),
+    path(
+        "specs/<int:course_id>/derive/",
+        ExamSpecDeriveView.as_view(),
+        name="exam-spec-derive",
+    ),
+    # AI 学习标杆与上下文
+    path("exemplars/", ExamExemplarListView.as_view(), name="exam-exemplars"),
+    path(
+        "learning-context/",
+        ExamLearningContextView.as_view(),
+        name="exam-learning-context",
     ),
 ]

@@ -312,6 +312,68 @@ export async function fetchBlob(
   return await res.blob()
 }
 
+function parseDispositionFilename(header: string | null): string | null {
+  if (!header) return null
+  const star = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(header)
+  if (star && star[1]) {
+    try {
+      return decodeURIComponent(star[1].trim().replace(/^["']|["']$/g, ''))
+    } catch {
+      /* ignore */
+    }
+  }
+  const plain = /filename\s*=\s*"?([^";]+)"?/i.exec(header)
+  return plain?.[1]?.trim() || null
+}
+
+export async function fetchBlobWithFilename(
+  path: string,
+  options: BlobRequestOptions = {},
+): Promise<{ blob: Blob; filename: string | null }> {
+  const { query, method = 'GET', body, signal } = options
+  const headers: Record<string, string> = { Accept: '*/*' }
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  const t = tokenStore.access
+  if (t) headers.Authorization = `Bearer ${t}`
+
+  let res: Response
+  try {
+    res = await fetch(buildUrl(path, query), {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
+    })
+  } catch (e) {
+    throw new ApiError(
+      0,
+      'NETWORK.UNREACHABLE',
+      `连接不上后端（${String(e)}）。请确认后端已在 127.0.0.1:8001 运行。`,
+    )
+  }
+
+  if (res.status === 401) {
+    tokenStore.clear()
+    throw new Unauthorized()
+  }
+
+  if (!res.ok) {
+    let code = `HTTP.${res.status}`
+    let message = `请求失败（HTTP ${res.status}）`
+    try {
+      const j = (await res.json()) as Envelope<unknown>
+      if (j?.code) code = j.code
+      if (j?.message) message = j.message
+    } catch {
+      /* ignore */
+    }
+    throw new ApiError(res.status, code, message)
+  }
+
+  const filename = parseDispositionFilename(res.headers.get('Content-Disposition'))
+  return { blob: await res.blob(), filename }
+}
+
 export const http = {
   get: <T>(path: string, query?: RequestOptions['query']) =>
     request<T>(path, { query }),

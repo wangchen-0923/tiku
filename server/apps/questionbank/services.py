@@ -1259,6 +1259,11 @@ class QuestionService:
         group_seq: int = 0,
         bank_id: int | None = None,
         sub_questions: list[dict] | None = None,
+        tags: list[str] | None = None,
+        is_starred: bool = False,
+        option_layout: str = "",
+        figure_layout: str = "",
+        auto_approve: bool = False,
     ) -> Question:
         """创建题目（含选项与知识点关联）。
 
@@ -1370,6 +1375,28 @@ class QuestionService:
                     extra={"duplicate_id": dup.id},
                 )
 
+        from apps.questionbank.collections import normalize_tags
+
+        target_status = status
+        reviewed_by_id = None
+        reviewed_at = None
+        if auto_approve and status == QuestionStatus.DRAFT:
+            target_status = QuestionStatus.APPROVED
+            reviewed_by_id = created_by_id
+            reviewed_at = timezone.now()
+
+        if option_layout not in ("", "1x4", "2x2", "1x1"):
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail=f"不支持的 option_layout：{option_layout!r}",
+            )
+        from apps.common.constants import VALID_FIGURE_LAYOUTS
+        if figure_layout not in VALID_FIGURE_LAYOUTS:
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail=f"不支持的 figure_layout：{figure_layout!r}",
+            )
+
         q = Question.objects.create(
             org_id=org_id,
             # ★ 双轨落库：默认私有库。`bank` 与 `org` 必须同属一机构，
@@ -1392,6 +1419,8 @@ class QuestionService:
             explanation_text=explanation,
             difficulty_manual=difficulty,
             difficulty_effective=difficulty if difficulty is not None else 3.00,
+            option_layout=option_layout,
+            figure_layout=figure_layout,
             # ★ `difficulty_source` 显式传入时以调用方为准：导入链路里
             #   「AI 没判断出来 → 兜底 3」必须记成 DEFAULT，不能冒充 MANUAL。
             #   不传时才按「有值=人工、无值=兜底」推断（既有行为）。
@@ -1408,7 +1437,11 @@ class QuestionService:
             cognitive_level=cognitive_level or None,
             source_type=source_type,
             source_ref=source_ref or {},
-            status=status,
+            tags=normalize_tags(tags),
+            is_starred=bool(is_starred),
+            status=target_status,
+            reviewed_by_id=reviewed_by_id,
+            reviewed_at=reviewed_at,
             created_by_id=created_by_id,
             answer_count=len(QuestionService._correct_labels(question_type, answer)),
             # ★ 题组（材料/分析题）：小题挂到组上，`group_seq` 是 (1)(2) 的序号
@@ -3111,6 +3144,13 @@ class QuestionEditService:
         node_ids: list[int] | None = None,
         primary_node_id: int | None = None,
         operator_id: int | None = None,
+        tags: list[str] | None = None,
+        sub_questions: list[dict] | None = None,
+        figure_order: list[int] | None = None,
+        is_starred: bool | None = None,
+        option_layout: str | None = None,
+        figure_layout: str | None = None,
+        allow_approved_in_place: bool = False,
     ) -> Question:
         """编辑题目。只改传入的字段。
 
@@ -3119,7 +3159,12 @@ class QuestionEditService:
           既搜不到旧的相似题，也挡不住自己重复入库。
         """
         q = QuestionService._must_get(org_id, question_id)
-        if q.status not in QuestionEditService.EDITABLE_STATUSES:
+        can_in_place = (
+            allow_approved_in_place
+            and q.status == QuestionStatus.APPROVED
+            and (q.bank is None or q.bank.kind == QuestionBankKind.PRIVATE)
+        )
+        if q.status not in QuestionEditService.EDITABLE_STATUSES and not can_in_place:
             raise ZfError(
                 ErrorCode.QUESTION_NOT_APPROVED,
                 detail=(
@@ -3227,6 +3272,18 @@ class QuestionEditService:
             q.explanation_html = sanitize_html(explanation)
             changed += ["explanation_text", "explanation_html"]
 
+        if tags is not None:
+            from apps.questionbank.collections import normalize_tags
+
+            before["tags"] = list(q.tags or [])
+            q.tags = normalize_tags(tags)
+            changed.append("tags")
+
+        if is_starred is not None:
+            before["is_starred"] = bool(q.is_starred)
+            q.is_starred = bool(is_starred)
+            changed.append("is_starred")
+
         # 答案与选项必须**一起**处理：答案的合法性依赖选项标签
         if options is not None or answer is not None:
             opts = options
@@ -3274,6 +3331,9 @@ class QuestionEditService:
                 QuestionOption.objects.for_org(org_id).filter(
                     question=q
                 ).delete()
+                from apps.questionbank.figures import option_attach_point as _opt_ap
+
+                opt_figure_touched = False
                 for i, o in enumerate(opts):
                     label = str(o.get("label", "")).strip().upper()
                     QuestionOption.objects.create(
@@ -3286,6 +3346,62 @@ class QuestionEditService:
                         sort_order=i,
                         is_correct=label in correct_labels,
                     )
+                    if "image_asset_id" in o and label:
+                        ap = _opt_ap(label)
+                        req_aid = o.get("image_asset_id")
+                        cur_imgs = list(
+                            QuestionImage.objects.for_org(org_id)
+                            .filter(question_id=q.id, attach_point=ap)
+                            .order_by("id")
+                        )
+                        if req_aid:
+                            req_aid_int = int(req_aid)
+                            if len(cur_imgs) == 1 and cur_imgs[0].asset_id == req_aid_int:
+                                continue
+                            for old_img in cur_imgs:
+                                QuestionService.detach_figure(
+                                    org_id=org_id,
+                                    image_id=old_img.id,
+                                    operator_id=operator_id,
+                                    reason=f"编辑题目替换选项 {label} 配图",
+                                )
+                            new_img = QuestionService.attach_figure(
+                                org_id=org_id,
+                                question_id=q.id,
+                                asset_id=req_aid_int,
+                                attach_point=ap,
+                                seq_in_question=i + 1,
+                                src_path="TEACHER_UPLOAD",
+                            )
+                            QuestionService.confirm_figure(
+                                org_id=org_id,
+                                image_id=new_img.id,
+                                method="TEACHER",
+                                operator_id=operator_id,
+                            )
+                            opt_figure_touched = True
+                        elif cur_imgs:
+                            for old_img in cur_imgs:
+                                QuestionService.detach_figure(
+                                    org_id=org_id,
+                                    image_id=old_img.id,
+                                    operator_id=operator_id,
+                                    reason=f"编辑题目移除选项 {label} 配图",
+                                )
+                            opt_figure_touched = True
+                if opt_figure_touched:
+                    q.sync_figure_counters(save=True)
+
+            if sub_questions is not None:
+                cleaned_subs = [dict(s) for s in sub_questions if isinstance(s, dict)]
+                q.sub_questions = cleaned_subs
+                changed.append("sub_questions")
+
+            if figure_order is not None:
+                for seq_idx, img_id in enumerate(figure_order, start=1):
+                    QuestionImage.objects.for_org(org_id).filter(
+                        question_id=q.id, pk=int(img_id)
+                    ).update(seq_in_question=seq_idx)
                 # ★★ **不要** `changed.append("options")`。
                 #
                 #   选项是**反向关系**（`QuestionOption.question` 的
@@ -3308,6 +3424,27 @@ class QuestionEditService:
                 q.answer_text = QuestionService._answer_text(
                     q.type, new_answer)
                 changed += ["answer", "answer_text"]
+
+        if option_layout is not None:
+            if option_layout not in ("", "1x4", "2x2", "1x1"):
+                raise ZfError(
+                    ErrorCode.COMMON_VALIDATION_ERROR,
+                    detail=f"不支持的 option_layout：{option_layout!r}",
+                )
+            before["option_layout"] = q.option_layout
+            q.option_layout = option_layout
+            changed.append("option_layout")
+
+        if figure_layout is not None:
+            from apps.common.constants import VALID_FIGURE_LAYOUTS
+            if figure_layout not in VALID_FIGURE_LAYOUTS:
+                raise ZfError(
+                    ErrorCode.COMMON_VALIDATION_ERROR,
+                    detail=f"不支持的 figure_layout：{figure_layout!r}",
+                )
+            before["figure_layout"] = q.figure_layout
+            q.figure_layout = figure_layout
+            changed.append("figure_layout")
 
         if changed:
             changed.append("updated_at")

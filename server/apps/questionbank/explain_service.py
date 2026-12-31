@@ -117,14 +117,79 @@ DEFAULT_SYSTEM_PROMPT = (
     "你是职业院校（中职/高职）专业课的教研助手，任务是给已入库的客观题写解析。"
     "只依据给定的题干、选项、正确答案与知识库条目作答，不要引入题外事实。"
     "解析要面向学生：先说为什么这个答案对，再逐条说其他选项错在哪。"
+    "排版要求：严禁使用 **加粗**、### 标题、- 列表等 Markdown 符号；"
+    "请使用纯文本自然段与中文标签分段（如【考查要点】【逐项分析】【解题步骤】【结论】），"
+    "公式与物理量使用标准 KaTeX（$...$），JSON 字符串中的 LaTeX 反斜杠必须双写（如 \\\\frac、\\\\times、\\\\text、\\\\Omega）。"
     "若题干信息不足以判断，把 insufficient_evidence 置为 true，不要猜。"
     # ★ G3：一次请求同时产出答案与解析，不许为答案再发一次请求
     #   （两倍成本、两倍延迟，且两次的结论可能自相矛盾）。
-    "同时给出 answer 字段：题目已给出答案时**原样回填，一个字都不许改**；"
+    "同时给出 answer 字段：题目已给出答案时原样回填，一个字都不许改；"
     "没有答案时给出你的判断（选择题写字母、判断题写「对/错」、填空题写内容）。"
     "解析里如果提到正确选项，必须与 answer 一致。"
     "只输出 JSON，不要输出任何解释性文字。"
 )
+
+
+_MATH_SPLIT_RE = re.compile(r"(\$\$[\s\S]*?\$\$|\$[^$\n]+\$)")
+
+_CTRL_F_RE = re.compile(r"\x0c(?=(?:rac|orall|lat|rown))")
+_CTRL_T_RE = re.compile(r"\t(?=(?:imes|ext|heta|au|an|o(?![a-zA-Z])|riangle|ilde|op|iny|hick))")
+_CTRL_B_RE = re.compile(r"\x08(?=(?:eta|ar|egin|ig|inom|ot|ullet|oldsymbol|oxed))")
+_CTRL_R_RE = re.compile(r"\r(?!\n)(?=(?:ho|ight|angle|m(?![a-zA-Z])|ound))")
+
+
+def repair_broken_latex(text: str) -> str:
+    """修复大模型 JSON 输出中单反斜杠导致的 LaTeX 控制字符破损（\\x0c/\\t/\\x08/\\r）。"""
+    src = str(text or "")
+    if not src:
+        return ""
+    s = _CTRL_F_RE.sub(r"\\f", src)
+    s = _CTRL_T_RE.sub(r"\\t", s)
+    s = _CTRL_B_RE.sub(r"\\b", s)
+    s = _CTRL_R_RE.sub(r"\\r", s)
+
+    parts = _MATH_SPLIT_RE.split(s)
+    fixed: list[str] = []
+    for idx, seg in enumerate(parts):
+        if idx % 2 == 1:
+            # 数学块内部：还原残留控制字符及常见丢失反斜杠的命令
+            m = seg.replace("\x0c", r"\f").replace("\t", r"\t").replace("\x08", r"\b").replace("\r", r"\r")
+            m = re.sub(r"(?<![\\a-zA-Z])rac\{", r"\\frac{", m)
+            m = re.sub(r"(?<![\\a-zA-Z])imes(?![a-zA-Z])", r"\\times", m)
+            m = re.sub(r"(?<![\\a-zA-Z])ext\{", r"\\text{", m)
+            fixed.append(m)
+        else:
+            # 数学块外部：去掉孤立不可见控制字符
+            fixed.append(seg.replace("\x0c", "").replace("\x08", ""))
+    return "".join(fixed)
+
+
+def clean_explanation_markdown(text: str) -> str:
+    """清除解析文本中的 Markdown 语法符号（** / ### / - 列表），修复破损公式并保留 $...$ 与换行。"""
+    src = repair_broken_latex(str(text or "")).strip()
+    if not src:
+        return ""
+    parts = _MATH_SPLIT_RE.split(src)
+    cleaned: list[str] = []
+    for idx, seg in enumerate(parts):
+        if idx % 2 == 1:
+            cleaned.append(seg)
+            continue
+        s = seg
+        # 去掉成对 **...** 加粗
+        s = re.sub(r"\*\*([^*\n]+?)\*\*", r"\1", s)
+        # 去掉残留孤立 **
+        s = s.replace("**", "")
+        # 去掉行首 Markdown 标题 # / ## / ###
+        s = re.sub(r"(?m)^\s{0,3}#{1,6}\s+", "", s)
+        # 行首 `- ` / `* ` 无序列表统一转为 `· `
+        s = re.sub(r"(?m)^\s*[-*]\s+", "· ", s)
+        # 去掉反引号包裹（保留内部文字）
+        s = re.sub(r"`([^`\n]+)`", r"\1", s)
+        cleaned.append(s)
+    out = "".join(cleaned)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out.strip()
 
 #: 解析里「指名答案」的句式。★ 只认「唯一候选」：
 #: `A 选项错误` 这类不带「选/答案/应为」的句子不匹配 ——
@@ -133,6 +198,25 @@ _CLAIM_RE = re.compile(
     r"(?:应选|故选|选|答案为|答案是|答案|应为|正确选项是|正确选项为)"
     r"\s*[:：]?\s*([A-Ha-h])(?![A-Za-z])"
 )
+_OPTION_CORRECT_RE = re.compile(
+    r"选项\s*([A-Ha-h])\s*(?:正确|符合题意|为正确答案)"
+)
+
+
+def extract_claimed_choice_answer(explanation: str) -> str:
+    """提取解析末尾明确指向的唯一单选字母（未找到唯一结论返回空串）。"""
+    text = str(explanation or "").strip()
+    if not text:
+        return ""
+    # 优先从最后一段总结句提取
+    last_para = [p.strip() for p in re.split(r"\n+", text) if p.strip()]
+    tail = last_para[-1] if last_para else text
+    for scope in (tail, text):
+        hits = {m.upper() for m in _CLAIM_RE.findall(scope)}
+        hits.update(m.upper() for m in _OPTION_CORRECT_RE.findall(scope))
+        if len(hits) == 1:
+            return next(iter(hits))
+    return ""
 
 #: 答案形态是字母串（单选/多选）才算「可与解析比对」。
 _ANSWER_LETTERS_RE = re.compile(r"^[A-Ha-h]{1,8}$")
@@ -402,7 +486,7 @@ def explain_text(
     #   可能残留 `<NAME_1>` 这类 token。直接落库会让解析里出现占位符，
     #   而它看起来像「模型乱码」，排查方向完全错。
     data = result.restored_data(mapping) or result.data or {}
-    explanation = str(data.get("explanation") or "").strip()
+    explanation = clean_explanation_markdown(str(data.get("explanation") or ""))
     confidence = _clamp01(data.get("confidence"))
     insufficient = bool(data.get("insufficient_evidence"))
     cited = [c for c in (data.get("citations") or [])

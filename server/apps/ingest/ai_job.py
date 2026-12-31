@@ -164,7 +164,8 @@ def _run(
         status = (TaskRunStatus.PARTIAL
                   if int(result.get("failed") or 0) > 0
                   else TaskRunStatus.SUCCESS)
-        task_runs.finish(run_id, status=status, result=result)
+        err_summary = task_runs.summarize_codes(result.get("codes") or {})
+        task_runs.finish(run_id, status=status, result=result, error=err_summary)
     except Exception as exc:  # noqa: BLE001
         logger.exception("导入 AI 任务失败 batch=%s", batch_id)
         task_runs.fail(run_id, error=f"{type(exc).__name__}: {exc}"[:400])
@@ -390,4 +391,117 @@ def progress(*, org_id: int, batch_id: int) -> dict[str, Any]:
         "error": run.error or "",
         "started_at": (run.started_at.isoformat() if run.started_at else None),
         "finished_at": (run.finished_at.isoformat() if run.finished_at else None),
+    }
+
+
+def submit_solve(
+    *,
+    org_id: int,
+    batch_id: int,
+    user,
+    mode: str = "fill_missing",
+) -> dict[str, Any]:
+    """异步投递整批『AI 答案与解析（含多 AI 交叉复核）』后台任务。"""
+    if mode not in ("fill_missing", "review_existing", "all"):
+        mode = "fill_missing"
+    run = task_runs.create_run(
+        org_id=org_id,
+        kind=TaskKind.INGEST_AI,
+        created_by_id=getattr(user, "id", None),
+        biz_type=BIZ_TYPE,
+        biz_id=batch_id,
+        total=0,
+        params={"actions": [f"solve:{mode}"], "mode": mode},
+    )
+    try:
+        fut = _EXECUTOR.submit(_run_solve_thread, run.id, org_id, batch_id, user, mode)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("投递批量求解任务失败 batch=%s", batch_id)
+        task_runs.fail(run.id, error=f"投递失败：{exc}"[:400])
+        return {"run_id": run.id, "submitted": False, "error": str(exc)[:200]}
+    with _PENDING_LOCK:
+        _PENDING.append(fut)
+    return {"run_id": run.id, "submitted": True, "error": ""}
+
+
+def _run_solve_thread(run_id: int, org_id: int, batch_id: int, user, mode: str) -> None:
+    from django.db import close_old_connections
+
+    close_old_connections()
+    try:
+        task_runs.start(run_id)
+        result = run_solve_job(
+            org_id=org_id, batch_id=batch_id, user=user, mode=mode, run_id=run_id
+        )
+        status = (
+            TaskRunStatus.PARTIAL
+            if int(result.get("failed") or 0) > 0
+            else TaskRunStatus.SUCCESS
+        )
+        err_summary = str(result.get("last_error") or "")
+        task_runs.finish(run_id, status=status, result=result, error=err_summary)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("批量求解任务失败 batch=%s", batch_id)
+        task_runs.fail(run_id, error=f"{type(exc).__name__}: {exc}"[:400])
+    finally:
+        close_old_connections()
+
+
+def run_solve_job(
+    *,
+    org_id: int,
+    batch_id: int,
+    user,
+    mode: str = "fill_missing",
+    run_id: int | None = None,
+) -> dict[str, Any]:
+    """逐题执行 ai_solver.solve_item() 并更新 TaskRun 进度。"""
+    from apps.ingest import ai_solver
+    from apps.ingest.models import IngestBatch, IngestItem, IngestItemStatus
+
+    batch = IngestBatch.objects.for_org(org_id).filter(pk=batch_id).first()
+    if batch is None:
+        raise ValueError(f"批次 {batch_id} 不存在")
+
+    items = [
+        it for it in IngestItem.objects.for_org(org_id)
+        .filter(batch=batch)
+        .exclude(status=IngestItemStatus.DISCARDED)
+        .order_by("seq")
+        if (it.raw_segment or {}).get("kind") != "group"
+    ]
+    if run_id:
+        _set_total(run_id, len(items))
+
+    done = 0
+    skipped = 0
+    failed = 0
+    conflicts = 0
+    last_error = ""
+    for it in items:
+        try:
+            res = ai_solver.solve_item(org_id=org_id, user=user, item_id=it.id, mode=mode)
+            if res.get("skipped"):
+                skipped += 1
+            else:
+                done += 1
+                if (res.get("review") or {}).get("status") in ("CONFLICT", "EXISTING_CONFLICT"):
+                    conflicts += 1
+            if run_id:
+                task_runs.bump(run_id, ok=True)
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            last_error = str(exc)[:200]
+            logger.warning("批量求解单题失败 item=%s：%s", it.id, exc)
+            if run_id:
+                task_runs.bump(run_id, ok=False, result_patch={"last_error": last_error})
+
+    return {
+        "total": len(items),
+        "done": done,
+        "skipped": skipped,
+        "failed": failed,
+        "conflicts": conflicts,
+        "mode": mode,
+        "last_error": last_error,
     }

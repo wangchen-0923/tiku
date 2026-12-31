@@ -67,9 +67,11 @@
  *   不入库）。在预览里印 PDF 图注，会让老师以为入库后也印这行字。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { fetchFigureBlob } from '@/api/ingest'
+import { fetchAssetBlob, fetchFigureBlob } from '@/api/ingest'
 import type { IngestItem } from '@/api/ingest'
 import MathText from '@/components/MathText.vue'
+import { hasRichFormatting } from '@/utils/math'
+import { resolveFigureLayout } from '@/utils/figureLayout'
 
 const props = withDefaults(defineProps<{
   items: IngestItem[]
@@ -95,7 +97,7 @@ const NO_OPTION_QTYPES = new Set([
 ])
 
 function stemHasMath(t: string): boolean {
-  return t.includes('$')
+  return hasRichFormatting(t)
 }
 
 /** 选项拼成 `A. 内容`；内容为空时只留字母，不印 `A. `（空选项在卷面上是缺陷，不是空白） */
@@ -194,13 +196,27 @@ function textUnits(s: string): number {
  * 与 `layout.py:_auto_option_cols` 逐句同义（那里返回 `(cols, wrapped)`，
  * `wrapped` 只影响行高，预览里由 CSS 自己换行，不需要）。
  */
+function maxLineUnits(body: string): number {
+  const lines = String(body || '')
+    .split(/\r?\n/)
+    .filter((l) => !l.trim().startsWith('```'))
+  if (!lines.length) return 0
+  return lines.reduce((mx, l) => Math.max(mx, textUnits(l)), 0)
+}
+
 function textCols(it: IngestItem, labels: string[]): number {
   if (labels.length <= 1) return 1
+  const bodies = labels.map((lb) => optBody(it, lb))
   // `.sheet__opts` 有 `margin-left: 1.6em`，可用宽要扣掉
   const avail = contentW.value - 1.6 * fontPx.value
   // 首帧还没测到宽度：先按 2 列渲染，`measure()` 一回来就重算
   if (avail <= 0) return 2
   const U = avail / fontPx.value
+  if (bodies.some((b) => b.includes('```') || b.includes('\n'))) {
+    // 多行/代码选项：按最长单行宽度判断是否放得下 2 列（给「A.」与代码框边距留 4.5 字宽）
+    const fits2 = bodies.every((b) => maxLineUnits(b) + 4.5 <= U / 2 + 0.01)
+    return fits2 ? 2 : 1
+  }
   const fulls = labels.map((lb) => optText(lb, optBody(it, lb)))
   const fits = (n: number): boolean => fulls.every((t) => textUnits(t) <= U / n + 0.01)
   if (fits(4)) return 4
@@ -251,6 +267,9 @@ function originalCols(it: IngestItem, labels: string[]): number {
  *   唯一用途改掉了。
  */
 function optionCols(it: IngestItem): number {
+  if (it.option_layout === '1x4') return 4
+  if (it.option_layout === '2x2') return 2
+  if (it.option_layout === '1x1') return 1
   const labels = optionLabels(it)
   const n = labels.length
   if (n <= 1) return 1
@@ -258,8 +277,9 @@ function optionCols(it: IngestItem): number {
   const withFig = labels.filter((lb) => (g.byLabel[lb] ?? []).length > 0)
   const byText = textCols(it, labels)
   if (!withFig.length) return byText
-  const byImage = Math.min(originalCols(it, withFig) || (n >= 3 ? 2 : n), n)
-  return Math.min(byText, byImage)
+  const orig = originalCols(it, labels)
+  if (orig >= 4 && withFig.length === 4) return 4
+  return orig > 0 ? Math.min(byText, orig) : Math.min(byText, 2)
 }
 
 
@@ -425,15 +445,37 @@ async function ensureFigure(it: IngestItem, idx: number): Promise<void> {
   }
 }
 
+async function ensureSharedAsset(aid: number): Promise<void> {
+  const k = `asset:${aid}`
+  if (urls.value[k] || failed.value[k] || loading.has(k)) return
+  loading.add(k)
+  try {
+    urls.value[k] = await fetchAssetBlob(aid)
+  } catch {
+    failed.value[k] = true
+  } finally {
+    loading.delete(k)
+  }
+}
+
 /** 并发上限 6：一屏几十道题时逐个排队会把列表拖成长空白 */
 const CONCURRENCY = 6
 
 async function loadMissing(): Promise<void> {
   const tasks: Array<() => Promise<void>> = []
+  const seenAssets = new Set<number>()
   for (const it of props.items) {
     ;(it.figures ?? []).forEach((_, idx) => {
       tasks.push(() => ensureFigure(it, idx))
     })
+    const sm = it.shared_material
+    const smIds = sm?.asset_ids?.length ? sm.asset_ids : (sm?.asset_id ? [sm.asset_id] : [])
+    for (const aid of smIds) {
+      if (!seenAssets.has(aid)) {
+        seenAssets.add(aid)
+        tasks.push(() => ensureSharedAsset(aid))
+      }
+    }
   }
   let cursor = 0
   const workers = Array.from(
@@ -493,16 +535,90 @@ function figTitle(it: IngestItem, r: FigRef): string {
   return `第 ${it.seq} 题${where}${flag}`
 }
 
+const sheetScale = ref<number>(props.scale || 1)
+const showAnswers = ref(false)
+
+function groupHeaderFor(idx: number): string {
+  const it = props.items[idx]
+  if (!it || it.kind === 'group') return ''
+  const gt = String(it.group_title || '').trim()
+  if (!gt) return ''
+  for (let i = idx - 1; i >= 0; i--) {
+    const prev = props.items[i]
+    if (prev.kind === 'group') continue
+    return String(prev.group_title || '').trim() === gt ? '' : gt
+  }
+  return gt
+}
+
+function sharedMaterialTextFor(idx: number): string {
+  const it = props.items[idx]
+  if (!it || it.kind === 'group') return ''
+  const mat = String(it.shared_material?.text || it.shared_material?.prompt || '').trim()
+  if (!mat) return ''
+  for (let i = idx - 1; i >= 0; i--) {
+    const prev = props.items[i]
+    if (prev.kind === 'group') continue
+    const prevMat = String(prev.shared_material?.text || prev.shared_material?.prompt || '').trim()
+    return prevMat === mat ? '' : mat
+  }
+  return mat
+}
+
+function sharedMaterialAssetsFor(idx: number): number[] {
+  const it = props.items[idx]
+  if (!it || it.kind === 'group') return []
+  const sm = it.shared_material
+  if (!sm) return []
+  const ids = sm.asset_ids?.length ? sm.asset_ids : (sm.asset_id ? [sm.asset_id] : [])
+  if (!ids.length) return []
+  const key = ids.join(',')
+  for (let i = idx - 1; i >= 0; i--) {
+    const prev = props.items[i]
+    if (prev.kind === 'group') continue
+    const psm = prev.shared_material
+    const pids = psm?.asset_ids?.length ? psm.asset_ids : (psm?.asset_id ? [psm.asset_id] : [])
+    return pids.join(',') === key ? [] : ids
+  }
+  return ids
+}
+function isAccountingOption(body: string): boolean {
+  return body.includes('\n') && /借\s*[:：]/.test(body) && /贷\s*[:：]/.test(body)
+}
+
+function isCodeBlockOption(body: string): boolean {
+  return (body.includes('```') || body.includes('\n')) && !isAccountingOption(body)
+}
+
 const rootStyle = computed(() => ({
-  fontSize: `${13 * props.scale}px`,
+  fontSize: `${13 * sheetScale.value}px`,
   // 图高上限跟着字号倍率走：窄栏里 300px 的图会把半屏吃掉
-  '--fig-max': `${Math.round(300 * props.scale)}px`,
+  '--fig-max': `${Math.round(300 * sheetScale.value)}px`,
 }))
 </script>
 
 <template>
   <div ref="rootRef" class="sheet" :class="{ 'is-sheet': sheet }" :style="rootStyle">
-    <div v-for="it in items" :key="it.id" class="sheet__q"
+    <div v-if="sheet" class="sheet__bar">
+      <div class="sheet__bar-left">
+        <button
+          v-for="s in [0.85, 1, 1.15]"
+          :key="s"
+          type="button"
+          class="sheet__sbtn"
+          :class="{ 'is-on': Math.abs(sheetScale - s) < 0.02 }"
+          @click="sheetScale = s"
+        >
+          {{ Math.round(s * 100) }}%
+        </button>
+      </div>
+      <label class="sheet__ans-toggle">
+        <input v-model="showAnswers" type="checkbox" />
+        <span>显示答案与解析</span>
+      </label>
+    </div>
+
+    <div v-for="(it, itIdx) in items" :key="it.id" class="sheet__q"
       :class="{ 'is-material': it.kind === 'group',
                 'is-active': activeId != null && activeId === it.id }"
       :aria-current="activeId === it.id ? 'true' : undefined"
@@ -531,24 +647,55 @@ const rootStyle = computed(() => ({
       </template>
 
       <template v-else>
-        <div class="sheet__stem">
-          <span class="sheet__no">{{ it.seq }}.</span>
-          <MathText v-if="stemHasMath(it.stem_text)" :source="it.stem_text"
-            mode="text" tag="span" class="sheet__text" />
-          <span v-else class="sheet__text">{{ it.stem_text || '（无题干）' }}</span>
+        <h3 v-if="groupHeaderFor(itIdx)" class="sheet__gtitle">{{ groupHeaderFor(itIdx) }}</h3>
+        <div
+          v-if="sharedMaterialTextFor(itIdx) || sharedMaterialAssetsFor(itIdx).length"
+          class="sheet__material"
+        >
+          <MathText
+            v-if="sharedMaterialTextFor(itIdx) && stemHasMath(sharedMaterialTextFor(itIdx))"
+            :source="sharedMaterialTextFor(itIdx)"
+            mode="text"
+            tag="span"
+          />
+          <template v-else-if="sharedMaterialTextFor(itIdx)">{{ sharedMaterialTextFor(itIdx) }}</template>
+          <div v-if="sharedMaterialAssetsFor(itIdx).length" class="sheet__figs">
+            <template v-for="aid in sharedMaterialAssetsFor(itIdx)" :key="aid">
+              <img v-if="urls[`asset:${aid}`]" class="sheet__figimg"
+                :src="urls[`asset:${aid}`]" alt="共用资料配图" loading="lazy" />
+            </template>
+          </div>
         </div>
+        <div
+          class="sheet__stem-wrap"
+          :class="{ 'is-fig-right': resolveFigureLayout(it.figure_layout) === 'right' && figsOf(it.id).stem.length > 0 }"
+        >
+          <div class="sheet__stem">
+            <span class="sheet__no">{{ it.seq }}.</span>
+            <MathText v-if="stemHasMath(it.stem_text)" :source="it.stem_text"
+              mode="text" tag="span" class="sheet__text" />
+            <span v-else class="sheet__text">{{ it.stem_text || '（无题干）' }}</span>
+          </div>
 
-        <!-- 题干图：题干之后、选项之前，版心居中（`layout.py:1311` 的 stem_figs） -->
-        <div v-if="figsOf(it.id).stem.length" class="sheet__figs">
-          <template v-for="r in figsOf(it.id).stem" :key="r.idx">
-            <img v-if="urls[figKey(it, r.idx)]" class="sheet__figimg"
-              :style="figSize(r.f)"
-              :src="urls[figKey(it, r.idx)]" :title="figTitle(it, r)"
-              :alt="`第 ${it.seq} 题配图`" loading="lazy" />
-            <span v-else-if="failed[figKey(it, r.idx)]"
-              class="sheet__figmiss">［配图缺失］</span>
-            <span v-else class="sheet__figwait">配图载入中…</span>
-          </template>
+          <!-- 题干图：题干之后、选项之前，版心居中（`layout.py:1311` 的 stem_figs） -->
+          <div
+            v-if="figsOf(it.id).stem.length"
+            class="sheet__figs"
+            :class="{
+              'is-right': resolveFigureLayout(it.figure_layout) === 'right',
+              'is-grid2': resolveFigureLayout(it.figure_layout) === 'grid2',
+            }"
+          >
+            <template v-for="r in figsOf(it.id).stem" :key="r.idx">
+              <img v-if="urls[figKey(it, r.idx)]" class="sheet__figimg"
+                :style="figSize(r.f)"
+                :src="urls[figKey(it, r.idx)]" :title="figTitle(it, r)"
+                :alt="`第 ${it.seq} 题配图`" loading="lazy" />
+              <span v-else-if="failed[figKey(it, r.idx)]"
+                class="sheet__figmiss">［配图缺失］</span>
+              <span v-else class="sheet__figwait">配图载入中…</span>
+            </template>
+          </div>
         </div>
 
         <div v-if="showOptions(it)" class="sheet__opts"
@@ -556,7 +703,19 @@ const rootStyle = computed(() => ({
           <div v-for="lb in optionLabels(it)" :key="lb" class="sheet__opt"
             :class="{ 'is-fig': optFigsOf(it, lb).length > 0 && !optBody(it, lb) }">
             <div class="sheet__optline">
-              <MathText v-if="optBody(it, lb).includes('$')"
+              <template v-if="isAccountingOption(optBody(it, lb))">
+                <div class="sheet__optacct">
+                  <span class="sheet__optlbl">{{ lb }}.</span>
+                  <MathText :source="optBody(it, lb)" mode="text" tag="div" class="sheet__optacct-body" />
+                </div>
+              </template>
+              <template v-else-if="isCodeBlockOption(optBody(it, lb))">
+                <div class="sheet__optcode">
+                  <span class="sheet__optlbl">{{ lb }}.</span>
+                  <MathText :source="optBody(it, lb)" mode="text" tag="div" class="sheet__optcode-body" />
+                </div>
+              </template>
+              <MathText v-else-if="hasRichFormatting(optBody(it, lb))"
                 :source="optText(lb, optBody(it, lb))" mode="text" tag="span" />
               <span v-else>{{ optText(lb, optBody(it, lb)) }}</span>
             </div>
@@ -597,7 +756,7 @@ const rootStyle = computed(() => ({
         <div v-if="it.sub_questions?.length" class="sheet__subs">
           <div v-for="s in it.sub_questions" :key="s.no" class="sheet__sub">
             <span class="sheet__subno">（{{ s.no }}）</span>
-            <MathText v-if="String(s.stem_text || '').includes('$')"
+            <MathText v-if="hasRichFormatting(s.stem_text)"
               :source="s.stem_text" mode="text" tag="span" />
             <span v-else>{{ s.stem_text || '（无题干）' }}</span>
             <!-- 小问**没有文字**也照样印它的图（看图作答的制图题常态） -->
@@ -613,6 +772,10 @@ const rootStyle = computed(() => ({
               </template>
             </div>
           </div>
+        </div>
+        <div v-if="showAnswers && (it.answer_raw || it.explanation)" class="sheet__ans-box">
+          <span v-if="it.answer_raw"><b>答案：</b>{{ it.answer_raw }}</span>
+          <span v-if="it.explanation"><b>解析：</b>{{ it.explanation }}</span>
         </div>
       </template>
     </div>
@@ -631,11 +794,65 @@ const rootStyle = computed(() => ({
 }
 .sheet.is-sheet {
   /* 放大窗里给一层纸：白色底 + 轻描边，边界就是「一页纸」的暗示 */
-  background: #fff;
-  padding: 22px 26px;
+  max-width: 840px;
+  margin: 0 auto;
+  background: var(--zf-bg-surface);
+  padding: 28px 36px;
   border: 1px solid var(--zf-border);
   border-radius: var(--zf-radius-md);
   box-shadow: 0 1px 3px rgb(0 0 0 / 6%);
+}
+.sheet__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 12px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  font-family: var(--zf-font-sans);
+  font-size: 12px;
+}
+.sheet__bar-left {
+  display: flex;
+  gap: 6px;
+}
+.sheet__sbtn {
+  border: 1px solid var(--zf-border);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-secondary);
+  border-radius: var(--zf-radius-xs);
+  padding: 2px 8px;
+  cursor: pointer;
+}
+.sheet__sbtn.is-on {
+  background: var(--zf-brand);
+  border-color: var(--zf-brand);
+  color: var(--zf-text-inverse);
+}
+.sheet__ans-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--zf-text-secondary);
+  cursor: pointer;
+}
+.sheet__gtitle {
+  margin: 14px 0 6px;
+  font-size: 1.08em;
+  font-weight: 700;
+  color: var(--zf-text-primary);
+}
+.sheet__ans-box {
+  margin: 4px 0 4px 1.6em;
+  padding: 6px 10px;
+  background: var(--zf-bg-subtle);
+  border-radius: var(--zf-radius-xs);
+  font-family: var(--zf-font-sans);
+  font-size: 0.9em;
+  color: var(--zf-text-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 .sheet__q {
   padding: 4px 0;
@@ -676,6 +893,21 @@ const rootStyle = computed(() => ({
 /* 小问自己的图（`SUB_n`）：贴在**该小问文字下面**，仍按版心居中。
    ★ 与题干图的唯一差别是不带上面那条 6px 外边距 —— 小问行距本来就紧，
      再加一段空白会让「图属于上一问还是下一问」看不出边界。 */
+.sheet__stem-wrap.is-fig-right {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(120px, 34%);
+  column-gap: 14px;
+  align-items: start;
+}
+.sheet__figs.is-right {
+  margin: 0;
+}
+.sheet__figs.is-grid2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  justify-items: center;
+  gap: 8px 12px;
+}
 .sheet__figs.is-sub { margin: 3px 0 2px; }
 .sheet__figimg {
   /* `max-height` 跟着 `scale` 走（`--fig-max` 由 rootStyle 给）：
@@ -713,6 +945,36 @@ const rootStyle = computed(() => ({
   align-self: start;
 }
 .sheet__optline { min-width: 0; }
+.sheet__optacct {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+.sheet__optlbl {
+  flex-shrink: 0;
+  line-height: 1.65;
+}
+.sheet__optacct-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.sheet__optcode {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+.sheet__optcode-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.sheet__optcode-body :deep(.zf-code-block) {
+  margin: 0;
+  padding: 6px 9px;
+  font-size: 12px;
+  line-height: 1.45;
+}
 /* 选项图：***跟着它自己那一格***，不占别的格子的位置。
    列宽由网格决定，所以 4 列时四张图自然排成一排四个、2 列时两排两列。 */
 .sheet__optfigs {

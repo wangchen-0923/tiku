@@ -44,16 +44,14 @@ function errMsg(e: unknown): string {
 }
 
 async function load(): Promise<void> {
+  if (!props.courseId) {
+    rows.value = []
+    return
+  }
   loading.value = true
   error.value = ''
   try {
-    const all = await F.listFamilies()
-    // ★ 按课程筛在**前端**做：管理列表接口没有课程参数（它返回的是
-    //   「本校所有族」，老师可能同时管两门课）。这里过滤不改变分页语义，
-    //   因为该接口本来就不分页。
-    const mine = props.courseId
-      ? all.filter((f) => f.course_id === props.courseId)
-      : all
+    const mine = await F.listFamilies({ course_id: props.courseId })
     const ranked = [...mine].sort((a, b) => {
       // 完整族优先，其次缺得少的优先
       const da = a.completeness.n_correct + a.completeness.n_distractor
@@ -172,6 +170,7 @@ function gapText(f: FigureFamily): string {
             <div class="frow__meta">
               {{ VIEW_KIND_LABEL[f.view_kind] ?? f.view_kind }}
               <template v-if="f.subject_shape"> · {{ f.subject_shape }}</template>
+              <template v-if="f.can_edit === false"> · {{ f.created_by_name || '他人创建' }}（只读）</template>
             </div>
           </div>
 
@@ -194,7 +193,9 @@ function gapText(f: FigureFamily): string {
             {{ gapText(f) }}
           </div>
 
-          <el-button size="small" @click="openFamily(f)">管理</el-button>
+          <el-button size="small" @click="openFamily(f)">
+            {{ f.can_edit === false ? '查看' : '管理' }}
+          </el-button>
         </article>
       </div>
 

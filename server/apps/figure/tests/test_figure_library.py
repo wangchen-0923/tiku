@@ -440,3 +440,231 @@ class TestSearch:
         hits = FigureLibrary.search(org_id=org_a.id, cond=FigureSearchInput())
         assert all(x.org_id == org_a.id for x in hits)
         assert len(hits) == 1
+
+
+# ══════════════════════════════════════════════════════════════
+#  5. 路线一新增回归：通用配图 / 权限 / 预览防孤儿 / 收录 / 推荐
+# ══════════════════════════════════════════════════════════════
+
+
+class TestRouteOneEnhancements:
+    def test_general_figure_without_view_kind_allowed_and_blocked_from_family(self):
+        """通用类型允许留空 view_kind，但空 view_kind 不能入族。"""
+        from apps.figure.models import FigureType
+
+        org = _org()
+        course = _course(org)
+        inst = FigureAssetService.create(
+            org_id=org.id,
+            course_id=course.id,
+            asset_id=_asset_file(org, "caliper").id,
+            title="游标卡尺读数",
+            figure_type=FigureType.INSTRUMENT,
+            view_kind="",
+            status=LifecycleStatus.ACTIVE,
+        )
+        assert inst.view_kind == ""
+        fam = _family(org, course)
+        with pytest.raises(ZfError) as ei:
+            FigureFamilyService.add_member(
+                family=fam, asset=inst, role=FamilyRole.DISTRACTOR
+            )
+        assert ei.value.zf_code == ErrorCode.FIGURE_FAMILY_MISMATCH
+
+    def test_patch_view_kind_allowed_before_family_blocked_inside_family(self):
+        from rest_framework.test import APIClient
+        from apps.accounts.models import Role, User
+        from apps.figure.models import FigureType
+
+        org = _org()
+        course = _course(org)
+        teacher = User.objects.create_user(
+            username="fig_t1", password="Zf@123456", role=Role.TEACHER, org=org, real_name="张老师"
+        )
+        fig = FigureAssetService.create(
+            org_id=org.id,
+            course_id=course.id,
+            asset_id=_asset_file(org, "k1").id,
+            title="通用图",
+            figure_type=FigureType.OTHER,
+            view_kind="",
+            status=LifecycleStatus.ACTIVE,
+            created_by_id=teacher.id,
+        )
+        client = APIClient()
+        client.force_authenticate(user=teacher)
+
+        r1 = client.patch(f"/api/v1/figures/assets/{fig.id}/", {"view_kind": ViewKind.FRONT}, format="json")
+        assert r1.status_code == 200
+        fig.refresh_from_db()
+        assert fig.view_kind == ViewKind.FRONT
+
+        fam = _family(org, course)
+        FigureFamilyService.add_member(family=fam, asset=fig, role=FamilyRole.DISTRACTOR)
+        r2 = client.patch(f"/api/v1/figures/assets/{fig.id}/", {"view_kind": ViewKind.TOP}, format="json")
+        assert r2.status_code in (400, 409)
+
+    def test_annotation_delete_enforces_owner_and_family_borrow_works(self):
+        from rest_framework.test import APIClient
+        from apps.accounts.models import Role, User
+        from apps.figure.models import FigureOptionSet
+
+        org = _org()
+        course = _course(org)
+        owner = User.objects.create_user(
+            username="fig_owner", password="Zf@123456", role=Role.TEACHER, org=org, real_name="甲"
+        )
+        peer = User.objects.create_user(
+            username="fig_peer", password="Zf@123456", role=Role.TEACHER, org=org, real_name="乙"
+        )
+        fig = FigureAssetService.create(
+            org_id=org.id,
+            course_id=course.id,
+            asset_id=_asset_file(org, "anno").id,
+            title="标图",
+            figure_type="THREE_VIEW",
+            view_kind=ViewKind.FRONT,
+            status=LifecycleStatus.ACTIVE,
+            created_by_id=owner.id,
+        )
+        anno = FigureAnnotationService.upsert(
+            figure=fig, name="方案A", points=[{"label": "A", "x": 0.2, "y": 0.3}]
+        )
+
+        peer_client = APIClient()
+        peer_client.force_authenticate(user=peer)
+        r_del = peer_client.delete(
+            f"/api/v1/figures/assets/{fig.id}/annotations/?annotation_id={anno.id}"
+        )
+        assert r_del.status_code == 403
+
+        fam = FigureFamily(
+            org=org, course=course, name="共享族", view_kind=ViewKind.FRONT,
+            subject_shape="支架", status=LifecycleStatus.ACTIVE, created_by=owner,
+        )
+        fam.save()
+        _fill_family(org, course, fam)
+
+        # 同事借用 ACTIVE 图族预览不写库，且可正常生成
+        before_cnt = FigureOptionSet.objects.count()
+        r_prev = peer_client.post(
+            "/api/v1/figures/option-sets/preview/",
+            {"family_id": fam.id, "arrangement": "SHUFFLE"},
+            format="json",
+        )
+        assert r_prev.status_code == 200
+        assert FigureOptionSet.objects.count() == before_cnt
+        slots = r_prev.json()["data"]["slots"]
+        assert len(slots) == 4
+        assert sum(1 for s in slots if s["is_correct"]) == 1
+
+        # DRAFT 图族不可被同事借用
+        fam.status = LifecycleStatus.DRAFT
+        fam.save(update_fields=["status"])
+        r_draft = peer_client.post(
+            "/api/v1/figures/option-sets/preview/",
+            {"family_id": fam.id, "arrangement": "FIXED"},
+            format="json",
+        )
+        assert r_draft.status_code == 403
+
+    def test_collect_and_recommend_and_question_count(self):
+        from rest_framework.test import APIClient
+        from apps.accounts.models import Role, User
+        from apps.common.constants import FigureReviewStatus
+        from apps.figure.models import FigureType
+        from apps.questionbank.models import Question, QuestionBank, QuestionBankKind, QuestionImage, QuestionKnowledge
+
+        org = _org()
+        course = _course(org)
+        node = _node(org, course, "机械零件")
+        teacher = User.objects.create_user(
+            username="fig_col", password="Zf@123456", role=Role.TEACHER, org=org, real_name="丙"
+        )
+        client = APIClient()
+        client.force_authenticate(user=teacher)
+
+        raw_asset = _asset_file(org, "collect_1")
+        r1 = client.post(
+            "/api/v1/figures/assets/collect/",
+            {
+                "asset_id": raw_asset.id,
+                "course_id": course.id,
+                "title": "减速器剖视图",
+                "figure_type": FigureType.SECTION,
+                "node_ids": [node.id],
+            },
+            format="json",
+        )
+        assert r1.status_code == 201
+        assert r1.json()["data"]["already_existed"] is False
+        fig_id = r1.json()["data"]["figure"]["id"]
+
+        # 幂等去重
+        r2 = client.post(
+            "/api/v1/figures/assets/collect/",
+            {"asset_id": raw_asset.id, "course_id": course.id, "title": "重复"},
+            format="json",
+        )
+        assert r2.status_code == 200
+        assert r2.json()["data"]["already_existed"] is True
+        assert r2.json()["data"]["figure"]["id"] == fig_id
+
+        r_map = client.get(f"/api/v1/figures/assets/collected-map/?asset_ids={raw_asset.id},999999")
+        assert r_map.status_code == 200
+        assert r_map.json()["data"]["collected"][str(raw_asset.id)] == fig_id
+
+        # 创建题并挂图 + 另一道带 figure_spec 的缺图题验证推荐与引用计数
+        bank = QuestionBank.objects.create(org=org, name="默认库", kind=QuestionBankKind.PRIVATE)
+        q_used = Question.objects.create(
+            org=org, bank=bank, type="SINGLE_CHOICE", stem_text="测试题1", created_by=teacher, course=course
+        )
+        QuestionImage.objects.create(
+            org=org, question=q_used, asset=raw_asset, attach_point="STEM", review_status=FigureReviewStatus.CONFIRMED
+        )
+        r_list = client.get(f"/api/v1/figures/assets/?course_id={course.id}")
+        item = next(x for x in r_list.json()["data"]["items"] if x["id"] == fig_id)
+        assert item["question_count"] == 1
+
+        q_need = Question.objects.create(
+            org=org, bank=bank, type="SINGLE_CHOICE", stem_text="如图所示减速器...",
+            created_by=teacher, course=course,
+            source_ref={"figure_spec": {"needed": True, "kind": "STEM", "figure_type": "SECTION", "description": "减速器"}},
+        )
+        QuestionKnowledge.objects.create(org=org, question=q_need, knowledge_node=node, is_primary=True)
+
+        r_rec = client.get(f"/api/v1/figures/recommend/?question_id={q_need.id}")
+        assert r_rec.status_code == 200
+        rec_assets = r_rec.json()["data"]["assets"]
+        assert len(rec_assets) >= 1
+        assert rec_assets[0]["id"] == fig_id
+        assert "同知识点" in rec_assets[0]["match_reasons"]
+
+    def test_family_candidates_filtered_by_course_and_serializer_has_can_edit(self):
+        from rest_framework.test import APIClient
+        from apps.accounts.models import Role, User
+
+        org = _org()
+        c1 = _course(org, "C1")
+        c2 = _course(org, "C2")
+        t1 = User.objects.create_user(
+            username="fc_t1", password="Zf@123456", role=Role.TEACHER, org=org, real_name="丁"
+        )
+        f1 = _family(org, c1, "课1族")
+        f1.created_by = t1
+        f1.save(update_fields=["created_by"])
+        _fill_family(org, c1, f1)
+
+        f2 = _family(org, c2, "课2族")
+        _fill_family(org, c2, f2)
+
+        cands = FigureLibrary.family_candidates(org_id=org.id, course_id=c1.id)
+        assert [x["id"] for x in cands] == [f1.id]
+
+        client = APIClient()
+        client.force_authenticate(user=t1)
+        r = client.get(f"/api/v1/figures/families/?course_id={c1.id}")
+        assert r.status_code == 200
+        rows = r.json()["data"]
+        assert len(rows) == 1
+        assert rows[0]["can_edit"] is True

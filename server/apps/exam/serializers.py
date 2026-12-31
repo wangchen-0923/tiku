@@ -24,17 +24,20 @@ class ExamPaperSerializer(serializers.ModelSerializer):
     # ★ 已录题数**现算**，不存字段：存了就要在每次增删题时同步，
     #   漏一处就永久偏（本项目最熟的一类缺陷）。列表页由视图 annotate 传入。
     recorded_count = serializers.SerializerMethodField()
+    exemplar_count = serializers.SerializerMethodField()
     #: ★ 显式声明：ModelSerializer 对 FK 只会给 `source_batch`（返回 id），
     #:   而前端要的是 `source_batch_id` 这个名字（与 `source_file_id` 对齐）。
     source_batch_id = serializers.IntegerField(read_only=True, allow_null=True)
+    folder_id = serializers.IntegerField(read_only=True, allow_null=True)
+    folder_name = serializers.CharField(source="folder.name", read_only=True, default="")
 
     class Meta:
         model = ExamPaper
         fields = [
-            "id", "course_id", "course_name",
+            "id", "course_id", "course_name", "folder_id", "folder_name",
             "title", "exam_type", "exam_type_display",
             "year", "region",
-            "item_count", "recorded_count", "total_score",
+            "item_count", "recorded_count", "exemplar_count", "total_score",
             "source_file_id", "source_batch_id", "verified", "note",
             "created_at", "updated_at",
         ]
@@ -44,6 +47,12 @@ class ExamPaperSerializer(serializers.ModelSerializer):
         if isinstance(annotated, int):
             return annotated
         return obj.items.count()
+
+    def get_exemplar_count(self, obj: ExamPaper) -> int:
+        annotated = getattr(obj, "exemplar_count", None)
+        if isinstance(annotated, int):
+            return annotated
+        return obj.items.filter(is_exemplar=True).count()
 
 
 class ExamPaperWriteSerializer(serializers.Serializer):
@@ -69,6 +78,7 @@ class ExamPaperWriteSerializer(serializers.Serializer):
     source_file_id = serializers.IntegerField(
         required=False, allow_null=True, min_value=1
     )
+    folder_id = serializers.IntegerField(required=False, allow_null=True, min_value=1)
     #: 框选录入的批次锚点（跨天续录用）
     source_batch_id = serializers.IntegerField(
         required=False, allow_null=True, min_value=1
@@ -106,7 +116,24 @@ class ExamPaperUpdateSerializer(serializers.Serializer):
     source_batch_id = serializers.IntegerField(
         required=False, allow_null=True, min_value=1
     )
+    folder_id = serializers.IntegerField(required=False, allow_null=True, min_value=1)
     note = serializers.CharField(max_length=200, required=False, allow_blank=True)
+
+
+class ExamFolderWriteSerializer(serializers.Serializer):
+    """文件夹创建。"""
+
+    name = serializers.CharField(max_length=80)
+    parent_id = serializers.IntegerField(required=False, allow_null=True, min_value=1)
+    sort_order = serializers.IntegerField(required=False, default=0)
+
+
+class ExamFolderUpdateSerializer(serializers.Serializer):
+    """文件夹重命名 / 移动 / 排序。"""
+
+    name = serializers.CharField(max_length=80, required=False)
+    parent_id = serializers.IntegerField(required=False, allow_null=True, min_value=1)
+    sort_order = serializers.IntegerField(required=False)
 
 
 class ExamOptionField(serializers.JSONField):
@@ -154,7 +181,8 @@ class ExamItemSerializer(serializers.ModelSerializer):
             "seq", "question_type", "question_type_display",
             "stem_text", "options", "answer_text", "analysis_text",
             "cognitive_level", "cognitive_level_display",
-            "difficulty_p", "score",
+            "difficulty_p", "score", "figure_layout",
+            "is_exemplar", "exemplar_note",
             "source_ref",
             # ★ AI 采纳留痕（P1-2）：前端要据此在字段旁标「AI 改过」，
             #   并且能一键回滚到 `before`。不暴露它，老师就永远不知道
@@ -213,6 +241,10 @@ class ExamItemWriteSerializer(serializers.Serializer):
     score = serializers.DecimalField(
         max_digits=5, decimal_places=1, required=False, allow_null=True,
     )
+    figure_layout = serializers.ChoiceField(
+        choices=["", "below", "right", "grid2"],
+        required=False, allow_blank=True, default="",
+    )
     node_ids = serializers.ListField(
         child=serializers.IntegerField(min_value=1), required=False, default=list
     )
@@ -225,6 +257,10 @@ class ExamItemWriteSerializer(serializers.Serializer):
     #: 框选录入的来源位置 `{page, bbox}`。★ 只收不改语义，形状坏当空处理 ——
     #  它是回看用的辅助信息，不该因为一个框的坐标格式不标准就拒掉整道题。
     source_ref = serializers.JSONField(required=False, default=dict)
+    is_exemplar = serializers.BooleanField(required=False, default=False)
+    exemplar_note = serializers.CharField(
+        max_length=300, required=False, allow_blank=True, default=""
+    )
 
     def validate_source_ref(self, value):
         if not isinstance(value, dict):
@@ -246,6 +282,10 @@ class ExamItemUpdateSerializer(ExamItemWriteSerializer):
     seq = serializers.IntegerField(required=False, min_value=1, max_value=200)
     question_type = serializers.ChoiceField(choices=QuestionType.choices, required=False)
     stem_text = serializers.CharField(required=False)
+    figure_layout = serializers.ChoiceField(
+        choices=["", "below", "right", "grid2"],
+        required=False, allow_blank=True, default="",
+    )
     node_ids = serializers.ListField(
         child=serializers.IntegerField(min_value=1), required=False
     )
@@ -254,6 +294,12 @@ class ExamItemUpdateSerializer(ExamItemWriteSerializer):
     )
     figure_asset_ids = serializers.ListField(
         child=serializers.IntegerField(min_value=1), required=False
+    )
+
+
+    is_exemplar = serializers.BooleanField(required=False)
+    exemplar_note = serializers.CharField(
+        max_length=300, required=False, allow_blank=True
     )
 
 

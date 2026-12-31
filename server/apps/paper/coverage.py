@@ -44,20 +44,28 @@ DIFFICULTY_TARGET = {"EASY": 0.30, "MEDIUM": 0.30, "HARD": 0.40}
 DIFFICULTY_TOLERANCE = 0.15
 
 
-def check_paper_coverage(org_id: int, paper_id: int) -> dict[str, Any]:
+def check_paper_coverage(
+    org_id: int,
+    paper_id: int,
+    *,
+    paper: Any = None,
+    items: list[Any] | None = None,
+) -> dict[str, Any]:
     """对一张试卷做发布前体检。返回可直接下发的报告。"""
     from apps.paper.models import Paper, PaperItem
 
-    paper = Paper.objects.for_org(org_id).filter(pk=paper_id).first()
+    if paper is None:
+        paper = Paper.objects.for_org(org_id).filter(pk=paper_id).first()
     if paper is None:
         raise ValueError("试卷不存在")
 
-    items = list(
-        PaperItem.objects.for_org(org_id)
-        .filter(paper_id=paper_id)
-        .select_related("question")
-        .order_by("seq")
-    )
+    if items is None:
+        items = list(
+            PaperItem.objects.for_org(org_id)
+            .filter(paper_id=paper_id)
+            .select_related("question")
+            .order_by("seq")
+        )
     blocking: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
 
@@ -80,9 +88,9 @@ def check_paper_coverage(org_id: int, paper_id: int) -> dict[str, Any]:
     knowledge = _knowledge_check(org_id, paper, items)
     if knowledge["missing_required"]:
         names = "、".join(n["name"] for n in knowledge["missing_required"][:6])
-        blocking.append({
-            "code": "B-NODE-ZERO",
-            "message": f"必需知识点零覆盖：{names}",
+        warnings.append({
+            "code": "W-NODE-ZERO",
+            "message": f"范围内有知识点未覆盖（不阻断发布）：{names}",
             "detail": {"nodes": knowledge["missing_required"][:20]},
         })
     for n in knowledge["over_quota"]:
@@ -232,15 +240,15 @@ def _knowledge_check(org_id: int, paper, items: list[Any]) -> dict[str, Any]:
         except (TypeError, ValueError):
             continue
 
-    missing_required = []
-    for nid in required_ids:
-        if counts.get(nid):
-            continue
-        name = node_names.get(nid)
-        if not name:
-            node = KnowledgeNode.objects.for_org(org_id).filter(pk=nid).first()
-            name = node.name if node else f"#{nid}"
-        missing_required.append({"node_id": nid, "name": name})
+    missing_ids = [nid for nid in required_ids if not counts.get(nid) and nid not in node_names]
+    if missing_ids:
+        for node in KnowledgeNode.objects.for_org(org_id).filter(pk__in=missing_ids):
+            node_names[node.id] = node.name
+    missing_required = [
+        {"node_id": nid, "name": node_names.get(nid, f"#{nid}")}
+        for nid in required_ids
+        if not counts.get(nid)
+    ]
 
     over_quota = [
         {"node_id": nid, "name": node_names.get(nid, f"#{nid}"),

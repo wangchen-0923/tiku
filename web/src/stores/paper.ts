@@ -21,6 +21,7 @@ import { computed, ref } from 'vue'
 import { BusinessBranch } from '@/api/http'
 import type {
   CandidateItem,
+  CandidatesSummary,
   ComposeConfig,
   ComposeResult,
   ComposeSection,
@@ -64,6 +65,7 @@ export const usePaperStore = defineStore('paper', () => {
   const candidatePage = ref(1)
   const candidatePageSize = ref(20)
   const candidateLoading = ref(false)
+  const candidateSummary = ref<CandidatesSummary | null>(null)
   const candidateFilters = ref<{
     types: string[]
     difficultyBands: string[]
@@ -88,9 +90,16 @@ export const usePaperStore = defineStore('paper', () => {
     config.value.sections.reduce((s, x) => s + (Number(x.count) || 0), 0),
   )
   /** 配置的期望总分 */
+  const hasFillBlank = computed(() =>
+    config.value.sections.some((s) => s.type === 'FILL_BLANK'),
+  )
   const expectedScore = computed(() =>
     config.value.sections.reduce(
-      (s, x) => s + (Number(x.count) || 0) * (Number(x.score_each) || 0),
+      (s, x) =>
+        s +
+        (x.type === 'FILL_BLANK' && Number(x.target_score) > 0
+          ? Number(x.target_score)
+          : (Number(x.count) || 0) * (Number(x.score_each) || 0)),
       0,
     ),
   )
@@ -101,10 +110,17 @@ export const usePaperStore = defineStore('paper', () => {
     const items = paper.value?.items ?? []
     return items.reduce((s, i) => s + (Number(i.score) || 0), 0)
   })
-  /** 卷面题量是否与配置不符 */
-  const countMismatch = computed(
-    () => Boolean(paper.value) && actualCount.value !== expectedCount.value,
-  )
+  /** 卷面题量或总分是否与配置不符（含带总分的填空题大题时，按总分比对） */
+  const countMismatch = computed(() => {
+    if (!paper.value) return false
+    const hasScopedFill = config.value.sections.some(
+      (s) => s.type === 'FILL_BLANK' && Number(s.target_score) > 0,
+    )
+    if (hasScopedFill) {
+      return Math.abs(actualScore.value - expectedScore.value) > 0.01
+    }
+    return actualCount.value !== expectedCount.value
+  })
   const selectedIdSet = computed(
     () => new Set((paper.value?.items ?? []).map((i) => i.question_id)),
   )
@@ -166,6 +182,7 @@ export const usePaperStore = defineStore('paper', () => {
     try {
       const d = await api.listCandidates({
         paperId: paper.value.id,
+        courseId: paper.value.course_id,
         types: candidateFilters.value.types,
         difficultyBands: candidateFilters.value.difficultyBands,
         // ★ 章节筛选（经 Task 派生任务；与其余维度取交集）
@@ -174,6 +191,7 @@ export const usePaperStore = defineStore('paper', () => {
         nodeIds: candidateFilters.value.nodeIds,
         // ★ 个性标签（后端 `tag_id`，可多选；与知识点同时给时取交集）
         tagIds: candidateFilters.value.tagIds,
+        keyword: candidateFilters.value.keyword.trim() || undefined,
         page: candidatePage.value,
         pageSize: candidatePageSize.value,
       })
@@ -185,6 +203,18 @@ export const usePaperStore = defineStore('paper', () => {
       candidateTotal.value = 0
     } finally {
       candidateLoading.value = false
+    }
+  }
+
+  async function loadCandidateSummary(): Promise<void> {
+    if (!paper.value) return
+    try {
+      candidateSummary.value = await api.getCandidatesSummary({
+        courseId: paper.value.course_id,
+        nodeIds: selectedNodeIds.value,
+      })
+    } catch {
+      candidateSummary.value = null
     }
   }
 
@@ -236,6 +266,9 @@ export const usePaperStore = defineStore('paper', () => {
           ...s,
           count: Number(s.count) || 0,
           score_each: Number(s.score_each) || 0,
+          ...(s.type === 'FILL_BLANK' && Number(s.target_score) > 0
+            ? { target_score: Number(s.target_score) }
+            : {}),
           difficulty_range: [
             Number(s.difficulty_range?.[0] ?? 1),
             Number(s.difficulty_range?.[1] ?? 5),
@@ -372,6 +405,45 @@ export const usePaperStore = defineStore('paper', () => {
     }
   }
 
+  async function reorderItems(
+    items: Array<{ item_id: number; score?: number | string; section_title?: string }>,
+  ): Promise<boolean> {
+    if (!paper.value || !items.length) return false
+    saving.value = true
+    error.value = ''
+    try {
+      paper.value = await api.reorderItems(paper.value.id, items)
+      return true
+    } catch (e) {
+      error.value = String((e as Error)?.message ?? e)
+      return false
+    } finally {
+      saving.value = false
+    }
+  }
+
+  async function replaceQuestion(
+    itemId: number,
+    body?: { target_question_id?: number; reason?: string },
+  ): Promise<{ ok: boolean; reason?: string; needAi?: boolean }> {
+    if (!paper.value) return { ok: false }
+    saving.value = true
+    error.value = ''
+    try {
+      const res = await api.replaceItem(paper.value.id, itemId, body)
+      if (res.paper) paper.value = res.paper
+      return { ok: true, reason: res.match_reason }
+    } catch (e) {
+      if (e instanceof BusinessBranch) {
+        return { ok: false, reason: e.message, needAi: true }
+      }
+      error.value = String((e as Error)?.message ?? e)
+      return { ok: false }
+    } finally {
+      saving.value = false
+    }
+  }
+
   // ══════════════════════════════════════════════════
   //  定稿
   // ══════════════════════════════════════════════════
@@ -431,10 +503,12 @@ export const usePaperStore = defineStore('paper', () => {
     candidatePage,
     candidatePageSize,
     candidateLoading,
+    candidateSummary,
     candidateFilters,
     finalizeInfo,
     expectedCount,
     expectedScore,
+    hasFillBlank,
     actualCount,
     actualScore,
     countMismatch,
@@ -442,6 +516,7 @@ export const usePaperStore = defineStore('paper', () => {
     canEdit,
     load,
     loadCandidates,
+    loadCandidateSummary,
     markDirty,
     addSection,
     removeSection,
@@ -449,6 +524,8 @@ export const usePaperStore = defineStore('paper', () => {
     compose,
     addQuestions,
     removeQuestion,
+    reorderItems,
+    replaceQuestion,
     refreshFinalizeCheck,
     finalize,
     reset,

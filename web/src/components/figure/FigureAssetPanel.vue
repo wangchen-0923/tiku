@@ -216,8 +216,9 @@ async function onFiles(ev: Event): Promise<void> {
 function metaLine(a: FigureAsset): string {
   return [
     FIGURE_TYPE_LABEL[a.figure_type] ?? a.figure_type,
-    VIEW_KIND_LABEL[a.view_kind] ?? a.view_kind,
+    a.view_kind ? (VIEW_KIND_LABEL[a.view_kind] ?? a.view_kind) : '',
     COMPLEXITY_LABEL[a.complexity] ?? '',
+    a.question_count > 0 ? `用于 ${a.question_count} 题` : '',
   ]
     .filter(Boolean)
     .join(' · ')

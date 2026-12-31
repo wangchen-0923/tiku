@@ -108,6 +108,8 @@ export interface GenerateBody {
     min_weight?: number
     min_entries?: number
   }
+  useExamLearning?: boolean
+  examExemplarIds?: number[]
 }
 
 /** 一条生成成功的题目（够用来展示 + 跳到详情，不是完整题目）。 */
@@ -256,6 +258,14 @@ export interface GenerateResult {
   /** 恒 `DRAFT` —— 显示成「草稿」而不是「已完成」 */
   will_create_status: string
   will_create_source_type: string
+  exam_learning?: {
+    used: boolean
+    exemplar_ids: number[]
+    exemplar_count: number
+    spec_used: boolean
+    tier_hits: string[]
+    anti_copy_rejected: number
+  }
 }
 
 export async function generateQuestions(
@@ -270,6 +280,8 @@ export async function generateQuestions(
     stem_hint: body.stemHint ?? '',
     chapter_id: body.chapterId ?? null,
     max_cost_yuan: body.maxCostYuan ?? null,
+    use_exam_learning: body.useExamLearning ?? true,
+    ...(body.examExemplarIds?.length ? { exam_exemplar_ids: body.examExemplarIds } : {}),
     ...(body.kbInjection ? { kb_injection: body.kbInjection } : {}),
   })
 }

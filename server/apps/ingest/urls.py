@@ -8,9 +8,32 @@ from __future__ import annotations
 
 from django.urls import path
 
+from apps.ingest.upgrade_views import (
+    IngestAISolverConfigView,
+    IngestBatchAIAutofillView,
+    IngestBatchAISolveView,
+    IngestBatchConfirmCleanView,
+    IngestBatchHealthView,
+    IngestBatchIssuesCsvView,
+    IngestBatchPasteAnswersView,
+    IngestBatchPatchItemsView,
+    IngestBatchReportView,
+    IngestExcelTemplateView,
+    IngestItemAISolveAdoptView,
+    IngestItemAISolveView,
+    IngestItemFigureEraseView,
+    IngestItemFigureSplitDividersView,
+    IngestItemFigureUploadView,
+    IngestItemMergePrevView,
+    IngestItemSplitView,
+    IngestPagesInspectStatusView,
+    IngestPagesInspectView,
+    IngestXlsxInspectView,
+)
 from apps.ingest.views import (
     IngestBatchAIProgressView,
     IngestBatchApplyView,
+    IngestBatchBackupExamView,
     IngestBatchAbandonView,
     IngestBatchCanFinalizeView,
     IngestBatchDetailView,
@@ -55,11 +78,30 @@ from apps.ingest.views import (
 app_name = "ingest"
 
 urlpatterns: list = [
+    path("template/", IngestExcelTemplateView.as_view(), name="excel-template"),
+    path("xlsx-inspect/", IngestXlsxInspectView.as_view(), name="xlsx-inspect"),
+    path("inspect-pages/", IngestPagesInspectView.as_view(), name="pages-inspect"),
+    path("inspect-pages/<str:inspect_id>/", IngestPagesInspectStatusView.as_view(), name="pages-inspect-status"),
     path("batches/", IngestBatchListCreateView.as_view(), name="batches"),
+    path("ai-solver-config/", IngestAISolverConfigView.as_view(), name="ai-solver-config"),
+    path("batches/<int:pk>/ai-solve-batch/", IngestBatchAISolveView.as_view(), name="batch-ai-solve"),
+    path("items/<int:pk>/ai-solve/", IngestItemAISolveView.as_view(), name="item-ai-solve"),
+    path("items/<int:pk>/ai-solve/adopt/", IngestItemAISolveAdoptView.as_view(), name="item-ai-solve-adopt"),
+    path("batches/<int:pk>/health/", IngestBatchHealthView.as_view(), name="batch-health"),
+    path("batches/<int:pk>/ai-autofill/", IngestBatchAIAutofillView.as_view(), name="batch-ai-autofill"),
+    path("batches/<int:pk>/items/confirm-clean/", IngestBatchConfirmCleanView.as_view(), name="batch-confirm-clean"),
+    path("batches/<int:pk>/items/batch-patch/", IngestBatchPatchItemsView.as_view(), name="batch-patch-items"),
+    path("batches/<int:pk>/paste-answers/", IngestBatchPasteAnswersView.as_view(), name="batch-paste-answers"),
+    path("batches/<int:pk>/report/", IngestBatchReportView.as_view(), name="batch-report"),
+    path("batches/<int:pk>/issues.csv", IngestBatchIssuesCsvView.as_view(), name="batch-issues-csv"),
+    path("items/<int:pk>/merge-prev/", IngestItemMergePrevView.as_view(), name="item-merge-prev"),
+    path("items/<int:pk>/split/", IngestItemSplitView.as_view(), name="item-split"),
     path("batches/<int:pk>/", IngestBatchDetailView.as_view(),
          name="batch-detail"),
     path("batches/<int:pk>/apply/", IngestBatchApplyView.as_view(),
          name="batch-apply"),
+    path("batches/<int:pk>/backup-exam/", IngestBatchBackupExamView.as_view(),
+         name="batch-backup-exam"),
     # ★ G4：AI 后台进度。前端轮询它显示「AI 处理中 5/20」，
     #   关页面/刷新回来接着显示（进度在 TaskRun 里，不在内存里）。
     path("batches/<int:pk>/ai-progress/",
@@ -154,6 +196,13 @@ urlpatterns: list = [
     # ★ 把裁好的图绑到题干 / OPTION_A~D；带 family 时顺带建图族
     path("items/<int:pk>/figures/attach/",
          IngestItemFigureAttachView.as_view(), name="item-figure-attach"),
+    # ★ V5 改图工具：分割线微调、魔术橡皮擦、截图粘贴/上传
+    path("items/<int:pk>/figures/split-dividers/",
+         IngestItemFigureSplitDividersView.as_view(), name="item-figure-split-dividers"),
+    path("items/<int:pk>/figures/<int:index>/erase/",
+         IngestItemFigureEraseView.as_view(), name="item-figure-erase"),
+    path("items/<int:pk>/figures/upload/",
+         IngestItemFigureUploadView.as_view(), name="item-figure-upload"),
     # ★ 配图字节流（前端 fetch 成 blob 显示，理由见视图 docstring）
     path("items/<int:pk>/figures/<int:index>/", IngestItemFigureView.as_view(),
          name="item-figure"),

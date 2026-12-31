@@ -56,12 +56,13 @@ def _set_run_font(run, *, name: str, size_pt: float, bold: bool = False):
     rfonts.set(qn("w:cs"), name)
 
 
-def _style_paragraph(p, *, cfg: dict, space_after_pt: float = 0.0,
+def _style_paragraph(p, *, cfg: dict, space_before_pt: float = 0.0,
+                     space_after_pt: float = 0.0,
                      line_spacing: float | None = None, align=None):
-    """统一段落间距：★ v3.1 段前/段后一律 0（行距仍按配置）。"""
+    """统一段落间距：按配置应用段前/段后（0 时严格保持 0pt）。"""
     pf = p.paragraph_format
-    pf.space_before = Pt(0)
-    pf.space_after = Pt(space_after_pt)
+    pf.space_before = Pt(max(space_before_pt, 0.0))
+    pf.space_after = Pt(max(space_after_pt, 0.0))
     pf.line_spacing = float(
         line_spacing if line_spacing is not None
         else cfg.get("line_spacing", 1.5))
@@ -70,9 +71,11 @@ def _style_paragraph(p, *, cfg: dict, space_after_pt: float = 0.0,
 
 
 def _add_paragraph(doc, text: str, *, size: float, cfg: dict, bold=False,
-                   align=None, space_after=0.0, font=BODY_FONT):
+                   align=None, space_before=0.0, space_after=0.0,
+                   font=BODY_FONT):
     p = doc.add_paragraph()
-    _style_paragraph(p, cfg=cfg, space_after_pt=space_after, align=align)
+    _style_paragraph(p, cfg=cfg, space_before_pt=space_before,
+                     space_after_pt=space_after, align=align)
     r = p.add_run(text)
     _set_run_font(r, name=font, size_pt=size, bold=bold)
     return p
@@ -183,6 +186,7 @@ def render_paper_docx(
     header: dict[str, Any] | None = None,
     assets: dict[int, bytes] | None = None,
     subtitle: str = "",
+    col_layout: dict[str, Any] | None = None,
 ) -> DocxResult:
     """把试卷渲染成可编辑的 `.docx`。"""
     cfg = config
@@ -190,6 +194,7 @@ def render_paper_docx(
     issues: list[dict[str, Any]] = []
     seqs: list[int] = []
     assets = assets or {}
+    col_layout = col_layout or {}
     header = header or L.measure_header(
         title=title, subtitle=subtitle, config=cfg,
         usable_width_mm=usable_width_mm)
@@ -197,10 +202,35 @@ def render_paper_docx(
     sec = doc.sections[0]
     sec.page_width = Mm(page_width_mm)
     sec.page_height = Mm(page_height_mm)
-    sec.left_margin = Mm(margin_mm)
+    left_margin_mm = float(col_layout.get("content_left_mm") or margin_mm)
+    sec.left_margin = Mm(left_margin_mm)
     sec.right_margin = Mm(margin_mm)
     sec.top_margin = Mm(margin_mm)
     sec.bottom_margin = Mm(margin_mm)
+
+    n_cols = int(cfg.get("column_count") or 1)
+    if n_cols > 1:
+        sect_pr = sec._sectPr
+        cols_el = sect_pr.find(qn("w:cols"))
+        if cols_el is None:
+            cols_el = OxmlElement("w:cols")
+            sect_pr.append(cols_el)
+        cols_el.set(qn("w:num"), str(n_cols))
+        gap_dxa = int(round(float(cfg.get("column_gap_mm") or 12.0) / 25.4 * 1440))
+        cols_el.set(qn("w:space"), str(gap_dxa))
+        if cfg.get("show_column_divider", True):
+            cols_el.set(qn("w:sep"), "1")
+
+    bl = col_layout.get("binding_line") or header.get("binding_line")
+    if bl and bl.get("enabled"):
+        hp = sec.header.paragraphs[0]
+        _style_paragraph(hp, cfg=cfg)
+        parts = [f"{f.get('label', '')}________" for f in (bl.get("fields") or [])]
+        if bl.get("extra_text"):
+            parts.append(str(bl["extra_text"]))
+        hint = "密封装订线 | " + ("   ".join(parts) if parts else "密封线内不要答题")
+        r = hp.add_run(hint)
+        _set_run_font(r, name=BODY_FONT, size_pt=8.5)
 
     normal = doc.styles["Normal"]
     normal.font.name = BODY_FONT
@@ -233,23 +263,34 @@ def render_paper_docx(
                        cfg=cfg)
 
     # ── 正文（流式；不按 PDf 页强制分页 —— 可编辑优先）──
+    sec_before_pt = round(float(cfg.get("section_space_before_mm") or 0.0) / _PT_TO_MM, 2)
+    sec_after_pt = round(float(cfg.get("section_space_after_mm") or 0.0) / _PT_TO_MM, 2)
+    q_gap_pt = round(float(cfg.get("question_gap_mm") or 0.0) / _PT_TO_MM, 2)
+    first_section = True
+    seen_q_in_sec = False
     for page in pages:
         for b in page.blocks:
             if b.kind == "stem":
-                for ln in (getattr(b, "title_lines", None) or []):
-                    if ln:
-                        _add_paragraph(
-                            doc, ln,
-                            size=float(cfg["base_font_pt"]) + 1.5,
-                            cfg=cfg, bold=True)
+                lines = [ln for ln in (getattr(b, "title_lines", None) or []) if ln]
+                for li, ln in enumerate(lines):
+                    sb = sec_before_pt if (li == 0 and not first_section) else 0.0
+                    sa = sec_after_pt if li == len(lines) - 1 else 0.0
+                    _add_paragraph(
+                        doc, ln,
+                        size=float(cfg["base_font_pt"]) + 1.5,
+                        cfg=cfg, bold=True, space_before=sb, space_after=sa)
+                first_section = False
+                seen_q_in_sec = False
                 continue
 
             if b.kind == "q_stems":
-                for ln in (getattr(b, "stem_lines", None) or []):
-                    if ln:
-                        _add_paragraph(
-                            doc, ln, size=float(cfg["base_font_pt"]),
-                            cfg=cfg)
+                lines = [ln for ln in (getattr(b, "stem_lines", None) or []) if ln]
+                for li, ln in enumerate(lines):
+                    sb = q_gap_pt if (li == 0 and seen_q_in_sec) else 0.0
+                    _add_paragraph(
+                        doc, ln, size=float(cfg["base_font_pt"]),
+                        cfg=cfg, space_before=sb)
+                seen_q_in_sec = True
                 if b.seq is not None and b.seq not in seqs:
                     seqs.append(b.seq)
                 continue
@@ -260,15 +301,18 @@ def render_paper_docx(
 
             if b.kind == "subjective":
                 label = getattr(b, "seq_label", "") or ""
+                lines = [ln for ln in (getattr(b, "stem_lines", None) or []) if ln]
+                sb_first = q_gap_pt if seen_q_in_sec else 0.0
                 if label:
                     _add_paragraph(doc, label,
                                    size=float(cfg["base_font_pt"]),
-                                   cfg=cfg, bold=True)
-                for ln in (getattr(b, "stem_lines", None) or []):
-                    if ln:
-                        _add_paragraph(
-                            doc, ln, size=float(cfg["base_font_pt"]),
-                            cfg=cfg)
+                                   cfg=cfg, bold=True, space_before=sb_first)
+                    sb_first = 0.0
+                for li, ln in enumerate(lines):
+                    _add_paragraph(
+                        doc, ln, size=float(cfg["base_font_pt"]),
+                        cfg=cfg, space_before=(sb_first if li == 0 else 0.0))
+                seen_q_in_sec = True
                 if b.seq is not None and b.seq not in seqs:
                     seqs.append(b.seq)
                 continue
@@ -306,6 +350,15 @@ def _add_options_table(doc, block, *, cfg, seqs_out) -> None:
     rows = max(len(getattr(block, "option_row_heights", None) or []) or 1, 1)
     t = doc.add_table(rows=rows, cols=cols)
     t.autofit = False
+    indent_mm = float(cfg.get("option_indent_mm") or 0.0)
+    if indent_mm > 0:
+        tbl_pr = t._tbl.tblPr
+        tbl_ind = tbl_pr.find(qn("w:tblInd"))
+        if tbl_ind is None:
+            tbl_ind = OxmlElement("w:tblInd")
+            tbl_pr.append(tbl_ind)
+        tbl_ind.set(qn("w:w"), str(int(round(indent_mm / 25.4 * 1440))))
+        tbl_ind.set(qn("w:type"), "dxa")
     col_w = float(getattr(block, "option_w_mm", 0) or 0)
     if col_w > 0:
         for ci in range(cols):

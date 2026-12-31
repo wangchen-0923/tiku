@@ -91,6 +91,7 @@ from apps.ai.routing import (  # noqa: E402
     CITATION_EXEMPT_TASKS,
     EXPENSIVE_TASKS,
     KB_IMPORT_TASKS,
+    PAPER_TASKS,
     RETRIEVAL_TASKS,
     TEXT_TASKS,
     VISION_TASKS,
@@ -290,15 +291,17 @@ def _run(org_id: int) -> int:
     #    原来把文本组写死成 `7`，加一个任务就得改这一行 —— 那是「断言
     #    自己过期」，不是「被测行为出错」。改成引用分组自身长度后，
     #    它只在**同一个任务被塞进两个组**（合计 > 全集）时才红。
-    check("任务全集 = 视觉 + 文本 + 检索 + 知识库导入 + 批改判定（各组不相交）",
+    check("任务全集 = 视觉 + 文本 + 检索 + 知识库导入 + 批改判定 + 组卷辅助（各组不相交）",
           len(ALL_TASKS) == (len(VISION_TASKS) + len(TEXT_TASKS)
                              + len(RETRIEVAL_TASKS)
-                             + len(KB_IMPORT_TASKS) + len(GRADING_TASKS))
+                             + len(KB_IMPORT_TASKS) + len(GRADING_TASKS)
+                             + len(PAPER_TASKS))
           and "parse_kb_document" in KB_IMPORT_TASKS
           and "judge_error_tag" in GRADING_TASKS
+          and "plan_paper_blueprint" in PAPER_TASKS
           and "verify_answer" in TEXT_TASKS,
           f"len={len(ALL_TASKS)} kb_import={sorted(KB_IMPORT_TASKS)} "
-          f"grading={sorted(GRADING_TASKS)}")
+          f"grading={sorted(GRADING_TASKS)} paper={sorted(PAPER_TASKS)}")
     check("视觉任务在 p0_critical",
           queue_for("ocr_question") == "p0_critical")
     check("生成任务在 p1_generate",

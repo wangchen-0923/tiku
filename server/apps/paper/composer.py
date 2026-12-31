@@ -44,7 +44,9 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import random
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
@@ -84,11 +86,42 @@ class CandidateInsufficientError(RuntimeError):
     def __init__(self, gaps: list[dict[str, Any]]) -> None:
         self.gaps = gaps
         detail = "；".join(
-            f"{g['section_title'] or g['type']} 需 {g['need']} 道，"
-            f"只凑到 {g['got']} 道（缺 {g['short']}）"
+            (
+                f"{g['section_title'] or g['type']} 需 {g['need_blanks']} 空，"
+                f"只凑到 {g['got_blanks']} 空（缺 {g['short']} 空）"
+                if g.get("unit") == "空"
+                else f"{g['section_title'] or g['type']} 需 {g['need']} 道，"
+                     f"只凑到 {g['got']} 道（缺 {g['short']}）"
+            )
             for g in gaps
         )
         super().__init__(detail)
+
+
+_BLANK_UNDERSCORE_RE = re.compile(r"_{2,}|＿{2,}|（\s*）|\(\s*\)")
+
+
+def blank_count_of(answer: Any, stem_text: str = "", qtype: str = "FILL_BLANK") -> int:
+    """计算一道题的计分空数（仅 `FILL_BLANK` 按实际空数计算，其余题型恒为 1）。"""
+    if str(qtype or "").upper() != "FILL_BLANK":
+        return 1
+    if isinstance(answer, dict):
+        blanks = answer.get("blanks")
+        if isinstance(blanks, list) and len(blanks) > 0:
+            return len(blanks)
+    # 兜底：若旧题未结构化 blanks，尝试从题干连续下划线/空括号估空数
+    underscores = re.findall(r"_{2,}|＿{2,}", stem_text or "")
+    if underscores:
+        return len(underscores)
+    return 1
+
+
+def item_score_for(qtype: str, score_each: float, blank_count: int = 1) -> float:
+    """计算单题入卷分值：填空题按 `每空分值 × 空数`，其余题型直接取 `score_each`。"""
+    base = float(score_each)
+    if str(qtype or "").upper() == "FILL_BLANK":
+        return round(base * max(1, int(blank_count)), 2)
+    return base
 
 
 @dataclass(frozen=True)
@@ -103,6 +136,7 @@ class Candidate:
     type: str
     difficulty: float
     node_ids: tuple[int, ...] = ()
+    blank_count: int = 1
 
 
 @dataclass
@@ -113,6 +147,8 @@ class SectionPlan:
     title: str
     score_each: float
     need: int
+    target_score: float | None = None
+    target_blanks: int | None = None
     picked: list[Candidate] = field(default_factory=list)
     #: 实际生效的难度区间（可能因降级而不同于配置）
     effective_range: tuple[float, float] = (DIFFICULTY_MIN, DIFFICULTY_MAX)
@@ -124,7 +160,20 @@ class SectionPlan:
         return len(self.picked)
 
     @property
+    def total_blanks(self) -> int:
+        return sum(max(1, c.blank_count) for c in self.picked)
+
+    @property
+    def total_score(self) -> float:
+        return round(
+            sum(item_score_for(self.type, self.score_each, c.blank_count) for c in self.picked),
+            2,
+        )
+
+    @property
     def short(self) -> int:
+        if self.target_blanks is not None:
+            return max(0, self.target_blanks - self.total_blanks)
         return max(0, self.need - self.got)
 
 
@@ -143,7 +192,7 @@ class ComposePlan:
 
     @property
     def total_score(self) -> float:
-        return sum(s.got * s.score_each for s in self.sections)
+        return round(sum(s.total_score for s in self.sections), 2)
 
     @property
     def difficulty_mean(self) -> float:
@@ -154,8 +203,11 @@ class ComposePlan:
         return sum(c.difficulty for c in picked) / len(picked)
 
     def gaps(self) -> list[dict[str, Any]]:
-        return [
-            {
+        out = []
+        for s in self.sections:
+            if s.short <= 0:
+                continue
+            row: dict[str, Any] = {
                 "type": s.type,
                 "section_title": s.title,
                 "need": s.need,
@@ -163,12 +215,15 @@ class ComposePlan:
                 "short": s.short,
                 "degrade_level": s.degrade_level,
             }
-            for s in self.sections
-            if s.short > 0
-        ]
+            if s.target_blanks is not None:
+                row["unit"] = "空"
+                row["need_blanks"] = s.target_blanks
+                row["got_blanks"] = s.total_blanks
+            out.append(row)
+        return out
 
     def warnings(self) -> list[dict[str, Any]]:
-        """降级产生的情况说明（**不是错误**，但要告诉老师）。"""
+        """降级或弹性调题说明（**不是错误**，但要告诉老师）。"""
         out = []
         for s in self.sections:
             if s.degrade_level > 0:
@@ -182,6 +237,21 @@ class ComposePlan:
                         f"已放宽到 "
                         f"{s.effective_range[0]:g}–{s.effective_range[1]:g} 档"
                         f"（知识点未放宽）"
+                    ),
+                })
+            if (
+                s.target_blanks is not None
+                and s.total_blanks == s.target_blanks
+                and s.got != s.need
+            ):
+                out.append({
+                    "type": s.type,
+                    "section_title": s.title,
+                    "degrade_level": s.degrade_level,
+                    "effective_difficulty_range": list(s.effective_range),
+                    "message": (
+                        f"{s.title or s.type}：为满足总分 {s.target_score:g} 分"
+                        f"（{s.target_blanks} 空），实抽 {s.got} 题（原参考 {s.need} 题）"
                     ),
                 })
         return out
@@ -268,10 +338,31 @@ def parse_config(config: Any) -> list[dict[str, Any]]:
                 f"收到 {lo:g}–{hi:g}"
             )
 
+        target_score: float | None = None
+        target_blanks: int | None = None
+        if qtype == "FILL_BLANK" and s.get("target_score") not in (None, "", 0, "0"):
+            target_score = _as_float(
+                s.get("target_score"), field_name=f"第 {i} 个大题 target_score"
+            )
+            if target_score <= 0:
+                raise ComposeConfigError(
+                    f"第 {i} 个大题 target_score 必须为正数，收到 {target_score}"
+                )
+            ratio = target_score / score_each
+            rounded = round(ratio)
+            if rounded <= 0 or abs(ratio - rounded) > 1e-6:
+                raise ComposeConfigError(
+                    f"第 {i} 个大题填空题总分 {target_score:g} "
+                    f"必须是每空分值 {score_each:g} 的整数倍"
+                )
+            target_blanks = int(rounded)
+
         out.append({
             "type": qtype,
             "count": count,
             "score_each": score_each,
+            "target_score": target_score,
+            "target_blanks": target_blanks,
             "difficulty_range": (lo, hi),
             "title": str(s.get("title") or ""),
         })
@@ -472,6 +563,19 @@ def parse_kp_limit(config: Any) -> tuple[int, int]:
     return DEFAULT_KP_SPREAD, v
 
 
+def parse_exclude_recent_days(config: Any) -> int:
+    """读 `compose_config.exclude_recent_days`（0 = 不启用近期去重）。"""
+    if not isinstance(config, dict):
+        return 0
+    raw = config.get("exclude_recent_days")
+    if raw is None or raw == "":
+        return 0
+    v = _as_int(raw, field_name="exclude_recent_days")
+    if v < 0 or v > 365:
+        raise ComposeConfigError(f"exclude_recent_days 只能是 0–365，收到 {v}")
+    return v
+
+
 def _pick_spread(
     pool: list[Candidate],
     need: int,
@@ -480,6 +584,8 @@ def _pick_spread(
     rng: random.Random,
     seen: Counter,
     max_per_node: int = DEFAULT_KP_MAX_PER_NODE,
+    recent_ids: set[int] | frozenset[int] = frozenset(),
+    node_weights: dict[int, float] | None = None,
 ) -> list[Candidate]:
     """从候选池里挑 `need` 道，尽量让同一知识点不扎堆。
 
@@ -510,28 +616,121 @@ def _pick_spread(
     #   同一道题会分到不同的初始分，同 seed 也就抽不出同一批题。
     #   验收脚本的「候选池乱序输入 → 同 seed 结果仍一致」当场抓到这一点。
     ordered = sorted(pool, key=lambda c: c.id)
-    remaining: list[tuple[float, Candidate]] = [
-        (rng.random(), c) for c in ordered
-    ]
-    picked: list[Candidate] = []
-    local: Counter = Counter(seen)
     unit = _SPREAD_PENALTY_UNIT * spread
+    local: Counter = Counter(seen)
+    picked: list[Candidate] = []
 
-    while remaining and len(picked) < need:
-        best_i = 0
-        best_v: float | None = None
-        for i, (base, c) in enumerate(remaining):
-            v = base - sum(local[n] for n in c.node_ids) * unit
-            # 超过软上限 → 压到队尾（+10 而不是 +inf：候选真不够时仍能选中）
-            if c.node_ids and all(local[n] >= max_per_node for n in c.node_ids):
-                v -= 10.0
-            if best_v is None or v > best_v:
-                best_v = v
-                best_i = i
-        _, chosen = remaining.pop(best_i)
-        picked.append(chosen)
-        local.update(chosen.node_ids)
+    # ★★ 惰性更新最大堆（Lazy Max-Heap）：
+    #   `local[n]` 单调递增 ⇒ 候选得分随轮次单调不增。
+    #   以 `(-score, idx, c)` 入堆：同分时保留 `ordered` 中靠前（idx 小）的元素，
+    #   与原线性扫描 `if best_v is None or v > best_v` 严格等价，同 seed 逐题一致。
+    heap: list[tuple[float, int, Candidate]] = []
+    bases: dict[int, float] = {}
+    for idx, c in enumerate(ordered):
+        base = rng.random()
+        if recent_ids and c.id in recent_ids:
+            base -= 0.35
+        if node_weights and c.node_ids:
+            boost = max((node_weights.get(nid, 0.0) for nid in c.node_ids), default=0.0)
+            base += boost * 0.25
+        bases[c.id] = base
+        v = base - sum(local[n] for n in c.node_ids) * unit
+        if c.node_ids and all(local[n] >= max_per_node for n in c.node_ids):
+            v -= 10.0
+        heapq.heappush(heap, (-v, idx, c))
+
+    while heap and len(picked) < need:
+        neg_v, idx, c = heapq.heappop(heap)
+        real_v = bases[c.id] - sum(local[n] for n in c.node_ids) * unit
+        if c.node_ids and all(local[n] >= max_per_node for n in c.node_ids):
+            real_v -= 10.0
+        if heap and (-real_v, idx) > (heap[0][0], heap[0][1]):
+            heapq.heappush(heap, (-real_v, idx, c))
+            continue
+        picked.append(c)
+        local.update(c.node_ids)
     return picked
+
+
+def _pick_blanks_exact(
+    pool: list[Candidate],
+    target_blanks: int,
+    prefer_count: int,
+    *,
+    spread: int,
+    rng: random.Random,
+    seen: Counter,
+    max_per_node: int = DEFAULT_KP_MAX_PER_NODE,
+    recent_ids: set[int] | frozenset[int] = frozenset(),
+    node_weights: dict[int, float] | None = None,
+) -> tuple[list[Candidate], bool]:
+    """针对填空题：优先精确凑满 `target_blanks` 空，其次尽量贴近 `prefer_count` 题数。"""
+    if target_blanks <= 0 or not pool:
+        return [], False
+
+    ranked = _pick_spread(
+        pool, len(pool),
+        spread=spread, rng=rng, seen=seen, max_per_node=max_per_node,
+        recent_ids=recent_ids, node_weights=node_weights,
+    )
+    cap = max(120, target_blanks * 8)
+    selected_idx: list[int] = []
+    seen_idx: set[int] = set()
+    # 先保留高优前 cap 道，再补充每种不同空数的前若干道，避免因单一空数扎堆错失精确解
+    per_blank_cnt: Counter = Counter()
+    for i, c in enumerate(ranked):
+        b = max(1, c.blank_count)
+        if b > target_blanks:
+            continue
+        if len(selected_idx) < cap:
+            selected_idx.append(i)
+            seen_idx.add(i)
+            per_blank_cnt[b] += 1
+        elif per_blank_cnt[b] < 8:
+            selected_idx.append(i)
+            seen_idx.add(i)
+            per_blank_cnt[b] += 1
+
+    cands = [ranked[i] for i in sorted(selected_idx)]
+    if not cands:
+        return [], False
+
+    # dp[b][cnt] = (rank_sum, idx_tuple)
+    dp: dict[int, dict[int, tuple[int, tuple[int, ...]]]] = {0: {0: (0, ())}}
+    for idx, c in enumerate(cands):
+        w = max(1, c.blank_count)
+        if w > target_blanks:
+            continue
+        for b in range(target_blanks - w, -1, -1):
+            row = dp.get(b)
+            if not row:
+                continue
+            nb = b + w
+            dst = dp.setdefault(nb, {})
+            for cnt, (rsum, idxs) in row.items():
+                ncnt = cnt + 1
+                if ncnt > target_blanks:
+                    continue
+                nrsum = rsum + idx
+                cur = dst.get(ncnt)
+                if cur is None or nrsum < cur[0]:
+                    dst[ncnt] = (nrsum, idxs + (idx,))
+
+    if target_blanks in dp and dp[target_blanks]:
+        best_cnt, (_, best_idxs) = min(
+            dp[target_blanks].items(),
+            key=lambda kv: (abs(kv[0] - prefer_count), kv[1][0]),
+        )
+        return [cands[i] for i in best_idxs], True
+
+    max_b = max(dp.keys())
+    if max_b <= 0 or not dp[max_b]:
+        return [], False
+    _, best_idxs = min(
+        dp[max_b].items(),
+        key=lambda kv: (abs(kv[0] - prefer_count), kv[1][0]),
+    )
+    return [cands[i] for i in best_idxs], False
 
 
 def compose(
@@ -544,6 +743,8 @@ def compose(
     allow_partial: bool = False,
     spread: int = DEFAULT_KP_SPREAD,
     max_per_node: int = DEFAULT_KP_MAX_PER_NODE,
+    recent_ids: set[int] | frozenset[int] | None = None,
+    node_weights: dict[int, float] | None = None,
 ) -> ComposePlan:
     """按规则从候选池组卷。
 
@@ -562,7 +763,14 @@ def compose(
     """
     sections = parse_config(config)
     excluded = set(exclude_ids or set())
-    usable = [c for c in candidates if c.id not in excluded]
+    req_set = frozenset(required_nodes)
+    by_type: dict[str, list[Candidate]] = {}
+    for c in candidates:
+        if c.id in excluded:
+            continue
+        if req_set and not (req_set & set(c.node_ids)):
+            continue
+        by_type.setdefault(c.type, []).append(c)
 
     # ★ 全局去重池：一道题不能在两个大题里各出现一次
     #   （`add_questions` 也会挡，但那时已经组完卷了，报错更难懂）
@@ -579,55 +787,77 @@ def compose(
             title=sec["title"],
             score_each=sec["score_each"],
             need=sec["count"],
+            target_score=sec.get("target_score"),
+            target_blanks=sec.get("target_blanks"),
         )
         # ★ 每个大题一条独立随机流，salt 带大题序号（配置里
         #   `type` 可能重复，序号才唯一）
         rng = _rng(seed, f"section:{idx}:{sec['type']}")
+        type_pool = by_type.get(sec["type"], ())
 
-        for d_lo, d_hi, level in _degrade_ladder(lo, hi):
-            if plan.got >= plan.need:
-                break
-            pool = _pool_for(
-                usable,
-                qtype=sec["type"], lo=d_lo, hi=d_hi,
-                required_nodes=required_nodes,
-            )
-            pool = [c for c in pool if c.id not in taken]
-            if not pool:
-                continue
-            # ★ 排序后再洗：让「同 seed 可复现」不依赖数据库返回顺序。
-            #   `order_by("id")` 是稳定基准，`rng.shuffle` 在其上打乱。
-            # ★ 分散抽题（见 `_pick_spread`）：spread=0 时就是原来的
-            #   排序 + 洗牌 + 取前 N，逐题一致
-            need = plan.need - plan.got
-            picked_here = _pick_spread(
-                pool, need, spread=spread, rng=rng, seen=node_seen,
-                max_per_node=max_per_node,
-            )
-
-            # ★★ 只在**真的从这里选了题**时才更新「实际生效区间」。
-            #
-            #   我第一版写的是「只要池子非空就更新」，于是梯子会一路
-            #   走到最后一级——因为**全区间的池子永远非空**（前面
-            #   各级已经选过的题被 `taken` 排掉，但通常还有别的题）。
-            #   结果 `effective_range` 被写成 `(1.0, 5.0)`，
-            #   而实际选中的题全部来自第 1 级。
-            #
-            #   ★ 这比不报告更糟：老师会以为「这份卷子难度失控」，
-            #     而实际上它完全在预期区间内。**错误的告警会让人
-            #     不再相信告警**。
-            #
-            #   ★★ 另外必须**立刻跳出**，不能继续往下走：否则
-            #      虽然本题已凑满，后面没被选中的级别仍会反复覆盖
-            #      这个区间。
-            if not picked_here:
-                continue
-            plan.picked.extend(picked_here)
-            taken.update(c.id for c in picked_here)
-            for c in picked_here:
-                node_seen.update(c.node_ids)
-            plan.effective_range = (d_lo, d_hi)
-            plan.degrade_level = level
+        if plan.target_blanks is not None:
+            best_partial: list[Candidate] = []
+            best_partial_range = (lo, hi)
+            best_partial_level = 0
+            for d_lo, d_hi, level in _degrade_ladder(lo, hi):
+                pool = [
+                    c for c in type_pool
+                    if c.id not in taken and (d_lo <= c.difficulty <= d_hi)
+                ]
+                if not pool:
+                    continue
+                rng_lv = _rng(seed, f"section:{idx}:{sec['type']}:lv{level}")
+                picked_here, exact_ok = _pick_blanks_exact(
+                    pool, plan.target_blanks, plan.need,
+                    spread=spread, rng=rng_lv, seen=node_seen,
+                    max_per_node=max_per_node,
+                    recent_ids=recent_ids or frozenset(),
+                    node_weights=node_weights,
+                )
+                if exact_ok:
+                    plan.picked = picked_here
+                    plan.effective_range = (d_lo, d_hi)
+                    plan.degrade_level = level
+                    taken.update(c.id for c in picked_here)
+                    for c in picked_here:
+                        node_seen.update(c.node_ids)
+                    break
+                if sum(max(1, c.blank_count) for c in picked_here) > sum(max(1, c.blank_count) for c in best_partial):
+                    best_partial = picked_here
+                    best_partial_range = (d_lo, d_hi)
+                    best_partial_level = level
+            if not plan.picked and best_partial:
+                plan.picked = best_partial
+                plan.effective_range = best_partial_range
+                plan.degrade_level = best_partial_level
+                taken.update(c.id for c in best_partial)
+                for c in best_partial:
+                    node_seen.update(c.node_ids)
+        else:
+            for d_lo, d_hi, level in _degrade_ladder(lo, hi):
+                if plan.got >= plan.need:
+                    break
+                pool = [
+                    c for c in type_pool
+                    if c.id not in taken and (d_lo <= c.difficulty <= d_hi)
+                ]
+                if not pool:
+                    continue
+                need = plan.need - plan.got
+                picked_here = _pick_spread(
+                    pool, need, spread=spread, rng=rng, seen=node_seen,
+                    max_per_node=max_per_node,
+                    recent_ids=recent_ids or frozenset(),
+                    node_weights=node_weights,
+                )
+                if not picked_here:
+                    continue
+                plan.picked.extend(picked_here)
+                taken.update(c.id for c in picked_here)
+                for c in picked_here:
+                    node_seen.update(c.node_ids)
+                plan.effective_range = (d_lo, d_hi)
+                plan.degrade_level = level
 
         # ★ 一处例外：若最终一道都没选到（池子全空），
         #   `effective_range` 保持配置原值——它表示「我们试过的范围」，

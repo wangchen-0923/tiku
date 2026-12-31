@@ -312,3 +312,186 @@ def test_attention_rejects_unknown_value(world):
     _run(world["org"], created_by_id=world["teacher"].id)
     resp = _api(world["teacher"]).get("/api/v1/tasks/?attention=maybe")
     assert resp.status_code == 400
+
+
+def test_acknowledge_moves_failed_out_of_attention_and_preserves_partition(world):
+    """确认已知悉后从 attention=1 移入 attention=0，且两者之和仍等于全量。"""
+    failed = _run(world["org"], created_by_id=world["teacher"].id)
+    task_runs.fail(failed.id, error="导入出错")
+
+    c = _api(world["teacher"])
+    ack_resp = c.post(f"/api/v1/tasks/{failed.id}/acknowledge/", {}, format="json")
+    assert ack_resp.status_code == 200
+    assert ack_resp.json()["data"]["acknowledged_at"] is not None
+
+    att = c.get("/api/v1/tasks/?attention=1&page_size=200").json()["data"]
+    done = c.get("/api/v1/tasks/?attention=0&page_size=200").json()["data"]
+    every = c.get("/api/v1/tasks/?page_size=200").json()["data"]
+
+    att_ids = {x["id"] for x in att["items"]}
+    done_ids = {x["id"] for x in done["items"]}
+    assert failed.id not in att_ids
+    assert failed.id in done_ids
+    assert att["total"] + done["total"] == every["total"]
+
+
+def test_acknowledge_permission_and_validation(world):
+    """权限与状态校验：L1 只能消解自己的，同事 404，L3 403，进行中/成功 400。"""
+    mine_fail = _run(world["org"], created_by_id=world["teacher"].id)
+    task_runs.fail(mine_fail.id, error="err")
+
+    peer_fail = _run(world["org"], created_by_id=world["other"].id)
+    task_runs.fail(peer_fail.id, error="err")
+
+    running = _run(world["org"], created_by_id=world["teacher"].id)
+    task_runs.start(running.id)
+
+    ok_run = _run(world["org"], created_by_id=world["teacher"].id)
+    task_runs.finish(ok_run.id, status=TaskRunStatus.SUCCESS)
+
+    c_t = _api(world["teacher"])
+    assert c_t.post(f"/api/v1/tasks/{peer_fail.id}/acknowledge/", {}, format="json").status_code == 404
+    assert c_t.post(f"/api/v1/tasks/{running.id}/acknowledge/", {}, format="json").status_code == 400
+    assert c_t.post(f"/api/v1/tasks/{ok_run.id}/acknowledge/", {}, format="json").status_code == 400
+    assert c_t.post(f"/api/v1/tasks/{mine_fail.id}/acknowledge/", {}, format="json").status_code == 200
+
+    c_sys = _api(world["sysadmin"])
+    assert c_sys.post(f"/api/v1/tasks/{mine_fail.id}/acknowledge/", {}, format="json").status_code == 403
+
+
+def test_acknowledge_all_with_filters(world):
+    """批量已知悉支持 kind / mine / only_missing_biz，未知字段 400。"""
+    r_ingest = _run(
+        world["org"], kind=TaskKind.INGEST_AI, biz_type="ingest_batch",
+        biz_id=8888881, created_by_id=world["admin"].id,
+    )
+    task_runs.fail(r_ingest.id, error="err1")
+
+    r_peer = _run(
+        world["org"], kind=TaskKind.AI_GENERATE, biz_type="knowledge_node",
+        biz_id=8888882, created_by_id=world["teacher"].id,
+    )
+    task_runs.fail(r_peer.id, error="err2")
+
+    c_admin = _api(world["admin"])
+    bad = c_admin.post("/api/v1/tasks/acknowledge-all/", {"unknown": 1}, format="json")
+    assert bad.status_code == 400
+
+    res = c_admin.post(
+        "/api/v1/tasks/acknowledge-all/",
+        {"kind": TaskKind.INGEST_AI, "mine": True, "only_missing_biz": True},
+        format="json",
+    )
+    assert res.status_code == 200
+    assert res.json()["data"]["acknowledged"] == 1
+
+    r_ingest.refresh_from_db()
+    r_peer.refresh_from_db()
+    assert r_ingest.acknowledged_at is not None
+    assert r_peer.acknowledged_at is None
+
+
+def test_success_auto_acknowledges_older_failures_for_same_biz(world):
+    """同对象后续任务 SUCCESS 时，更早的 PARTIAL/FAILED 自动消解。"""
+    old_fail = _run(
+        world["org"], kind=TaskKind.AUTO_GRADE, biz_type="assignment",
+        biz_id=12345, created_by_id=world["teacher"].id,
+    )
+    task_runs.fail(old_fail.id, error="上次失败")
+
+    newer_ok = _run(
+        world["org"], kind=TaskKind.AUTO_GRADE, biz_type="assignment",
+        biz_id=12345, created_by_id=world["teacher"].id,
+    )
+    task_runs.finish(newer_ok.id, status=TaskRunStatus.SUCCESS)
+
+    old_fail.refresh_from_db()
+    assert old_fail.acknowledged_at is not None
+
+
+def test_list_enrichment_biz_title_exists_and_error_summary(world):
+    """存活对象有 biz_title+biz_exists=True；已删对象 biz_exists=False；codes 转中文摘要。"""
+    from apps.ingest.models import IngestBatch
+
+    batch = IngestBatch.objects.create(
+        org=world["org"],
+        created_by=world["teacher"],
+        file_keys=["ingest/2026/demo_exam.pdf"],
+    )
+    alive_run = task_runs.create_run(
+        org_id=world["org"].id,
+        kind=TaskKind.INGEST_AI,
+        created_by_id=world["teacher"].id,
+        biz_type="ingest_batch",
+        biz_id=batch.id,
+        total=3,
+    )
+    task_runs.finish(
+        alive_run.id,
+        status=TaskRunStatus.PARTIAL,
+        result={"codes": {"AI_EXPLAIN_NO_KB": 3}},
+    )
+
+    ghost_run = task_runs.create_run(
+        org_id=world["org"].id,
+        kind=TaskKind.INGEST_AI,
+        created_by_id=world["teacher"].id,
+        biz_type="ingest_batch",
+        biz_id=99999991,
+        total=1,
+    )
+    task_runs.fail(ghost_run.id, error="批次已删")
+
+    c = _api(world["teacher"])
+    items = c.get("/api/v1/tasks/?page_size=50").json()["data"]["items"]
+    by_id = {x["id"]: x for x in items}
+
+    assert by_id[alive_run.id]["biz_title"] == "demo_exam.pdf"
+    assert by_id[alive_run.id]["biz_exists"] is True
+    assert "缺少知识库未生成解析" in by_id[alive_run.id]["error_summary"]
+
+    assert by_id[ghost_run.id]["biz_exists"] is False
+
+
+def test_mine_filter_for_school_admin(world):
+    """L2 传 mine=1 只看自己发起的；非法值 400。"""
+    r_admin = _run(world["org"], created_by_id=world["admin"].id)
+    r_t = _run(world["org"], created_by_id=world["teacher"].id)
+
+    c_admin = _api(world["admin"])
+    mine_ids = {
+        x["id"] for x in c_admin.get("/api/v1/tasks/?mine=1").json()["data"]["items"]
+    }
+    assert r_admin.id in mine_ids and r_t.id not in mine_ids
+    assert c_admin.get("/api/v1/tasks/?mine=bad").status_code == 400
+
+
+def test_ingest_ai_writes_chinese_error_summary_on_partial(world, monkeypatch):
+    """INGEST_AI 存在失败项时应落 PARTIAL，且写可读中文 error。"""
+    from apps.ingest import ai_job
+    from apps.ingest.models import IngestBatch
+
+    monkeypatch.setattr("django.db.close_old_connections", lambda: None)
+
+    batch = IngestBatch.objects.create(
+        org=world["org"],
+        created_by=world["teacher"],
+        file_keys=["ingest/2026/fail_all.pdf"],
+    )
+    run = task_runs.create_run(
+        org_id=world["org"].id,
+        kind=TaskKind.INGEST_AI,
+        created_by_id=world["teacher"].id,
+        biz_type="ingest_batch",
+        biz_id=batch.id,
+        total=2,
+    )
+    monkeypatch.setattr(
+        ai_job,
+        "run_job",
+        lambda **kw: {"total": 2, "done": 2, "failed": 2, "codes": {"AI_EXPLAIN_NO_KB": 2}},
+    )
+    ai_job._run(run.id, world["org"].id, batch.id, world["teacher"].id, ["explain"])
+    run.refresh_from_db()
+    assert run.status == TaskRunStatus.PARTIAL
+    assert "缺少知识库未生成解析" in run.error

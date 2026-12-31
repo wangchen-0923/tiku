@@ -634,11 +634,11 @@ watch(() => props.modelValue, (v) => {
   margin-bottom: var(--zf-space-1);
 }
 .rsg__pageno { font-size: var(--zf-text-sm); color: var(--zf-text-secondary); }
-.rsg__hint { margin-left: auto; font-size: var(--zf-text-xs); color: var(--zf-text-muted); }
+.rsg__hint { margin-left: auto; font-size: var(--zf-text-xs); color: var(--zf-text-tertiary); }
 .rsg__loading {
   padding: var(--zf-space-6);
   text-align: center;
-  color: var(--zf-text-muted);
+  color: var(--zf-text-tertiary);
   font-size: var(--zf-text-sm);
 }
 .rsg__right {
@@ -651,13 +651,13 @@ watch(() => props.modelValue, (v) => {
 .rsg__tip {
   margin: 0;
   font-size: var(--zf-text-xs);
-  color: var(--zf-text-muted);
+  color: var(--zf-text-tertiary);
   line-height: 1.5;
 }
 .rsg__empty {
   padding: var(--zf-space-6) 0;
   text-align: center;
-  color: var(--zf-text-muted);
+  color: var(--zf-text-tertiary);
   font-size: var(--zf-text-sm);
 }
 .rsg__badges {
@@ -677,7 +677,7 @@ watch(() => props.modelValue, (v) => {
 }
 .rsg__kinds-label {
   font-size: var(--zf-text-xs);
-  color: var(--zf-text-muted);
+  color: var(--zf-text-tertiary);
 }
 .rsg__regions {
   list-style: none;
@@ -718,7 +718,7 @@ watch(() => props.modelValue, (v) => {
 }
 .rsg__label {
   font-size: var(--zf-text-xs);
-  color: var(--zf-text-muted);
+  color: var(--zf-text-tertiary);
   margin-top: var(--zf-space-1);
 }
 .rsg__raw {
@@ -739,5 +739,5 @@ watch(() => props.modelValue, (v) => {
   white-space: pre-wrap;
   word-break: break-word;
 }
-.rsg__val--muted { color: var(--zf-text-muted); font-size: var(--zf-text-xs); }
+.rsg__val--muted { color: var(--zf-text-tertiary); font-size: var(--zf-text-xs); }
 </style>

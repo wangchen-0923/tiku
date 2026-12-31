@@ -877,7 +877,7 @@ def _q6_coverage(org_id: int, ctx: dict) -> None:
     paper.target_total_score = Decimal("39.00")
     paper.save(update_fields=["target_total_score", "updated_at"])
 
-    # 必需节点零覆盖 → 阻断
+    # 范围内节点零覆盖 → 降级为告警（不阻断）
     empty_node = KnowledgeNode.objects.create(
         org_id=org_id, course=paper.course, subject=paper.subject,
         name="TESTQL空节点", code="", level=1,
@@ -885,9 +885,10 @@ def _q6_coverage(org_id: int, ctx: dict) -> None:
     paper.compose_config = {"knowledge_nodes": [empty_node.id]}
     paper.save(update_fields=["compose_config", "updated_at"])
     rep3 = check_paper_coverage(org_id, paper.id)
-    check("★ 必需节点零覆盖被阻断",
-          any(b["code"] == "B-NODE-ZERO" for b in rep3["blocking"]),
-          str([b["code"] for b in rep3["blocking"]]))
+    check("★ 范围内节点零覆盖已降级为告警（不阻断）",
+          any(w["code"] == "W-NODE-ZERO" for w in rep3["warnings"])
+          and not any(b["code"] == "B-NODE-ZERO" for b in rep3["blocking"]),
+          str([w["code"] for w in rep3["warnings"]]))
 
     # 精确重复题 → 阻断
     it1 = ctx["items"]["SHORT_ANSWER"]
@@ -903,14 +904,13 @@ def _q6_coverage(org_id: int, ctx: dict) -> None:
           any(b["code"] == "B-DUP-EXACT" for b in rep4["blocking"]),
           str([b["code"] for b in rep4["blocking"]]))
 
-    # ★ 定稿被拦：必须用「只有 coverage 能拦」的场景，
-    #   否则 check_finalize 会先抛（B-06 重复题），测不到新门禁。
-    #   还原重复题 → 只留 B-NODE-ZERO（check_finalize 不看考点结构）。
+    # ★ 定稿被拦：使用只有 coverage 能拦的 B-TOTAL（check_finalize 对分差仅报 W-04 非阻断）。
     it2.question_id = _own_q
     it2.snapshot_json = _own_snap
     it2.save(update_fields=["question", "snapshot_json", "updated_at"])
-    paper.compose_config = {"knowledge_nodes": [empty_node.id]}
-    paper.save(update_fields=["compose_config", "updated_at"])
+    paper.compose_config = {}
+    paper.target_total_score = Decimal("999.00")
+    paper.save(update_fields=["compose_config", "target_total_score", "updated_at"])
 
     from apps.common.exceptions import ZfError
     from apps.paper.services import PaperService

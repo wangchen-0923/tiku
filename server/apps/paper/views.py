@@ -45,6 +45,7 @@ from apps.paper.serializers import (
     EquivalenceCheckSerializer,
     PaperAddItemsSerializer,
     PaperApplyAllocationSerializer,
+    PaperCandidateSerializer,
     PaperComposeSerializer,
     PaperCreateSerializer,
     PaperDetailSerializer,
@@ -52,6 +53,7 @@ from apps.paper.serializers import (
     PaperFinalizeSerializer,
     PaperListSerializer,
     PaperPreviewSerializer,
+    PaperReorderItemsSerializer,
     PaperTargetTotalSerializer,
     PaperUpdateSerializer,
 )
@@ -74,9 +76,16 @@ def _must_get(org_id: int, paper_id: int):
     return p
 
 
+def _must_get_meta(org_id: int, paper_id: int):
+    p = PaperSelector.get_meta(org_id, paper_id)
+    if p is None:
+        raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail="试卷不存在")
+    return p
+
+
 def _assert_paper_readable(request: Request, pk: int):
     """取卷 + 判可见。**详情与导出都走这里** —— 否则拿到 id 就能读别人的卷。"""
-    p = _must_get(_org_id(request), pk)
+    p = _must_get_meta(_org_id(request), pk)
     assert_content_readable(request.user, p, what="该试卷", paper_id=pk)
     return p
 
@@ -90,7 +99,7 @@ def _assert_paper_writable(request: Request, pk: int):
     ★★ 会改卷面**结构**的端点（加题 / 删题 / 重跑组卷 / 改配分）
       必须走 `_assert_paper_draft_writable`，不要用这个 —— 它不判状态。
     """
-    p = _must_get(_org_id(request), pk)
+    p = _must_get_meta(_org_id(request), pk)
     assert_content_writable(request.user, p, what="该试卷", paper_id=pk)
     return p
 
@@ -270,7 +279,8 @@ class PaperDetailView(APIView):
 
     def get(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        p = _assert_paper_readable(request, pk)
+        _assert_paper_readable(request, pk)
+        p = _must_get(org_id, pk)
         return ok(PaperDetailSerializer(p, context={"request": request}).data)
 
     def delete(self, request: Request, pk: int) -> Response:
@@ -359,7 +369,8 @@ class PaperPreviewView(APIView):
 
     def get(self, request: Request, pk: int) -> Response:
         org_id = _org_id(request)
-        p = _assert_paper_readable(request, pk)
+        _assert_paper_readable(request, pk)
+        p = _must_get(org_id, pk)
         return ok(PaperPreviewSerializer(p).data)
 
 
@@ -565,12 +576,10 @@ class PaperExportView(APIView):
 
 
 class PaperAnswerExportView(APIView):
-    """`POST /api/v1/papers/{id}/export/answer/` 导出**独立答案 PDF**。
+    """`POST /api/v1/papers/{id}/export/answer/` 导出**独立答案 / 答案与解析**（PDF / Word）。
 
-    body：`{"layout_config": {...}}`（契约 v3 全量参数）。
-
-    ★ 只印答案：标题「《卷面标题》参考答案」、按大题分组、组内逐题 `12. A`；
-      不含题干、不含解析。**不是**试卷 PDF 的「带答案版」。
+    body：`{"format": "pdf"|"docx", "mode": "answer"|"analysis",
+           "include_stem": true, "layout_config": {...}}`
     """
 
     permission_classes = [IsAuthenticated, IsTeacherAccount]
@@ -582,22 +591,46 @@ class PaperAnswerExportView(APIView):
         if not isinstance(body, dict):
             raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR,
                           detail="请求体必须是 JSON 对象")
+        fmt = str(body.get("format") or "pdf").lower()
+        if fmt not in ("pdf", "docx"):
+            raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR,
+                          detail=f"format 只支持 pdf / docx，收到 {fmt!r}")
+        mode = str(body.get("mode") or "answer").lower()
+        if mode not in ("answer", "analysis"):
+            raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR,
+                          detail=f"mode 只支持 answer / analysis，收到 {mode!r}")
+        include_stem = bool(body.get("include_stem", True))
         override = body.get("layout_config")
         if override is not None and not isinstance(override, dict):
             raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR,
                           detail="layout_config 必须是对象")
 
-        from apps.paper.export import export_answer_pdf, resolve_config
+        from apps.paper.export import (
+            export_answer_docx,
+            export_answer_pdf,
+            resolve_config,
+        )
 
         try:
             cfg = resolve_config(p, override or None)
         except ValueError as e:
             raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR, detail=str(e))
 
-        data, issues = export_answer_pdf(p, layout_config=cfg)
+        suffix = "-答案与解析" if mode == "analysis" else "-答案"
+        if fmt == "docx":
+            data, issues = export_answer_docx(
+                p, layout_config=cfg, mode=mode, include_stem=include_stem)
+            ctype = ("application/vnd.openxmlformats-officedocument"
+                     ".wordprocessingml.document")
+            ext = "docx"
+        else:
+            data, issues = export_answer_pdf(
+                p, layout_config=cfg, mode=mode, include_stem=include_stem)
+            ctype = "application/pdf"
+            ext = "pdf"
         return _paper_file_response(
-            p, data=data, issues=issues, ctype="application/pdf",
-            ext="pdf", suffix="-答案")
+            p, data=data, issues=issues, ctype=ctype,
+            ext=ext, suffix=suffix)
 
 
 def _safe_export_title(title: str) -> str:
@@ -639,11 +672,18 @@ def _paper_file_response(paper, *, data: bytes, issues: list,
             detail="导出内容为空（试卷里可能还没有题）",
             extra={"issues": issues},
         )
-    is_answer = suffix == "-答案"
-    label = "答案" if is_answer else "试卷"
+    if suffix == "-答案与解析":
+        label = "答案与解析"
+        ascii_kind = "analysis"
+    elif suffix == "-答案":
+        label = "答案"
+        ascii_kind = "answer"
+    else:
+        label = "试卷"
+        ascii_kind = "paper"
     safe_title = _safe_export_title(paper.title)
     filename = f"{safe_title}-{label}.{ext}"
-    ascii_name = f"paper-{paper.id}-{'answer' if is_answer else 'paper'}.{ext}"
+    ascii_name = f"paper-{paper.id}-{ascii_kind}.{ext}"
     resp = HttpResponse(data, content_type=ctype)
     resp["Content-Disposition"] = (
         f"attachment; filename=\"{ascii_name}\"; "
@@ -678,6 +718,25 @@ class PaperAnswerKeyView(APIView):
                 "score": str(it.score),
                 "question_id": it.question_id,
                 "type": snap.get("type") or q.type,
+                "stem_text": (
+                    snap.get("stem_text") or (q.stem_text if q else "")
+                ),
+                "options": (
+                    snap.get("options")
+                    or (
+                        [
+                            {"label": o.label, "content_text": o.content_text}
+                            for o in q.options.order_by("sort_order")
+                        ]
+                        if q
+                        else []
+                    )
+                ),
+                "knowledge_nodes": [
+                    str(n.get("name") or "")
+                    for n in (snap.get("knowledge_nodes") or [])
+                    if isinstance(n, dict) and n.get("name")
+                ],
                 # 快照优先：题库事后纠正答案不该改变已考过卷子的答案
                 "answer": snap.get("answer") or q.answer,
                 "answer_text": snap.get("answer_text") or q.answer_text,
@@ -739,7 +798,65 @@ class PaperItemsView(APIView):
                           detail="需要传 item_id（卷面题 id）")
         PaperService.remove_item(
             org_id=org_id, paper_id=pk, item_id=int(item_id))
-        return ok({"item_id": int(item_id)}, message="已移除")
+        p = _must_get(org_id, pk)
+        return ok(
+            PaperDetailSerializer(p, context={"request": request}).data,
+            message="已移除",
+        )
+
+
+class PaperItemsReorderView(APIView):
+    """`PATCH /api/v1/papers/{id}/items/reorder/` 批量重排卷面题号与行内改分。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def patch(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        _assert_paper_draft_writable(request, pk)
+        s = PaperReorderItemsSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        PaperService.reorder_items(
+            org_id=org_id,
+            paper_id=pk,
+            updates=s.validated_data["items"],
+            operator_id=request.user.id,
+        )
+        p = _must_get(org_id, pk)
+        return ok(
+            PaperDetailSerializer(p, context={"request": request}).data,
+            message="已更新卷面顺序与分值",
+        )
+
+
+class PaperItemReplaceView(APIView):
+    """`POST /api/v1/papers/{id}/items/{item_id}/replace/` 单题一键换题。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int, item_id: int) -> Response:
+        org_id = _org_id(request)
+        _assert_paper_draft_writable(request, pk)
+        raw_target = request.data.get("target_question_id")
+        target_qid = int(raw_target) if raw_target not in (None, "", 0, "0") else None
+        reason_override = str(request.data.get("reason") or "").strip()
+        try:
+            res = PaperService.replace_item(
+                org_id=org_id,
+                paper_id=pk,
+                item_id=item_id,
+                operator_id=request.user.id,
+                target_question_id=target_qid,
+                match_reason_override=reason_override,
+            )
+        except C.CandidateInsufficientError as exc:
+            return branch(
+                ErrorCode.PAPER_CANDIDATE_INSUFFICIENT,
+                {"gaps": exc.gaps, "message": str(exc)},
+                message="题库中暂无更合适的替代题，可点「AI 补题」生成新题",
+            )
+        p = _must_get(org_id, pk)
+        res["paper"] = PaperDetailSerializer(p, context={"request": request}).data
+        return ok(res, message=f"已替换为第 {res['seq']} 题（{res['match_reason']}）")
 
 
 class PaperFinalizeCheckView(APIView):
@@ -868,13 +985,33 @@ class PaperCandidatesView(APIView):
             tag_owner=request.user,
             question_types=_strs(q.get("type")),
             difficulty_bands=_strs(q.get("difficulty_band")),
-        )
+            keyword=(q.get("keyword") or "").strip(),
+        ).select_related("task")
         paginator = StandardPagination()
         page = paginator.paginate_queryset(qs, request, view=self)
-        from apps.questionbank.serializers import QuestionListSerializer
-
-        data = QuestionListSerializer(page, many=True, context={"request": request}).data
+        data = PaperCandidateSerializer(page, many=True).data
         return paginator.get_paginated_response(data)
+
+
+class PaperCandidatesSummaryView(APIView):
+    """`GET /api/v1/papers/candidates/summary/` 组卷候选池实时余量汇总。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request) -> Response:
+        org_id = _org_id(request)
+        q = request.query_params
+        data = PaperSelector.candidates_summary(
+            org_id,
+            paper_id=int(q["paper_id"]) if q.get("paper_id") else None,
+            course_id=int(q["course_id"]) if q.get("course_id") else None,
+            chapter_ids=_ints(q.get("chapter_id")),
+            task_ids=_ints(q.get("task_id")),
+            node_ids=_ints(q.get("node_id")),
+            tag_ids=_ints(q.get("tag_id")),
+            tag_owner=request.user,
+        )
+        return ok(data)
 
 
 class PaperEquivalenceView(APIView):
@@ -937,11 +1074,11 @@ class PaperComposeView(APIView):
         v = s.validated_data
 
         paper = _assert_paper_draft_writable(request, pk)
-        if paper.compose_mode != "RULE":
+        if paper.compose_mode not in ("RULE", "DIAGNOSIS"):
             raise ZfError(
                 ErrorCode.COMMON_VALIDATION_ERROR,
                 detail=f"该试卷的组卷方式是 {paper.compose_mode}，"
-                       f"不能按规则组卷。请改为 RULE 或走手动加题接口",
+                       f"不能按规则组卷。请改为 RULE 或 DIAGNOSIS",
             )
         if not (paper.compose_config or {}).get("sections"):
             raise ZfError(
@@ -1014,7 +1151,124 @@ class PaperCoverageView(APIView):
         from apps.paper.coverage import check_paper_coverage
 
         org_id = _org_id(request)
+        _assert_paper_readable(request, pk)
         try:
             return ok(check_paper_coverage(org_id, pk))
         except ValueError as exc:
             raise ZfError(ErrorCode.COMMON_NOT_FOUND, detail=str(exc)) from exc
+
+
+class PaperAIBlueprintView(APIView):
+    """`POST /api/v1/papers/ai/blueprint/` AI 规划组卷蓝图。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request) -> Response:
+        from apps.paper.ai_assist import plan_paper_blueprint
+
+        org_id = _org_id(request)
+        course_id = request.data.get("course_id")
+        if not course_id:
+            raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR, detail="course_id 必填")
+        raw_nids = request.data.get("node_ids")
+        node_ids = (
+            [int(x) for x in raw_nids if str(x).isdigit()]
+            if isinstance(raw_nids, list) else None
+        )
+        data = plan_paper_blueprint(
+            org_id=org_id,
+            course_id=int(course_id),
+            intent=str(request.data.get("intent") or ""),
+            purpose=str(request.data.get("purpose") or "QUIZ"),
+            total_count=int(request.data.get("total_count") or 20),
+            total_score=float(request.data.get("total_score") or 100),
+            classroom_id=int(request.data["classroom_id"]) if request.data.get("classroom_id") else None,
+            node_ids=node_ids,
+            operator_id=request.user.id,
+        )
+        return ok(data)
+
+
+class PaperGenerateVariantView(APIView):
+    """`POST /api/v1/papers/{id}/generate-variant-paper/` 一键生成等值 B 卷。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        org_id = _org_id(request)
+        _assert_paper_readable(request, pk)
+        res = PaperService.generate_variant_paper(
+            org_id=org_id,
+            paper_id=pk,
+            variant_label=str(request.data.get("variant_label") or "B").strip() or "B",
+            title=str(request.data.get("title") or "").strip(),
+            created_by_id=request.user.id,
+        )
+        p = _must_get(org_id, res["paper_id"])
+        res["paper"] = PaperDetailSerializer(p, context={"request": request}).data
+        return ok(res, status_code=201, message=f"已生成等值 {res['variant_label']} 卷")
+
+
+class PaperAISemanticAuditView(APIView):
+    """`POST /api/v1/papers/{id}/ai/semantic-audit/` AI 语义审卷（非阻断）。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        from apps.paper.ai_assist import audit_paper_semantics
+
+        org_id = _org_id(request)
+        _assert_paper_readable(request, pk)
+        return ok(audit_paper_semantics(
+            org_id=org_id,
+            paper_id=pk,
+            operator_id=request.user.id,
+        ))
+
+
+class PaperItemAIVariantView(APIView):
+    """`POST /api/v1/papers/{id}/items/{item_id}/ai/variant/` 为单题生成 AI 变式题（DRAFT）。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int, item_id: int) -> Response:
+        from apps.paper.ai_assist import generate_variant_question
+
+        org_id = _org_id(request)
+        _assert_paper_draft_writable(request, pk)
+        return ok(generate_variant_question(
+            org_id=org_id,
+            paper_id=pk,
+            item_id=item_id,
+            operator_id=request.user.id,
+        ))
+
+
+class PaperBlueprintTableView(APIView):
+    """`GET /api/v1/papers/{id}/blueprint-table/` 确定性双向细目表。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def get(self, request: Request, pk: int) -> Response:
+        from apps.paper.ai_assist import compute_blueprint_table
+
+        org_id = _org_id(request)
+        _assert_paper_readable(request, pk)
+        return ok(compute_blueprint_table(org_id=org_id, paper_id=pk))
+
+
+class PaperAIDesignSummaryView(APIView):
+    """`POST /api/v1/papers/{id}/ai/design-summary/` AI 命题说明与讲评建议。"""
+
+    permission_classes = [IsAuthenticated, IsTeacherAccount]
+
+    def post(self, request: Request, pk: int) -> Response:
+        from apps.paper.ai_assist import explain_paper_design
+
+        org_id = _org_id(request)
+        _assert_paper_readable(request, pk)
+        return ok(explain_paper_design(
+            org_id=org_id,
+            paper_id=pk,
+            operator_id=request.user.id,
+        ))

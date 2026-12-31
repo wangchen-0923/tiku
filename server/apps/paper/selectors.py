@@ -14,7 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from django.db.models import Count, QuerySet
+from django.db.models import Count, Prefetch, Q, QuerySet
 
 from apps.paper.models import Paper, PaperEquivalence, PaperItem
 from apps.questionbank.selectors import QuestionSelector
@@ -96,11 +96,27 @@ class PaperSelector:
     """试卷只读查询。"""
 
     @staticmethod
+    def get_meta(org_id: int, paper_id: int) -> Paper | None:
+        """只取试卷元信息（含 course），不预取 items；供鉴权/PATCH/compose 用。"""
+        return (
+            Paper.objects.for_org(org_id)
+            .select_related("course")
+            .filter(pk=paper_id)
+            .first()
+        )
+
+    @staticmethod
     def get(org_id: int, paper_id: int) -> Paper | None:
         return (
             Paper.objects.for_org(org_id)
+            .select_related("course")
             .filter(pk=paper_id)
-            .prefetch_related("items__question")
+            .prefetch_related(
+                Prefetch(
+                    "items",
+                    queryset=PaperItem.objects.select_related("question").order_by("seq"),
+                )
+            )
             .first()
         )
 
@@ -183,6 +199,7 @@ class PaperSelector:
         question_types: list[str] | None = None,
         difficulty_bands: list[str] | None = None,
         exclude_question_ids: list[int] | None = None,
+        keyword: str = "",
     ) -> QuerySet:
         """组卷用候选池。
 
@@ -204,6 +221,7 @@ class PaperSelector:
             tag_owner=tag_owner,
             question_types=question_types,
             difficulty_bands=difficulty_bands,
+            keyword=keyword,
         )
 
         if course_id:
@@ -224,6 +242,100 @@ class PaperSelector:
     @staticmethod
     def count_candidates(org_id: int, **kw: Any) -> int:
         return PaperSelector.usable_questions(org_id, **kw).count()
+
+    @staticmethod
+    def candidates_summary(
+        org_id: int,
+        *,
+        paper_id: int | None = None,
+        course_id: int | None = None,
+        chapter_ids: list[int] | None = None,
+        task_ids: list[int] | None = None,
+        node_ids: list[int] | None = None,
+        tag_ids: list[int] | None = None,
+        tag_owner=None,
+    ) -> dict[str, Any]:
+        """实时统计当前筛选范围内的可用题数（按题型 × 难度档）。"""
+        qs = PaperSelector.usable_questions(
+            org_id,
+            paper_id=paper_id,
+            course_id=course_id,
+            chapter_ids=chapter_ids,
+            task_ids=task_ids,
+            node_ids=node_ids,
+            tag_ids=tag_ids,
+            tag_owner=tag_owner,
+        )
+        rows = (
+            qs.order_by()
+            .values("type", "difficulty_band")
+            .annotate(n=Count("id", distinct=True))
+        )
+        by_type: dict[str, dict[str, Any]] = {}
+        total_usable = 0
+        for r in rows:
+            qt = r["type"]
+            band = r["difficulty_band"] or "MEDIUM"
+            n = int(r["n"] or 0)
+            total_usable += n
+            entry = by_type.setdefault(qt, {"total": 0, "by_band": {}})
+            entry["total"] += n
+            entry["by_band"][band] = entry["by_band"].get(band, 0) + n
+
+        blocked_summary: dict[str, int] = {}
+        if course_id is not None:
+            from django.db.models import Exists, OuterRef
+            from apps.questionbank.models import (
+                Question,
+                QuestionImage,
+                QuestionStatus,
+                _figure_blocked_statuses,
+            )
+
+            priv = Question.objects.for_org(org_id).private_only().filter(
+                course_id=course_id, group__isnull=True
+            )
+            pending_img_sub = QuestionImage.objects.filter(
+                question_id=OuterRef("pk"),
+                review_status__in=_figure_blocked_statuses(),
+            )
+            agg = priv.annotate(_has_pending_fig=Exists(pending_img_sub)).aggregate(
+                total_private=Count("id", distinct=True),
+                draft_count=Count("id", filter=Q(status=QuestionStatus.DRAFT), distinct=True),
+                missing_figure_count=Count(
+                    "id",
+                    filter=Q(status=QuestionStatus.APPROVED, mentions_figure=True, has_figure=False),
+                    distinct=True,
+                ),
+                unconfirmed_figure_count=Count(
+                    "id",
+                    filter=Q(status=QuestionStatus.APPROVED, _has_pending_fig=True),
+                    distinct=True,
+                ),
+                unmarked_difficulty_count=Count(
+                    "id",
+                    filter=Q(
+                        status=QuestionStatus.APPROVED,
+                        difficulty_manual__isnull=True,
+                        difficulty_ai__isnull=True,
+                        difficulty_stat__isnull=True,
+                    ),
+                    distinct=True,
+                ),
+            )
+            blocked_summary = {
+                "total_private": int(agg["total_private"] or 0),
+                "draft_count": int(agg["draft_count"] or 0),
+                "missing_figure_count": int(agg["missing_figure_count"] or 0),
+                "unconfirmed_figure_count": int(agg["unconfirmed_figure_count"] or 0),
+                "unmarked_difficulty_count": int(agg["unmarked_difficulty_count"] or 0),
+            }
+
+        return {
+            "total_usable": total_usable,
+            "by_type": by_type,
+            "blocked_summary": blocked_summary,
+        }
 
     # ── 覆盖度 ──
     @staticmethod

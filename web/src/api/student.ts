@@ -97,6 +97,7 @@ export interface StudentQuestion {
     labels?: string[]
     blanks?: string[]
     subs?: Record<string, SubAnswer>
+    text?: string
     elapsed_ms?: number
     version?: number
     saved_at?: string
@@ -150,11 +151,12 @@ export interface SubAnswer {
   text?: string
 }
 
-/** 单题作答：选项题给 `labels`，填空题给 `blanks`，整题给 `subs`。 */
+/** 单题作答：选项题给 `labels`，填空题给 `blanks`，主观题给 `text`，整题给 `subs`。 */
 export interface AnswerPayload {
   sheet_seq: number
   labels?: string[]
   blanks?: string[]
+  text?: string
   /**
    * ★ 整题逐问作答：键是**小问序号**（`{"1": {...}}`）。
    *
@@ -197,6 +199,62 @@ export async function bind(
   })
   studentSession.set(publishToken, data.session_token)
   return data
+}
+
+export interface StudentResultItem {
+  sheet_seq: number
+  type: string
+  max_score: string
+  stem_text: string
+  score?: string | null
+  is_correct?: boolean | null
+  state?: string
+  answer_text?: string
+  explanation_text?: string
+}
+
+export interface StudentResult {
+  score_visibility: 'NONE' | 'TOTAL' | 'DETAIL'
+  answer_visibility: 'NEVER' | 'AFTER_SUBMIT' | 'AFTER_GRADE'
+  graded_done: boolean
+  show_score: boolean
+  show_score_detail: boolean
+  show_answer: boolean
+  summary: {
+    pending_grade: boolean
+    total_score: string | null
+    max_score: string
+    passed: boolean | null
+    correct_count: number
+    wrong_count: number
+    blank_count: number
+  } | null
+  items: StudentResultItem[]
+}
+
+/** 取学生端配图字节（带 X-Session-Token，不带教师 JWT）。 */
+export async function getFigureBlob(
+  publishToken: string,
+  assetId: number,
+): Promise<Blob> {
+  const token = studentSession.get(publishToken)
+  const res = await fetch(`${base(publishToken)}/figures/${assetId}/`, {
+    method: 'GET',
+    headers: token ? { 'X-Session-Token': token } : undefined,
+  })
+  if (!res.ok) {
+    throw new Error(`配图加载失败（HTTP ${res.status}）`)
+  }
+  return res.blob()
+}
+
+/** 交卷后按可见性规则获取成绩与解析反馈。 */
+export async function getResult(publishToken: string): Promise<StudentResult> {
+  const token = studentSession.get(publishToken)
+  return request<StudentResult>(`${base(publishToken)}/result/`, {
+    anonymous: true,
+    headers: token ? { 'X-Session-Token': token } : undefined,
+  })
 }
 
 /** 取卷面（**不含答案**）。需要 `X-Session-Token`。 */
@@ -244,18 +302,23 @@ export const STUDENT_TYPE_LABEL: Record<string, string> = {
   TRUE_FALSE: '判断题',
   FILL_BLANK: '填空题',
   SHORT_ANSWER: '简答题',
+  ANALYSIS: '分析题',
   CALCULATION: '计算题',
   DRAWING: '作图题',
   ESSAY: '论述题',
 }
 
-/** 有选项的题型（学生点选）；其余按填空题处理（学生打字）。 */
+/** 有选项的题型（学生点选）。 */
 const OPTION_TYPES = new Set([
   'SINGLE_CHOICE', 'MULTIPLE_CHOICE', 'MULTI_CHOICE', 'TRUE_FALSE',
 ])
 
 export function isOptionType(type: string): boolean {
   return OPTION_TYPES.has(type)
+}
+
+export function isFillBlankType(type: string): boolean {
+  return type === 'FILL_BLANK'
 }
 
 export function isMultiSelect(type: string): boolean {

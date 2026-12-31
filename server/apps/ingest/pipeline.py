@@ -573,6 +573,18 @@ def _infer_qtype(stem: str, options: list[dict[str, str]], answer: str,
     #   ★ 两样都有时不静默：下面出 `DRAWING_SIGNAL_IGNORED` 告警，
     #     让老师能看见「这题被判成计算题，但题面也要画图」。
     if section_type in SUBJECTIVE_TYPES:
+        # 备选答案不定项选择题保护（如财会「四、业务分析题…在每小题列出的四个备选答案中，可能有一个或多个…」）
+        if section_type in ("ANALYSIS", "CALCULATION") and n_opt >= 3:
+            gt_txt = group_title or ""
+            is_choice_note = bool(re.search(r"备选答案|错涂|多涂|少涂|不定项", gt_txt))
+            if is_choice_note or type_hint in ("SINGLE_CHOICE", "MULTIPLE_CHOICE"):
+                if (
+                    re.search(r"一个或多个|至少有两个|多涂|少涂|不定项", gt_txt)
+                    or type_hint == "MULTIPLE_CHOICE"
+                    or len(letters) >= 2
+                ):
+                    return "MULTIPLE_CHOICE", ""
+                return "SINGLE_CHOICE", ""
         if has_drawing and section_type in _DRAWING_REFINABLE:
             if not _CALC_SIGNAL.search(norm_stem):
                 return "DRAWING", (
@@ -588,6 +600,17 @@ def _infer_qtype(stem: str, options: list[dict[str, str]], answer: str,
 
     # ── 2) 标题：判断题 ──
     if section_type == "TRUE_FALSE":
+        # 若携带 3 个以上实质性非「正确/错误」选项且视觉模型明确识别为单/多选，
+        # 禁止被跨页继承的「是非选择题」标题强制覆写为判断题
+        has_substantive_opts = (
+            n_opt >= 3
+            and sum(1 for o in options if (o.get("content_text") or o.get("content") or "").strip()) >= 3
+            and not (opt_texts <= _JUDGE_OPTION_TEXTS)
+        )
+        if has_substantive_opts and type_hint in ("SINGLE_CHOICE", "MULTIPLE_CHOICE"):
+            if type_hint == "MULTIPLE_CHOICE" or len(letters) >= 2:
+                return "MULTIPLE_CHOICE", "题干带实质选项且识别为多选，保留多选题型"
+            return "SINGLE_CHOICE", "题干带实质选项且识别为单选，保留单选题型"
         # ★ 标题赢了也要说一句：判断题段里出现 3 个以上选项行，
         #   多半是 OCR 把下一题的行并进来了。不告警的话老师只看到
         #   「这道判断题下面挂着四个残缺选项」，不知道要不要删。
@@ -981,9 +1004,121 @@ def strip_stem_seq(stem: str) -> tuple[str, str]:
     return text, ""
 
 
+def format_accounting_entry(text: str) -> str:
+    """规范化会计分录的借/贷多行缩进格式（借顶格、贷缩进两格、贷方续行缩进四格）。"""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    if not (re.search(r"借\s*[:：]", s) and re.search(r"贷\s*[:：]", s)):
+        return s
+
+    # 若模型或 OCR 把借/贷压在同一行，先在「贷：」前拆行
+    s = re.sub(r"[ \t]+(?=贷\s*[:：])", "\n", s)
+    raw_lines = [ln.strip(" \t\u3000") for ln in s.splitlines() if ln.strip(" \t\u3000")]
+    if len(raw_lines) < 2:
+        return s
+
+    formatted: list[str] = []
+    side = "debit"
+    for ln in raw_lines:
+        if re.match(r"^借\s*[:：]", ln):
+            side = "debit"
+            ln_norm = re.sub(r"^借\s*[:：]\s*", "借：", ln)
+            formatted.append(ln_norm)
+        elif re.match(r"^贷\s*[:：]", ln):
+            side = "credit"
+            ln_norm = re.sub(r"^贷\s*[:：]\s*", "贷：", ln)
+            formatted.append("\u3000\u3000" + ln_norm)
+        elif side == "credit":
+            formatted.append("\u3000\u3000\u3000\u3000" + ln)
+        else:
+            formatted.append("\u3000\u3000" + ln)
+    return "\n".join(formatted)
+
+
+def _clean_exam_noise(text: str, *, is_stem: bool = False) -> str:
+    """清理试卷常见排版噪声（答题卡标记 ▲、前置残余题号、双叠句号等），保留填空下划线与会计分录换行缩进。"""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    if is_stem:
+        # 例：( ▲ )16． / （▲）16. / ▲16、
+        s = re.sub(r"^[\s(（]*[▲△■●◆][\s)）]*\d{1,3}[\s.．、．]*", "", s)
+    # 带下划线的三角标记（如 ____▲____、____▲、▲____）统一规整为 ____
+    s = re.sub(r"(?:_+|[＿]+)\s*[▲△]\s*(?:_+|[＿]+)?", "____", s)
+    s = re.sub(r"[▲△]\s*(?:_+|[＿]+)", "____", s)
+    # 括号包裹的 （▲） / (▲) 保留括号占位（如选择/判断题括号）
+    s = re.sub(r"[(（]\s*[▲△]\s*[)）]", "（  ）", s)
+    # 正文中独立的 ▲ / △：题干视为填空占位 ____，选项等非题干视为扫描噪声清理
+    if "▲" in s or "△" in s:
+        s = re.sub(r"\s*[▲△]\s*", "____" if is_stem else " ", s)
+    # 全角或超长连续下划线统一归一为 4 个英文下划线 ____
+    s = re.sub(r"＿{2,}|_{3,}", "____", s)
+    # 汉字之间的双叠点号（如 "错误．．的是" -> "错误的是"），保留省略号……与小数点
+    s = re.sub(r"([\u4e00-\u9fff])[.．]{2,}([\u4e00-\u9fff])", r"\1\2", s)
+    # 仅压缩非代码块行内部的连续半角空格，严格保留 Markdown 代码围栏与行首缩进
+    lines_clean: list[str] = []
+    in_fence = False
+    _code_indent_re = re.compile(
+        r"^([ \t]{2,})((?:def|class|for|while|if|elif|else|return|print|import|from|try|except|with|SELECT|CREATE|INSERT|DELETE|<|#)\b|.)"
+    )
+    for ln in s.splitlines():
+        stripped_ln = ln.strip()
+        if stripped_ln.startswith("```"):
+            in_fence = not in_fence
+            lines_clean.append(ln.rstrip())
+            continue
+        if in_fence:
+            lines_clean.append(ln.rstrip())
+            continue
+        m_ci = _code_indent_re.match(ln)
+        if m_ci and not re.search(r"^[\s\u3000]*[\u4e00-\u9fff]{3,}", ln):
+            lead = m_ci.group(1)
+            body = re.sub(r"[ \t]{2,}", " ", ln[len(lead):]).rstrip()
+            lines_clean.append(lead + body)
+        else:
+            lines_clean.append(re.sub(r"[ \t]{2,}", " ", ln).rstrip())
+    s = "\n".join(lines_clean).strip()
+    return format_accounting_entry(s)
+
+
+def attach_reading_group_shared_figures(items: list[dict[str, Any]]) -> None:
+    """同一「读图/零件图/装配图」大题下，前面题有大图而后面题无图时，标记共享参考图。"""
+    active_group = ""
+    shared_fig: dict[str, Any] | None = None
+    for it in items:
+        gtitle = str(it.get("group_title") or "").strip()
+        is_reading_group = any(k in gtitle for k in ("读图", "零件图", "装配图"))
+        if not is_reading_group:
+            active_group = ""
+            shared_fig = None
+            continue
+        if gtitle != active_group:
+            active_group = gtitle
+            shared_fig = None
+        figs = it.get("figures") or []
+        if figs:
+            # 取非选项图优先（STEM / MATERIAL），否则取第一张图作为大题主图
+            cand = next(
+                (f for f in figs if str(f.get("attach_point") or "").upper() in ("STEM", "MATERIAL")),
+                figs[0],
+            )
+            aid = cand.get("asset_id")
+            if aid:
+                shared_fig = {
+                    "asset_id": aid,
+                    "url": cand.get("url") or f"/api/v1/media/assets/{aid}/file",
+                    "source_seq": it.get("seq"),
+                    "group_title": gtitle,
+                }
+            it.pop("group_shared_figure", None)
+        elif shared_fig is not None:
+            it["group_shared_figure"] = dict(shared_fig)
+
+
 def normalize_item(raw: dict[str, Any]) -> dict[str, Any]:
     """把切题结果归一成「校对页能直接渲染 + 入库能直接用」的形态。"""
-    stem = str(raw.get("stem_text") or "").strip()
+    stem = _clean_exam_noise(str(raw.get("stem_text") or ""), is_stem=True)
     # ★★ C3（2026-11-03）：题号前缀在这里**统一**剥掉。
     #
     #   为什么放在 `normalize_item` 而不是三处切题出口各写一遍：
@@ -996,7 +1131,15 @@ def normalize_item(raw: dict[str, Any]) -> dict[str, Any]:
     #   ★ 剥下来的原文存 `raw_segment`（`seq_prefix`），不丢 ——
     #     「这道题卷面上写的是第几号」是追溯题号对不上的唯一凭据。
     stem, seq_prefix = strip_stem_seq(stem)
+    stem = _clean_exam_noise(stem, is_stem=True)
     options = _options_from_item(raw)
+    from apps.ingest.vision_parser import _ensure_code_option_fence
+
+    for opt in options:
+        if isinstance(opt, dict) and opt.get("content_text"):
+            opt["content_text"] = _ensure_code_option_fence(
+                _clean_exam_noise(str(opt["content_text"]))
+            )
     group_title = str(raw.get("group_title") or "")
     # ★ 视觉切题（Level 3）模型会回 `type`，但 `segment_by_vision` 之后
     #   没有任何地方读它 —— 整条信号被丢掉。这里接回来当标题的备用判据。
@@ -1032,9 +1175,15 @@ def normalize_item(raw: dict[str, Any]) -> dict[str, Any]:
         if labels != [chr(ord("A") + i) for i in range(len(labels))]:
             warnings.append(f"OPTION_LABEL_GAP: {','.join(labels)}")
         # 字母在、内容空（C2 的「内容待补」）→ 单独一条，和跳号分开。
-        # ★ 切题层已经逐个字母记过（`OPTION_CONTENT_MISSING_B`）时不重复记。
+        # ★ 切题层已经逐个字母记过（`OPTION_CONTENT_MISSING_B`）时不重复记；
+        # ★ 若该选项已绑定了 OPTION_<LABEL> 选项图（纯图选项），不误报内容缺失。
+        fig_opt_labels = {
+            str(f.get("attach_point") or "").upper().removeprefix("OPTION_")
+            for f in (raw.get("figures") or [])
+            if isinstance(f, dict) and str(f.get("attach_point") or "").upper().startswith("OPTION_")
+        }
         empty = [o["label"] for o in options
-                 if not (o.get("content_text") or "").strip()]
+                 if not (o.get("content_text") or "").strip() and o["label"] not in fig_opt_labels]
         if empty and not any(w.startswith("OPTION_CONTENT_MISSING")
                              for w in warnings):
             warnings.append(f"OPTION_CONTENT_MISSING: {','.join(empty)}")
@@ -1085,6 +1234,8 @@ def normalize_item(raw: dict[str, Any]) -> dict[str, Any]:
         "sub_seq": raw.get("sub_seq"),
         # ★ 共用先决条件的题号范围 `[起, 止]`（只有材料头有）
         "material_range": raw.get("material_range"),
+        # ★ 业务分析/案例题同组共用文字材料（V5 视觉识别）
+        "shared_material": raw.get("shared_material"),
         # ★ AI 建议单独留痕：审核页高亮，人工确认后才算数
         "ai_suggestions": dict(raw.get("ai_suggestions") or {}),
         # 下面三个由老师在校对页填（★ 2026-10-17 需求方口径：
@@ -1498,6 +1649,11 @@ def start_batch_async(
     course_ids: list[int] | None = None,
     answer_filename: str = "",
     answer_data: bytes | None = None,
+    engine: str = "LOCAL",
+    target_collection_id: int | None = None,
+    default_tags: list[str] | None = None,
+    auto_approve: bool = True,
+    page_roles: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     """F2 · 上传**立刻返回**，切题在后台跑。返回 `{batch_id, job_id}`。
 
@@ -1591,6 +1747,10 @@ def start_batch_async(
         purpose=purpose,
         course_id=single_course_id,
         course_ids=course_scope,
+        engine=str(engine or "LOCAL").upper() or "LOCAL",
+        target_collection_id=target_collection_id,
+        default_tags=list(default_tags or []),
+        auto_approve=bool(auto_approve),
         detected_count=0,
         file_keys=keys,
         parse_log={
@@ -1608,6 +1768,7 @@ def start_batch_async(
         answer_filename=answer_filename,
         answer_data=answer_data,
         answer_asset_id=answer_asset_id,
+        page_roles=dict(page_roles or {}),
     )
     return {
         "batch_id": batch.id,
@@ -1621,6 +1782,170 @@ def start_batch_async(
         "items": [],
         "ai_job": {"run_id": None, "submitted": False, "actions": [],
                    "error": ""},
+    }
+
+
+def _segment_with_vision(
+    *,
+    org_id: int,
+    user,
+    kind: str,
+    raw_bytes: bytes,
+    pages: int,
+    progress_cb: Callable[[str, int, int], None] | None = None,
+    page_roles: dict[int, str] | None = None,
+) -> dict[str, Any]:
+    """VLM 整页视觉切题（PDF / DOCX 渲染件 / 图片），返回 {items, warnings, errors}。"""
+    import io
+
+    from PIL import Image
+
+    from apps.ingest import pages as pages_mod
+    from apps.ingest import vision_parser
+
+    if kind != "IMAGE":
+        try:
+            hybrid_res = vision_parser.run_hybrid_vision_pipeline(
+                org_id=org_id,
+                pdf_bytes=raw_bytes,
+                pages_limit=pages,
+                user_id=getattr(user, "id", None),
+                progress_cb=progress_cb,
+                page_roles_override=page_roles,
+            )
+            if hybrid_res.get("items") or not hybrid_res.get("errors"):
+                norm_items: list[dict[str, Any]] = []
+                for h_it in hybrid_res.get("items") or []:
+                    norm_q = normalize_item(h_it)
+                    if h_it.get("printed_seq") is not None:
+                        norm_q["printed_seq"] = h_it["printed_seq"]
+                    norm_q["page"] = h_it.get("page") or 1
+                    if h_it.get("stem_bbox"):
+                        norm_q["stem_bbox"] = h_it["stem_bbox"]
+                    if h_it.get("shared_material"):
+                        norm_q["shared_material"] = h_it["shared_material"]
+                    norm_q["source_ref"] = h_it.get("source_ref") or {
+                        "page": norm_q["page"],
+                        "engine": "VISION_V5",
+                    }
+                    norm_items.append(norm_q)
+                return {
+                    "items": norm_items,
+                    "warnings": list(hybrid_res.get("warnings") or []),
+                    "errors": list(hybrid_res.get("errors") or []),
+                    "page_sizes": hybrid_res.get("page_sizes") or {},
+                    "vision_pages": hybrid_res.get("vision_pages") or [],
+                    "page_roles": hybrid_res.get("page_roles") or [],
+                    "embedded_answer_key": hybrid_res.get("embedded_answer_key"),
+                }
+            # 若混合视觉管线已明确产出配置/凭证/模板类错误且 0 题，直接返回错误，不再逐页重复试错
+            return {
+                "items": [],
+                "warnings": list(hybrid_res.get("warnings") or []),
+                "errors": list(hybrid_res.get("errors") or []),
+                "page_sizes": hybrid_res.get("page_sizes") or {},
+                "vision_pages": hybrid_res.get("vision_pages") or [],
+                "page_roles": hybrid_res.get("page_roles") or [],
+                "embedded_answer_key": hybrid_res.get("embedded_answer_key"),
+            }
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("V5 混合视觉管线异常，回退标准逐页 VLM: %s", exc)
+
+    page_images: dict[int, tuple[bytes, int, int]] = {}
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    try:
+        if kind == "IMAGE":
+            im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            page_images[1] = (buf.getvalue(), im.width, im.height)
+        else:
+            import pymupdf
+
+            doc = pymupdf.open(stream=raw_bytes, filetype="pdf")
+            try:
+                for pno in range(1, min(pages, doc.page_count) + 1):
+                    png, w, h = pages_mod.render_clip_png(doc[pno - 1], None)
+                    page_images[pno] = (png, w, h)
+            finally:
+                doc.close()
+    except Exception as exc:  # noqa: BLE001
+        return {"items": [], "warnings": [], "errors": [f"页图渲染失败：{exc}"]}
+
+    total_p = len(page_images) or max(1, pages)
+    pages_qs: list[list[dict[str, Any]]] = []
+    user_id = getattr(user, "id", None)
+    for pno in sorted(page_images.keys()):
+        png, _w, _h = page_images[pno]
+        res = vision_parser.parse_page_with_vision(
+            org_id=org_id,
+            page_png_bytes=png,
+            page_no=pno,
+            operator_id=user_id,
+        )
+        if progress_cb is not None:
+            progress_cb("VISION", pno, total_p)
+        if res.get("ok"):
+            pages_qs.append(list(res.get("questions") or []))
+        else:
+            err = str(res.get("error") or "视觉识别失败")
+            errors.append(f"第{pno}页: {err}")
+            warnings.append(f"VISION_PAGE_{pno}_FAILED")
+
+    merged = vision_parser.merge_cross_page_questions(pages_qs)
+    if not merged:
+        return {"items": [], "warnings": warnings, "errors": errors}
+
+    out_items: list[dict[str, Any]] = []
+    for q in merged:
+        pno = int(q.get("page") or 1)
+        png, pw, ph = page_images.get(pno) or (b"", 0, 0)
+        stem_bb = q.get("stem_bbox")
+        bbox_px: list[float] | None = None
+        if stem_bb and len(stem_bb) == 4 and pw > 0 and ph > 0:
+            bbox_px = [
+                round(stem_bb[0] / 1000.0 * pw, 1),
+                round(stem_bb[1] / 1000.0 * ph, 1),
+                round(stem_bb[2] / 1000.0 * pw, 1),
+                round(stem_bb[3] / 1000.0 * ph, 1),
+            ]
+        figs: list[dict[str, Any]] = []
+        if png and q.get("figure_boxes"):
+            figs = vision_parser.crop_vision_figures(
+                org_id=org_id,
+                page_png_bytes=png,
+                page_no=pno,
+                figure_boxes=q["figure_boxes"],
+                user_id=user_id,
+            )
+        norm_q = normalize_item({
+            "seq": q.get("seq"),
+            "qtype": q.get("qtype") or "",
+            "stem_text": q.get("stem_text") or "",
+            "options": q.get("options") or [],
+            "answer_raw": q.get("answer_raw") or "",
+            "explanation": q.get("explanation") or "",
+            "group_title": q.get("group_title") or "",
+            "figures": figs,
+        })
+        norm_q["page"] = pno
+        if stem_bb:
+            norm_q["stem_bbox"] = stem_bb
+        norm_q["source_ref"] = {
+            "page": pno,
+            "bbox_px": bbox_px,
+            "stem_bbox": stem_bb,
+            "engine": "VISION",
+        }
+        out_items.append(norm_q)
+
+    return {
+        "items": out_items,
+        "warnings": warnings,
+        "errors": errors,
+        "page_sizes": {pno: (pw, ph) for pno, (_png, pw, ph) in page_images.items()},
     }
 
 
@@ -1638,6 +1963,8 @@ def start_batch(
     answer_filename: str = "",
     answer_data: bytes | None = None,
     answer_asset_id: int | None = None,
+    engine: str | None = None,
+    page_roles: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     """上传并切题。返回 `{batch_id, detected, warnings, items, ai_job}`。
 
@@ -1690,25 +2017,31 @@ def start_batch(
                 logger.warning("切题进度回调失败 stage=%s：%s", stage,
                                "callback raised")
 
-    _tick(STAGE_EXTRACT, 0, 0)
-    try:
-        from apps.ingest import symbols as symbol_svc
+    from apps.ingest import symbols as symbol_svc
 
-        # ★★ 符号字典在这里注入（P5）：本机构标注过的符号直接给文本，
-        #   导入时按 span 区间补回题干。没标注过就是空字典 —— 2688 那种
-        #   「一个字都不改」的行为是**默认**，不是特例分支。
-        extracted = extract_lines(
-            data, filename, symbol_dict=symbol_svc.load_dict(org_id),
-            # ★★ F2 补（2026-11-04）：逐页推进。抽取是唯一「页数已知、
-            #   一页一页做」的步骤 —— 扫描件一页 OCR 约 20 秒，
-            #   不给这个回调，10 页扫描卷就只能在「读取文件 已处理 0」上等。
-            progress_cb=lambda d, t: _tick(STAGE_EXTRACT, d, t))
-    except ExtractError as exc:
-        raise ZfError(
-            ErrorCode.COMMON_VALIDATION_ERROR,
-            detail=exc.detail,
-            extra={"code": f"INGEST.{exc.code}"},
-        ) from exc
+    effective_engine = str(
+        engine or (getattr(batch, "engine", None) if batch is not None else None) or "LOCAL"
+    ).upper()
+    _tick(STAGE_EXTRACT, 0, 0)
+    if effective_engine == "VISION" and purpose == PURPOSE_BANK and _source_type(filename) == "IMAGE":
+        extracted = {"lines": [], "pages": 1, "meta": {"kind": "IMAGE", "page_of": [], "ocr": False}}
+    else:
+        try:
+            # ★★ 符号字典在这里注入（P5）：本机构标注过的符号直接给文本，
+            #   导入时按 span 区间补回题干。没标注过就是空字典 —— 2688 那种
+            #   「一个字都不改」的行为是**默认**，不是特例分支。
+            extracted = extract_lines(
+                data, filename, symbol_dict=symbol_svc.load_dict(org_id),
+                # ★★ F2 补（2026-11-04）：逐页推进。抽取是唯一「页数已知、
+                #   一页一页做」的步骤 —— 扫描件一页 OCR 约 20 秒，
+                #   不给这个回调，10 页扫描卷就只能在「读取文件 已处理 0」上等。
+                progress_cb=lambda d, t: _tick(STAGE_EXTRACT, d, t))
+        except ExtractError as exc:
+            raise ZfError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                detail=exc.detail,
+                extra={"code": f"INGEST.{exc.code}"},
+            ) from exc
 
     meta = extracted.get("meta") or {}
     kind = meta.get("kind")
@@ -1753,6 +2086,10 @@ def start_batch(
     # 页级行表（框选切题的取景底座）。Excel 没有坐标，保持空。
     page_rows: dict[int, list[dict[str, Any]]] = {}
 
+    vision_page_sizes: dict[int, tuple[int, int]] = {}
+    vision_pages_meta: list[dict[str, Any]] = []
+    page_roles_report: list[dict[str, Any]] = []
+    embedded_answer_key: dict[str, Any] | None = None
     if kind == "XLSX":
         raw_items = [normalize_item(x) for x in meta.get("items") or []]
         quality = {"ok": True, "issues": [], "blocked": [], "source": "XLSX"}
@@ -1781,14 +2118,112 @@ def start_batch(
             strategy = str(meta.get("strategy_hint") or "MANUAL")
             attempts = []
         else:
-            (raw_items, quality, strategy, attempts,
-             dropped_meta) = _segment_document(
-                all_lines=all_lines, page_of=page_of, meta=meta,
-                pages=pages, scope=scope, org_id=org_id, user=user,
-                # ★★ F2 补：切题内部的两个**真事件**（视觉兜底开始、
-                #   逐页配图上传完成）都从这里冒出去，`done` 一律是真数。
-                progress_cb=_tick,
-            )
+            vision_done = False
+            if effective_engine == "VISION":
+                v_res = _segment_with_vision(
+                    org_id=org_id, user=user, kind=str(kind or ""),
+                    raw_bytes=(render_pdf or data), pages=pages,
+                    progress_cb=_tick,
+                    page_roles=page_roles,
+                )
+                vision_page_sizes = v_res.get("page_sizes") or {}
+                vision_pages_meta = v_res.get("vision_pages") or []
+                page_roles_report = list(v_res.get("page_roles") or [])
+                embedded_answer_key = v_res.get("embedded_answer_key")
+                if v_res["items"]:
+                    raw_items = v_res["items"]
+                    quality = {"ok": True, "issues": v_res["warnings"], "blocked": [], "source": "VISION"}
+                    strategy = "VISION_VLM"
+                    attempts = [{"level": 3, "engine": "VISION", "count": len(raw_items),
+                                 "errors": v_res["errors"]}]
+                    dropped_meta = []
+                    vision_done = True
+                else:
+                    # ★ 禁止静默降级：用户明确选择 AI 视觉高精度通道时，失败必须显式报错并给出自救方法
+                    from apps.common.exceptions import ValidationFailed
+                    err_reason = (v_res.get("errors") or ["未识别出任何题目"])[0]
+                    raise ValidationFailed(
+                        detail=(
+                            f"AI 视觉识别失败：{err_reason}。"
+                            "请前往「积分与凭证」检查视觉模型 API Key（推荐阿里云百炼 qwen3.8-flash），"
+                            "或切换为「本地免费引擎」重试。"
+                        )
+                    )
+            if not vision_done:
+                # LOCAL 引擎对称过滤：基于 page_rows 先做页级角色分类，剔除答题卡与内嵌答案页
+                seg_all_lines = all_lines
+                seg_page_of = page_of
+                seg_meta = meta
+                if kind in ("PDF", "PDF_SCANNED", "DOCX") and page_rows:
+                    from apps.ingest import answerkey as _ak_local, page_classifier as _pc_local
+
+                    _p_infos = []
+                    for _pno, _prows in sorted(page_rows.items()):
+                        _ys = [float(r.get("y") or 0) for r in _prows]
+                        _max_y = max(_ys) if _ys else 1000.0
+                        _h_end = _max_y * 0.28
+                        _f_start = _max_y * 0.84
+                        _p_infos.append({
+                            "page_no": _pno,
+                            "head_text": "\n".join(str(r.get("text") or "") for r in _prows if float(r.get("y") or 0) <= _h_end),
+                            "foot_text": "\n".join(str(r.get("text") or "") for r in _prows if float(r.get("y") or 0) >= _f_start),
+                            "full_text": "\n".join(str(r.get("text") or "") for r in _prows),
+                        })
+                    page_roles_report = _pc_local.classify_pages_sequence(_p_infos, override=page_roles)
+                    _role_map = {int(r["page_no"]): r["role"] for r in page_roles_report}
+                    _paper_pages = {pno for pno, role in _role_map.items() if role == _pc_local.ROLE_PAPER}
+                    _ans_pages = [pno for pno, role in sorted(_role_map.items()) if role == _pc_local.ROLE_ANSWER_KEY]
+                    _sheet_pages = [pno for pno, role in sorted(_role_map.items()) if role == _pc_local.ROLE_ANSWER_SHEET]
+
+                    if _ans_pages or _sheet_pages:
+                        if not _paper_pages:
+                            raise ZfError(
+                                ErrorCode.COMMON_VALIDATION_ERROR,
+                                detail="未检测到试卷正文页，请在导入前页面识别中调整页面角色",
+                                extra={"code": "INGEST.NO_PAGES"},
+                            )
+                        _keep_idx = [i for i, p in enumerate(page_of) if int(p) in _paper_pages]
+                        seg_all_lines = [all_lines[i] for i in _keep_idx]
+                        seg_page_of = [page_of[i] for i in _keep_idx]
+                        seg_meta = dict(meta)
+                        for _k in ("line_y", "line_bboxes", "line_bboxes_px"):
+                            if isinstance(meta.get(_k), list) and len(meta[_k]) == len(all_lines):
+                                seg_meta[_k] = [meta[_k][i] for i in _keep_idx]
+                        if isinstance(meta.get("symbol_slots"), list):
+                            seg_meta["symbol_slots"] = [
+                                s for s in meta["symbol_slots"]
+                                if int(s.get("page") or 1) in _paper_pages
+                            ]
+                        if _ans_pages and not answer_data:
+                            _ans_lines = [
+                                str(r.get("text") or "")
+                                for pno in _ans_pages
+                                for r in (page_rows.get(pno) or [])
+                            ]
+                            try:
+                                _parsed_emb = _ak_local.parse_entries(_ans_lines)
+                                embedded_answer_key = {
+                                    **_parsed_emb,
+                                    "source_pages": _ans_pages,
+                                    "raw_txt": _pc_local.build_embedded_answer_txt(
+                                        _parsed_emb["entries"], _parsed_emb.get("sections")
+                                    ),
+                                }
+                            except _ak_local.AnswerKeyError as _emb_exc:
+                                embedded_answer_key = {
+                                    "entries": [],
+                                    "source_pages": _ans_pages,
+                                    "raw_txt": b"",
+                                    "error": {"code": _emb_exc.code, "detail": _emb_exc.detail},
+                                }
+                        page_rows = {pno: rows for pno, rows in page_rows.items() if pno in _paper_pages}
+
+                (raw_items, quality, strategy, attempts,
+                 dropped_meta) = _segment_document(
+                    all_lines=seg_all_lines, page_of=seg_page_of, meta=seg_meta,
+                    pages=pages, scope=scope, org_id=org_id, user=user,
+                    progress_cb=_tick,
+                )
         # ★ 切题阶段到此为止：`pages` 是**确定总数**（页数抽取时就定了），
         #   所以这一格可以给百分比；题数要等切完才知道，不给。
         _tick(STAGE_SEGMENT, pages, pages)
@@ -1926,7 +2361,37 @@ def start_batch(
             }
             logger.warning("答案文件解析失败 batch=%s code=%s：%s",
                            batch.id if batch else "-", exc.code, exc.detail)
-    # ★ 没传答案文件时 `answer_match` 保持 `None` —— 界面据它决定
+    elif embedded_answer_key and purpose != PURPOSE_MANUAL:
+        src_pages = list(embedded_answer_key.get("source_pages") or [])
+        base_stem = filename.rsplit(".", 1)[0] if "." in (filename or "") else (filename or "paper")
+        emb_name = f"{base_stem}_内嵌参考答案.txt"
+        if embedded_answer_key.get("entries"):
+            emb_bytes = bytes(embedded_answer_key.get("raw_txt") or b"")
+            if emb_bytes:
+                answer_asset_id = _archive_source(
+                    org_id=org_id, user=user, filename=emb_name,
+                    data=emb_bytes, warnings=answer_warnings)
+            answer_match = answerkey.match_items(
+                raw_items,
+                embedded_answer_key,
+                asset_id=answer_asset_id,
+                filename=emb_name,
+                source_type="EMBEDDED_ANSWER_PAGES",
+                embedded=True,
+                source_pages=src_pages,
+            )
+        elif embedded_answer_key.get("error"):
+            answer_match = {
+                "file": {
+                    "asset_id": None,
+                    "filename": emb_name,
+                    "source_type": "EMBEDDED_ANSWER_PAGES",
+                    "embedded": True,
+                    "source_pages": src_pages,
+                },
+                "error": embedded_answer_key["error"],
+            }
+    # ★ 没传答案文件且无内嵌答案页时 `answer_match` 保持 `None` —— 界面据它决定
     #   **整行不渲染**（不是渲染 0/0，见模型字段注释）。
 
     _tick(STAGE_SAVE, 0, len(raw_items))
@@ -1994,6 +2459,8 @@ def start_batch(
                 },
                 # ★ 扫描件/拍照：页面上要提示「校对要更仔细」
                 "ocr": bool(meta.get("ocr")),
+                # ★ 页面级角色分类（试卷 / 答题卡 / 参考答案）
+                "page_roles": page_roles_report,
             },
             # ★★ D2（2026-11-01）：批次头只收**批次级 + 页级**。
             #   逐题的 `NO_ANSWER_Q7` / `OPTION_COUNT_ANOMALY_Q15` 已经由
@@ -2066,6 +2533,7 @@ def start_batch(
                     raw_segment=raw_items[i - 1],
                     status=IngestItemStatus.PENDING,
                     source_ref={
+                        **(raw_items[i - 1].get("source_ref") or {}),
                         "page": raw_items[i - 1].get("page") or 1,
                         # ★ E 组：没有定位的 item 也写空列表，明确「算过、没有」，
                         #   而不是让 `get()` 返回 None 被当成「存量老批次」。
@@ -2092,7 +2560,24 @@ def start_batch(
 
     # ★ 页表：行 + bbox 落库，框选才能"吸附"，也不必每次重跑 OCR。
     #   `asset` 留空 —— 页图按需渲染（见 `pages.ensure_page_asset`）。
-    if page_rows:
+    # ★ 页表：横版双栏拆页或视觉管线已产出单栏页图时，以 vision_pages_meta 为唯一事实源，
+    #   确保 IngestPage 与 item.page / bbox_px / stem_bbox 完全同源对齐。
+    if vision_pages_meta and (len(vision_pages_meta) != len(page_rows) or any(vp.get("asset_id") for vp in vision_pages_meta)):
+        with transaction.atomic():
+            IngestPage.objects.bulk_create([
+                IngestPage(
+                    batch=batch,
+                    page_no=int(vp["page_no"]),
+                    asset_id=vp.get("asset_id"),
+                    lines=vp.get("lines") or [],
+                    symbols=[],
+                    dpi=int(vp.get("dpi") or OCR_DPI),
+                    width=int(vp.get("width") or 0),
+                    height=int(vp.get("height") or 0),
+                )
+                for vp in sorted(vision_pages_meta, key=lambda x: int(x["page_no"]))
+            ])
+    elif page_rows:
         # ★★ 行内符号（P5）：与行表**同一次**落库。只活在
         #   `extract_lines` 的返回值里，落库之后再没有第二处拿得到
         #   「这个符号在哪一页的哪个位置」——不落，老师就永远看不到
@@ -2105,9 +2590,20 @@ def start_batch(
                 IngestPage(
                     batch=batch, page_no=no, lines=rows,
                     symbols=page_symbols.get(no) or [],
-                    dpi=OCR_DPI, width=0, height=0,
+                    dpi=OCR_DPI,
+                    width=(vision_page_sizes.get(no) or (0, 0))[0],
+                    height=(vision_page_sizes.get(no) or (0, 0))[1],
                 )
                 for no, rows in sorted(page_rows.items())
+            ])
+    elif vision_page_sizes:
+        with transaction.atomic():
+            IngestPage.objects.bulk_create([
+                IngestPage(
+                    batch=batch, page_no=no, lines=[],
+                    symbols=[], dpi=OCR_DPI, width=wh[0], height=wh[1],
+                )
+                for no, wh in sorted(vision_page_sizes.items())
             ])
 
     # ══════════════════════════════════════════════════════════
@@ -3888,6 +4384,7 @@ def _bind_figures(
     # ★ 收尾补发最后一页：循环里只在「换页时」补上一页，
     #   不补这一发，界面上就永远差最后一页（例：11 页停在 10/11）。
     _page_done(_last_page)
+    attach_reading_group_shared_figures(raw_items)
 
 
 def _attach_figures(
@@ -3906,9 +4403,11 @@ def _attach_figures(
       就是从这里读出来的。丢了这一行，老师调完大小、入库、组卷、导出，
       尺寸会**悄悄回到 100%**，全程不报错。
     """
+    from apps.common.constants import FigureConfirmMethod, FigureReviewStatus
     from apps.media.services import MediaService
     from apps.questionbank.models import QuestionImage
 
+    now = timezone.now()
     for i, f in enumerate(figures, 1):
         asset_id = f.get("asset_id")
         if not asset_id:
@@ -3920,14 +4419,24 @@ def _attach_figures(
             scale = 1.0
         if abs(scale - 1.0) > 1e-6:
             ref["display_scale"] = scale
+        is_confirmed = bool(f.get("confirmed_at") or f.get("confirmed"))
         try:
             QuestionImage.objects.create(
                 org_id=org_id, question=question, asset_id=asset_id,
                 # ★ 选项图片按字母挂到 OPTION_A..D；没字母挂题干
                 attach_point=f.get("attach_point") or "STEM",
                 seq_in_question=i,
-                src_path="PDF_OBJECT",
+                src_path="VISION_BOX" if f.get("binding_method") == "VISION_BOX" else "PDF_OBJECT",
                 source_ref=ref,
+                review_status=(
+                    FigureReviewStatus.CONFIRMED
+                    if is_confirmed
+                    else FigureReviewStatus.PENDING
+                ),
+                confirm_method=(
+                    FigureConfirmMethod.CLICK if is_confirmed else ""
+                ),
+                confirmed_at=now if is_confirmed else None,
             )
             MediaService.attach(org_id=org_id, asset_id=asset_id)
         except Exception as exc:  # noqa: BLE001
@@ -4016,7 +4525,7 @@ def derive_multi_answer(subs: Any) -> tuple[list[dict[str, Any]], dict]:
 
 _EDITABLE = {
     "stem_text", "options", "answer", "explanation",
-    "qtype", "node_id", "difficulty", "review_note",
+    "qtype", "node_id", "difficulty", "option_layout", "figure_layout", "review_note",
     # ★ 整题的小问（2026-11-07）：校对页要能逐问改题干/题型/答案/分值
     "sub_questions",
 }
@@ -4058,7 +4567,12 @@ def update_item(
         #   界面看着已清空，**库里还是旧值** —— 下次确认就把题挂回旧知识点。
         if patch[k] is None and k not in _NULLABLE:
             continue
-        raw[k] = patch[k]
+        val = patch[k]
+        if k in ("stem_text", "explanation", "answer_raw") and isinstance(val, str):
+            from apps.questionbank.explain_service import repair_broken_latex
+
+            val = repair_broken_latex(val)
+        raw[k] = val
         changed.append(k)
 
     # ★★ 知识点必须落在**本批次的科目范围**内（2026-11-15 · 多选科目）。
@@ -4098,6 +4612,36 @@ def update_item(
             raw["difficulty_source"] = "MANUAL"
         if "difficulty_source" not in changed:
             changed.append("difficulty_source")
+
+    if "shared_material_text" in patch and isinstance(patch.get("shared_material_text"), str):
+        new_mat = patch["shared_material_text"].strip()
+        sm = dict(raw.get("shared_material") or {})
+        old_start = sm.get("start")
+        old_end = sm.get("end")
+        old_source_seq = sm.get("source_seq")
+        sm["text"] = new_mat
+        if not sm.get("prompt") or sm.get("prompt") != new_mat:
+            sm["prompt"] = new_mat
+        raw["shared_material"] = sm
+        changed.append("shared_material")
+        # 同步同组关联小题的共用资料文本（单一事实源）
+        sibling_qs = IngestItem.objects.filter(batch=item.batch).exclude(pk=item.pk)
+        for sib in sibling_qs:
+            s_raw = dict(sib.raw_segment or {})
+            s_sm = s_raw.get("shared_material")
+            if not isinstance(s_sm, dict):
+                continue
+            same_group = (
+                (old_start is not None and old_end is not None and s_sm.get("start") == old_start and s_sm.get("end") == old_end)
+                or (old_source_seq is not None and s_sm.get("source_seq") == old_source_seq)
+            )
+            if same_group:
+                s_sm = dict(s_sm)
+                s_sm["text"] = new_mat
+                s_sm["prompt"] = new_mat
+                s_raw["shared_material"] = s_sm
+                sib.raw_segment = s_raw
+                sib.save(update_fields=["raw_segment"])
 
     # ★ 选项与答案合并后的一致性兜底：
     #   · 判断题永远有 A=正确 / B=错误 两个选项（前端可直接点选）
@@ -4143,8 +4687,16 @@ def update_item(
             raw["answer_source"] = "MANUAL"
         base = [w for w in (raw.get("warnings") or [])
                 if not w.startswith(
-                    ("ANSWER_MISSING", "ANSWER_UNPARSED", "ANSWER_MULTI"))]
+                    ("ANSWER_MISSING", "ANSWER_UNPARSED", "ANSWER_MULTI",
+                     "NO_ANSWER", "AI_SUGGESTED_ANSWER", "AI_ANSWER_CONFLICT"))]
         raw["warnings"] = list(dict.fromkeys(base + warns))
+        if raw.get("answer_source") == "MANUAL":
+            rev = raw.get("ai_review")
+            if isinstance(rev, dict) and rev.get("status") in ("CONFLICT", "EXISTING_CONFLICT"):
+                rev = dict(rev)
+                rev["status"] = "RESOLVED"
+                rev["resolved_by"] = "manual"
+                raw["ai_review"] = rev
         changed.append("answer")
 
     # ── 整题：小问归一 + 父题答案**派生**（2026-11-07）──
@@ -5273,6 +5825,7 @@ def attach_figures(
     figures: list[dict[str, Any]],
     family: dict[str, Any] | None = None,
     replace_index: int | None = None,
+    replace_by_attach_point: bool = False,
 ) -> dict[str, Any]:
     """把**新裁出来的**图追加/替换到某题的挂载点（题干 / OPTION_A~D）。
 
@@ -5400,6 +5953,19 @@ def attach_figures(
                     blk["asset_id"] = aid
         replaced = True
     else:
+        if replace_by_attach_point:
+            target_points = {p for _aid, p, _src in wanted}
+            kept: list[dict[str, Any]] = []
+            for old in figs:
+                old_pt = str(old.get("attach_point") or "").upper()
+                if old_pt in target_points:
+                    old_aid = int(old.get("asset_id") or 0)
+                    if old.get("ref_attached") and old_aid and old_aid not in asset_ids:
+                        _release_asset_ref(org_id=org_id, asset_id=old_aid)
+                else:
+                    kept.append(old)
+            figs = kept
+            by_asset = {f.get("asset_id"): f for f in figs if f.get("asset_id")}
         for aid, point, src in wanted:
             if aid in by_asset:
                 by_asset[aid].update({
@@ -5610,11 +6176,13 @@ def list_batches(
 
     status_rank = Case(
         When(status=IngestBatchStatus.PARSING, then=0),
-        When(status=IngestBatchStatus.REVIEWING, then=1),
-        When(status=IngestBatchStatus.SEGMENTED, then=2),
-        When(status=IngestBatchStatus.UPLOADED, then=3),
-        When(status=IngestBatchStatus.FAILED, then=4),
-        default=5,
+        When(
+            status__in=(IngestBatchStatus.REVIEWING, IngestBatchStatus.SEGMENTED),
+            then=1,
+        ),
+        When(status=IngestBatchStatus.UPLOADED, then=2),
+        When(status=IngestBatchStatus.FAILED, then=3),
+        default=4,
         output_field=IntegerField(),
     )
     qs = IngestBatch.objects.for_org(org_id).filter(purpose=purpose)
@@ -5884,6 +6452,25 @@ def serialize_item(item: IngestItem) -> dict[str, Any]:
                 .values_list("page_no", "dpi")
             )
         figs = _derive_bbox_px(figs, dpi_by_page)
+    from apps.ingest.clean_gate import evaluate_item_health
+    from apps.questionbank.explain_service import repair_broken_latex
+
+    ai_review_raw = raw.get("ai_review")
+    ai_review_out = None
+    if isinstance(ai_review_raw, dict):
+        ai_review_out = dict(ai_review_raw)
+        if isinstance(ai_review_raw.get("models"), list):
+            ai_review_out["models"] = [
+                {
+                    **m,
+                    "explanation": repair_broken_latex(str(m.get("explanation") or "")),
+                    "answer": repair_broken_latex(str(m.get("answer") or "")),
+                }
+                if isinstance(m, dict) else m
+                for m in ai_review_raw["models"]
+            ]
+
+    sr = item.source_ref or {}
     return {
         "id": item.id,
         "seq": item.seq,
@@ -5896,10 +6483,13 @@ def serialize_item(item: IngestItem) -> dict[str, Any]:
         #   ★ 单位与 `figures[].bbox_px` 同一口径（200dpi 页图 px）。
         #   ★ 取不到时是 `null` —— 前端必须显式降级并说出来，
         #     不许拿「第 1 页」假装定位过了。
-        "bbox_px": _fig_bbox_px(raw.get("bbox")),
+        "bbox_px": sr.get("bbox_px") or raw.get("bbox_px") or _fig_bbox_px(raw.get("bbox")),
+        "stem_bbox": raw.get("stem_bbox") or sr.get("stem_bbox"),
+        "node_confidence": raw.get("node_confidence"),
+        "health": evaluate_item_health(item),
         "qtype": raw.get("qtype") or "",
         "options": raw.get("options") or [],
-        "answer_raw": raw.get("answer_raw") or "",
+        "answer_raw": repair_broken_latex(str(raw.get("answer_raw") or "")),
         "answer": raw.get("answer"),
         # ★★ 答案来源（2026-11-09）：`PAPER` 卷面自带 / `ANSWER_FILE` 答案册 /
         #   `AI` AI 建议 / `MANUAL` 老师手改 / `""` 存量批次（没有这个概念）。
@@ -5909,13 +6499,18 @@ def serialize_item(item: IngestItem) -> dict[str, Any]:
         # 答案册这一题的命中明细：`{orig_no, section_index, aligned_by, text,
         # agree, conflict:{paper,file}}`。冲突时前端并列显示两个值。
         "answer_file": raw.get("answer_file"),
-        "explanation": raw.get("explanation") or "",
+        "explanation": repair_broken_latex(str(raw.get("explanation") or "")),
         "group_title": raw.get("group_title") or "",
+        "group_shared_figure": raw.get("group_shared_figure"),
+        "shared_material": raw.get("shared_material"),
         "node_id": raw.get("node_id"),
         "difficulty": raw.get("difficulty"),
+        "option_layout": raw.get("option_layout") or "",
+        "figure_layout": raw.get("figure_layout") or "",
         "figures": figs,
         # ★ AI 建议（答案解析/知识点/难度）：页面上要高亮「AI 建议」
         "ai_suggestions": raw.get("ai_suggestions") or {},
+        "ai_review": ai_review_out,
         # ★ 配图归属方法（CAPTION / OPTION_POS / SEQUENCE / MANUAL）
         "figure_binding": raw.get("figure_binding") or {},
         # ★ C1：自动拆分记录（撤销靠它，不靠「原图还在」—— 原图已被移除）
@@ -6457,6 +7052,12 @@ def apply_batch(
     user,
     batch_id: int,
     explain_missing: bool = True,
+    target_collection_id: int | None = None,
+    auto_create_collection_name: str = "",
+    default_tags: list[str] | None = None,
+    auto_approve: bool | None = None,
+    partial: bool = False,
+    exam_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """把**已确认**的题写进题库。
 
@@ -6478,6 +7079,50 @@ def apply_batch(
     if batch.status == IngestBatchStatus.COMPLETED:
         raise ZfError(ErrorCode.COMMON_VALIDATION_ERROR,
                       detail="该批次已入库，不能重复提交")
+
+    if exam_meta is not None:
+        merged_meta = dict(batch.exam_meta or {})
+        merged_meta.update(exam_meta)
+        batch.exam_meta = merged_meta
+        batch.save(update_fields=["exam_meta"])
+
+    effective_exam_meta = dict(batch.exam_meta or {})
+    if effective_exam_meta.get("enabled") and str(effective_exam_meta.get("mode") or "BOTH") == "EXAM_ONLY":
+        from apps.exam.services import ExamPaperService
+
+        exam_backup = ExamPaperService.backup_from_ingest_batch(
+            org_id=org_id,
+            batch_id=batch.id,
+            user=user,
+            exam_meta=effective_exam_meta,
+            only_confirmed=True,
+        )
+        batch.status = IngestBatchStatus.COMPLETED
+        batch.completed_at = timezone.now()
+        batch.parse_log = {
+            **(batch.parse_log or {}),
+            "exam_backup": exam_backup,
+        }
+        batch.save(update_fields=["status", "completed_at", "parse_log"])
+        return {
+            "batch_id": batch.id,
+            "requested": batch.items.count(),
+            "created": 0,
+            "skipped": 0,
+            "failed": 0,
+            "explained": 0,
+            "created_items": [],
+            "skipped_items": [],
+            "failed_items": [],
+            "collection": None,
+            "status": batch.status,
+            "can_finalize": True,
+            "blocking": {},
+            "counts": {},
+            "mode": "EXAM_ONLY",
+            "exam_backup": exam_backup,
+            "exam_backup_error": "",
+        }
 
     created: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -6512,6 +7157,16 @@ def apply_batch(
             ai_busy = False
 
     from apps.knowledge.models import KnowledgeNode
+    from apps.questionbank.collections import normalize_tags
+
+    effective_tags = normalize_tags(
+        default_tags if default_tags is not None else (batch.default_tags or [])
+    )
+    effective_auto_approve = (
+        bool(auto_approve)
+        if auto_approve is not None
+        else bool(getattr(batch, "auto_approve", True))
+    )
 
     items = list(batch.items.order_by("seq"))
 
@@ -6597,6 +7252,28 @@ def apply_batch(
         #   小题变成独立题目进了组卷池、题量虚高、上下关联被拆散。
         #   现在整题是**一条** `Question`，小问在 `sub_questions` 里。
         subs = list(raw.get("sub_questions") or []) if kind == "multi" else []
+        opts_payload = list(raw.get("options") or [])
+        if raw.get("qtype") in ("SINGLE_CHOICE", "MULTIPLE_CHOICE"):
+            opt_by_lbl = {
+                str(o.get("label") or "").strip().upper(): dict(o)
+                for o in opts_payload
+                if str(o.get("label") or "").strip()
+            }
+            for f in (raw.get("figures") or []):
+                pt = str((f or {}).get("attach_point") or "").strip().upper()
+                if pt.startswith("OPTION_") and len(pt) == 8:
+                    lbl = pt[7:]
+                    if lbl not in opt_by_lbl:
+                        opt_by_lbl[lbl] = {"label": lbl, "content_text": ""}
+            if opt_by_lbl:
+                opts_payload = [opt_by_lbl[k] for k in sorted(opt_by_lbl.keys())]
+
+        stem_for_create = raw.get("stem_text") or ""
+        if kind == "single":
+            sm_obj = raw.get("shared_material")
+            mat_txt = (sm_obj.get("text") or sm_obj.get("prompt") or "").strip() if isinstance(sm_obj, dict) else ""
+            if mat_txt and mat_txt not in stem_for_create:
+                stem_for_create = f"{mat_txt}\n\n{stem_for_create}".strip()
 
         try:
             q = QuestionService.create_question(
@@ -6604,9 +7281,9 @@ def apply_batch(
                 course_id=task.course_id,
                 task_id=task.id,
                 question_type=raw["qtype"],
-                stem_text=raw.get("stem_text") or "",
+                stem_text=stem_for_create,
                 answer=answer,
-                options=raw.get("options") or [],
+                options=opts_payload,
                 node_ids=[node.id],
                 explanation=raw.get("explanation") or "",
                 # ★ 难度由老师在审核页逐题确认（2026-10-17 口径），
@@ -6618,9 +7295,11 @@ def apply_batch(
                 #   `update_item()` 在老师手改难度时已把它改回 MANUAL。
                 difficulty_source=raw.get("difficulty_source") or None,
                 created_by_id=user.id,
-                # ★ 老师已逐题确认过，直接 APPROVED 才能被组卷抽中；
-                #   仍留 DRAFT 会让「导入了却抽不到」，那是静默失效。
-                status="APPROVED",
+                # ★ 老师已逐题确认过，默认直接 APPROVED 才能被组卷抽中；
+                status="APPROVED" if effective_auto_approve else "DRAFT",
+                tags=effective_tags,
+                option_layout=str(raw.get("option_layout") or ""),
+                figure_layout=str(raw.get("figure_layout") or ""),
                 check_duplicate=True,
                 # ★ 整题的小问（独立题为空）：`sub_count` 由服务层按 len 算
                 sub_questions=subs,
@@ -6703,19 +7382,58 @@ def apply_batch(
     #   理由见 `can_finalize_ingest_batch` 的文档：配图未确认的题入库后
     #   会被 `usable_for_paper()` 排除，**永久不可组卷**，
     #   而批次标了完成，老师不会再回来处理它们。
-    batch.confirmed_count = len(created)
+    batch.confirmed_count = (
+        IngestItem.objects.filter(batch_id=batch.id, question__isnull=False).count()
+    )
     gate = can_finalize_ingest_batch(org_id=org_id, batch_id=batch.id)
-    if gate["can_finalize"]:
+    if gate["can_finalize"] and not partial:
         batch.status = IngestBatchStatus.COMPLETED
         batch.completed_at = timezone.now()
     else:
-        # ★ 停在「校对中」而不是「失败」：活没干完但也没出错，
-        #   老师需要接着确认那些配图。判成失败会让它进错误队列，
-        #   而错误队列里的东西没人当待办看。
         batch.status = IngestBatchStatus.REVIEWING
         batch.completed_at = None
+
+    # ── 自动归入个人题夹 ──
+    collection_info: dict[str, Any] | None = None
+    created_qids = [c["question_id"] for c in created if c.get("question_id")]
+    col_id = target_collection_id or getattr(batch, "target_collection_id", None)
+    if created_qids:
+        from apps.questionbank.collections import QuestionCollectionService
+
+        if col_id:
+            QuestionCollectionService.add_questions(org_id, user, col_id, created_qids)
+            col_obj = QuestionCollectionService.get_writable(org_id, user, col_id)
+            collection_info = {"id": col_obj.id, "name": col_obj.name}
+        elif (auto_create_collection_name or "").strip():
+            col_res = QuestionCollectionService.create(
+                org_id,
+                user,
+                name=auto_create_collection_name.strip()[:80],
+                tags=effective_tags,
+                question_ids=created_qids,
+            )
+            batch.target_collection_id = col_res["id"]
+            collection_info = {"id": col_res["id"], "name": col_res["name"]}
+    exam_backup: dict[str, Any] | None = None
+    exam_backup_error = ""
+    if effective_exam_meta.get("enabled"):
+        from apps.exam.services import ExamPaperService
+
+        try:
+            exam_backup = ExamPaperService.backup_from_ingest_batch(
+                org_id=org_id,
+                batch_id=batch.id,
+                user=user,
+                exam_meta=effective_exam_meta,
+                only_confirmed=True,
+            )
+        except ZfError as exc:
+            exam_backup_error = str(exc.detail)
+
     batch.parse_log = {
         **(batch.parse_log or {}),
+        **({"exam_backup": exam_backup} if exam_backup else {}),
+        **({"exam_backup_error": exam_backup_error} if exam_backup_error else {}),
         "apply": {
             "created": len(created),
             "skipped": len(skipped),
@@ -6747,8 +7465,10 @@ def apply_batch(
         #   「为什么没完成」要能直接看到，不能只留一句「还差 3 条」。
         "gate": gate,
     }
-    batch.save(update_fields=["status", "confirmed_count",
-                              "completed_at", "parse_log"])
+    update_fields = ["status", "confirmed_count", "completed_at", "parse_log"]
+    if batch.target_collection_id:
+        update_fields.append("target_collection")
+    batch.save(update_fields=update_fields)
 
     return {
         "batch_id": batch.id,
@@ -6760,9 +7480,13 @@ def apply_batch(
         "created_items": created,
         "skipped_items": skipped,
         "failed_items": failed,
+        "collection": collection_info,
         # ★ 前端据此决定是「入库完成」还是「入库了但还有配图要确认」
         "status": batch.status,
         "can_finalize": gate["can_finalize"],
         "blocking": gate["blocking"],
         "counts": gate["counts"],
+        "mode": str(effective_exam_meta.get("mode") or "BOTH") if effective_exam_meta.get("enabled") else "BANK_ONLY",
+        "exam_backup": exam_backup,
+        "exam_backup_error": exam_backup_error,
     }

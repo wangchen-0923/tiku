@@ -32,6 +32,11 @@ import { downloadBlob } from '@/api/sheet'
 import { useAssignmentStore } from '@/stores/assignment'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
+import StatusTag from '@/components/ui/StatusTag.vue'
+import HeatCell from '@/components/viz/HeatCell.vue'
+import LineChart from '@/components/viz/LineChart.vue'
+import Sparkline from '@/components/viz/Sparkline.vue'
+import { parseWatchTrendValues, type LinePointInput } from '@/components/viz/vizMath'
 
 const route = useRoute()
 const router = useRouter()
@@ -54,27 +59,8 @@ const tags = ref<A.ErrorTagRow[]>([])
  *   「AI 准确率」就变成了既成事实，而没有人核对过它。
  */
 const pend = ref<ET.ErrorTagCandidates | null>(null)
-const pendLoading = ref(false)
-/** 批量判定的 loading（一次最多 60 条，可能几十秒）。 */
-const judging = ref(false)
-/** 正在提交确认的那条（禁用它的按钮，避免连点两次确认两个不同结论）。 */
-const busyId = ref<number | null>(null)
-/** 改判对话框。`null` = 关着。 */
-const fix = ref<{
-  row: ET.ErrorTagCandidate
-  tags: string[]
-  /** 老师的备注。★ 别与 `row.note`（AI 的依据）混用 —— 同名不同义。 */
-  remark: string
-} | null>(null)
 const dist = ref<A.Distribution | null>(null)
-/**
- * 评分明细（只用来算卷面满分，不在界面上展示）。
- *
- * ★ 学情页不需要展示逐题评分——那是批改工作台的职责。
- *   但直方图的档宽需要卷面满分，而 `max_score` 只在评分记录里。
- */
 const allScores = ref<G.ScoreRow[]>([])
-/** ★ 试卷测量指标（难度 / 区分度 / 信度 / 内容效度） */
 const measure = ref<A.MeasurementReport | null>(null)
 const loading = ref(false)
 const error = ref('')
@@ -154,40 +140,18 @@ function deltaText(d: number): string {
  *   之前用 1000 宽 + `preserveAspectRatio="none"`，文字被横向拉宽 1.4 倍，
  *   「67%」这种数字明显变形 —— 而变形在缩略图上很难发现。
  */
-const ovW = 1400
-const ovH = 130
-const ovPadL = 44
-const ovPadR = 20
-const ovPadT = 16
-
 /** 只画**有成绩**的考试：没录分的那场没有点，不是 0 分 */
 const ovExams = computed(() =>
   (ex.value?.exams ?? []).filter((e) => e.mean_rate !== null),
 )
 
-const ovPoints = computed(() => {
-  const list = ovExams.value
-  if (!list.length) return []
-  const step = list.length > 1
-    ? (ovW - ovPadL - ovPadR) / (list.length - 1)
-    : 0
-  return list.map((e, i) => ({
-    x: ovPadL + step * i,
-    y: ovPadT + (ovH - ovPadT) * (1 - (e.mean_rate as number)),
-    label: `${Math.round((e.mean_rate as number) * 100)}%`,
-    date: e.date.slice(5),
-    current: e.is_current,
-  }))
-})
-
-const ovLine = computed(() =>
-  ovPoints.value.map((p) => `${p.x},${p.y}`).join(' '),
-)
-
-const ovGrid = computed(() =>
-  [0, 50, 100].map((v) => ({
-    v,
-    y: ovPadT + (ovH - ovPadT) * (1 - v / 100),
+const ovChartData = computed<LinePointInput[]>(() =>
+  (ex.value?.exams ?? []).map((e) => ({
+    key: e.assignment_id,
+    label: e.date.slice(5),
+    value: e.mean_rate !== null ? Math.round(e.mean_rate * 100) : null,
+    meta: e.title,
+    active: e.is_current,
   })),
 )
 
@@ -228,6 +192,9 @@ const detailLoading = ref(false)
  *   而这里的数据就来自真实的评分记录，自洽。
  */
 const fullScore = computed(() => {
+  if (measure.value?.full_score && measure.value.full_score > 0) {
+    return measure.value.full_score
+  }
   const seen = new Map<number, number>()
   for (const r of allScores.value) {
     seen.set(r.paper_item_id, Number(r.max_score || 0))
@@ -277,18 +244,17 @@ const cellMap = computed(() => {
   return m
 })
 
-function bandClass(
+function bandOf(
   nodeId: number,
   sid: number,
-): string {
+): 'unknown' | 'bad' | 'weak' | 'mid' | 'good' | 'none' {
   const c = cellMap.value.get(`${nodeId}@${sid}`)
-  if (!c) return 'cell cell--none'
-  const b = A.masteryBand(
+  if (!c) return 'none'
+  return A.masteryBand(
     c.mastery,
     c.confidence,
     heat.value?.min_confidence ?? 0.5,
   )
-  return `cell cell--${b}`
 }
 
 const heatCursor = ref({ row: 0, col: 0 })
@@ -471,106 +437,11 @@ async function load(): Promise<void> {
 }
 
 async function loadPending(): Promise<void> {
-  pendLoading.value = true
   try {
-    pend.value = await ET.listCandidates(id.value)
+    pend.value = await ET.listCandidates(id.value, 1)
   } catch {
-    // ★ 清单失败**不污染整页**：正式统计是主体，线索是附加信息。
-    //   把 `error` 覆盖成「加载失败」会让老师以为连成绩都没了。
     pend.value = null
-  } finally {
-    pendLoading.value = false
   }
-}
-
-/** 只重取错因分布（确认后调用，不重跑整页）。 */
-async function refreshTags(): Promise<void> {
-  try {
-    tags.value = await A.getErrorTags({ assignmentId: id.value })
-  } catch {
-    // 静默：确认本身已成功，统计刷新失败下次进页面会自愈。
-  }
-}
-
-/**
- * 让模型判一批。
- *
- * ★ `queued=true` 时**不能**显示「已判定 N 条」—— 后端那时根本没跑完，
- *   它刻意不返回假汇总。假汇总的表现是「已判定 0 条」，老师会以为
- *   全部失败而重跑一次（又花一遍钱）。
- */
-async function runJudge(): Promise<void> {
-  judging.value = true
-  try {
-    const r = await ET.judgeBatch(id.value, { limit: 30 })
-    if (r.queued) {
-      ElMessage.success(
-        `已提交 ${r.candidates} 条错因判定，可以关闭页面；` +
-        '稍后在任务进度里查看结果',
-      )
-    } else if (r.summary) {
-      const s = r.summary
-      ElMessage.success(
-        `判出 ${s.judged} 条线索 · ${s.skipped} 条无需判定 · ` +
-        `${s.no_tag} 条信息不足。这些都还没进统计，请核对`,
-      )
-    } else {
-      ElMessage.info('没有需要判定的题（可能都已确认，或没有答错的题）')
-    }
-    await loadPending()
-  } catch (e) {
-    ElMessage.warning(e instanceof Error ? e.message : '判定失败')
-  } finally {
-    judging.value = false
-  }
-}
-
-/**
- * 老师确认 —— 唯一的入统计入口。
- *
- * ★ `tagsArr=[]` 是合法输入（「我看过了，不属于这六类」），
- *   与「还没人看」必须区分：前者清掉 AI 线索，后者留着。
- */
-async function confirmOne(
-  row: ET.ErrorTagCandidate,
-  tagsArr: string[],
-  note = '',
-): Promise<boolean> {
-  busyId.value = row.score_result_id
-  try {
-    const r = await ET.confirmTags(row.score_result_id, tagsArr, note)
-    ElMessage.success(
-      r.confirmed_tags.length
-        ? `已确认 ${r.confirmed_tags.length} 个错因，已计入统计`
-        : '已确认不属于六类错因，未计入统计',
-    )
-    // ★ 确认后**两张表都要刷**：正式统计多一行、线索少一行。
-    //   只刷一张，老师会看到「线索消失了但统计没变」而以为丢数据。
-    await Promise.all([loadPending(), refreshTags()])
-    return true
-  } catch (e) {
-    ElMessage.warning(e instanceof Error ? e.message : '确认失败')
-    return false
-  } finally {
-    busyId.value = null
-  }
-}
-
-/** 打开改判对话框。默认勾上 AI 的原判，改哪个就取消哪个。 */
-function openFix(row: ET.ErrorTagCandidate): void {
-  fix.value = { row, tags: [row.tag], remark: '' }
-}
-
-function closeFix(): void {
-  fix.value = null
-}
-
-async function submitFix(): Promise<void> {
-  if (!fix.value) return
-  const f = fix.value
-  const ok = await confirmOne(f.row, f.tags, f.remark)
-  // 失败就留着对话框，别让老师重填一遍
-  if (ok) fix.value = null
 }
 
 /**
@@ -609,48 +480,42 @@ watch(id, (nid) => {
   if (nid) void loadAll()
 })
 
+async function loadQuestionErrors(): Promise<void> {
+  try {
+    errors.value = await A.getQuestionErrors({
+      assignmentId: id.value,
+      minAnswered: minAnswered.value,
+    })
+  } catch (e) {
+    ElMessage.warning(e instanceof Error ? e.message : '加载高频错题失败')
+  }
+}
+
+function nodeNameOf(nodeId: number | null): string {
+  if (!nodeId) return '全卷'
+  const found = heat.value?.nodes.find((n) => n.id === nodeId)
+  return found ? (found.name || found.code) : `#${nodeId}`
+}
+
 async function pick(sid: number): Promise<void> {
   picked.value = sid
   await loadDetail(sid)
-}
-
-function onHeaderCommand(command: string): void {
-  if (command === 'back') {
-    void router.push({ name: 'AssignmentDetail', params: { id: id.value } })
-  } else if (command === 'refresh') {
-    load()
-  }
 }
 </script>
 
 <template>
   <div v-loading="loading" class="zf-stack">
     <PageHeader>
-      <template #title>学情 · {{ store.detail?.title ?? '' }}</template>
+      <template #title>
+        学情分析<template v-if="store.detail"> · {{ store.detail.title }}</template>
+      </template>
       <template #desc>
-        {{ store.detail?.classroom_name }} · {{ store.detail?.paper_title }}
+        <template v-if="store.detail">
+          {{ [store.detail.classroom_name, store.detail.paper_title].filter(Boolean).join(' · ') }}
+        </template>
       </template>
       <template #actions>
-        <el-dropdown trigger="click" @command="onHeaderCommand">
-          <el-button>更多</el-button>
-          <template #dropdown>
-            <el-dropdown-menu>
-              <el-dropdown-item command="back">返回作业详情</el-dropdown-item>
-              <el-dropdown-item command="refresh">刷新</el-dropdown-item>
-            </el-dropdown-menu>
-          </template>
-        </el-dropdown>
-        <el-button
-          @click="router.push({ name: 'GradingWorkbench', params: { id } })"
-        >
-          去批改
-        </el-button>
-        <el-button
-          type="primary"
-          @click="router.push({ name: 'AssignmentPractice', params: { id } })"
-        >
-          去生成练习
-        </el-button>
+        <el-button :loading="loading" @click="loadAll">刷新</el-button>
       </template>
     </PageHeader>
 
@@ -661,6 +526,26 @@ function onHeaderCommand(command: string): void {
       show-icon
       :title="error"
     />
+
+    <el-alert
+      v-if="pend && pend.count > 0"
+      type="warning"
+      :closable="false"
+      show-icon
+      :title="`还有 ${pend.count} 条 AI 错因线索待核实，核实后将计入正式错因统计`"
+    >
+      <template #default>
+        <el-button
+          size="small"
+          type="warning"
+          plain
+          class="aa-mt-xs"
+          @click="router.push({ name: 'GradingErrorTags', params: { id } })"
+        >
+          去核实错因 ›
+        </el-button>
+      </template>
+    </el-alert>
 
     <!-- ══════════ ★ 页签：总览 / 题目分析（21 文档任务四） ══════════
          分成两页签而不是再加一块卡片：「总览」是**这张卷怎么样**，
@@ -678,8 +563,8 @@ function onHeaderCommand(command: string): void {
         :class="{ on: isOverview }"
         @click="gotoOverview"
       >
-        <span class="excard__t">总览</span>
-        <span class="excard__m">{{ ex.exams.length }} 次 · 放在一起看</span>
+        <span class="excard__t">班级趋势</span>
+        <span class="excard__m">{{ ex.exams.length }} 次</span>
       </button>
       <div class="exstrip">
         <button
@@ -710,89 +595,45 @@ function onHeaderCommand(command: string): void {
       <section class="zf-card">
         <div class="zf-card__head">
           <h2 class="zf-card__title">班级走势</h2>
-          <span class="zf-dim" :style="{ fontSize: 'var(--zf-text-xs)' }">
-            不同卷子满分不同，用得分率比较；与上一次有成绩的考试比
-          </span>
         </div>
-        <div v-if="ovPoints.length < 2" class="zf-dim" :style="{ fontSize: 'var(--zf-text-xs)' }">
-          至少要有 2 次有成绩的考试才能看走势。这个班目前有 {{ ovPoints.length }} 次。
+        <div v-if="ovExams.length < 2" class="zf-dim aa-xs">
+          至少要有 2 次有成绩的考试才能看走势。这个班目前有 {{ ovExams.length }} 次。
         </div>
-        <svg
+        <LineChart
           v-else
-          class="trend"
-          :viewBox="`0 0 ${ovW} ${ovH + 22}`"
-        >
-          <g>
-            <line
-              v-for="g in ovGrid"
-              :key="g.v"
-              :x1="ovPadL"
-              :x2="ovW - ovPadR"
-              :y1="g.y"
-              :y2="g.y"
-              class="trend__grid"
-            />
-            <text
-              v-for="g in ovGrid"
-              :key="'t' + g.v"
-              :x="ovPadL - 6"
-              :y="g.y + 3.5"
-              text-anchor="end"
-              class="trend__axis"
-            >
-              {{ g.v }}
-            </text>
-          </g>
-          <polyline :points="ovLine" class="trend__line" />
-          <circle
-            v-for="(pt, i) in ovPoints"
-            :key="i"
-            :cx="pt.x"
-            :cy="pt.y"
-            :r="pt.current ? 4.5 : 3"
-            :class="pt.current ? 'trend__dot is-cur' : 'trend__dot'"
-          />
-          <text
-            v-for="(pt, i) in ovPoints"
-            :key="'v' + i"
-            :x="pt.x"
-            :y="pt.y - 9"
-            text-anchor="middle"
-            :class="pt.current ? 'trend__val is-cur' : 'trend__val'"
-          >
-            {{ pt.label }}
-          </text>
-          <text
-            v-for="(pt, i) in ovPoints"
-            :key="'d' + i"
-            :x="pt.x"
-            :y="ovH + 14"
-            text-anchor="middle"
-            class="trend__axis"
-          >
-            {{ pt.date }}
-          </text>
-        </svg>
+          :data="ovChartData"
+          :width="1000"
+          :height="156"
+          :domain="[0, 100]"
+          unit="%"
+          @select="(item) => gotoExam(Number(item.key))"
+        />
       </section>
 
       <section class="zf-card">
         <div class="zf-card__head">
           <h2 class="zf-card__title">
             需要关注
-            <span v-if="ex && ex.watch.length" class="zf-dim" :style="{ fontWeight: 400 }">
+            <span v-if="ex && ex.watch.length" class="zf-dim aa-fw-normal">
               {{ ex.watch.length }} 人
             </span>
           </h2>
-          <span class="zf-dim" :style="{ fontSize: 'var(--zf-text-xs)' }">
+          <span class="zf-dim aa-xs">
             只看连续的趋势，单次波动不报
           </span>
         </div>
-        <div v-if="!ex || !ex.watch.length" class="zf-dim" :style="{ fontSize: 'var(--zf-text-sm)' }">
+        <div v-if="!ex || !ex.watch.length" class="zf-dim aa-sm">
           {{ watchEmptyText }}
         </div>
         <div v-for="w in ex?.watch ?? []" :key="w.student_id + w.reason" class="wrow">
-          <span class="wrow__why">{{ w.reason_label }}</span>
+          <StatusTag :tone="w.reason === 'RISE' ? 'success' : 'danger'" variant="soft">
+            {{ w.reason_label }}
+          </StatusTag>
           <span class="wrow__who">{{ w.student_name }}</span>
+          <Sparkline
+            :values="parseWatchTrendValues(w.detail)"
+            :tone="w.reason === 'RISE' ? 'success' : 'danger'"
+          />
           <span
             class="wrow__num"
             :class="w.reason === 'RISE' ? 'up' : 'down'"
@@ -805,9 +646,9 @@ function onHeaderCommand(command: string): void {
 
     <template v-if="!isOverview">
     <el-radio-group v-model="tab" size="small" class="tabbar">
-      <el-radio-button value="overview">总览</el-radio-button>
+      <el-radio-button value="overview">整卷与班情</el-radio-button>
       <el-radio-button value="items">
-        题目分析（{{ itemAnalysis?.items.length ?? 0 }}）
+        逐题分析<template v-if="itemAnalysis">（{{ itemAnalysis.items.length }}）</template>
       </el-radio-button>
     </el-radio-group>
 
@@ -816,7 +657,7 @@ function onHeaderCommand(command: string): void {
     <section class="zf-card">
       <div class="zf-card__head">
         <h2 class="zf-card__title">试卷分析（难度 · 信度 · 效度）</h2>
-        <span class="zf-dim" style="font-size: var(--zf-text-xs)">
+        <span class="zf-dim aa-xs">
           依据 {{ measure?.student_count ?? 0 }} 名有成绩的学生 ·
           {{ measure?.item_count ?? 0 }} 道计分题
         </span>
@@ -888,7 +729,7 @@ function onHeaderCommand(command: string): void {
           :closable="false"
           show-icon
           :title="`有 ${measure?.discrimination_summary.poor_count} 道题区分度低于 0.20 —— 好学生与差学生在这道题上表现差不多，建议复核题目或答案`"
-          style="margin: 12px 0"
+          class="aa-my-sm"
         />
 
         <el-table :data="measure?.items ?? []" size="small" max-height="360">
@@ -929,7 +770,7 @@ function onHeaderCommand(command: string): void {
                 {{ (row.discrimination_high * 100).toFixed(0) }}% /
                 {{ (row.discrimination_low * 100).toFixed(0) }}%
               </span>
-              <span v-else class="zf-dim" style="font-size: var(--zf-text-xs)">
+              <span v-else class="zf-dim aa-xs">
                 {{ row.discrimination_reason || '—' }}
               </span>
             </template>
@@ -942,7 +783,7 @@ function onHeaderCommand(command: string): void {
     <section class="zf-card">
       <div class="zf-card__head">
         <h2 class="zf-card__title">分数分布</h2>
-        <span class="zf-dim" style="font-size: var(--zf-text-xs)">
+        <span class="zf-dim aa-xs">
           {{ dist?.count ?? 0 }} 人有成绩 ·
           平均 {{ (dist?.avg ?? 0).toFixed(1) }}
         </span>
@@ -952,6 +793,7 @@ function onHeaderCommand(command: string): void {
           <div v-for="b in bins" :key="b.label" class="hist__col">
             <div class="hist__wrap">
               <div
+                v-if="b.count > 0"
                 class="hist__bar"
                 :style="{ height: `${(b.count / maxBin) * 100}%` }"
                 :title="`${b.label} 分：${b.count} 人`"
@@ -991,7 +833,9 @@ function onHeaderCommand(command: string): void {
                   v-for="sid in heat.students"
                   :key="sid"
                   class="heat__sh"
+                  :class="{ 'is-picked': picked === sid }"
                   :title="`${noOf(sid)} ${nameOf(sid)}`"
+                  @click="pick(sid)"
                 >
                   <span>{{ nameOf(sid) }}</span>
                 </th>
@@ -1008,11 +852,11 @@ function onHeaderCommand(command: string): void {
                 <td
                   v-for="(sid, colIdx) in heat.students"
                   :key="sid"
+                  :class="{ 'is-picked': picked === sid }"
                 >
-                  <button
-                    type="button"
+                  <HeatCell
                     class="heat__cell"
-                    :class="bandClass(n.id, sid)"
+                    :band="bandOf(n.id, sid)"
                     :title="cellTitle(n.id, sid)"
                     :aria-label="cellTitle(n.id, sid)"
                     :tabindex="heatTabIndex(rowIdx, colIdx)"
@@ -1054,22 +898,21 @@ function onHeaderCommand(command: string): void {
       <div class="zf-card__head">
         <h2 class="zf-card__title">
           个人学情 · {{ nameOf(picked) }}
-          <span class="zf-dim" style="font-size: var(--zf-text-xs)">
+          <span class="zf-dim aa-xs">
             {{ noOf(picked) }}
           </span>
         </h2>
         <!-- ★ 算法版本必须显示：换算法后新旧值不可比 -->
         <span
           v-if="mastery?.calc_version"
-          class="zf-dim"
-          style="font-size: var(--zf-text-xs)"
+          class="zf-dim aa-xs"
         >
           掌握度算法版本 {{ mastery.calc_version }}
         </span>
       </div>
       <div v-loading="detailLoading" class="zf-card__body">
         <div v-if="weak?.items.length">
-          <p class="zf-muted" style="margin: 0 0 10px; font-size: var(--zf-text-sm)">
+          <p class="zf-muted aa-weak-tip">
             薄弱知识点：<b>{{ weak.critical }}</b> 个要补练 ·
             <b>{{ weak.suspected }}</b> 个要再测
           </p>
@@ -1095,11 +938,6 @@ function onHeaderCommand(command: string): void {
               </template>
             </el-table-column>
           </el-table>
-          <p class="zf-dim" style="margin: 10px 0 0; font-size: var(--zf-text-xs)">
-            「要补练」＝ 置信度足够且掌握度低；
-            「要再测」＝ 掌握度低但<b>样本不足</b>，还不能下结论。
-            两者处置方式不同，不要混。
-          </p>
         </div>
         <EmptyState v-else text="该生暂无薄弱知识点（或还没有掌握度数据）" />
       </div>
@@ -1110,7 +948,7 @@ function onHeaderCommand(command: string): void {
       <div class="zf-card__head">
         <h2 class="zf-card__title">高频错题</h2>
         <div class="zf-row">
-          <span class="zf-dim" style="font-size: var(--zf-text-xs)">
+          <span class="zf-dim aa-xs">
             最少作答人数
           </span>
           <el-input-number
@@ -1119,8 +957,8 @@ function onHeaderCommand(command: string): void {
             :max="200"
             size="small"
             controls-position="right"
-            style="width: 108px"
-            @change="load"
+            class="aa-num-w"
+            @change="loadQuestionErrors"
           />
         </div>
       </div>
@@ -1158,10 +996,6 @@ function onHeaderCommand(command: string): void {
           </template>
         </el-table>
         <EmptyState v-else text="还没有错题统计。它随批改自动重算；若刚批改完，点「刷新」。" />
-        <p class="zf-dim" style="margin: 10px 0 0; font-size: var(--zf-text-xs)">
-          干扰项比正确率有用：「80% 的人选了 B」说明这是<b>普遍误解</b>，
-          而不是随机猜错。
-        </p>
       </div>
     </section>
 
@@ -1177,20 +1011,32 @@ function onHeaderCommand(command: string): void {
           <span class="zf-dim" style="font-size: var(--zf-text-xs)">
             正式统计 · {{ tags.length }} 项
           </span>
-          <el-button size="small" :loading="judging" @click="runJudge">
-            让 AI 判一批
+          <el-button
+            v-if="pend && pend.count > 0"
+            size="small"
+            type="warning"
+            plain
+            @click="router.push({ name: 'GradingErrorTags', params: { id } })"
+          >
+            还有 {{ pend.count }} 条 AI 线索待核实 ›
+          </el-button>
+          <el-button
+            v-else
+            size="small"
+            @click="router.push({ name: 'GradingErrorTags', params: { id } })"
+          >
+            错因核实 ›
           </el-button>
         </div>
       </div>
       <div class="zf-card__body">
         <el-table v-if="tags.length" :data="tags" size="small" max-height="300">
           <el-table-column prop="error_tag" label="错因" width="130" />
-          <el-table-column label="知识点" width="110">
+          <el-table-column label="知识点" min-width="140" show-overflow-tooltip>
             <template #default="{ row }">
-              <span v-if="row.knowledge_node_id" class="zf-dim">
-                #{{ row.knowledge_node_id }}
+              <span class="zf-dim">
+                {{ nodeNameOf(row.knowledge_node_id) }}
               </span>
-              <span v-else class="zf-dim">全卷</span>
             </template>
           </el-table-column>
           <el-table-column prop="count" label="次数" width="80" />
@@ -1199,164 +1045,8 @@ function onHeaderCommand(command: string): void {
           </el-table-column>
         </el-table>
         <EmptyState v-else text="还没有已确认的错因" />
-        <!-- ★ 口径必须写在表上。这句话半年前是「只统计空白未答」，
-             现在后端已经能算六类 —— 留着旧说明，老师会以为
-             系统能力只有那么大。 -->
-        <p class="zf-dim" style="margin: 10px 0 0; font-size: var(--zf-text-xs)">
-          本表只含「空白未答」（客观可判定，由系统直接算）与
-          <b>老师确认过</b>的错因。AI 判的线索不计入 ——
-          请到下方「待核实线索」逐条核对，确认后才会出现在这里。
-        </p>
       </div>
     </section>
-
-    <!-- ══════════ 待核实线索（★ AI 判的，未计入任何统计） ══════════ -->
-    <section class="zf-card et-candidates">
-      <div class="zf-card__head">
-        <h2 class="zf-card__title">待核实线索</h2>
-        <div class="zf-row">
-          <el-tag type="warning" size="small" effect="plain">
-            未计入统计
-          </el-tag>
-          <span class="zf-dim" style="font-size: var(--zf-text-xs)">
-            {{ pend?.count ?? 0 }} 条
-          </span>
-        </div>
-      </div>
-      <div v-loading="pendLoading" class="zf-card__body">
-        <el-table
-          v-if="pend?.items.length"
-          :data="pend.items"
-          size="small"
-          max-height="420"
-        >
-          <el-table-column label="题号" width="62">
-            <template #default="{ row }">{{ row.seq ?? '—' }}</template>
-          </el-table-column>
-          <el-table-column prop="student_name" label="学生" width="88" />
-          <el-table-column label="题干" min-width="210">
-            <template #default="{ row }">
-              <span :title="row.stem">{{ row.stem }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="学生答案" width="110">
-            <template #default="{ row }">
-              <b>{{ row.student_answer || '—' }}</b>
-            </template>
-          </el-table-column>
-          <el-table-column label="AI 判断" width="108">
-            <template #default="{ row }">
-              <el-tag size="small" effect="plain">{{ row.tag }}</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="置信度" width="76">
-            <template #default="{ row }">
-              <span class="zf-dim">
-                {{ row.confidence === null ? '—' : G.pct(row.confidence) }}
-              </span>
-            </template>
-          </el-table-column>
-          <el-table-column label="AI 依据" min-width="170">
-            <template #default="{ row }">
-              <span class="zf-dim">{{ row.note || '—' }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="操作" width="186" fixed="right">
-            <template #default="{ row }">
-              <div class="zf-row">
-                <el-button
-                  size="small"
-                  type="primary"
-                  link
-                  :loading="busyId === row.score_result_id"
-                  @click="confirmOne(row, [row.tag])"
-                >
-                  确认
-                </el-button>
-                <el-button size="small" link @click="openFix(row)">
-                  改判
-                </el-button>
-                <el-button
-                  size="small"
-                  link
-                  type="info"
-                  @click="confirmOne(row, [])"
-                >
-                  不是错因
-                </el-button>
-              </div>
-            </template>
-          </el-table-column>
-        </el-table>
-        <EmptyState v-else>
-          没有待核实的线索。
-          <span v-if="judging">AI 正在判定…</span>
-        </EmptyState>
-        <p class="zf-dim" style="margin: 10px 0 0; font-size: var(--zf-text-xs)">
-          这些是系统判断的<b>线索</b>，没有计入任何正式统计。
-          点「确认」才进上表；「改判」会记下 AI 原判（用来算 AI 准确率）；
-          「不是错因」等于「看过了，不属于这六类」，也不会进统计。
-        </p>
-      </div>
-    </section>
-
-    <!-- 改判对话框 -->
-    <el-dialog
-      :model-value="fix !== null"
-      title="核对错因"
-      width="580px"
-      @close="closeFix"
-    >
-      <div v-if="fix" class="zf-stack">
-        <div>
-          <span class="zf-dim">题干：</span>{{ fix.row.stem }}
-        </div>
-        <div>
-          <span class="zf-dim">学生答案：</span>
-          <b>{{ fix.row.student_answer || '（未作答）' }}</b>
-        </div>
-        <div>
-          <span class="zf-dim">AI 判断：</span>
-          {{ fix.row.tag }}（置信度
-          {{ fix.row.confidence === null ? '—' : G.pct(fix.row.confidence) }}）
-        </div>
-        <div v-if="fix.row.note">
-          <span class="zf-dim">AI 依据：</span>{{ fix.row.note }}
-        </div>
-        <div>
-          <div class="zf-dim" style="font-size: var(--zf-text-xs); margin-bottom: 4px">
-            真实错因（可多选；都留空 = 不属于这六类）
-          </div>
-          <el-select
-            v-model="fix.tags"
-            multiple
-            placeholder="选择真实错因"
-            style="width: 100%"
-          >
-            <el-option
-              v-for="o in pend?.options ?? []"
-              :key="o.value"
-              :label="o.label"
-              :value="o.value"
-            />
-          </el-select>
-        </div>
-        <el-input
-          v-model="fix.remark"
-          type="textarea"
-          :rows="2"
-          maxlength="200"
-          show-word-limit
-          placeholder="备注（可选，会记在审计里）"
-        />
-      </div>
-      <template #footer>
-        <el-button @click="closeFix">取消</el-button>
-        <el-button type="primary" :loading="busyId !== null" @click="submitFix">
-          确认并计入统计
-        </el-button>
-      </template>
-    </el-dialog>
     </div>
 
     <!-- ══════════ ★ 学情摘要（只展示，不参与判分） ══════════ -->
@@ -1368,13 +1058,6 @@ function onHeaderCommand(command: string): void {
             统计汇总
           </el-tag>
           <el-tag v-else size="small" type="success">AI 生成</el-tag>
-          <el-tag
-            v-if="summary?.ai_status === 'DISABLED'"
-            size="small"
-            type="warning"
-          >
-            AI 未启用
-          </el-tag>
         </div>
       </div>
       <div class="zf-card__body">
@@ -1403,7 +1086,7 @@ function onHeaderCommand(command: string): void {
 
         <el-divider content-position="left">干扰项错因</el-divider>
         <template v-if="summary?.error_reasons.status === 'OK'">
-          <div class="zf-row" style="flex-wrap: wrap; gap: 8px">
+          <div class="zf-row aa-reason-tags">
             <el-tag
               v-for="t in summary.error_reasons.totals"
               :key="t.reason"
@@ -1413,7 +1096,7 @@ function onHeaderCommand(command: string): void {
               {{ t.reason }} × {{ t.count }}
             </el-tag>
           </div>
-          <p class="zf-dim" style="margin-top: 8px">
+          <p class="zf-dim aa-mt-sm">
             依据已标注 {{ summary.error_reasons.annotated_labels }} /
             {{ summary.error_reasons.wrong_labels }} 个错选项
           </p>
@@ -1426,7 +1109,7 @@ function onHeaderCommand(command: string): void {
           :title="summary?.error_reasons.message"
         />
 
-        <p class="zf-dim" style="margin-top: 12px">
+        <p class="zf-dim aa-mt-md">
           {{ summary?.disclaimer }}
         </p>
       </div>
@@ -1437,10 +1120,6 @@ function onHeaderCommand(command: string): void {
       <div class="zf-card__head">
         <h2 class="zf-card__title">题目分析</h2>
         <div class="zf-row">
-          <span class="zf-dim" style="font-size: var(--zf-text-xs)">
-            难度 p（得分率，越大越易）· 区分度 D（前 27% − 后 27%）
-            · 点二列相关
-          </span>
           <el-button
             size="small"
             :loading="itemLoading"
@@ -1466,7 +1145,7 @@ function onHeaderCommand(command: string): void {
           :closable="false"
           show-icon
           :title="itemAnalysis.summary.warning"
-          style="margin-bottom: 12px"
+          class="aa-mb-md"
         />
         <el-table
           v-if="itemAnalysis?.items.length"
@@ -1494,13 +1173,13 @@ function onHeaderCommand(command: string): void {
                 <table class="subs__table">
                   <thead>
                     <tr>
-                      <th style="width: 56px">小问</th>
-                      <th style="width: 96px">题型</th>
+                      <th class="subs__col-no">小问</th>
+                      <th class="subs__col-type">题型</th>
                       <th>题干</th>
-                      <th style="width: 56px">配分</th>
-                      <th style="width: 76px">样本</th>
-                      <th style="width: 64px">平均</th>
-                      <th style="width: 76px">得分率</th>
+                      <th class="subs__col-no">配分</th>
+                      <th class="subs__col-num">样本</th>
+                      <th class="subs__col-avg">平均</th>
+                      <th class="subs__col-num">得分率</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1529,7 +1208,11 @@ function onHeaderCommand(command: string): void {
               </div>
             </template>
           </el-table-column>
-          <el-table-column prop="question_type" label="题型" width="110" />
+          <el-table-column label="题型" width="110">
+            <template #default="{ row }">
+              {{ G.questionTypeLabel(row.question_type) }}
+            </template>
+          </el-table-column>
           <el-table-column label="分值" width="70">
             <template #default="{ row }">{{ row.max_score }}</template>
           </el-table-column>
@@ -1595,7 +1278,7 @@ function onHeaderCommand(command: string): void {
                 :key="w"
                 size="small"
                 type="warning"
-                style="margin: 0 4px 2px 0"
+                class="aa-warn-tag"
               >
                 {{ w }}
               </el-tag>
@@ -1641,13 +1324,13 @@ function onHeaderCommand(command: string): void {
   border-radius: 2px 2px 0 0;
 }
 .hist__n {
-  font-size: 10px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-secondary);
   height: 14px;
   line-height: 14px;
 }
 .hist__label {
-  font-size: 10px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-secondary);
   white-space: nowrap;
   transform: scale(0.9);
@@ -1674,11 +1357,11 @@ function onHeaderCommand(command: string): void {
   border-radius: 3px;
   border: 1px solid var(--zf-border);
 }
-.sw--bad { background: #c0392b; }
-.sw--weak { background: #e67e22; }
-.sw--mid { background: #f1c40f; }
-.sw--good { background: #27ae60; }
-.sw--unknown { background: var(--zf-bg-hover); }
+.sw--bad { background: var(--zf-mastery-0); }
+.sw--weak { background: var(--zf-mastery-1); }
+.sw--mid { background: var(--zf-mastery-3); }
+.sw--good { background: var(--zf-mastery-4); }
+.sw--unknown { background: var(--zf-mastery-na); }
 
 /* ── 热力图 ── */
 .heatwrap {
@@ -1726,9 +1409,9 @@ function onHeaderCommand(command: string): void {
 }
 .heat__code {
   display: block;
-  font-family: var(--zf-font-mono, monospace);
-  font-size: 10px;
-  color: var(--zf-text-tertiary, #909399);
+  font-family: var(--zf-font-mono);
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-tertiary);
 }
 
 /* ★ 试卷分析的三张卡（难度 / 信度 / 效度） */
@@ -1765,6 +1448,15 @@ function onHeaderCommand(command: string): void {
    ★ 绝不能加 `transform: rotate(180deg)`：竖排后再整体翻转，
      中文名就会显示成「昂子厉」（2026-10-17 实测的缺陷）。
      `rotate(180deg)` 只对拉丁字母（自下而上）有意义，中文必须去掉。 */
+.heat thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--zf-bg-surface);
+}
+.heat__corner {
+  z-index: 3 !important;
+}
 .heat__sh {
   writing-mode: vertical-rl;
   max-height: 92px;
@@ -1772,44 +1464,33 @@ function onHeaderCommand(command: string): void {
   font-weight: var(--zf-weight-normal);
   white-space: nowrap;
   overflow: hidden;
-  font-size: 10px;
+  font-size: var(--zf-text-2xs);
   /* 让姓名在格子里居中，不贴着上边 */
   vertical-align: bottom;
   padding-bottom: 4px;
+  cursor: pointer;
+}
+.heat__sh.is-picked {
+  color: var(--zf-brand);
+  font-weight: 600;
+}
+td.is-picked {
+  background: color-mix(in srgb, var(--zf-brand) 10%, transparent);
 }
 .heat__avg {
+  position: sticky;
+  right: 0;
+  z-index: 2;
+  background: var(--zf-bg-surface);
   text-align: center;
   color: var(--zf-text-secondary);
   white-space: nowrap;
   padding: 0 4px;
   font-variant-numeric: tabular-nums;
 }
-.heat__cell {
-  display: block;
-  padding: 0;
-  border: 0;
-  font: inherit;
-}
-.heat__cell:focus-visible {
-  outline: 2px solid var(--zf-brand);
-  outline-offset: 1px;
-}
-.cell {
-  width: 22px;
-  height: 22px;
-  min-width: 22px;
-  border-radius: 3px;
-  cursor: pointer;
-}
 .heat__sample {
   font-size: var(--zf-text-xs);
 }
-.cell--none { background: var(--zf-bg-hover); }
-.cell--unknown { background: var(--zf-bg-hover); }
-.cell--bad { background: #c0392b; }
-.cell--weak { background: #e67e22; }
-.cell--mid { background: #f1c40f; }
-.cell--good { background: #27ae60; }
 
 /* ── 题目分析 ── */
 .tabbar { align-self: flex-start; }
@@ -1865,7 +1546,7 @@ function onHeaderCommand(command: string): void {
 }
 /* ★ 区分度差的行整行淡红底：一眼扫出「白占卷面」的题。
    样本不足的行不标红 —— 那是数据不够，不是题目有问题。 */
-:deep(.row-bad) { background: rgba(217, 48, 37, 0.06); }
+:deep(.row-bad) { background: var(--zf-danger-bg); }
 :deep(.row-muted) { color: var(--zf-text-tertiary); }
 
 /* ── 考试条（C1） ──
@@ -1925,7 +1606,7 @@ function onHeaderCommand(command: string): void {
   background: var(--zf-text-primary);
   border-color: var(--zf-text-primary);
 }
-.excard.on .excard__t { color: #fff; }
+.excard.on .excard__t { color: var(--zf-text-inverse); }
 .excard.on .excard__m { color: rgb(255 255 255 / 72%); }
 .excard__t {
   display: block;
@@ -1949,60 +1630,21 @@ function onHeaderCommand(command: string): void {
 .excard__m i.up { color: var(--zf-success); }
 .excard__m i.down { color: var(--zf-danger); }
 .excard.on .excard__m i.up,
-.excard.on .excard__m i.down { color: #fff; }
+.excard.on .excard__m i.down { color: var(--zf-text-inverse); }
 .excard.nodata {
   border-style: dashed;
   background: transparent;
 }
 
-/* ── 走势折线 ──
-   ★ 手写 SVG 而不是引图表库：只有一条折线，为它加一套依赖不值得。 */
-.trend {
-  display: block;
-  width: 100%;
-  height: 150px;
-}
-.trend__grid { stroke: var(--zf-border); stroke-width: 1; }
-.trend__axis {
-  font-size: 10px;
-  fill: var(--zf-text-tertiary);
-  font-variant-numeric: tabular-nums;
-}
-.trend__line {
-  fill: none;
-  stroke: var(--zf-text-primary);
-  stroke-width: 1.8;
-  stroke-linejoin: round;
-  stroke-linecap: round;
-}
-.trend__dot {
-  fill: #fff;
-  stroke: var(--zf-text-primary);
-  stroke-width: 1.6;
-}
-.trend__dot.is-cur { fill: var(--zf-text-primary); }
-.trend__val {
-  font-size: 11px;
-  fill: var(--zf-text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-.trend__val.is-cur { fill: var(--zf-text-primary); }
-
 /* ── 需要关注 ── */
 .wrow {
   display: flex;
-  align-items: baseline;
-  gap: var(--zf-space-2);
+  align-items: center;
+  gap: var(--zf-space-3);
   padding: var(--zf-space-2) 0;
   border-bottom: 1px solid var(--zf-bg-subtle);
 }
 .wrow:last-child { border-bottom: 0; }
-.wrow__why {
-  flex: none;
-  width: 190px;
-  font-size: var(--zf-text-xs);
-  color: var(--zf-text-tertiary);
-}
 .wrow__who {
   flex: none;
   width: 76px;
@@ -2013,8 +1655,8 @@ function onHeaderCommand(command: string): void {
   font-size: var(--zf-text-sm);
   font-variant-numeric: tabular-nums;
 }
-.wrow__num.down { color: var(--zf-danger); }
-.wrow__num.up { color: var(--zf-success); }
+.wrow__num.down { color: var(--zf-danger-text); }
+.wrow__num.up { color: var(--zf-success-text); }
 
 /* ── 学情摘要 ── */
 .hr-sub {
@@ -2034,4 +1676,20 @@ function onHeaderCommand(command: string): void {
   font-size: var(--zf-text-xs);
   font-style: normal;
 }
+.aa-xs { font-size: var(--zf-text-xs); }
+.aa-sm { font-size: var(--zf-text-sm); }
+.aa-fw-normal { font-weight: var(--zf-weight-normal); }
+.aa-mt-xs { margin-top: 6px; }
+.aa-mt-sm { margin-top: 8px; }
+.aa-mt-md { margin-top: 12px; }
+.aa-mb-md { margin-bottom: 12px; }
+.aa-my-sm { margin: 12px 0; }
+.aa-weak-tip { margin: 0 0 10px; font-size: var(--zf-text-sm); }
+.aa-num-w { width: 108px; }
+.aa-reason-tags { flex-wrap: wrap; gap: 8px; }
+.aa-warn-tag { margin: 0 4px 2px 0; }
+.subs__col-no { width: 56px; }
+.subs__col-type { width: 96px; }
+.subs__col-avg { width: 64px; }
+.subs__col-num { width: 76px; }
 </style>
