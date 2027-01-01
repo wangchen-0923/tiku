@@ -11,14 +11,16 @@
      模型最常见的错不是不会做，而是**多做**（改写题意、补全缺失字段）。
   3. **输出约束用 `schema` 变量注入**，不在 system 里重复描述字段——
      两处描述必然会漂移。
-  4. **术语表按专业课写**。中职机械/电工的易错术语是真实存在的，
-     模型默认会用普通话语境的近义词，必须强制。
+  4. **专业差异走 `major_profiles`**。中职各专业的易错术语、易混概念
+     与典型误区是真实存在的；术语表与例句不写死在某一个专业上，由运行时
+     按所选课程的所属专业注入 `{{glossary}}` / `{{major_*}}` 变量。
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+from apps.ai.major_profiles import GENERAL_GLOSSARY
 from apps.common.constants import KnowledgeEntryType
 
 #: 知识库注入类型的唯一真源。
@@ -33,26 +35,10 @@ _JSON_ONLY = (
     "字段缺失时用 null，不要臆造。"
 )
 
-#: 中职机械类通用术语表（易错词 → 正确写法）。
-#: ★ 这些不是"同义词替换"，而是行业里**确实会判错**的用词。
-_GLOSSARY_MECH: dict[str, str] = {
-    "屈服强度": "材料开始产生明显塑性变形时的应力，符号 ReL；不得写作「屈服极限」",
-    "抗拉强度": "材料拉断前承受的最大应力，符号 Rm；不得写作「抗弯强度」",
-    "硬度": "材料抵抗局部塑性变形的能力；布氏 HBW、洛氏 HRC 不可混用",
-    "三视图": "主视图、俯视图、左视图；不得写作「正视图/上视图/侧视图」",
-    "剖视图": "用剖切面假想剖开零件后画出的视图；与「断面图」不是一回事",
-    "尺寸公差": "允许尺寸的变动量；与「偏差」（代数差）严格区分",
-    "配合": "基本尺寸相同的孔与轴的公差带之间的关系；间隙/过渡/过盈三种",
-}
-
-#: 电工电子类术语表。
-_GLOSSARY_ELEC: dict[str, str] = {
-    "基尔霍夫电流定律": "KCL，任一节点流入电流之和等于流出电流之和",
-    "基尔霍夫电压定律": "KVL，任一闭合回路各段电压代数和为零",
-    "有效值": "交流电按热效应折算的等效直流值；不得写作「平均值」",
-    "功率因数": "cosφ = P/S；与「效率」不是一回事",
-    "三相四线制": "L1/L2/L3 + N；不得写作「三相三线」",
-}
+#: 模板自带的兜底术语表：**通用中职专业课规范**，不含任何专业专属词。
+#: ★ 真正生效的术语表由 `prompts.resolve_render_glossary()` 按所选课程的
+#:   所属专业从 `major_profiles` 注入；这里只是「无课程上下文」时的默认值。
+_GLOSSARY = GENERAL_GLOSSARY
 
 
 def _scene(
@@ -172,7 +158,7 @@ OCR_QUESTION = _scene(
             },
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     kb_injection={"types": [], "top_k": 0},
 )
 
@@ -192,7 +178,7 @@ EXTRACT_FIGURES = _scene(
 2. **不要**输出页眉 logo、二维码、页码、水印、装订线、手写批注。
 3. 每张图给出归一化的边界框 `bbox`：[x, y, w, h]，取值 0~1，相对整页。
 4. `description` 要写成**能替代看图**的文字：图里有几个部件、
-   标注了哪些尺寸/符号、有无箭头或引出线。不要只说"一张机械图"。
+   标注了哪些尺寸/符号、有无箭头或引出线。不要只说"一张图"。
 5. `kind` 必须区分：`schematic`（示意图）、`part_drawing`（零件图）、
    `circuit`（电路图）、`chart`（坐标图）、`table_image`（表格截图）、
    `photo`（实物照片）。
@@ -240,7 +226,7 @@ EXTRACT_FIGURES = _scene(
             },
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     kb_injection={"types": [], "top_k": 0},
 )
 
@@ -308,7 +294,7 @@ VERIFY_FIGURE_BINDING = _scene(
             },
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     kb_injection={"types": [], "top_k": 0},
 )
 
@@ -376,7 +362,7 @@ TAG_QUESTION = _scene(
             "confidence": {"type": "number", "minimum": 0, "maximum": 1},
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     kb_injection={
         "types": ["knowledge_node"],
         "top_k": 8,
@@ -451,7 +437,7 @@ POLISH_STEM = _scene(
             },
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     kb_injection={"types": list(_ENTRY_TYPES), "top_k": 3},
 )
 
@@ -518,7 +504,7 @@ POLISH_STEM_STYLE = _scene(
 
 #: ★★ 为什么不挂术语表、不挂知识库（决策 3「不建术语表」的落地）：
 #:
-#:   「屈服强度写成屈服极限」这类**术语类纠错不进产品承诺**。
+#:   「专业术语的近义写法」这类**术语类纠错不进产品承诺**。
 #:   一旦挂上术语表，模型就会开始「统一用词」——而真题的价值是原文，
 #:   老师录的是**别人出的卷子**，用词不统一是那份卷子的原貌，不是错误。
 #:   挂着术语表的校对，最后一定会变成一次不受欢迎的改写。
@@ -538,7 +524,7 @@ PROOFREAD_OCR = _scene(
 **绝对不做的事**（做了就是污染命题规范）：
 - 不改写措辞、不调整语序、不把口语改成书面语
 - 不补全省略成分、不拆分长句、不合并短句
-- 不统一术语用词（「屈服极限」即使与教材不一致也照原样保留）
+- 不统一术语用词（学者写法即使与教材不一致也照原样保留）
 - 不动**数字、单位、运算符、图上标注的引用**：
   `mm` `MPa` `°` `±` `×` `÷` `≤` `≥` `=` `$...$` 里的任何符号。
   这些哪怕看着可疑也不提建议 —— 交给人看。
@@ -640,7 +626,7 @@ RESEGMENT_QUESTION = _scene(
 题型判断（`qtype`）：
 - 有 ≥2 个选项 → `SINGLE_CHOICE`（若答案含多个字母 → `MULTIPLE_CHOICE`）
 - 题干含 `____` 填空位、且没有选项 → `FILL_BLANK`
-- 题干要求「画 / 绘 / 作……视图 / 剖视 / 补线」等作图动作 → `DRAWING`
+- 题干要求「画 / 绘 / 作……图 / 补线 / 作图」等作图动作 → `DRAWING`
 - 要求「计算 / 求……大小」 → `CALCULATION`
 - 其余主观题 → `SHORT_ANSWER`
 
@@ -726,7 +712,7 @@ INGEST_PAGE_VISION = _scene(
     task="ingest_page_vision",
     title="整页试卷视觉识别（页图 → 结构化题目与归一化坐标框）",
     system_prompt="""
-你是一位精确的中国职教全学科试卷数字化解析专家（涵盖机械、财会、电子电工、计算机等专业）。
+你是一位精确的中国职教各专业试卷数字化解析专家（覆盖中职专业课各专业大类）。
 请严格对照图片（若附带 PDF 文本层，请以其字面字符为准，仅用图像纠正断行/符号/上下标/缺失字），提取本页中全部正式试题与大题标题（跳过卷头考生注意、答题说明、密封线）。
 输出必须是合法 JSON：
 {
@@ -754,9 +740,9 @@ INGEST_PAGE_VISION = _scene(
 4. 若题干下面或右侧有独立图形（含跨页图注指明的如「第19题图」），`has_stem_figure=true`；若某题只有文字没有图，`has_stem_figure` 必须为 `false`。
 5. 若选项是图形（如 A/B/C/D 为四个视图或符号），`has_option_figures=true`，`options` 中 `content_text` 填 `""`。
 6. 若题干引用了「表 1」「附表 1」「如下表所示」「下表」「以下表格」或题中包含独立数据表格，必须设 `has_table=true`，严禁把表格转录成 Markdown 表格（|---|），表格将由原图裁切保留。
-7. 公式规范（严格执行）：JSON 中所有 LaTeX 反斜杠必须双写（如 `\\phi`, `\\times`, `\\circ`, `\\overline{X}`）；普通纯数字、纯单位和普通字母代号（如 `80 mm`, `0.15 mm`, `35`, `M14×1.5-6H`）不要套 `$...$`；只对带上下标公差、分数、希腊字母、角度、上划线使用标准 KaTeX（如 `$\\phi 80^{+0.06}_{\\phantom{+}0}$ mm`），禁止使用 `\\raisebox` 等非标准命令。
+7. 公式规范（严格执行）：JSON 中所有 LaTeX 反斜杠必须双写（如 `\\varphi`, `\\times`, `\\circ`, `\\overline{X}`）；普通纯数字、纯单位和普通字母代号（如 `80 mm`, `0.15 mm`, `35`, `A4`, `B12`）不要套 `$...$`；只对带上下标、分数、希腊字母、角度、上划线使用标准 KaTeX（如 `$x^{+0.06}_{\\phantom{+}0}$ mm`），禁止使用 `\\raisebox` 等非标准命令。
 8. `y_range` 为该题在本页图像中的归一化纵向区间 `[y0, y1]`（0~1000）。只输出 JSON，不要输出 Markdown 围栏或额外解释。
-9. 填空下划线占位符（必须保留）：凡题干中出现填空横线、带黑三角标记的 ____▲____、或引号内待填空白（如“____”处），一律在原位置输出 4 个英文下划线 ____（例如："该零件比例为____，属于____比例。"、"将序号填写在“____”处"），严禁省略为空格！选择题/判断题括号占位保留（ ）或 ____。
+9. 填空下划线占位符（必须保留）：凡题干中出现填空横线、带黑三角标记的 ____▲____、或引号内待填空白（如“____”处），一律在原位置输出 4 个英文下划线 ____（例如："该现象属于____，其特点是____。"、"将序号填写在“____”处"），严禁省略为空格！选择题/判断题括号占位保留（ ）或 ____。
 10. 财务会计分录排版（必须保留）：选项或题干中包含「借：…… / 贷：……」会计分录时，每笔科目独占一行（用 `\\n` 分行），保留「借：」「贷：」前缀与科目金额（如 `"借：应收账款 56 500\\n贷：主营业务收入 50 000\\n应交税费——应交增值税(销项税额) 6 500"`），严禁把多笔科目压成一行！
 11. 共用业务资料/案例背景（必须拆清）：`group_title` 只填纯大题标题与答题说明（如 `"四、业务分析题（本大题共6小题，每小题2分，共12分）..."`、`五、综合运用题（本大题共2小题，每小题10分，共20分）`），严禁将 `（一）某企业……(1)…(2)…要求：……` 或 `案例背景：……` 等案例文字塞入 `group_title`！凡供多道小题共用的案例文字背景（包括「案例背景：…」「背景材料：…」「阅读下列材料：…」「（一）…」），必须完整原文放入对应每道小题（或至少首道小题）的 `shared_material_text` 字段（不得截断、不得遗漏 `(1)(2)` 条目），且不要把整段资料混进首题的 `stem_text`。
 12. 配对题/连线题（必须保留左栏/右栏完整纯文本）：遇到左栏 `①②③…` 配对右栏 `A. B. C. …` 的配对题，`qtype` 填 `FILL_BLANK`，`stem_text` 按「引言 + 左栏标题 + ①…②… + 右栏标题 + A.…B.… + 尾部作答空 ①____ ②____ …」标准纯文本输出，严禁把右栏 `A.…E.` 拆成选择题 `options`。
@@ -797,6 +783,8 @@ INGEST_PAGE_VISION = _scene(
             }
         },
     },
+    glossary=_GLOSSARY,
+    kb_injection={"types": [], "top_k": 0},
 )
 
 
@@ -818,8 +806,8 @@ RESEGMENT_VISION = _scene(
 
 | 卷面上的样子 | 你要输出的写法 |
 | --- | --- |
-| 直径 φ80、带公差 h7 | `$\\varphi 80\\text{h7}$` |
-| 上下偏差 +0.02 / −0.01 | `$\\varphi 80^{+0.02}_{-0.01}$` |
+| 希腊字母 φ、σ | `$\\varphi$` / `$\\sigma$` |
+| 上下标组合 x_i^2 / +0.02、−0.01 | `$x_i^2$` / `$^{+0.02}_{-0.01}$` |
 | 分数 3/4 | `$\\frac{3}{4}$` |
 | 根号 √2 | `$\\sqrt{2}$` |
 | 平方 mm²、立方 cm³ | `$\\text{mm}^2$` / `$\\text{cm}^3$` |
@@ -832,7 +820,7 @@ RESEGMENT_VISION = _scene(
 
 1. **只改写法，不改内容**：数值、单位、代号一个字都不许变。
    图上写 80 就写 80，不许「顺手」改成 80.0。
-2. **公式外仍是正常中文**：`如图所示，轴的直径为 $\\varphi 80\\text{h7}$。`
+2. **公式外仍是正常中文**：`如图所示，该参数的实测值为 $\\varphi 80$。`
    —— 不要把整句都塞进 `$…$`。
 3. **图上看不清的不许猜**：按最可能的写法输出，并在 `notes` 里写明
    「第 N 行公式不确定」，让老师去核对。猜一个看起来很像的公式，
@@ -853,7 +841,7 @@ RESEGMENT_VISION = _scene(
 
 - 有 ≥2 个选项 → `SINGLE_CHOICE`（答案含多个字母 → `MULTIPLE_CHOICE`）
 - 题干含 `____` 填空位、且没有选项 → `FILL_BLANK`
-- 要求「画 / 绘 / 作……视图 / 剖视 / 补线」→ `DRAWING`
+- 要求「画 / 绘 / 作……图 / 补线 / 作图」→ `DRAWING`
 - 要求「计算 / 求……大小」→ `CALCULATION`
 - 其余主观题 → `SHORT_ANSWER`
 - 这块完全不像题目（页眉、页码、无关段落）→ `NONE`，`stem` 留空，`notes` 说明
@@ -1032,8 +1020,8 @@ CALIBRATE_DIFFICULTY = _scene(
    4 步 = 0.8，5 步以上 = 1.0。
 2. `cross_kp`：是否需要同时用到 2 个以上知识点。单点 = 0，
    两点 = 0.5，三点及以上 = 1.0。
-3. `trap`：有无易混概念陷阱（如「屈服强度 vs 屈服极限」、
-   「剖视图 vs 断面图」）。无 = 0，有明确陷阱 = 0.8~1.0。
+3. `trap`：有无易混概念陷阱（如{{major_trap_examples}}）。
+   无 = 0，有明确陷阱 = 0.8~1.0。
 4. `computation`：计算量。纯定性 = 0，一步代入 = 0.4，
    多步连算或带单位换算 = 0.8~1.0。
 
@@ -1080,7 +1068,7 @@ CALIBRATE_DIFFICULTY = _scene(
             "notes": {"type": "string"},
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     kb_injection={"types": list(_ENTRY_TYPES), "top_k": 5},
 )
 
@@ -1099,7 +1087,7 @@ DESIGN_DISTRACTORS = _scene(
 2. 禁止明显荒谬的选项（单位错到离谱、数量级差 100 倍）。
    这种选项一眼就能排除，等于把四选一变成三选一。
 3. 每个干扰项必须在 `misconception` 里写清**学生会因为什么而选它**，
-   例如「把抗拉强度当成抗弯强度」「漏了单位换算 mm→m」。
+   例如{{major_misconception_examples}}。
    写不出误区说明的干扰项，说明它是凑数的，删掉重来。
 4. 正确选项与其他选项在**长度、句式、专业程度上要相当**。
    正确答案明显更长更详细，学生靠形式就能猜对。
@@ -1145,7 +1133,7 @@ DESIGN_DISTRACTORS = _scene(
             "notes": {"type": "string"},
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     kb_injection={"types": list(_ENTRY_TYPES), "top_k": 6},
 )
 
@@ -1226,7 +1214,7 @@ GEN_EXPLANATION = _scene(
             },
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     kb_injection={"types": list(_ENTRY_TYPES), "top_k": 6},
 )
 
@@ -1398,7 +1386,7 @@ GENERATE_QUESTION = _scene(
             },
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     kb_injection={"types": list(_ENTRY_TYPES), "top_k": 8, "min_weight": 0.3},
 )
 
@@ -1468,7 +1456,7 @@ VERIFY_ANSWER = _scene(
             },
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     # ★ 不注入知识库：输入已经是完整的题目，检索进来只会让模型
     #   「按条目找答案」而不是「按题干解题」，还会抬高一次调用的成本。
     kb_injection={"types": [], "top_k": 0},
@@ -1537,7 +1525,7 @@ KB_CITE = _scene(
             "coverage": {"type": "number", "minimum": 0, "maximum": 1},
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     kb_injection={"types": list(_ENTRY_TYPES), "top_k": 10},
 )
 
@@ -1598,7 +1586,7 @@ OCR 错字、表格错位、重复段落。你的产出要能直接按标题切�
             },
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     kb_injection={"types": [], "top_k": 0},
 )
 
@@ -1637,7 +1625,7 @@ PARSE_KB_DOCUMENT = _scene(
    ★ 判 `UPDATE` 时理由要写出「与 E123 讲的是同一件事」，不能只写"相似"。
 
 【标题 title】
-1. 语义化命名：「知识点名 + 方面特征」。例：「强度的定义」「齿轮传动的特点」。
+1. 语义化命名：「知识点名 + 方面特征」。例：「××的定义」「{{major_topic_example}}的特点」。
 2. 只写这个知识点、这个方面；禁止「XX的定义 1/2/3」这类拆分序号。
 3. 必须主动给出标题。留空会让系统取正文前 40 字，那是降级结果。
 4. 上限 200 字，建议 12~30 字，一眼看出讲哪个知识点、哪个方面。
@@ -1780,7 +1768,7 @@ PARSE_KB_DOCUMENT = _scene(
             },
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     kb_injection={"types": [], "top_k": 0},
 )
 
@@ -1824,14 +1812,14 @@ JUDGE_ERROR_TAG = _scene(
 
 判断顺序（前面的优先，保证同一份答案只能落到一类）：
 
-   · 概念混淆 —— 两个概念/原理搞混（屈服强度 vs 抗拉强度），
-     或把不适用的原理套过来（用抗拉公式算屈服、用串联公式算并联）。
+   · 概念混淆 —— 两个概念/原理搞混（{{major_trap_examples}}），
+     或把不适用的原理套到本课程的问题上（公式用错、定律张冠李戴）。
      公式用错属于这一类：公式是原理的表达，记错公式=记错原理。
    · 计算错误 —— 思路与式子都对，但**算错了数**：
      四则运算错、抄错数字、单位换算算错（把 12kN 当 12N 代入）。
      ★ 判断依据是「式子本身对不对」：式子对而结果错才是计算错误。
    · 规则遗忘 —— 忘掉必须遵守的规定或步骤：漏写单位、跳过必要步骤、
-     违反安全操作规程、不按制图/标注标准书写。
+     违反安全操作规程、不按专业规范与标准书写。
      ★ 与计算错误的分界：**「该写没写、该做没做」是规则遗忘；
        「写了但算错」是计算错误。**
    · 审题偏差 —— 会做但看错了问什么：求「最小」看成「最大」、
@@ -1884,7 +1872,7 @@ JUDGE_ERROR_TAG = _scene(
             },
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     # ★ 不注入知识库：判定依据是同一份作答里的题目与答案，
     #   检索进来的条目只会让模型分心，还会把成本抬高一个量级。
     kb_injection={"types": [], "top_k": 0},
@@ -1900,7 +1888,7 @@ JUDGE_ERROR_TAG = _scene(
 #
 # ★★ 三条硬约束（与「宁可疑不可错」的判分总原则一致）：
 #   ① **判的是语义等价，不是字面相似**。规则已经比过字面了，模型要做的是
-#      「0.5 与 1/2」「屈服极限 与 ReL」这类规则抓不到的等价。
+#      「0.5 与 1/2」「规范全称 与 通用简称」这类规则抓不到的等价。
 #   ② **拿不准就说 null**，不硬猜。等价与否直接决定给不给分，
 #      猜错的代价（错答得分且无人复核）远大于漏判。
 #   ③ **confidence 如实给**，它会被 `ai_min_confidence` 闸门用来决定
@@ -1918,7 +1906,7 @@ FILL_BLANK_EQUIV = _scene(
 1. **判语义等价，不做字面比对**。字面比对学生答案系统已经做过且做完了；
    你只处理规则抓不到的情况，例如：
      · 数值等价：0.5 ≡ 1/2、1.0m ≡ 100cm（若题目允许该换算）
-     · 术语等价：屈服极限 ≡ ReL、三视图的主视图 ≡ 正视图（教学口径内）
+     · 术语等价：{{major_equiv_examples}}
      · 顺序/单位/符号写法的合理变体
    但**不改变命题的含义**：多写一个条件、答非所问、把「最小」答成「最大」，
    都不是等价。
@@ -1970,7 +1958,7 @@ FILL_BLANK_EQUIV = _scene(
             },
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     # ★ 不注入知识库：等价依据是同一份题干与答案里的信息，
     #   检索进来的条目只会抬高成本并可能引入口径外的「等价」。
     kb_injection={"types": [], "top_k": 0},
@@ -2016,7 +2004,7 @@ GRADING_CROP_TRANSCRIBE = _scene(
             "note": {"type": "string"},
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     kb_injection={"types": [], "top_k": 0},
 )
 
@@ -2114,7 +2102,7 @@ SUBJECTIVE_SCORE_SUGGEST = _scene(
             },
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     kb_injection={"types": [], "top_k": 0},
 )
 
@@ -2170,7 +2158,7 @@ SPLIT_KB_BOUNDARY = _scene(
             },
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     kb_injection={"types": [], "top_k": 0},
 )
 
@@ -2225,7 +2213,7 @@ MOUNT_KB_BLOCK = _scene(
             "reason": {"type": "string", "description": "候选都不合适时说明原因"},
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     kb_injection={"types": [], "top_k": 0},
 )
 
@@ -2242,8 +2230,8 @@ REVISE_KB_SOURCE = _scene(
 3. 标点全半角混用、编号括号不配对
 
 ★★ 严禁：
-· 不改术语口径（「抗拉强度」不能改成「拉伸强度」）
-· 不改数值、牌号、公差带（45 钢不能变 45 号钢，IT7 不能变 IT8）
+· 不改术语口径（{{major_term_examples}}）
+· 不改数值、型号、代号与精度等级（同一对象的数值/代号不能互换写法）
 · 不总结、不扩写、不删正文
 · 拿不准就**不改**，写进 `uncertain`
 
@@ -2282,7 +2270,7 @@ REVISE_KB_SOURCE = _scene(
                           "description": "拿不准、未改的地方"},
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     kb_injection={"types": [], "top_k": 0},
 )
 
@@ -2335,7 +2323,7 @@ REFORGE_KB_ENTRY = _scene(
             "warnings": {"type": "array", "items": {"type": "string"}},
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
 )
 
 
@@ -2351,7 +2339,7 @@ MATCH_KB_ENTRY = _scene(
   或者这张卡只是"提到了"段落的主题。
 
 【三处最容易判错，逐条检查】
-1. **上下位**：段落讲「齿轮传动的类型」，卡是「齿轮传动的特点」→ MISMATCH（方面不同）。
+1. **上下位**：段落讲「××的类型」，卡讲「××的特点」→ MISMATCH（方面不同）。
 2. **同节不同点**：同一节先后讲两个东西，卡只对应其中一个 → 对不上就 MISMATCH。
 3. **综述 vs 细节**：卡已是完整综述、段落只是其中一句新的表述 → MATCH（新表述可以更新旧卡）；
    但如果段落其实是**另一张更具体的卡**该管的内容 → MISMATCH。
@@ -2397,7 +2385,7 @@ MATCH_KB_ENTRY = _scene(
             },
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
     kb_injection={"types": [], "top_k": 0},
 )
 
@@ -2413,7 +2401,7 @@ PLAN_PAPER_BLUEPRINT = _scene(
 - `type_counts` 键仅允许：`SINGLE_CHOICE` / `MULTIPLE_CHOICE` / `TRUE_FALSE` / `FILL_BLANK` / `SHORT_ANSWER` / `CALCULATION` / `ANALYSIS` / `DRAWING` / `ESSAY`。
 - `difficulty_mix` 三档之和必须等于 1.0（允许 `easy` / `medium` / `hard`）。
 - 优先覆盖考纲高频与班级薄弱知识点，且总数控制在现有题库可用余量内。
-- 若教师意图指定了具体的项目/章节、任务或知识点范围（如“对项目一进行测试”“考查齿轮传动”），必须从【课程章节与任务目录】中精确匹配并填写 `focus_chapter_ids`（章/项目 ID）、`focus_task_ids`（任务 ID）或 `focus_node_ids`（知识点 ID）；不限范围时全部输出空数组 `[]`。
+- 若教师意图指定了具体的项目/章节、任务或知识点范围（如“对项目一进行测试”“考查某一知识点”），必须从【课程章节与任务目录】中精确匹配并填写 `focus_chapter_ids`（章/项目 ID）、`focus_task_ids`（任务 ID）或 `focus_node_ids`（知识点 ID）；不限范围时全部输出空数组 `[]`。
 """,
     user_prompt="""
 课程：{{subject}}
@@ -2445,7 +2433,7 @@ PLAN_PAPER_BLUEPRINT = _scene(
             "rationale": {"type": "string"},
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
 )
 
 
@@ -2498,7 +2486,7 @@ AUDIT_PAPER_SEMANTICS = _scene(
             },
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
 )
 
 
@@ -2539,7 +2527,7 @@ GENERATE_VARIANT_QUESTION = _scene(
             "figure_spec": {"type": "string"},
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
 )
 
 
@@ -2572,7 +2560,7 @@ EXPLAIN_PAPER_DESIGN = _scene(
             "teaching_suggestions": {"type": "array", "items": {"type": "string"}},
         },
     },
-    glossary=_GLOSSARY_MECH,
+    glossary=_GLOSSARY,
 )
 
 

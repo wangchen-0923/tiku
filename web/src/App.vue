@@ -60,7 +60,7 @@ function handleLogout(): void {
     <header v-if="showTopbar" class="zf-topbar">
       <RouterLink class="zf-topbar__brand" :to="{ name: 'Home' }">
         知否
-        <small>中职机械制造技术</small>
+        <small>中职专业课</small>
       </RouterLink>
       <div class="zf-topbar__spacer" />
       <div class="zf-topbar__right">

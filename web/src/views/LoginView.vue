@@ -53,7 +53,7 @@ async function handleSubmit(): Promise<void> {
           </div>
 
           <div class="lg__hero">
-            <h2>中职机械制造技术<br />题库与精准作业平台</h2>
+            <h2>中职专业课<br />题库与精准作业平台</h2>
             <div class="lg__flow">
               <span>知识溯源</span>
               <i>→</i>
@@ -66,9 +66,9 @@ async function handleSubmit(): Promise<void> {
           </div>
 
           <div class="lg__ruler">
-            <span>GB/T 公差公式</span>
+            <span>国标公式排版</span>
             <span>·</span>
-            <span>机械制图配图</span>
+            <span>专业课配图识别</span>
             <span>·</span>
             <span>OMR 混合阅卷</span>
           </div>

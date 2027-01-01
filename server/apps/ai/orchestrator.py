@@ -836,7 +836,18 @@ class AIOrchestrator:
           事后按 `prompt_version IS NULL` 就能把它们挑出来。
         """
         if ctx.system_prompt:
-            return ctx.system_prompt, cls._build_user_prompt(req)
+            # ★ 显式传入的 system_prompt 走这里的占位符替换（模板里的
+            #   `{{major_*}}` 不能原样漏给模型）；无占位符时原样返回。
+            try:
+                from apps.ai import prompts as prompt_center
+
+                system_prompt = prompt_center.render_system_prompt(
+                    ctx.system_prompt, req, org_id=ctx.org_id,
+                )
+            except Exception:      # noqa: BLE001
+                logger.exception("渲染系统提示词的专业变量失败 task=%s", req.task)
+                system_prompt = ctx.system_prompt
+            return system_prompt, cls._build_user_prompt(req, org_id=ctx.org_id)
 
         try:
             from apps.ai import prompts as prompt_center
@@ -859,7 +870,8 @@ class AIOrchestrator:
                 "未取到提示词模板 key=%s task=%s org=%s，回退最小提示词",
                 req.prompt_template_key, req.task, ctx.org_id,
             )
-            return cls._default_system_prompt(req), cls._build_user_prompt(req)
+            return (cls._default_system_prompt(req),
+                    cls._build_user_prompt(req, org_id=ctx.org_id))
 
         ctx.prompt_version = rendered.version
         return rendered.system_prompt, rendered.user_prompt
@@ -877,14 +889,33 @@ class AIOrchestrator:
         )
 
     @staticmethod
-    def _build_user_prompt(req: AIRequest) -> str:
+    def _build_user_prompt(req: AIRequest, *, org_id: int | None = None) -> str:
         """把脱敏 payload 拼成用户提示词。
 
         ★ 直接把 `payload.data` 序列化进去：它已经过脱敏，
           不存在 PII。**不要**在这里做任何 `restore()`。
+
+        ★ 2027-01-01：显式 system_prompt 路径没有模板 user_prompt，模型看不到
+          模板里的 `{{subject}}`；这里补一行「教学对象（专业/课程）」，
+          让提示词随所选课程的专业走（上下文由 `major_profiles` 解析）。
         """
         body = json.dumps(req.payload.data, ensure_ascii=False, indent=None)
-        parts = [f"任务：{req.task}", f"输入：{body}"]
+        parts: list[str] = []
+        try:
+            from apps.ai.major_profiles import course_context_for_request
+
+            cc = course_context_for_request(req, org_id=org_id)
+            vars_ = cc.prompt_vars()
+            subject = str(vars_.get("major_name") or "").strip()
+            course = str(vars_.get("course_name") or "").strip()
+            if cc.source != "fallback" and (subject or course):
+                parts.append(
+                    f"教学对象：中职专业课（专业：{subject or '未指定'}；"
+                    f"课程：{course or '未指定'}）"
+                )
+        except Exception:      # noqa: BLE001 - 上下文缺失不得影响提示词拼装
+            logger.debug("拼装教学对象抬头失败 task=%s", req.task, exc_info=True)
+        parts.extend([f"任务：{req.task}", f"输入：{body}"])
         if req.output_schema:
             parts.append(
                 "输出必须符合以下 JSON Schema："

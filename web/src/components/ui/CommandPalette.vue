@@ -43,7 +43,7 @@ const ALL_COMMANDS: CommandEntry[] = [
   { key: 'questions', label: '题库管理', group: '教学资源', keywords: 'questions tiku 题目 试题', routeName: 'QuestionList' },
   { key: 'import', label: '导入试卷 / 切题校对', group: '教学资源', keywords: 'import daoru word pdf 识别 切题', routeName: 'ImportPaper' },
   { key: 'difficulty', label: '难度快速打标', group: '教学资源', keywords: 'difficulty nandu 打标 键盘', routeName: 'QuestionMarkDifficulty' },
-  { key: 'figures', label: '机械配图库', group: '教学资源', keywords: 'figures tuku 配图 图片 三视图', routeName: 'FigureLibrary' },
+  { key: 'figures', label: '专业课配图库', group: '教学资源', keywords: 'figures tuku 配图 图片 示意图 零件图 电路图', routeName: 'FigureLibrary' },
   { key: 'knowledge', label: '知识库 · 结构与知识卡', group: '教学资源', keywords: 'knowledge zhishiku 知识点 卡片', routeName: 'Knowledge' },
   { key: 'kb-sources', label: '知识库 · 资料与解析', group: '教学资源', keywords: 'sources ziliao 教材 解析', routeName: 'KnowledgeSources', minLevel: LEVEL.TEACHER },
   { key: 'kb-reviews', label: '知识库 · 重构与新卡审核', group: '教学资源', keywords: 'reviews shenhe 审核 diff', routeName: 'KnowledgeReviews', minLevel: LEVEL.TEACHER },

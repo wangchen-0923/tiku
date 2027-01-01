@@ -551,7 +551,7 @@ router.afterEach((to) => {
   // ★ 一轮导航落地，重定向计数归零（见 `beforeEach` 顶部的硬上限）
   redirectHops = 0
   const t = (to.meta.title as string) || ''
-  document.title = t ? `${t} · 知否` : '知否 · 中职机械制造技术题库与精准作业'
+  document.title = t ? `${t} · 知否` : '知否 · 中职专业课题库与精准作业'
 })
 
 export default router

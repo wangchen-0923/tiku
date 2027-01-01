@@ -231,6 +231,10 @@ SAMPLE_PAYLOAD: dict[str, dict] = {
         ],
         "truncated": False,
     },
+    # ★ 整页视觉识别的 user_prompt 只有一个 `{{prompt_text}}`。
+    "ingest_page_vision": {
+        "prompt_text": "第 1 页试卷图像（第 1/4 页），请识别本页全部正式试题。",
+    },
     # ★ 2026-11-10 需求 2：格式规范只吃「选项 + 答案」，没有题干、
     #   没有知识库条目 —— 样例必须体现这一点，否则模板里写 `{{stem}}`
     #   也没人发现。键名与 `format_fields()` 实际传的 payload 一致（平铺）。

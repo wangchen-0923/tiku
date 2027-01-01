@@ -726,7 +726,7 @@ def parse_page_with_vision(
         return {"ok": False, "questions": [], "error": str(exc)}
 
 
-_SOM_SYSTEM_PROMPT = """你是机械制图配图归属裁判。
+_SOM_SYSTEM_PROMPT = """你是中职专业课配图归属裁判。
 输入是一张单题切片图，图上已用红框标出物理抹白正文后的图形候选区 [1], [2], ...。
 请只根据画面做编号分类，返回合法 JSON：
 {

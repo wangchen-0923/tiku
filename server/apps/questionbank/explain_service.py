@@ -355,6 +355,7 @@ def explain_text(
     question_type: str = "",
     task_name: str = "",
     grade_band: str = "",
+    course_code: str = "",
     operator_id: int | None = None,
     business_type: str = "question",
     business_id: int | None = None,
@@ -399,10 +400,25 @@ def explain_text(
     node_names = [str(n) for n in (node_names or []) if n]
     kb, kb_block_map = _kb_entries(org_id, node_ids)
 
+    # ★ 课程编码用于提示词按专业适配（`major_profiles`）。调用方没给时从
+    #   知识点反查一次；查不到按通用中职专业课兜底，不阻断解析生成。
+    if not course_code and node_ids:
+        try:
+            from apps.knowledge.models import KnowledgeNode
+
+            course_code = str(
+                KnowledgeNode.objects.filter(
+                    id__in=node_ids[:5], org_id=org_id, course__isnull=False,
+                ).values_list("course__code", flat=True).first() or ""
+            )
+        except Exception:  # noqa: BLE001
+            course_code = ""
+
     # ── 脱敏（第一重强制）：出站前把正文里的姓名/校名/电话换 token ──
     payload, mapping, field_names = sanitize(
         {
             "question_type": question_type,
+            "course_code": str(course_code or "")[:20],
             "stem_text": stem,
             "options": opts,
             "answer_text": (answer or "")[:500],
@@ -412,6 +428,7 @@ def explain_text(
             "truncated": truncated,
             "want_answer": bool(want_answer),
         },
+        subject=str(course_code or "")[:20] or None,
         org_id=org_id,
         persist_mapping=False,
     )
@@ -594,6 +611,7 @@ def generate_explanation(
         question_type=q.type,
         task_name=getattr(q.task, "name", "") or "",
         grade_band=getattr(q, "grade_band", "") or "",
+        course_code=getattr(q, "subject", "") or "",
         operator_id=operator_id,
         business_type="question", business_id=q.id,
         want_answer=False,

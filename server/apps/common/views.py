@@ -224,7 +224,7 @@ def homepage(request: HttpRequest) -> HttpResponse:
 
     ctx = {
         "title": "知否",
-        "subtitle": "中等职业学校 · 机械制造技术题库与精准作业系统",
+        "subtitle": "中等职业学校 · 专业课题库与精准作业系统",
         "version": "0.1.0",
         "now": timezone.localtime(),
         "debug": settings.DEBUG,

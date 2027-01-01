@@ -206,17 +206,23 @@ def load_scene_prompt(
                           fallback_reason="no_template")
 
     try:
+        # ★ 与编排器同源解析专业上下文（命中专业档案时用该专业术语表），
+        #   否则体检用通用表、实跑用专业表，两边对「缺不缺变量」会得出不同结论。
+        course_ctx = prompt_center.course_context_for_payload(
+            payload, subject=row.subject, org_id=org_id,
+        )
         ctx = prompt_center.build_context(
             task=task,
             payload_data=payload,
             output_schema=schema or (row.output_schema or {}),
-            glossary=row.glossary or {},
+            glossary=prompt_center.resolve_render_glossary(row, course_ctx),
             few_shot=row.few_shot or [],
+            course_context=course_ctx,
             # ★ `org_name` 传空串：与编排器的 `render_for_request(org_name="")`
             #   保持一致。体检用有值、实跑用空值，会让 `{{org_name}}`
             #   在两边一个算命中、一个算缺失。
             extra={"org_name": "", "grade_band": row.grade_band,
-                   "subject": row.subject},
+                   "subject": course_ctx.prompt_vars().get("subject") or row.subject},
         )
         rendered = prompt_center.render_template(row, ctx)
     except Exception as exc:  # noqa: BLE001

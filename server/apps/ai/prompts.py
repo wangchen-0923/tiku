@@ -34,6 +34,13 @@ from typing import Any, Mapping
 from django.core.cache import cache
 from django.db.models import Q
 
+from apps.ai.major_profiles import (
+    DEFAULT_CONTEXT,
+    GENERAL_GLOSSARY,
+    CourseContext,
+    course_context_for_request,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -132,9 +139,12 @@ _VAR_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*
 _LEFTOVER_RE = re.compile(r"\{\{\s*([^{}\n]{1,60}?)\s*\}\}")
 
 #: 任何模板都可用的内置变量。
-#: ★ 只放**非 PII** 的元信息：任务名、学段、课程编码等。
+#: ★ 只放**非 PII** 的元信息：任务名、学段、课程/专业、专业例句等。
 BUILTIN_VARS: tuple[str, ...] = (
     "task", "grade_band", "subject", "org_name",
+    "course_name", "course_code", "major_name", "major_domain",
+    "glossary", "major_trap_examples", "major_misconception_examples",
+    "major_equiv_examples", "major_term_examples", "major_topic_example",
 )
 
 
@@ -324,12 +334,17 @@ def build_context(
     glossary: Mapping[str, Any] | None = None,
     few_shot: list[Any] | None = None,
     extra: Mapping[str, Any] | None = None,
+    course_context: CourseContext | None = None,
 ) -> dict[str, Any]:
     """组装渲染上下文。
 
     ★ payload 里的键**平铺在顶层**，这样模板可以直接写 `{{stem}}`，
       不必写成 `{{payload.stem}}`。同时保留 `payload` / `schema` /
       `glossary` / `few_shot` 几个固定键给模板用。
+
+    ★ 专业变量（`major_name` / `major_*_examples` 等）先以**通用中职专业课**
+      默认值铺底（避免模板缺变量），再被 `course_context` 覆盖。模板里的
+      专业例句占位符因此永远有值，且不会把机械术语带给非机械课程。
     """
     ctx: dict[str, Any] = dict(payload_data or {})
     ctx.update({
@@ -339,6 +354,17 @@ def build_context(
         "glossary": dict(glossary or {}),
         "few_shot": list(few_shot or []),
     })
+    cc_vars = (course_context or DEFAULT_CONTEXT).prompt_vars()
+    for key, value in cc_vars.items():
+        if key == "glossary":
+            # 调用方显式给的 glossary 优先；没给才用专业档案的术语表
+            if not ctx.get("glossary"):
+                ctx["glossary"] = dict(value or {})
+            continue
+        if value not in ("", None):
+            ctx[key] = value
+        else:
+            ctx.setdefault(key, value)
     if extra:
         ctx.update(extra)
     return ctx
@@ -359,23 +385,52 @@ def render_template(template, ctx: Mapping[str, Any], *, strict: bool = False) -
     )
 
 
+def resolve_render_glossary(template, course_context: CourseContext) -> dict[str, Any]:
+    """本次渲染用哪份术语表。
+
+    ★ 规则（单一事实源）：
+      · 能识别出课程/专业上下文 → **用该专业档案的术语表**（含通用兜底），
+        这就是「提示词随选中课程专业自动调整」的落点；
+      · 完全没有上下文（`fallback`）→ 退回模板自带的 `glossary`；
+      · 模板自带的若是基线通用表（`GENERAL_GLOSSARY`），与专业档案一致，
+        不会把机械术语带给其它专业。
+    """
+    tpl_glossary = dict(getattr(template, "glossary", None) or {})
+    if course_context.source != "fallback":
+        return dict(course_context.profile.glossary)
+    if tpl_glossary:
+        return tpl_glossary
+    return dict(GENERAL_GLOSSARY)
+
+
 def render_for_request(req, *, org_id: int | None = None, org_name: str = "") -> RenderedPrompt | None:
     """给一个 `AIRequest` 渲染它的模板。没有模板时返回 `None`。
 
     ★ 不抛异常：调用方（编排器）在拿不到模板时会回退到最小提示词，
       这是允许的状态，但要能被日志发现。
+
+    ★ 2027-01-01：课程/专业上下文（`subject` / `course_code` / `course_name`）
+      从 `AIRequest.payload` 解析，注入 `major_*` 变量并按专业替换术语表。
     """
     template = load_template(req.prompt_template_key, org_id=org_id)
     if template is None:
         return None
+    course_ctx = course_context_for_request(req, org_id=org_id)
     ctx = build_context(
         task=req.task,
         payload_data=getattr(req.payload, "data", {}) or {},
         output_schema=req.output_schema or template.output_schema or {},
-        glossary=template.glossary or {},
+        glossary=resolve_render_glossary(template, course_ctx),
         few_shot=template.few_shot or [],
-        extra={"org_name": org_name, "grade_band": template.grade_band,
-               "subject": template.subject},
+        course_context=course_ctx,
+        extra={
+            "org_name": org_name,
+            "grade_band": template.grade_band,
+            # ★ 不再用 template.subject 覆盖 payload.subject：
+            #   模板行的 subject 平台级恒为空串，会把课程名抹成空。
+            "subject": (course_ctx.prompt_vars().get("subject")
+                        or template.subject or ""),
+        },
     )
     rendered = render_template(template, ctx)
     if rendered.missing:
@@ -386,3 +441,33 @@ def render_for_request(req, *, org_id: int | None = None, org_name: str = "") ->
             rendered.template_key, rendered.version, rendered.missing,
         )
     return rendered
+
+
+def render_system_prompt(
+    text: str, req, *, org_id: int | None = None,
+) -> str:
+    """给「调用方显式传入 `ctx.system_prompt`」的路径补上专业变量替换。
+
+    ★ 背景：业务层常用 `PromptTemplateSelector.get_active()` 取出模板的
+      `system_prompt` 直接塞进 `CallContext.system_prompt`——这条路**不走**
+      `render_for_request`。模板里的 `{{major_*}}` 若只由 `render_for_request`
+      替换，就会原样漏给模型。这里用同一份上下文与渲染器兜住。
+
+    ★ 无占位符时原样返回（零开销）；缺变量照常原样保留并记 warning。
+    """
+    if not text or "{{" not in text:
+        return text
+    course_ctx = course_context_for_request(req, org_id=org_id)
+    ctx = build_context(
+        task=req.task,
+        payload_data=getattr(req.payload, "data", {}) or {},
+        output_schema=req.output_schema or {},
+        glossary=course_ctx.profile.glossary,
+        course_context=course_ctx,
+    )
+    out, missing = render(text, ctx)
+    if missing:
+        logger.warning(
+            "系统提示词缺变量 task=%s 缺失=%s", req.task, missing,
+        )
+    return out

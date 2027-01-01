@@ -451,7 +451,7 @@ def _build_solve_prompts(
 
     extra_rules: list[str] = [
         "排版禁令：严禁输出 **加粗**、### 标题、- 列表、反引号等 Markdown 符号；全部采用纯文本换行与【标题】分段。",
-        "公式规范：所有数学/机械符号和上下标公差使用标准 KaTeX（$...$）；JSON 字符串中的 LaTeX 反斜杠必须双写（如 \\\\frac{1}{2}、\\\\times、\\\\text{Ω}），严禁单反斜杠导致转义破坏。",
+        "公式规范：所有数学与专业符号、上下标使用标准 KaTeX（$...$）；JSON 字符串中的 LaTeX 反斜杠必须双写（如 \\\\frac{1}{2}、\\\\times、\\\\text{Ω}），严禁单反斜杠导致转义破坏。",
     ]
     if has_images:
         extra_rules.append(
@@ -488,7 +488,7 @@ def _build_solve_prompts(
         )
 
     sys_prompt = (
-        "你是资深中国职业教育专业课教研专家（涵盖机械制图、机械基础、电子电工、财会等学科）。"
+        "你是资深中国职业教育专业课教研专家（覆盖中职各专业大类）。"
         "请只输出合法 JSON 对象，包含 answer、explanation、confidence（0~1）、insufficient_evidence（布尔）"
         + ("、sketch_svg（字符串）" if (qtype == "DRAWING" and drawing_svg_enabled) else "")
         + "。\n"
